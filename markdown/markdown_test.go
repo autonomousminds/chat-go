@@ -191,3 +191,23 @@ func TestStreamRendererHoldsBackTables(t *testing.T) {
 		t.Errorf("Finish = %q", got)
 	}
 }
+
+func TestStrikethroughRunsCloseRunsOfTheirLength(t *testing.T) {
+	tests := []struct {
+		in   string
+		want markdown.Node
+	}{
+		{"~a~", markdown.P(markdown.S(markdown.T("a")))},
+		{"~~a~~", markdown.P(markdown.S(markdown.T("a")))},
+		{"~~rate ~5 per day~~", markdown.P(markdown.S(markdown.T("rate ~5 per day")))},
+		{`~~y\~~~`, markdown.P(markdown.S(markdown.T("y~")))},
+		{"~~a~ b", markdown.P(markdown.T("~~a~ b"))},
+	}
+	for _, tt := range tests {
+		got, _ := json.Marshal(markdown.Parse(tt.in))
+		want, _ := json.Marshal(markdown.Doc(tt.want))
+		if string(got) != string(want) {
+			t.Errorf("Parse(%q) = %s, want %s", tt.in, got, want)
+		}
+	}
+}

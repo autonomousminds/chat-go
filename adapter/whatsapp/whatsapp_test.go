@@ -1,0 +1,502 @@
+package whatsapp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/state/memory"
+)
+
+func TestThreadIDRoundTrip(t *testing.T) {
+	id := ThreadID{PhoneNumberID: "1234567890", UserID: "15551234567"}
+	if got := id.String(); got != "whatsapp:1234567890:15551234567" {
+		t.Errorf("String() = %q", got)
+	}
+	back, err := DecodeThreadID(id.String())
+	if err != nil || back != id {
+		t.Errorf("DecodeThreadID = %+v, %v", back, err)
+	}
+	for _, bad := range []string{"slack:C1:2", "whatsapp:", "whatsapp:1", "whatsapp::2", "whatsapp:1:2:3"} {
+		if _, err := DecodeThreadID(bad); !errors.Is(err, chat.ErrInvalidThreadID) {
+			t.Errorf("DecodeThreadID(%q) error = %v", bad, err)
+		}
+	}
+	b := newTestBot(t, Config{})
+	if _, err := b.adapter.PostMessage(t.Context(), "whatsapp:../evil:1555", chat.Text("x")); !errors.Is(err, chat.ErrInvalidThreadID) {
+		t.Errorf("non-numeric phone number ID: error = %v", err)
+	}
+}
+
+func TestSubscriptionChallenge(t *testing.T) {
+	b := newTestBot(t, Config{})
+	get := func(query string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		b.chat.Webhook("whatsapp").ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/webhook?"+query, nil))
+		return w
+	}
+	if w := get("hub.mode=subscribe&hub.verify_token=verify-me&hub.challenge=42"); w.Code != 200 || w.Body.String() != "42" {
+		t.Errorf("valid challenge: %d %q", w.Code, w.Body.String())
+	}
+	if w := get("hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=42"); w.Code != http.StatusForbidden {
+		t.Errorf("wrong token: status %d", w.Code)
+	}
+}
+
+func TestBadSignatureIsRejected(t *testing.T) {
+	b := newTestBot(t, Config{})
+	body := webhook(textMessage("wamid.1", "hello"))
+	r := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(body))
+	r.Header.Set("X-Hub-Signature-256", meta.Sign([]byte(body), "not-the-secret"))
+	w := httptest.NewRecorder()
+	b.chat.Webhook("whatsapp").ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("status %d, want 401", w.Code)
+	}
+}
+
+func TestMessageGetsAReply(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got *chat.Message
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		got = m
+		if err := th.StartTyping(ctx, ""); err != nil {
+			return err
+		}
+		_, err := th.Post(ctx, chat.Markdown("Hi **there** {{emoji:wave}}"))
+		return err
+	})
+	b.mustServe(webhook(textMessage("wamid.1", "hello *world*")))
+	if got == nil {
+		t.Fatal("handler did not run")
+	}
+	if got.Text != "hello world" || got.ThreadID != "whatsapp:1234567890:15551234567" {
+		t.Errorf("message %q in %s", got.Text, got.ThreadID)
+	}
+	if got.Author.UserName != "Alice" || got.Author.FullName != "Alice" || got.Author.IsMe {
+		t.Errorf("author = %+v", got.Author)
+	}
+	sends := b.api.callsTo("/v25.0/1234567890/messages")
+	if len(sends) != 2 {
+		t.Fatalf("%d calls, want typing and a message: %v", len(sends), sends)
+	}
+	typing := sends[0].Body
+	if typing["status"] != "read" || typing["message_id"] != "wamid.1" || typing["typing_indicator"] == nil {
+		t.Errorf("typing = %v", typing)
+	}
+	msg := sends[1].Body
+	if msg["to"] != "15551234567" || msg["type"] != "text" || msg["text"].(map[string]any)["body"] != "Hi *there* 👋" {
+		t.Errorf("message = %v", msg)
+	}
+	if sends[1].Auth != "Bearer token" {
+		t.Errorf("Authorization = %q", sends[1].Auth)
+	}
+}
+
+func TestLongTextIsSplit(t *testing.T) {
+	b := newTestBot(t, Config{})
+	para := strings.Repeat("a", 3000)
+	if _, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.Text(para+"\n\n"+para)); err != nil {
+		t.Fatal(err)
+	}
+	sends := b.api.callsTo("/v25.0/1234567890/messages")
+	if len(sends) != 2 {
+		t.Fatalf("%d messages, want 2", len(sends))
+	}
+	for _, s := range sends {
+		if body := s.Body["text"].(map[string]any)["body"]; body != para {
+			t.Errorf("piece of %d characters", len(body.(string)))
+		}
+	}
+}
+
+func TestSplitText(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want []int // piece lengths
+	}{
+		{"short", "hello", []int{5}},
+		{"paragraph break", strings.Repeat("a", 3000) + "\n\n" + strings.Repeat("b", 2000), []int{3000, 2000}},
+		{"line break", strings.Repeat("a", 3000) + "\n" + strings.Repeat("b", 2000), []int{3000, 2000}},
+		{"early break ignored", strings.Repeat("a", 100) + "\n\n" + strings.Repeat("b", 5000), []int{4096, 1006}},
+		{"hard cut", strings.Repeat("x", 9000), []int{4096, 4096, 808}},
+	}
+	for _, tt := range tests {
+		got := SplitText(tt.in)
+		lens := make([]int, len(got))
+		for i, g := range got {
+			lens[i] = len(g)
+		}
+		if !slices.Equal(lens, tt.want) {
+			t.Errorf("%s: pieces %v, want %v", tt.name, lens, tt.want)
+		}
+	}
+}
+
+func TestCardSendsReplyButtonsAndPressRoutesBack(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got *chat.ActionEvent
+	b.chat.OnAction("approve", func(_ context.Context, e *chat.ActionEvent) error {
+		got = e
+		return nil
+	})
+	_, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.CardMessage(&card.Card{
+		Title:    "Deploy?",
+		Children: []card.Child{card.Text{Content: "Ship v2"}, card.Actions{card.Button{ID: "approve", Label: "Approve", Value: "v2"}}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := b.api.callsTo("/v25.0/1234567890/messages")[0].Body
+	interactive := sent["interactive"].(map[string]any)
+	id := interactive["action"].(map[string]any)["buttons"].([]any)[0].(map[string]any)["reply"].(map[string]any)["id"].(string)
+	if sent["type"] != "interactive" || interactive["type"] != "button" {
+		t.Fatalf("sent %v", sent)
+	}
+
+	press := map[string]any{
+		"id": "wamid.2", "from": "15551234567", "timestamp": "1766300000", "type": "interactive",
+		"context":     map[string]any{"id": "wamid.card"},
+		"interactive": map[string]any{"type": "button_reply", "button_reply": map[string]any{"id": id, "title": "Approve"}},
+	}
+	b.mustServe(webhook(press))
+	if got == nil {
+		t.Fatal("action handler did not run")
+	}
+	if got.Value != "v2" || got.MessageID != "wamid.card" || got.User.UserID != "15551234567" {
+		t.Errorf("action = %+v", got)
+	}
+}
+
+func TestReactionsBothWays(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got []chat.ReactionEvent
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
+		got = append(got, *e)
+		return nil
+	})
+	for _, emoji := range []string{"👍", ""} {
+		b.mustServe(webhook(map[string]any{
+			"id": "wamid.r", "from": "15551234567", "timestamp": "1766300000", "type": "reaction",
+			"reaction": map[string]any{"message_id": "wamid.bot", "emoji": emoji},
+		}))
+	}
+	if len(got) != 2 || got[0].Emoji != chat.Emoji("thumbs_up") || !got[0].Added || got[1].Added || got[0].MessageID != "wamid.bot" {
+		t.Errorf("reactions = %+v", got)
+	}
+
+	if err := b.adapter.AddReaction(t.Context(), "whatsapp:1234567890:15551234567", "wamid.1", "thumbs_up"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.adapter.RemoveReaction(t.Context(), "whatsapp:1234567890:15551234567", "wamid.1", "thumbs_up"); err != nil {
+		t.Fatal(err)
+	}
+	calls := b.api.callsTo("/v25.0/1234567890/messages")
+	if r := calls[0].Body["reaction"].(map[string]any); r["emoji"] != "👍" || r["message_id"] != "wamid.1" {
+		t.Errorf("add = %v", r)
+	}
+	if r := calls[1].Body["reaction"].(map[string]any); r["emoji"] != "" {
+		t.Errorf("remove = %v", r)
+	}
+}
+
+func TestUsernameUsersAreAddressedByUserID(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var threadID string
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		threadID = th.ID()
+		_, err := th.Post(ctx, chat.Text("hi"))
+		return err
+	})
+	// A user who hides their number: no From, a business-scoped user ID.
+	msg := textMessage("wamid.1", "hello")
+	delete(msg, "from")
+	msg["from_user_id"] = "US.123abc"
+	b.mustServeValue(map[string]any{
+		"messaging_product": "whatsapp",
+		"metadata":          map[string]any{"display_phone_number": "15550000000", "phone_number_id": "1234567890"},
+		"contacts":          []any{map[string]any{"profile": map[string]any{"name": "Bob", "username": "bob"}, "user_id": "US.123abc"}},
+		"messages":          []any{msg},
+	})
+	if threadID != "whatsapp:1234567890:US.123abc" {
+		t.Fatalf("thread = %q", threadID)
+	}
+	sent := b.api.callsTo("/v25.0/1234567890/messages")[0].Body
+	if sent["recipient"] != "US.123abc" || sent["to"] != nil {
+		t.Errorf("sent to %v / %v", sent["to"], sent["recipient"])
+	}
+
+	// The user later shares their number: the thread keeps its ID, and
+	// messages go to both identifiers.
+	msg = textMessage("wamid.2", "again")
+	msg["from_user_id"] = "US.123abc"
+	b.mustServeValue(map[string]any{
+		"messaging_product": "whatsapp",
+		"metadata":          map[string]any{"display_phone_number": "15550000000", "phone_number_id": "1234567890"},
+		"contacts":          []any{map[string]any{"profile": map[string]any{"name": "Bob"}, "user_id": "US.123abc", "wa_id": "15551234567"}},
+		"messages":          []any{msg},
+	})
+	if threadID != "whatsapp:1234567890:US.123abc" {
+		t.Errorf("thread after sharing the number = %q", threadID)
+	}
+	sent = b.api.callsTo("/v25.0/1234567890/messages")[1].Body
+	if sent["recipient"] != "US.123abc" || sent["to"] != "15551234567" {
+		t.Errorf("sent to %v / %v", sent["to"], sent["recipient"])
+	}
+}
+
+func TestMediaIsDownloadedAndSent(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var att chat.Attachment
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		att = m.Attachments[0]
+		_, err := th.Post(ctx, chat.PostableMessage{
+			Markdown: "Here it is",
+			Files:    []chat.FileUpload{{Filename: "report.pdf", Data: []byte("%PDF")}},
+		})
+		return err
+	})
+	b.mustServe(webhook(map[string]any{
+		"id": "wamid.img", "from": "15551234567", "timestamp": "1766300000", "type": "image",
+		"image": map[string]any{"id": "media-1", "mime_type": "image/jpeg", "caption": "look"},
+	}))
+	if att.FetchMetadata["mediaId"] != "media-1" || att.Fetch == nil {
+		t.Fatalf("attachment = %+v", att)
+	}
+	rc, err := att.Fetch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(data) != "JPEG" {
+		t.Errorf("downloaded %q", data)
+	}
+	if up := b.api.callsTo("/v25.0/1234567890/media"); len(up) != 1 {
+		t.Fatalf("%d uploads", len(up))
+	}
+	sent := b.api.callsTo("/v25.0/1234567890/messages")[0].Body
+	doc := sent["document"].(map[string]any)
+	if sent["type"] != "document" || doc["id"] != "uploaded-1" || doc["caption"] != "Here it is" || doc["filename"] != "report.pdf" {
+		t.Errorf("sent %v", sent)
+	}
+}
+
+func TestMediaURLMustBeTrusted(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.mediaURL = "https://evil.example.com/steal"
+	if _, err := b.adapter.DownloadMedia(t.Context(), "media-1"); !errors.Is(err, errUntrustedMediaURL) {
+		t.Errorf("error = %v", err)
+	}
+	if !b.adapter.trustedMediaURL("https://lookaside.fbsbx.com/x") || b.adapter.trustedMediaURL("https://fbsbx.com.evil.io/x") ||
+		b.adapter.trustedMediaURL("http://lookaside.fbsbx.com/x") {
+		t.Error("trustedMediaURL misjudges a host")
+	}
+}
+
+func TestStatusesReachOnStatus(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	b := newTestBot(t, Config{OnStatus: func(_ context.Context, phone string, s Status) error {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, phone+":"+s.ID+":"+s.Status)
+		return nil
+	}})
+	b.mustServeValue(map[string]any{
+		"messaging_product": "whatsapp",
+		"metadata":          map[string]any{"display_phone_number": "15550000000", "phone_number_id": "1234567890"},
+		"statuses": []any{
+			map[string]any{"id": "wamid.a", "status": "delivered", "timestamp": "1"},
+			map[string]any{"id": "wamid.a", "status": "read", "timestamp": "2"},
+		},
+	})
+	if strings.Join(got, ",") != "1234567890:wamid.a:delivered,1234567890:wamid.a:read" {
+		t.Errorf("statuses = %v", got)
+	}
+}
+
+func TestAPIErrors(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.fail = `{"error":{"message":"Too many messages","type":"OAuthException","code":"130429","fbtrace_id":"T1"}}`
+	_, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.Text("x"))
+	var apiErr *APIError
+	if !errors.Is(err, chat.ErrRateLimited) || !errors.As(err, &apiErr) || apiErr.Code != 130429 || apiErr.TraceID != "T1" {
+		t.Errorf("error = %v", err)
+	}
+	b.api.fail = "<html>bad gateway</html>"
+	_, err = b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.Text("x"))
+	if !errors.As(err, &apiErr) || strings.TrimSpace(apiErr.Body) != "<html>bad gateway</html>" || errors.Is(err, chat.ErrRateLimited) {
+		t.Errorf("error = %v", err)
+	}
+	if _, err := b.adapter.EditMessage(t.Context(), "whatsapp:1:2", "m", chat.Text("x")); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("EditMessage error = %v", err)
+	}
+}
+
+type testBot struct {
+	t       *testing.T
+	chat    *chat.Chat
+	adapter *Adapter
+	api     *fakeGraph
+}
+
+func newTestBot(t *testing.T, cfg Config) *testBot {
+	t.Helper()
+	api := newFakeGraph(t)
+	cfg.AccessToken = "token"
+	cfg.AppSecret = "app-secret"
+	cfg.PhoneNumberID = "1234567890"
+	cfg.VerifyToken = "verify-me"
+	cfg.APIURL = api.srv.URL
+	a := New(cfg)
+	c, err := chat.New(t.Context(), chat.Config{
+		UserName: "Bot",
+		Adapters: []chat.Adapter{a},
+		State:    memory.New(),
+		Go:       func(task func()) { task() },
+		Logger:   slog.New(slog.DiscardHandler),
+		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Shutdown(context.Background()) })
+	return &testBot{t: t, chat: c, adapter: a, api: api}
+}
+
+// mustServe posts a signed webhook body.
+func (b *testBot) mustServe(body string) {
+	b.t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(body))
+	r.Header.Set("X-Hub-Signature-256", meta.Sign([]byte(body), "app-secret"))
+	w := httptest.NewRecorder()
+	b.chat.Webhook("whatsapp").ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		b.t.Fatalf("webhook status %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// mustServeValue posts a webhook with one "messages" change of value.
+func (b *testBot) mustServeValue(value map[string]any) {
+	b.t.Helper()
+	b.mustServe(mustJSON(map[string]any{
+		"object": "whatsapp_business_account",
+		"entry":  []any{map[string]any{"id": "waba", "changes": []any{map[string]any{"field": "messages", "value": value}}}},
+	}))
+}
+
+// webhook wraps a message from Alice in a webhook body.
+func webhook(msg map[string]any) string {
+	return mustJSON(map[string]any{
+		"object": "whatsapp_business_account",
+		"entry": []any{map[string]any{"id": "waba", "changes": []any{map[string]any{"field": "messages", "value": map[string]any{
+			"messaging_product": "whatsapp",
+			"metadata":          map[string]any{"display_phone_number": "15550000000", "phone_number_id": "1234567890"},
+			"contacts":          []any{map[string]any{"profile": map[string]any{"name": "Alice"}, "wa_id": "15551234567"}},
+			"messages":          []any{msg},
+		}}}}},
+	})
+}
+
+func textMessage(id, text string) map[string]any {
+	return map[string]any{"id": id, "from": "15551234567", "timestamp": "1766300000", "type": "text", "text": map[string]any{"body": text}}
+}
+
+// fakeGraph is the Graph API, recording the calls it gets.
+type fakeGraph struct {
+	srv      *httptest.Server
+	mediaURL string
+	fail     string // when set, every send fails with this body
+
+	mu    sync.Mutex
+	calls []graphCall
+	next  int
+}
+
+type graphCall struct {
+	Path, Auth string
+	Body       map[string]any
+}
+
+func newFakeGraph(t *testing.T) *fakeGraph {
+	f := &fakeGraph{}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		call := graphCall{Path: r.URL.Path, Auth: r.Header.Get("Authorization")}
+		switch {
+		case r.URL.Path == "/v25.0/media-1":
+			u := f.mediaURL
+			if u == "" {
+				u = f.srv.URL + "/files/media-1"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"url": u, "mime_type": "image/jpeg"})
+			return
+		case r.URL.Path == "/files/media-1":
+			if call.Auth != "Bearer token" {
+				http.Error(w, "no token", http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, "JPEG")
+			return
+		case strings.HasSuffix(r.URL.Path, "/media"):
+			if err := r.ParseMultipartForm(1 << 20); err != nil || r.FormValue("messaging_product") != "whatsapp" {
+				http.Error(w, "bad upload", http.StatusBadRequest)
+				return
+			}
+			f.calls = append(f.calls, call)
+			_, _ = io.WriteString(w, `{"id":"uploaded-1"}`)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&call.Body)
+		f.calls = append(f.calls, call)
+		if f.fail != "" {
+			http.Error(w, f.fail, http.StatusBadRequest)
+			return
+		}
+		if call.Body["status"] == "read" {
+			_, _ = io.WriteString(w, `{"success":true}`)
+			return
+		}
+		f.next++
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"messaging_product": "whatsapp",
+			"messages":          []any{map[string]any{"id": "wamid.sent" + string(rune('0'+f.next))}},
+		})
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeGraph) callsTo(path string) []graphCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []graphCall
+	for _, c := range f.calls {
+		if c.Path == path {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func mustJSON(v any) string {
+	data, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}

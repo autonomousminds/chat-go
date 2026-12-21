@@ -54,7 +54,7 @@ type Config struct {
 	// and its body and returns an error to reject it.
 	VerifyRequest func(r *http.Request, body []byte) error
 
-	// UserName is the bot's name. Empty means the Chat's UserName.
+	// UserName is the bot's name. Empty means "bot".
 	UserName string
 
 	// APIURL, if set, sends every outbound call to this Bot Connector URL

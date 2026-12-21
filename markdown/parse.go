@@ -17,7 +17,7 @@ import (
 // gfm parses CommonMark with the GitHub extensions that chat platforms
 // commonly speak: tables, strikethrough, task lists and bare-URL autolinks.
 var gfm = goldmark.New(
-	goldmark.WithExtensions(extension.Table, extension.Strikethrough, extension.TaskList, extension.Linkify),
+	goldmark.WithExtensions(extension.Table, strikethrough{}, extension.TaskList, extension.Linkify),
 	goldmark.WithParserOptions(parser.WithAttribute()),
 ).Parser()
 

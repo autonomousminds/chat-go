@@ -16,6 +16,15 @@ const (
 	historyTTL       = 7 * 24 * time.Hour
 )
 
+// ThreadHistory returns the newest limit messages the Chat recorded for a
+// thread, oldest first; limit 0 returns all. The Chat records history only
+// for adapters whose Traits ask for it (PersistThreadHistory), so an adapter
+// of a platform without a history API can still look back, as the WhatsApp
+// adapter does to find the message its typing indicator answers.
+func ThreadHistory(ctx context.Context, s StateStore, threadID string, limit int) ([]*Message, error) {
+	return history(ctx, s, threadID, limit)
+}
+
 // appendHistory records m in the history of id, without its raw payload.
 func appendHistory(ctx context.Context, s StateStore, id string, m *Message) error {
 	stored := *m
