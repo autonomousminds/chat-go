@@ -1,0 +1,214 @@
+package slack
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
+)
+
+func TestCardToBlocks(t *testing.T) {
+	tests := []struct {
+		name string
+		card card.Card
+		want string // the blocks as JSON
+	}{
+		{
+			name: "title, subtitle and image",
+			card: card.Card{Title: "Order :tada:", Subtitle: "Placed today", ImageURL: "https://x.com/a.png"},
+			want: `[{"text":{"emoji":true,"text":"Order :tada:","type":"plain_text"},"type":"header"},
+				{"elements":[{"text":"Placed today","type":"mrkdwn"}],"type":"context"},
+				{"alt_text":"Order :tada:","image_url":"https://x.com/a.png","type":"image"}]`,
+		},
+		{
+			name: "text styles and markdown bold",
+			card: card.Card{Children: []card.Child{
+				card.Text{Content: "Hello **world**"},
+				card.Text{Content: "quiet", Style: card.Muted},
+				card.Text{Content: "loud", Style: card.Bold},
+			}},
+			want: `[{"text":{"text":"Hello *world*","type":"mrkdwn"},"type":"section"},
+				{"elements":[{"text":"quiet","type":"mrkdwn"}],"type":"context"},
+				{"text":{"text":"*loud*","type":"mrkdwn"},"type":"section"}]`,
+		},
+		{
+			name: "buttons",
+			card: card.Card{Children: []card.Child{card.Actions{
+				card.Button{ID: "approve", Label: "Approve", Style: card.Primary},
+				card.Button{ID: "reject", Label: "Reject", Style: card.Danger, Value: "data-123"},
+				card.Button{ID: "skip", Label: "Skip"},
+				card.LinkButton{Label: "Docs", URL: "https://example.com"},
+			}}},
+			want: `[{"elements":[
+				{"action_id":"approve","style":"primary","text":{"emoji":true,"text":"Approve","type":"plain_text"},"type":"button"},
+				{"action_id":"reject","style":"danger","text":{"emoji":true,"text":"Reject","type":"plain_text"},"type":"button","value":"data-123"},
+				{"action_id":"skip","text":{"emoji":true,"text":"Skip","type":"plain_text"},"type":"button"},
+				{"action_id":"link-https://example.com","text":{"emoji":true,"text":"Docs","type":"plain_text"},"type":"button","url":"https://example.com"}
+				],"type":"actions"}]`,
+		},
+		{
+			name: "select and radio buttons",
+			card: card.Card{Children: []card.Child{card.Actions{
+				card.Select{ID: "s", Placeholder: "Pick", InitialOption: "b", Options: []card.Option{{Label: "A", Value: "a"}, {Label: "B", Value: "b", Description: "bee"}}},
+				card.RadioSelect{ID: "r", Options: []card.Option{{Label: "*X*", Value: "x"}}},
+			}}},
+			want: `[{"elements":[
+				{"action_id":"s","initial_option":{"description":{"text":"bee","type":"plain_text"},"text":{"text":"B","type":"plain_text"},"value":"b"},
+				 "options":[{"text":{"text":"A","type":"plain_text"},"value":"a"},{"description":{"text":"bee","type":"plain_text"},"text":{"text":"B","type":"plain_text"},"value":"b"}],
+				 "placeholder":{"text":"Pick","type":"plain_text"},"type":"static_select"},
+				{"action_id":"r","options":[{"text":{"text":"*X*","type":"mrkdwn"},"value":"x"}],"type":"radio_buttons"}
+				],"type":"actions"}]`,
+		},
+		{
+			name: "fields, link and section",
+			card: card.Card{Children: []card.Child{
+				card.Fields{{Label: "Status", Value: "**Open**"}},
+				card.Section{card.Link{Label: "Docs", URL: "https://example.com"}, card.Divider{}},
+			}},
+			want: `[{"fields":[{"text":"*Status*\n*Open*","type":"mrkdwn"}],"type":"section"},
+				{"text":{"text":"<https://example.com|Docs>","type":"mrkdwn"},"type":"section"},
+				{"type":"divider"}]`,
+		},
+		{
+			name: "data table with empty cells, caption and clamped page size",
+			card: card.Card{Children: []card.Child{
+				card.Table{Headers: []string{"Kind", ""}, Rows: [][]string{{"FORM", ""}}, Caption: "People", PageSize: 250},
+			}},
+			want: `[{"caption":"People","page_size":100,"rows":[
+				[{"text":"Kind","type":"raw_text"},{"text":" ","type":"raw_text"}],
+				[{"text":"FORM","type":"raw_text"},{"text":" ","type":"raw_text"}]],"type":"data_table"}]`,
+		},
+		{
+			name: "header-only table",
+			card: card.Card{Children: []card.Child{card.Table{Headers: []string{"Name"}}}},
+			want: `[{"rows":[[{"text":"Name","type":"raw_text"}]],"type":"table"}]`,
+		},
+		{
+			name: "bar chart normalizes point order",
+			card: card.Card{Children: []card.Child{card.Chart{
+				Title: "DAU", Kind: card.Bar, Categories: []string{"Mon", "Tue"}, XLabel: "Day", YLabel: "Users",
+				Series: []card.Series{{Name: "Mobile", Data: []card.Point{{Label: "Tue", Value: 60}, {Label: "Mon", Value: 50}}}},
+			}}},
+			want: `[{"chart":{"axis_config":{"categories":["Mon","Tue"],"x_label":"Day","y_label":"Users"},
+				"series":[{"data":[{"label":"Mon","value":50},{"label":"Tue","value":60}],"name":"Mobile"}],"type":"bar"},
+				"title":"DAU","type":"data_visualization"}]`,
+		},
+		{
+			name: "pie chart",
+			card: card.Card{Children: []card.Child{card.Chart{Title: "Share", Kind: card.Pie, Segments: []card.Point{{Label: "A", Value: 1}}}}},
+			want: `[{"chart":{"segments":[{"label":"A","value":1}],"type":"pie"},"title":"Share","type":"data_visualization"}]`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := blocksJSON(t, &tt.card)
+			var want any
+			if err := json.Unmarshal([]byte(tt.want), &want); err != nil {
+				t.Fatal(err)
+			}
+			wantJSON, _ := json.Marshal(want)
+			if got != string(wantJSON) {
+				t.Errorf("blocks\n got %s\nwant %s", got, wantJSON)
+			}
+		})
+	}
+}
+
+func TestCardToBlocksFallsBackToText(t *testing.T) {
+	chart := card.Chart{Title: "Share", Kind: card.Pie, Segments: []card.Point{{Label: "A", Value: 1}}}
+	c := &card.Card{Children: []card.Child{
+		card.Table{Headers: []string{"A"}, Rows: [][]string{{"1"}}},
+		card.Table{Headers: []string{"B"}, Rows: [][]string{{"2"}}},
+		chart, chart, chart,
+		card.Chart{Title: "Bad", Kind: card.Pie, Segments: []card.Point{{Label: "A", Value: 0}}},
+	}}
+	blocks, err := CardToBlocks(c, emoji())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := make([]string, len(blocks))
+	for i, b := range blocks {
+		kinds[i] = b["type"].(string)
+	}
+	want := "data_table section data_visualization data_visualization section section"
+	if got := strings.Join(kinds, " "); got != want {
+		t.Errorf("block types = %s, want %s", got, want)
+	}
+	if text := blocks[1]["text"].(map[string]any)["text"].(string); !strings.HasPrefix(text, "```\n") {
+		t.Errorf("second table = %q, want a code block", text)
+	}
+}
+
+func TestCardToBlocksLimits(t *testing.T) {
+	sectionText := func(c card.Card) string {
+		blocks, err := CardToBlocks(&c, emoji())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return blocks[0]["text"].(map[string]any)["text"].(string)
+	}
+	text := func(s string) card.Card { return card.Card{Children: []card.Child{card.Text{Content: s}}} }
+	head := strings.Repeat("x", 2980)
+	fence := "```\n" + strings.Repeat("c", 2900)
+	long := "```\n" + strings.Repeat("c", 5000)
+	tests := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"header", sectionText(card.Card{Title: strings.Repeat("q", 400)}), strings.Repeat("q", 149) + "…"},
+		{"header that fits", sectionText(card.Card{Title: strings.Repeat("q", 150)}), strings.Repeat("q", 150)},
+		{"header never splits an emoji", sectionText(card.Card{Title: strings.Repeat("q", 148) + "🙂tail"}), strings.Repeat("q", 148) + "…"},
+		{"section", sectionText(text(strings.Repeat("b", 5000))), strings.Repeat("b", 2999) + "…"},
+		{"bold keeps its closing asterisk", sectionText(card.Card{Children: []card.Child{card.Text{Content: strings.Repeat("b", 5000), Style: card.Bold}}}),
+			"*" + strings.Repeat("b", 2997) + "…*"},
+		{"text input label never splits an entity", sectionText(card.Card{Children: []card.Child{card.TextInput{ID: "q", Label: strings.Repeat("<", 1000)}}}),
+			strings.Repeat("&lt;", 749) + "…"},
+		{"backs up before an unclosed link", sectionText(text(strings.Repeat("x", 2990) + " <https://example.com|docs>")), strings.Repeat("x", 2990) + " …"},
+		{"backs up before an entity in a link", sectionText(text(head + " <https://e.co?a=1&amp;b=2|docs>")), head + " …"},
+		{"closes an open fence", sectionText(text(fence + " <https://example.com/" + strings.Repeat("u", 200) + ">")), fence + " …\n```"},
+		{"cuts further to close a fence", sectionText(text(long)), long[:2995] + "…\n```"},
+		{"keeps text after a stray <", sectionText(text("if x < 5 then " + strings.Repeat("y", 5000))), ("if x < 5 then " + strings.Repeat("y", 5000))[:2999] + "…"},
+	}
+	for _, tt := range tests {
+		if tt.got != tt.want {
+			t.Errorf("%s:\n got %q\nwant %q", tt.name, tt.got, tt.want)
+		}
+	}
+}
+
+func TestCardToBlocksRejectsTooManyVisibleUsers(t *testing.T) {
+	users := []string{"U1", "U1"}
+	for i := range 11 {
+		users = append(users, "V"+string(rune('A'+i)))
+	}
+	_, err := CardToBlocks(&card.Card{Children: []card.Child{card.Actions{card.Button{ID: "b", Label: "B", VisibleTo: users}}}}, emoji())
+	if err == nil {
+		t.Fatal("no error for 12 unique users")
+	}
+	blocks, err := CardToBlocks(&card.Card{Children: []card.Child{card.Actions{card.Button{ID: "b", Label: "B", VisibleTo: []string{"U1", "U1", "U2"}}}}}, emoji())
+	if err != nil {
+		t.Fatal(err)
+	}
+	el := blocks[0]["elements"].([]any)[0].(Block)
+	if got, _ := json.Marshal(el["visible_to_user_ids"]); string(got) != `["U1","U2"]` {
+		t.Errorf("visible_to_user_ids = %s", got)
+	}
+}
+
+func blocksJSON(t *testing.T, c *card.Card) string {
+	t.Helper()
+	blocks, err := CardToBlocks(c, emoji())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(blocks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func emoji() *chat.EmojiResolver { return chat.NewEmojiResolver(nil) }
