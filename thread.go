@@ -74,6 +74,12 @@ func (t *Thread) Skipped() []*Message { return t.skipped }
 
 // Post posts m in the thread.
 func (t *Thread) Post(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
+	return traced(ctx, t.chat, "chat.thread.post", t.adapter, func(ctx context.Context) (*PostedMessage, error) {
+		return t.post(ctx, m)
+	})
+}
+
+func (t *Thread) post(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
 	if err := m.validate(); err != nil {
 		return nil, err
 	}
@@ -92,6 +98,12 @@ func (t *Thread) Post(ctx context.Context, m PostableMessage) (*PostedMessage, e
 // post a placeholder and edit it as text arrives. The stream ends when
 // chunks ends, yields an error, or ctx is cancelled.
 func (t *Thread) Stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error], opts StreamOptions) (*PostedMessage, error) {
+	return traced(ctx, t.chat, "chat.thread.post", t.adapter, func(ctx context.Context) (*PostedMessage, error) {
+		return t.stream(ctx, chunks, opts)
+	})
+}
+
+func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error], opts StreamOptions) (*PostedMessage, error) {
 	if opts.UpdateInterval == 0 {
 		opts.UpdateInterval = t.chat.cfg.StreamingUpdateInterval
 	}

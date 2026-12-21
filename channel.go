@@ -39,6 +39,12 @@ func (ch *Channel) Thread(threadID string) *Thread {
 // Post posts m at the top level of the channel, starting a new thread on
 // threaded platforms.
 func (ch *Channel) Post(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
+	return traced(ctx, ch.chat, "chat.channel.post", ch.adapter, func(ctx context.Context) (*PostedMessage, error) {
+		return ch.post(ctx, m)
+	})
+}
+
+func (ch *Channel) post(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
 	if err := m.validate(); err != nil {
 		return nil, err
 	}

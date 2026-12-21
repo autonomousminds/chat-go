@@ -3,7 +3,9 @@ package chat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -11,16 +13,41 @@ import (
 // concurrency strategy and runs the matching handlers in the background.
 func (c *Chat) ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message) {
 	c.background(ctx, func(ctx context.Context) error {
-		return c.route(ctx, a, threadID, m)
+		var d delivery
+		attrs := append(platformAttrs(a), slog.String(AttrEvent, "message"), slog.String(AttrConcurrency, string(c.strategy(a))))
+		return c.trace(ctx, "chat.processMessage", attrs,
+			func(ctx context.Context) error { return c.route(ctx, a, threadID, m, &d) },
+			func(err error) []slog.Attr {
+				if d.dropped || errors.Is(err, ErrLocked) {
+					return []slog.Attr{slog.String(AttrOutcome, "dropped")}
+				}
+				return nil
+			})
 	})
 }
 
+// delivery is what became of one incoming message.
+type delivery struct {
+	// dropped reports that the concurrency strategy turned it away.
+	dropped bool
+}
+
 // route handles one incoming message synchronously.
-func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message) error {
+func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message, d *delivery) error {
 	if m.Author.IsMe {
 		return nil
 	}
-	first, err := c.state.SetIfNotExists(ctx, "dedupe:"+a.Name()+":"+m.ID, json.RawMessage("true"), c.cfg.DedupeTTL)
+	var first bool
+	err := c.trace(ctx, "chat.deduplicate", platformAttrs(a), func(ctx context.Context) error {
+		var err error
+		first, err = c.state.SetIfNotExists(ctx, "dedupe:"+a.Name()+":"+m.ID, json.RawMessage("true"), c.cfg.DedupeTTL)
+		return err
+	}, func(err error) []slog.Attr {
+		if err != nil {
+			return nil
+		}
+		return []slog.Attr{slog.Bool(AttrDuplicate, !first)}
+	})
 	if err != nil {
 		return fmt.Errorf("chat: deduplicating message %s: %w", m.ID, err)
 	}
@@ -42,7 +69,7 @@ func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message
 	case s == Concurrent:
 		return c.handleConcurrent(ctx, a, threadID, m)
 	case s.queued():
-		return c.handleQueued(ctx, a, threadID, lockKey, m, s)
+		return c.handleQueued(ctx, a, threadID, lockKey, m, s, d)
 	default:
 		return c.handleDrop(ctx, a, threadID, lockKey, m)
 	}
@@ -66,7 +93,7 @@ func (c *Chat) lockKey(ctx context.Context, a Adapter, threadID string, traits T
 }
 
 func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey string, m *Message) error {
-	lock, err := c.state.AcquireLock(ctx, lockKey, lockTTL)
+	lock, err := c.acquireLock(ctx, a, lockKey)
 	if err != nil {
 		return fmt.Errorf("chat: locking %s: %w", lockKey, err)
 	}
@@ -74,11 +101,12 @@ func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey stri
 		if err := c.state.ForceReleaseLock(ctx, lockKey); err != nil {
 			return err
 		}
-		if lock, err = c.state.AcquireLock(ctx, lockKey, lockTTL); err != nil {
+		if lock, err = c.acquireLock(ctx, a, lockKey); err != nil {
 			return err
 		}
 	}
 	if lock == nil {
+		c.record(ctx, TelemetryEvent{Type: EventMessageDropped, Platform: a.Name(), Strategy: Drop, Reason: "lock_conflict"})
 		return fmt.Errorf("%w: %s", ErrLocked, threadID)
 	}
 	return c.withLock(ctx, lock, func(hb *heartbeat) error {
@@ -86,9 +114,9 @@ func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey stri
 	})
 }
 
-func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey string, m *Message, s Strategy) error {
+func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey string, m *Message, s Strategy, d *delivery) error {
 	cc := c.cfg.Concurrency
-	lock, err := c.state.AcquireLock(ctx, lockKey, lockTTL)
+	lock, err := c.acquireLock(ctx, a, lockKey)
 	if err != nil {
 		return fmt.Errorf("chat: locking %s: %w", lockKey, err)
 	}
@@ -100,21 +128,23 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 			}
 			if depth >= cc.MaxQueueSize {
 				c.log.DebugContext(ctx, "chat: queue full, dropping message", "thread", threadID, "message", m.ID)
+				d.dropped = true
+				c.record(ctx, TelemetryEvent{Type: EventMessageDropped, Platform: a.Name(), Strategy: s, Reason: "queue_full"})
 				return nil
 			}
 		}
-		_, err := c.enqueue(ctx, lockKey, m)
+		_, err := c.enqueue(ctx, a, s, lockKey, m)
 		return err
 	}
 	return c.withLock(ctx, lock, func(hb *heartbeat) error {
 		switch s {
 		case Debounce:
-			if _, err := c.enqueue(ctx, lockKey, m); err != nil {
+			if _, err := c.enqueue(ctx, a, s, lockKey, m); err != nil {
 				return err
 			}
 			return c.debounceLoop(ctx, hb, a, lockKey)
 		case Burst:
-			if _, err := c.enqueue(ctx, lockKey, m); err != nil {
+			if _, err := c.enqueue(ctx, a, s, lockKey, m); err != nil {
 				return err
 			}
 			if err := sleep(ctx, cc.Debounce); err != nil {
@@ -130,9 +160,29 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 	})
 }
 
-func (c *Chat) enqueue(ctx context.Context, lockKey string, m *Message) (int, error) {
+// acquireLock takes the lock on lockKey in a "chat.acquireLock" span.
+func (c *Chat) acquireLock(ctx context.Context, a Adapter, lockKey string) (*Lock, error) {
+	var lock *Lock
+	err := c.trace(ctx, "chat.acquireLock", platformAttrs(a), func(ctx context.Context) error {
+		var err error
+		lock, err = c.state.AcquireLock(ctx, lockKey, lockTTL)
+		return err
+	}, func(err error) []slog.Attr {
+		if err != nil {
+			return nil
+		}
+		return []slog.Attr{slog.Bool(AttrLockAcquire, lock != nil)}
+	})
+	return lock, err
+}
+
+func (c *Chat) enqueue(ctx context.Context, a Adapter, s Strategy, lockKey string, m *Message) (int, error) {
 	now := time.Now()
-	return c.state.Enqueue(ctx, lockKey, QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(c.cfg.Concurrency.QueueEntryTTL)}, c.cfg.Concurrency.MaxQueueSize)
+	depth, err := c.state.Enqueue(ctx, lockKey, QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(c.cfg.Concurrency.QueueEntryTTL)}, c.cfg.Concurrency.MaxQueueSize)
+	if err == nil {
+		c.record(ctx, TelemetryEvent{Type: EventMessageEnqueued, Platform: a.Name(), Strategy: s, Depth: depth})
+	}
+	return depth, err
 }
 
 // drainQueue handles queued messages until the queue is empty: each round
@@ -259,24 +309,33 @@ func (c *Chat) dispatch(ctx context.Context, a Adapter, threadID string, m *Mess
 	c.mu.RUnlock()
 
 	isDM := th.isDM
+	var matched bool
 	switch {
 	case isDM && len(h.direct) > 0:
-		_, err = c.runRoutes(ctx, h.direct, th, m)
+		matched, err = c.runRoutes(ctx, "onDirectMessage", h.direct, th, m)
 	case subscribed:
 		if isDM {
 			m.IsMention = true
 		}
-		_, err = c.runRoutes(ctx, h.subscribed, th, m)
+		matched, err = c.runRoutes(ctx, "onSubscribedMessage", h.subscribed, th, m)
 	case isDM || m.IsMention || (hasMention && len(h.mention) > 0):
 		m.IsMention = true
-		_, err = c.runRoutes(ctx, h.mention, th, m)
+		matched, err = c.runRoutes(ctx, "onNewMention", h.mention, th, m)
 	default:
-		_, err = c.runRoutes(ctx, h.pattern, th, m)
+		matched, err = c.runRoutes(ctx, "onNewMessage", h.pattern, th, m)
+	}
+	if matched || err != nil {
+		outcome := "success"
+		if err != nil {
+			outcome = "error"
+		}
+		c.record(ctx, TelemetryEvent{Type: EventMessageProcessed, Platform: a.Name(), Strategy: c.strategy(a), Outcome: outcome})
 	}
 	return err
 }
 
-func (c *Chat) runRoutes(ctx context.Context, routes []*messageRoute, t *Thread, m *Message) (bool, error) {
+// runRoutes runs the routes that match m, each in a "chat.<kind>" span.
+func (c *Chat) runRoutes(ctx context.Context, kind string, routes []*messageRoute, t *Thread, m *Message) (bool, error) {
 	matched := false
 	for _, r := range routes {
 		ok := r.pattern == nil || r.pattern.MatchString(m.Text)
@@ -290,7 +349,10 @@ func (c *Chat) runRoutes(ctx context.Context, routes []*messageRoute, t *Thread,
 			continue
 		}
 		matched = true
-		if err := r.handler(ctx, t, m); err != nil {
+		err := c.trace(ctx, "chat."+kind, platformAttrs(t.adapter), func(ctx context.Context) error {
+			return r.handler(ctx, t, m)
+		}, nil)
+		if err != nil {
 			return matched, err
 		}
 	}

@@ -48,6 +48,10 @@ type Config struct {
 	// stored in Message.UserKey. Optional.
 	Identity func(ctx context.Context, adapter string, m *Message) (string, error)
 
+	// Telemetry receives spans and events for traces and metrics; see
+	// package otel. Nil records nothing.
+	Telemetry Telemetry
+
 	// Logger receives the Chat's logs. Nil uses slog.Default().
 	Logger *slog.Logger
 	// OnError receives errors from handlers and background work, which have
@@ -203,6 +207,9 @@ func (c *Chat) Webhook(adapter string) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "unknown adapter", http.StatusNotFound)
 		})
+	}
+	if c.cfg.Telemetry != nil {
+		return c.tracedWebhook(a)
 	}
 	return a
 }

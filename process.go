@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/autonomousminds/chat-go/card"
@@ -18,7 +19,7 @@ func (c *Chat) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID st
 	if m.Author.IsMe {
 		return
 	}
-	c.background(ctx, func(ctx context.Context) error {
+	c.background(ctx, c.traceEvent("chat.processMessageUpdated", "message_updated", a, func(ctx context.Context) error {
 		t := c.newThread(ctx, a, threadID, m)
 		for _, h := range snapshot(c, c.handlers.updated) {
 			if err := h(ctx, t, m, previous); err != nil {
@@ -26,19 +27,19 @@ func (c *Chat) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID st
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 // ProcessMessageDeleted implements Host.
 func (c *Chat) ProcessMessageDeleted(ctx context.Context, e MessageDeletedEvent) {
-	c.background(ctx, func(ctx context.Context) error {
+	c.background(ctx, c.traceEvent("chat.processMessageDeleted", "message_deleted", e.Adapter, func(ctx context.Context) error {
 		for _, h := range snapshot(c, c.handlers.deleted) {
 			if err := h(ctx, &e); err != nil {
 				return err
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 // ProcessReaction implements Host.
@@ -46,7 +47,7 @@ func (c *Chat) ProcessReaction(ctx context.Context, e ReactionEvent) {
 	if e.User.IsMe {
 		return
 	}
-	c.background(ctx, func(ctx context.Context) error {
+	c.background(ctx, c.traceEvent("chat.processReaction", "reaction", e.Adapter, func(ctx context.Context) error {
 		e.Thread = c.newThread(ctx, e.Adapter, e.ThreadID, e.Message)
 		hs := matching(c, c.handlers.reaction, func(key string) bool {
 			return Emoji(key) == e.Emoji || key == e.RawEmoji
@@ -57,7 +58,7 @@ func (c *Chat) ProcessReaction(ctx context.Context, e ReactionEvent) {
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 // ProcessAction implements Host.
@@ -65,7 +66,7 @@ func (c *Chat) ProcessAction(ctx context.Context, e ActionEvent) {
 	if e.User.IsMe {
 		return
 	}
-	c.background(ctx, func(ctx context.Context) error {
+	c.background(ctx, c.traceEvent("chat.processAction", "action", e.Adapter, func(ctx context.Context) error {
 		if e.ThreadID != "" {
 			var m *Message
 			if e.MessageID != "" {
@@ -82,7 +83,7 @@ func (c *Chat) ProcessAction(ctx context.Context, e ActionEvent) {
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 // OpenModal opens a modal in response to the action. It returns an error
@@ -99,7 +100,7 @@ func (c *Chat) ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) {
 	if e.User.IsMe {
 		return
 	}
-	c.background(ctx, func(ctx context.Context) error {
+	c.background(ctx, c.traceEvent("chat.processSlashCommand", "slash_command", e.Adapter, func(ctx context.Context) error {
 		e.Channel = c.newChannel(e.Adapter, e.ChannelID)
 		e.openModal = func(modal *card.Modal) (string, error) {
 			return c.openModal(ctx, e.Adapter, e.TriggerID, modal, nil, "", e.Channel)
@@ -117,7 +118,7 @@ func (c *Chat) ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) {
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 // OpenModal opens a modal in response to the command.
@@ -131,6 +132,17 @@ func (e *SlashCommandEvent) OpenModal(m *card.Modal) (viewID string, err error) 
 // ProcessModalSubmit implements Host. It runs the handlers synchronously,
 // since the platform waits for their response.
 func (c *Chat) ProcessModalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalResponse, error) {
+	var resp ModalResponse
+	err := c.trace(ctx, "chat.processModalSubmit", []slog.Attr{slog.String(AttrPlatform, adapterName(e.Adapter)), slog.String(AttrEvent, "modal_submit")},
+		func(ctx context.Context) error {
+			var err error
+			resp, err = c.modalSubmit(ctx, e)
+			return err
+		}, nil)
+	return resp, err
+}
+
+func (c *Chat) modalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalResponse, error) {
 	if err := c.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel); err != nil {
 		return ModalResponse{}, err
 	}
@@ -153,7 +165,7 @@ func (c *Chat) ProcessModalSubmit(ctx context.Context, e ModalSubmitEvent) (Moda
 
 // ProcessModalClose implements Host.
 func (c *Chat) ProcessModalClose(ctx context.Context, e ModalCloseEvent) {
-	c.background(ctx, func(ctx context.Context) error {
+	c.background(ctx, c.traceEvent("chat.processModalClose", "modal_close", e.Adapter, func(ctx context.Context) error {
 		if err := c.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel); err != nil {
 			return err
 		}
@@ -164,12 +176,23 @@ func (c *Chat) ProcessModalClose(ctx context.Context, e ModalCloseEvent) {
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 // ProcessOptionsLoad implements Host. The first handler that returns options
 // wins.
 func (c *Chat) ProcessOptionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGroup, error) {
+	var groups []OptionGroup
+	err := c.trace(ctx, "chat.processOptionsLoad", []slog.Attr{slog.String(AttrPlatform, adapterName(e.Adapter)), slog.String(AttrEvent, "options_load")},
+		func(ctx context.Context) error {
+			var err error
+			groups, err = c.optionsLoad(ctx, e)
+			return err
+		}, nil)
+	return groups, err
+}
+
+func (c *Chat) optionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGroup, error) {
 	for _, h := range matching(c, c.handlers.options, equals(e.ActionID)) {
 		groups, err := h(ctx, &e)
 		if err != nil {
@@ -184,14 +207,14 @@ func (c *Chat) ProcessOptionsLoad(ctx context.Context, e OptionsLoadEvent) ([]Op
 
 // ProcessEvent implements Host.
 func (c *Chat) ProcessEvent(ctx context.Context, e Event) {
-	c.background(ctx, func(ctx context.Context) error {
+	c.background(ctx, c.traceEvent("chat.processEvent", "event", e.EventAdapter(), func(ctx context.Context) error {
 		for _, h := range snapshot(c, c.handlers.events) {
 			if _, err := h(ctx, e); err != nil {
 				return err
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 // openModal stores where a modal was opened from, so that its submission can

@@ -14,7 +14,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `chat/src/streaming-markdown.ts`, `plan.ts`, `streaming-plan.ts` | `chat` (root), `markdown` | ✅ streaming renderer, post-and-edit fallback, `Plan` (native on Slack, edited text elsewhere); `StreamingPlan` is `StreamOptions` |
 | `chat/src/history`, `transcripts.ts`, `thread-history.ts` | `history`, `chat` (root) | ✅ per-user history across platforms (`history.Store`: append, list with filters, count, delete, prompt entries) in the TypeScript storage format; thread history in the root package. Thread and channel listing is `Thread.Messages`, `Channel.Messages` and `Channel.Threads` |
 | `chat/src/ai` | `ai` | 🟡 `Messages` (chat messages to a model conversation, with images, text files and fenced link details) and `Tools` (the 17 agent tools with JSON Schemas, presets, approval flags and conversation scope), with no model SDK. `decide` is not yet ported |
-| `chat/src/otel` | `otel` | planned |
+| `chat/src/otel`, `telemetry.ts` | `otel`, `chat` (root) | ✅ `chat.Telemetry` (spans and decision events, no dependency) and `otel.New` on OpenTelemetry: the same span names, metric names, buckets and attributes as TypeScript |
 | `adapter-shared` | `internal/...` | 🟡 per helper, as adapters need them: `callback` (button data), `codefence`, `meta` (Meta webhooks), `secret`, `utf16` (platform length limits) |
 | `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | ✅ all pass the `statetest` conformance suite; redis uses go-redis (any `UniversalClient`), pg uses `database/sql` with any driver. ioredis needs no port. |
 | `adapter-slack` (16.5k) | `adapter/slack` | 🟡 core ported: webhooks, events, interactivity, slash commands, posting, cards, modals, fetching, multi-workspace installs, native streaming |
@@ -56,6 +56,9 @@ non-test TypeScript at the time the port started (December 2026).
   `overrides` are plain struct edits on the returned values.
 - `toAiMessages` → `ai.Messages`, returning `ai.Message{Role, Content,
   Files}`; a failed attachment download is an error, not a logged skip.
+- `ChatTelemetry` → `chat.Telemetry`: `StartSpan` returns the span's
+  context, attributes are `slog.Attr`, and there is no `runDetached`
+  (background work already runs on its own context).
 - `new StreamingPlan(stream, opts)` → `Thread.Stream(ctx, chunks,
   StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` is
   `EndWith`. `sessionStatus` waits on Slack agent sessions.
@@ -69,7 +72,7 @@ Known gaps, to close before calling the core complete:
   `markdown.Heal` covers the common cases only.
 - Callback-URL receipts for buttons and modals.
 - Cancellation scopes beyond a single turn.
-- `ai.decide` (it needs the AI SDK's decision model) and the `otel` package. `history.channel.listThreadsWithMessages`
+- `ai.decide` (it needs the AI SDK's decision model). `history.channel.listThreadsWithMessages`
   is not ported (`Channel.Threads` then `Thread.Messages` does the same).
 - `state/pg` does not yet check table grants at start-up, as the TypeScript
   adapter's `verifySchema` does.
