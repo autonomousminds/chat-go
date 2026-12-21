@@ -8,21 +8,32 @@ non-test TypeScript at the time the port started (December 2026).
 | TypeScript | Go | Status |
 |---|---|---|
 | `chat/src/markdown.ts` (mdast, remark) | `markdown` | ✅ tree, GFM parser, writer, plain text, JSON |
-| `chat/src/types.ts`, `message.ts`, `errors.ts`, `emoji.ts` | `chat` (root) | next |
-| `chat/src/cards.ts`, `modals.ts`, `jsx-runtime.ts` | `card` | planned |
-| `chat/src/chat.ts`, `thread.ts`, `channel.ts` (≈6.5k) | `chat` (root) | planned |
-| `chat/src/streaming-markdown.ts`, `plan.ts`, `streaming-plan.ts` | `chat` (root) | planned |
-| `chat/src/history`, `transcripts.ts`, `thread-history.ts` | `history` | planned |
-| `chat/src/ai` | `ai` | planned |
-| `chat/src/otel` | `otel` | planned |
-| `adapter-shared` | `adapter/internal/shared` | planned |
-| `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | planned |
-| `adapter-slack` (16.5k) | `adapter/slack` | planned, first adapter |
-| `adapter-teams` (9k) | `adapter/teams` | planned |
-| `adapter-whatsapp` (4k), `adapter-twilio` (3k) | `adapter/whatsapp`, `adapter/twilio` | planned |
-| `adapter-gchat`, `adapter-discord`, `adapter-telegram` | `adapter/...` | planned |
-| `adapter-github`, `adapter-gitlab`, `adapter-linear`, `adapter-notion` | `adapter/...` | planned |
-| `adapter-gmail`, `adapter-messenger`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
+| `chat/src/types.ts`, `message.ts`, `errors.ts`, `emoji.ts` | `chat` (root) | ✅ |
+| `chat/src/cards.ts`, `modals.ts`, `jsx-runtime.ts` | `card` | ✅ builders, JSON, fallback text |
+| `chat/src/chat.ts`, `thread.ts`, `channel.ts` (≈6.5k) | `chat` (root), `chattest` | ✅ routing, dedupe, locks, drop/queue/debounce/burst/concurrent, turns and abort, modals, state |
+| `chat/src/streaming-markdown.ts`, `plan.ts`, `streaming-plan.ts` | `chat` (root), `markdown` | ✅ streaming renderer, post-and-edit fallback, `Plan` (native on Slack, edited text elsewhere); `StreamingPlan` is `StreamOptions` |
+| `chat/src/history`, `transcripts.ts`, `thread-history.ts` | `history`, `chat` (root) | ✅ per-user history across platforms (`history.Store`: append, list with filters, count, delete, prompt entries) in the TypeScript storage format; thread history in the root package. Thread and channel listing is `Thread.Messages`, `Channel.Messages` and `Channel.Threads` |
+| `chat/src/ai` | `ai` | 🟡 `Messages` (chat messages to a model conversation, with images, text files and fenced link details) and `Tools` (the 17 agent tools with JSON Schemas, presets, approval flags and conversation scope), with no model SDK. `decide` is not yet ported |
+| `chat/src/otel`, `telemetry.ts` | `otel`, `chat` (root) | ✅ `chat.Telemetry` (spans and decision events, no dependency) and `otel.New` on OpenTelemetry: the same span names, metric names, buckets and attributes as TypeScript |
+| `adapter-shared` | `internal/...` | 🟡 per helper, as adapters need them: `callback` (button data), `codefence`, `meta` (Meta webhooks), `secret`, `utf16` (platform length limits) |
+| `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | ✅ all pass the `statetest` conformance suite; redis uses go-redis (any `UniversalClient`), pg uses `database/sql` with any driver. ioredis needs no port. |
+| `adapter-slack` (16.5k) | `adapter/slack` | 🟡 core ported: webhooks, events, interactivity, slash commands, posting, cards, modals, fetching, multi-workspace installs, native streaming, agent view (agent sessions: per-message DM threads, processing/active states, Stop cancelling the turn, session titles and renames) |
+| `adapter-teams` (9k) | `adapter/teams` | 🟡 core ported: Bot Framework token checks, messages, edits, reactions, card actions, dialogs, typeahead, feedback, installs, posting, DMs, native streaming in 1:1 chats |
+| `adapter-whatsapp` (4k) | `adapter/whatsapp` | ✅ webhooks with signature checks, messages, media both ways, reply buttons and call-to-action cards, templates, reactions, typing and read receipts, delivery statuses, user-ID (BSUID) identity linking |
+| `adapter-twilio` (3k) | `adapter/twilio` | ✅ SMS, MMS, RCS and WhatsApp over Programmable Messaging: signed webhooks, media both ways, rich cards through the Content API (cached by hash, plain-text fallback), templates, button taps, typing on WhatsApp/RCS, two-way history. Voice (TwiML) not yet ported |
+| `adapter-gchat` (≈5k) | `adapter/gchat` | ✅ HTTP endpoint (add-on event format) and Pub/Sub pushes of Workspace Events, each verified by its own token check (endpoint ID token, project-number token, push ID token); mentions, card clicks with form inputs, reactions, cards v2, posting in threads, ephemeral messages, edits, DMs (find or set up), history and thread listing, Workspace Events subscriptions kept alive per space, user name cache |
+| `adapter-discord` (≈4.4k) | `adapter/discord` | ✅ Ed25519-signed interactions (buttons, selects, slash commands answered through the interaction), a native Gateway client (`RunGateway`: identify, heartbeats, resume, per-channel ordering), forwarded Gateway events from a TypeScript listener, mentions that start threads, reactions, embeds and Components v2 cards, files, edits, DMs, history and thread listing |
+| `adapter-telegram` (≈7.3k) | `adapter/telegram` | ✅ Webhook with secret token and update dedupe, long polling (`RunPolling`), mentions and bot commands, inline-keyboard cards and callback queries, reactions, albums collected into one message, Telegram Business accounts, rich messages with MarkdownV2 and plain-text fallbacks, long messages truncated or split, streaming by edits or native drafts, files and albums, forum topics, history from a message cache |
+| `adapter-github` (≈2.4k) | `adapter/github` | ✅ Signed webhooks; new issues, issue and pull request comments, review comment threads; personal access token, GitHub App (one installation or learnt per repository) or installation tokens from a function; cards as Markdown, reactions, edits, history with page cursors, open pull requests as threads |
+| `adapter-gitlab` (≈1.9k) | `adapter/gitlab` | ✅ Webhooks verified by signing token (Standard Webhooks), secret token or a function; comments routed to their discussion, reactions (award emoji) both ways, internal and confidential notes kept out, file uploads, cards as Markdown, history, open merge requests as threads, `Request` for other API calls |
+| `adapter-linear` (≈2.7k) | `adapter/linear` | ✅ Signed webhooks with timestamp check, or a verifier function; comment threads (new, edited and deleted comments, reactions both ways) or agent sessions (prompts as mentions, response activities, thoughts as typing, streamed actions, errors and plans); API key, OAuth token, token function, client credentials (renewed, also after a 401), or OAuth installs per organization with encrypted, refreshed tokens; comment ownership checks, history, `GraphQL` for other calls. Every query is checked against Linear's published schema |
+| `adapter-notion` (≈2k) | `adapter/notion` | ✅ Signed webhooks with event dedupe and the verification handshake; comments on pages and on blocks, followed to their page; mention by name, every comment, or keywords; posting new discussions or replies (split at 1,900 characters), files and imported URLs as attachments, edits and deletes after an ownership check, streaming by timed edits, history both ways, a rate limiter and 429/529 retries, `Request` for other API calls |
+| `adapter-messenger` (≈1.4k) | `adapter/messenger` | ✅ Signed Page webhooks and the subscription handshake; messages, postbacks (chat callback data or legacy payloads) and reactions; text cut at 2,000 characters; cards as generic or button templates, or text; streaming sent once complete; typing and mark-seen; profiles for thread names; history recorded by the Chat |
+| `adapter-instagram` (≈1.5k) | `adapter/instagram` | ✅ Signed webhooks and the subscription handshake; messages with attachments and story replies, quick replies and postbacks as actions, reactions; plain text with links written out, cut at 1,000 bytes without breaking a URL; cards as quick replies, generic or button templates, or text; files uploaded and sent first; `PostHumanAgentMessage`; `ErrWindowClosed` for the 24-hour window; profiles; history recorded by the Chat |
+| `adapter-gmail` (≈2.1k) | `adapter/gmail` | ✅ Label-based handoff: Pub/Sub pushes verified by ID token (or a custom verifier), `Watch` and `Sync` with the saved cursor, coalescing to the newest email of a conversation, durable delivered and failed receipts under the TypeScript state keys, a renewed sync lock, rescan of an expired cursor; replies with In-Reply-To and References, reply-all, recipient routes, `PostPrivate`, `Reply`, history paging, attachments restored from Gmail; the API client, MIME parsing and composing, and `Continuation` work without a Chat |
+| `adapter-x` (≈1.7k, without XChat) | `adapter/x` | ✅ Activity API webhooks with the CRC check and signature verification; mentions and DMs (batched DM deliveries, the bot's own echoes recognised without memory); replies chained under the latest mention and the bot's own replies, top-level posts on `x:public`, DMs by participant; plain text with links written out, cards as text; chunked image uploads for posts and DMs; edits, deletes and likes; streaming posted once complete; DM history from X, post history from a bounded cache; static token, token function or managed OAuth refresh with rotated tokens saved (optionally encrypted) in the state store |
+| `adapter-twitch` (≈1.8k) | `adapter/twitch` | ✅ EventSub webhooks with signature and age checks, the subscription challenge and revocations; chat messages (structured mentions and replies to the bot, reply parents, shared-chat copies and the bot's own messages dropped) and whispers; one-line plain text cut at a word, tables as "Header: value" pairs, cards joined by " · "; replies, Twitch's drop reasons as `DroppedError`, moderator deletes, longer whispers to people who whispered first; app tokens minted and shared through the state store, user tokens static, from a function or refreshed and shared; renewal and one retry on a 401; `SubscribeToChat` and `SubscribeToWhispers` |
+| `adapter-web` (≈1.5k server side) | `adapter/web` | ✅ The browser's request runs the handlers (`Host.HandleMessage`/`HandleAction`) and their replies stream back as server-sent events in the AI SDK UI message stream or AG-UI protocol; only the newest user message is read, with tool parts dropped; text, reasoning, task and plan parts; cards as data-card parts, with buttons hidden from other users and callback URLs removed; card edits in the same or an action request; action requests checked against the controls each user was sent; history recorded by the Chat. The client helpers (`/react`, `/vue`, `/svelte`, `sendWebAction`) are browser code and stay TypeScript |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
 
 ## Translation rules
@@ -35,4 +46,306 @@ non-test TypeScript at the time the port started (December 2026).
   a goroutine tied to the Chat's lifetime unless the caller supplies its own
   `WaitUntil`.
 - JSX cards → typed builder functions in `card`.
+- `PostableObject` → typed methods: `Thread.PostPlan` and `Channel.PostPlan`
+  take a `*Plan`, and adapters draw plans through `PlanPoster` (typed
+  `PlanModel`, no `kind` string). Plan methods return `ErrPlanNotPosted`
+  where TypeScript returns `null`, and return edit errors instead of
+  logging them. `addTask({autoCompletePrevious: false})` is
+  `AddTaskOptions{KeepPrevious: true}`.
+- `createChatTools` / `createTanStackTools` → `ai.Tools(chat, opts)`,
+  returning SDK-neutral `ai.Tool` values (name, description, JSON Schema,
+  `NeedsApproval`, `Run`). The scope is explicit: `Scope`, or `Unscoped`;
+  there is no "conversation being handled" default. `getUser` and
+  `sendDirectMessage` take an optional `adapter` argument, defaulting to the
+  scope's adapter, in place of detecting it from the user ID. Tool
+  `overrides` are plain struct edits on the returned values.
+- `toAiMessages` → `ai.Messages`, returning `ai.Message{Role, Content,
+  Files}`; a failed attachment download is an error, not a logged skip.
+- `ChatTelemetry` → `chat.Telemetry`: `StartSpan` returns the span's
+  context, attributes are `slog.Attr`, and there is no `runDetached`
+  (background work already runs on its own context).
+- `new StreamingPlan(stream, opts)` → `Thread.Stream(ctx, chunks,
+  StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` is
+  `EndWith`, `sessionStatus` is `SessionStatus`.
 - `null | undefined` → zero values, or pointers where "unset" differs from zero.
+
+## Deferred
+
+Known gaps, to close before calling the core complete:
+
+- A full port of `remend` (vercel/streamdown) for healing partial Markdown.
+  `markdown.Heal` covers the common cases only.
+- Callback-URL receipts for buttons and modals.
+- Cancellation scopes beyond a single turn.
+- `ai.decide` (it needs the AI SDK's decision model). `history.channel.listThreadsWithMessages`
+  is not ported (`Channel.Threads` then `Thread.Messages` does the same).
+- `state/pg` does not yet check table grants at start-up, as the TypeScript
+  adapter's `verifySchema` does.
+
+Slack, not yet ported:
+
+- Socket mode and Slack Code channels.
+- Suggested prompts set from the configuration on thread open (the
+  adapter's `SetSuggestedPrompts` does it by hand), and the configured
+  default loading messages.
+- Agent view: a session's state is set and its errors returned, not
+  logged and skipped; the turn of a stopped session is cancelled before
+  the stop handlers run.
+- Link unfurl enrichment; parsing rich_text, layout blocks and legacy
+  attachments into the message body.
+- Channel and user-group names for incoming `<#C…>` and `<!subteam^…>`
+  mentions (user mentions are named).
+- `member_joined_channel`, `app_uninstalled`, `tokens_revoked` and
+  `user_change` events.
+- Configurable feedback buttons and caller-supplied stream-end blocks.
+- The mrkdwn parse budget beyond the 16 KiB length cap.
+
+WhatsApp differs from the TypeScript adapter in these ways:
+
+- A message's `Text` is plain text, as on every Go adapter, and emoji
+  placeholders in a card are converted before its text is cut to
+  WhatsApp's limits, not after.
+- A phone number its user changes away from is unlinked from them and
+  marked retired, since WhatsApp reassigns numbers: its next user gets a
+  conversation of their own (keyed by their business-scoped user ID, or the
+  number with a suffix) instead of the previous owner's. A message still in
+  flight from the old number therefore starts a new conversation.
+- `OpenDM` follows a known identifier to the user's existing conversation,
+  and refuses a retired number with `ErrNumberRetired`.
+
+Teams, not yet ported:
+
+- Microsoft Graph: message history (FetchMessages, channel messages, thread
+  lists, channel info), user lookup with email, and Graph-hosted files.
+- Agent 365 (Entra-issued) inbound tokens, and certificate credentials.
+- Targeted (ephemeral) messages and the post-ephemeral fallback.
+- Raw Adaptive Card messages (`adaptiveCard` postables) and the
+  dependency-free `cards-primitives` subpath.
+
+Twilio, not yet ported or different on purpose:
+
+- The `voice` subpath (TwiML call helpers).
+- Credentials as functions (rotating tokens); the Go config takes strings.
+- A typing indicator that fails returns its error instead of being
+  swallowed, and `FetchMessage` returns an error for an unknown message
+  instead of null.
+
+Google Chat, not yet ported or different on purpose:
+
+- Application Default Credentials and Vercel OIDC: the Go config takes a
+  service account key, or a `Token` function for any other source.
+- Files and attachments in outgoing messages return `ErrNotSupported`
+  instead of being dropped.
+- A failed Workspace Events subscription returns its error (to the
+  `Host.Go` task) instead of being logged and swallowed.
+- `BotUserID` must be a `users/{id}` name; without it the adapter warns.
+- Links and table text in cards are HTML-escaped, since card text is HTML.
+- Card clicks fill `Values` and `MultiValues` from the card's form inputs.
+- Channel message pages use a `pageToken|skip` cursor, so a page never
+  skips the thread roots that a filtered page left out; forward channel
+  fetches read one page. Channel info has no member count.
+- `PostableMessage.Native` takes `[]gchat.CardV2`.
+
+Discord, not yet ported or different on purpose:
+
+- The Gateway is a client of its own (github.com/coder/websocket), not
+  discord.js. `RunGateway` delivers events directly and runs for as long as
+  its context; the serverless pattern of a short-lived listener that
+  forwards events to the webhook is not ported, but the webhook accepts
+  events forwarded by the TypeScript listener.
+- Bot token and application ID are strings, not functions.
+- Thread IDs are checked to be snowflakes, and a thread must belong to the
+  channel its ID names.
+- A channel's kind (thread or not) comes from Gateway events or a cached
+  channel lookup, so a forwarded message without `channel_type` still finds
+  its thread.
+- Components v2 cards also draw `Checkboxes` and `MultiSelect` (as
+  multi-value selects), and select picks fill `Values` and `MultiValues`.
+- Links written `<url>` or `[text](<url>)` keep that form for Markdown
+  postables only; the parsed tree does not keep it, so suppression is by URL.
+- `ListThreads` pages by offset; `PostableMessage.Native` takes a
+  `discord.MessagePayload`; attachments by URL return `ErrNotSupported`.
+
+GitHub, not yet ported or different on purpose:
+
+- Configuration is explicit: no `GITHUB_*` environment variables.
+- `fetchSubject` is not ported (the Go core has no subjects); `FetchRepository`
+  returns the repository in place of `fetchChannelInfo`, as the Go
+  `ChannelFetcher` also needs channel messages, which GitHub has not.
+- History pages for real: backward from the last page of comments with the
+  page number as cursor, where TypeScript returns the first page only.
+- A message with files returns `ErrNotSupported` instead of dropping them.
+- `FetchUser` returns `ErrNoInstallation` in multi-tenant mode.
+
+GitLab, not yet ported or different on purpose:
+
+- Configuration is explicit: no `GITLAB_*` environment variables. The
+  webhook tokens are `SigningToken` and `SecretToken`.
+- `fetchSubject` is not ported; `FetchProject` returns the project in place
+  of `fetchChannelInfo`, as for GitHub.
+- `Request(ctx, method, path, body, out)` takes the query in the path.
+- Attachments by URL return `ErrNotSupported`; files are uploaded.
+
+Linear, not yet ported or different on purpose:
+
+- No `@linear/sdk`: the adapter sends its own GraphQL queries, and `GraphQL`
+  replaces the `linearClient` getter. Configuration is explicit: no
+  `LINEAR_*` environment variables. `TokenSource` is the function form of
+  `accessToken` (Vercel Connect).
+- Multi-tenant calls outside a webhook take a context from
+  `ForOrganization` in place of `withInstallation(fn)`. An installation
+  without an expiry is not refreshed on every use.
+- Reactions from webhooks are delivered (the comment is looked up for its
+  thread); TypeScript only logs them. `RemoveReaction` removes the bot's
+  reaction, where TypeScript only warns.
+- Streaming into a comment thread is left to the Chat's post-and-edit
+  stream; the adapter remembers the comments it posted, so editing them
+  needs no ownership lookup.
+- Issue thread IDs cannot contain a colon. `fetchSubject` and
+  `fetchChannelInfo` are not ported; `FetchThread` has the issue.
+- Messages with files return `ErrNotSupported`. `Message.Text` is plain
+  text, as everywhere in Go; the Markdown is in `Formatted` and `Raw`.
+
+Messenger, not yet ported or different on purpose:
+
+- Configuration is explicit: no `FACEBOOK_*` environment variables.
+  `Initialize` fails when it cannot learn the Page's ID and name, unless
+  `PageID` and `UserName` are given.
+- History is recorded by the Chat in the state store
+  (`Traits.PersistThreadHistory`), as for WhatsApp, instead of an in-memory
+  message cache, so it is shared between instances. Echoes are dropped.
+- Files and attachments return `ErrNotSupported` instead of being dropped.
+  A raw PSID is not accepted as a thread ID.
+- `fetchChannelInfo` is `FetchThread`; a profile the Page may not read
+  names the thread by ID, as in TypeScript, but other errors are returned.
+
+Instagram, not yet ported or different on purpose:
+
+- Configuration is explicit: no `INSTAGRAM_*` environment variables.
+  `Initialize` fails when it cannot learn the account's username, unless
+  `UserName` is given.
+- History is recorded by the Chat (`Traits.PersistThreadHistory`) instead of
+  an in-memory cache, so echoes of messages a person sent from the Instagram
+  app are not in it. `fetchMessage` and `parseMessage` are not ported.
+- `sendHumanAgentMessage` is `PostHumanAgentMessage`. The closed window is
+  `ErrWindowClosed`, wrapping Meta's error, instead of a `ValidationError`.
+- `toPlainTextWithLinks`, `formatPlainTextLink` and the URL-safe truncation
+  of `@chat-adapter/shared` are `markdown.PlainTextWithLinks`,
+  `markdown.LinkText` and `internal/linktext`.
+
+Gmail, not yet ported or different on purpose:
+
+- Configuration is explicit: no `GMAIL_*` environment variables. `Token`
+  (`StaticToken`, `TokenFunc` or any `TokenSource`) or `OAuth` supplies
+  access tokens; `VerifyRequest(r, body) error` is the custom verifier.
+- `postEphemeral` is `PostPrivate(ctx, threadID, address, m)`. The Chat's
+  ephemeral fallback opens a recipient route, so it starts a new email
+  instead of staying in the thread.
+- The Chat runs handlers in the background, so a handler that fails is not
+  recorded as a `handler` failure: its error goes to `Config.OnError`, and
+  the email counts as delivered.
+- `hasMixedThreadHistory` has no Go equivalent yet: it only matters to
+  `ai.decide`, which is not ported.
+- The MIME parser is the standard library's, with `golang.org/x/text` for
+  charsets; HTML-only email is read with `golang.org/x/net/html`'s tokenizer
+  instead of html-to-text. A sent message's `Raw` is its `*Reference`, not
+  the composed email parsed back.
+
+X, not yet ported or different on purpose:
+
+- XChat (`adapter-x/src/chat`), the end-to-end encrypted chat: it needs
+  X's chat-xdk and Juicebox key recovery, which have no Go SDKs.
+- Configuration is explicit: no `X_*` environment variables. A token
+  provider is `Config.Token`.
+- Managed refresh shares the token between instances through the state
+  store, under a state lock, and reads the saved token whenever the one in
+  memory is about to expire. The TypeScript adapter reads it once, so two
+  instances could each rotate the refresh token and break the other. A
+  rotated token that could not be saved fails the call and is saved again
+  on the next one, instead of being logged.
+- Media files are checked (type, count, 5 MB images) before any is
+  uploaded; a URL-only attachment returns `ErrNoMediaSource`.
+- A post that X reports missing with HTTP 200 and a resource-not-found
+  problem counts as not found, as does a 404.
+- The cache's size budget is estimated from Go's byte sizes.
+
+Twitch, not yet ported or different on purpose:
+
+- Configuration is explicit: no `TWITCH_*` environment variables. A user
+  token provider is `Config.UserToken`.
+- App and user tokens are refreshed under a state lock (`internal/tokenstore`,
+  shared with X), and the saved user token is read again whenever the one
+  in memory is about to expire.
+- A whisper's sender is recorded in the state store before the whisper is
+  handled; when that fails, the webhook answers 503 so Twitch sends it
+  again, instead of logging and going on. Reading that record when sending
+  returns its error too.
+- Accepted notifications are answered with 204, not 200 "OK".
+
+Web, not yet ported or different on purpose:
+
+- A handler's error reaches the client as a generic message, not the
+  error's own text, which can hold internal details; `Config.ErrorMessage`
+  chooses the text. The error is logged.
+- Requests are identified before their body is read, only POST is served,
+  and bodies are capped by `Config.MaxBodyBytes` (10 MiB).
+- Files and attachments in a posted message return an error wrapping
+  `chat.ErrNotSupported` instead of being dropped.
+- A stream cut short by the client leaving returns the context's error.
+- Checkboxes and multi-selects in a card's actions are not controls an
+  action request can name, as in TypeScript, which has none.
+
+Notion, not yet ported or different on purpose:
+
+- Configuration is explicit: no `NOTION_*` environment variables. The
+  verification token Notion sends when a webhook is set up goes to
+  `OnVerificationToken`, or is logged.
+- More than three files is an error, not a list of "📎 name" links, and a
+  file that fails to upload returns its error. URL attachments that Notion
+  cannot import are still linked.
+- The stream edits as chunks arrive once the interval has passed, with no
+  timer. Reactions return `ErrNotSupported`. `fetchSubject` and the
+  single-page mode are not ported.
+- Webhook events are deduplicated through the state store only.
+  `RequestsPerSecond` sets the rate limiter (3 by default).
+
+Telegram, not yet ported or different on purpose:
+
+- Polling is a blocking `RunPolling(ctx, cfg)` in place of start/stop and
+  the automatic webhook-or-polling mode; there is no serverless detection.
+  Telegram keeps the update offset, so there is no local checkpoint or
+  retry state for handler failures (the Chat runs handlers on its own).
+- The message cache holds 100 messages a thread and 20,000 in all, counted
+  by message instead of the TypeScript weight budget.
+- A webhook request before the Chat is initialized gets 503 (Telegram
+  retries it) instead of 200.
+- `FetchUser` returns errors instead of null; `Initialize` only warns when
+  getMe fails, and the identity is fetched again before the first update.
+- Splitting has no reference or footnote definitions to carry, as the Go
+  Markdown tree has none.
+- `PostableMessage.Native` is not supported.
+
+Go additions beyond the TypeScript SDK, made for genbi-backend's move to
+chat-go:
+
+- Cards take `Checkboxes` and `MultiSelect` in `Actions`, and Slack draws a
+  card's `TextInput` as an input block (TypeScript shows only its label).
+  A button pressed on the card gets every input's choice in `Values` and
+  `MultiValues`, on Slack and Teams.
+- `PostableMessage.Native` sends Block Kit blocks (Slack) or an Adaptive
+  Card (Teams) as they are.
+- Slack: files and their text go out as one message whose ts is returned;
+  Markdown over 12,000 characters is split over several messages (an edit
+  that long returns `ErrTooLong`); `Adapter.ForWorkspace` acts for a team
+  ID outside an event, and cached user names are kept per workspace;
+  `TeamFrom` and `EnterpriseFrom` give a handler the workspace of its event.
+- Teams: inbound tokens must be signed by a key endorsed for the
+  activity's channel, as Microsoft's connector authentication asks.
+- Teams: `Adapter.OpenDMWith` opens a DM by tenant and service URL, for
+  users who have not written to the bot; file attachments carry a MIME type.
+- Twilio splits text over 1,600 characters instead of cutting it.
+- `UserInfo.TimeZone`, filled by Slack.
+- `Host.HandleMessage` and `Host.HandleAction` run handlers in the
+  caller's goroutine and return their error, for platforms whose reply is
+  the response to the request (the web adapter). TypeScript's
+  `processMessage` returns a promise the web adapter awaits.

@@ -1,0 +1,130 @@
+// Package plaintext reads and writes the plain text of platforms with no
+// markup, such as X and Twitch: incoming text becomes paragraphs with its
+// URLs as links, and a Markdown tree is flattened with its links written
+// out.
+package plaintext
+
+import (
+	"regexp"
+	"strings"
+
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// Parse returns a tree with one paragraph per non-empty block, keeping the
+// blocks' line breaks, with URLs made links. The text is never read as
+// Markdown, where "#topic" would be a heading and "2 * 3 * 4" emphasis.
+func Parse(blocks ...string) *markdown.Root {
+	root := &markdown.Root{}
+	for _, block := range blocks {
+		if block != "" {
+			root.Children = append(root.Children, &markdown.Paragraph{Container: markdown.Container{Children: linkify(block)}})
+		}
+	}
+	return root
+}
+
+// Renderer flattens a Markdown tree to plain text: formatting is dropped,
+// lists get "•" and numbers, block quotes become their paragraphs, and links
+// are written as "label (url)". Blocks that render to nothing are left out.
+// Its fields change how some nodes are written.
+type Renderer struct {
+	// Code renders a code block; nil writes its text as it is.
+	Code func(c *markdown.Code) string
+	// Table renders a table; nil draws it in ASCII.
+	Table func(t *markdown.Table) string
+	// ThematicBreak is written for a horizontal rule.
+	ThematicBreak string
+}
+
+// Render renders root.
+func (r *Renderer) Render(root *markdown.Root) string { return r.blocks(root.Children) }
+
+// Inline renders the children of n, such as a table cell, as one string.
+func (r *Renderer) Inline(n markdown.Node) string {
+	var b strings.Builder
+	for _, c := range markdown.Children(n) {
+		b.WriteString(r.node(c, false))
+	}
+	return b.String()
+}
+
+// blocks renders blocks separated by blank lines, leaving out those that
+// render to nothing.
+func (r *Renderer) blocks(nodes []markdown.Node) string {
+	parts := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if t := r.node(n, false); strings.TrimSpace(t) != "" {
+			parts = append(parts, t)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// node renders one node. inLink is set inside a link's label, where an image
+// contributes its alt text alone.
+func (r *Renderer) node(n markdown.Node, inLink bool) string {
+	switch n := n.(type) {
+	case *markdown.Text:
+		return n.Value
+	case *markdown.InlineCode:
+		return n.Value
+	case *markdown.HTML:
+		return n.Value
+	case *markdown.Code:
+		if r.Code != nil {
+			return r.Code(n)
+		}
+		return n.Value
+	case *markdown.Table:
+		if r.Table != nil {
+			return r.Table(n)
+		}
+		return markdown.TableASCII(n)
+	case *markdown.ThematicBreak:
+		return r.ThematicBreak
+	case *markdown.Break:
+		return "\n"
+	case *markdown.Link:
+		var label strings.Builder
+		for _, c := range n.Children {
+			label.WriteString(r.node(c, true))
+		}
+		return markdown.LinkText(label.String(), n.URL)
+	case *markdown.Image:
+		if inLink {
+			return n.Alt
+		}
+		return markdown.LinkText(n.Alt, n.URL)
+	case *markdown.List:
+		return markdown.RenderList(n, func(c markdown.Node) string { return r.node(c, false) },
+			markdown.ListStyle{Bullet: "•", IndentContinuation: true})
+	case *markdown.Blockquote:
+		return r.blocks(n.Children)
+	}
+	var b strings.Builder
+	for _, c := range markdown.Children(n) {
+		b.WriteString(r.node(c, inLink))
+	}
+	return b.String()
+}
+
+var urlPattern = regexp.MustCompile(`https?://[^\s<>"')\]]+`)
+
+// linkify turns the URLs in text into link nodes.
+func linkify(text string) []markdown.Node {
+	var nodes []markdown.Node
+	last := 0
+	for _, m := range urlPattern.FindAllStringIndex(text, -1) {
+		if m[0] > last {
+			nodes = append(nodes, &markdown.Text{Value: text[last:m[0]]})
+		}
+		url := text[m[0]:m[1]]
+		nodes = append(nodes, &markdown.Link{URL: url, Container: markdown.Container{Children: []markdown.Node{&markdown.Text{Value: url}}}})
+		last = m[1]
+	}
+	if last < len(text) {
+		nodes = append(nodes, &markdown.Text{Value: text[last:]})
+	}
+	return nodes
+}

@@ -1,0 +1,580 @@
+package teams
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
+)
+
+// Object is a JSON object of an Adaptive Card.
+type Object = map[string]any
+
+// Adaptive Card constants.
+const (
+	adaptiveCardSchema  = "http://adaptivecards.io/schemas/adaptive-card.json"
+	adaptiveCardVersion = "1.5"
+	adaptiveCardType    = "application/vnd.microsoft.card.adaptive"
+)
+
+// AutoSubmitActionID is the action ID of the Submit button the adapter adds
+// to a card that has selects but no buttons: Teams inputs don't submit on
+// their own as Slack's do.
+const AutoSubmitActionID = "__auto_submit"
+
+// buttonSubmitKeys are the keys a button puts on its Action.Submit data.
+// Teams merges the card's inputs into the same object, so they are skipped
+// when reading the inputs of a button click.
+var buttonSubmitKeys = []string{"actionId", "msteams", "value", multiInputsKey}
+
+// autoSubmitKeys are the keys on the added Submit's data. It carries no
+// value, so an input with that ID is a real input there.
+var autoSubmitKeys = []string{"actionId", "msteams", multiInputsKey}
+
+// multiInputsKey names, on every Action.Submit of a card with checkboxes or
+// a multi-select, those inputs, whose choices Teams submits joined by
+// commas.
+const multiInputsKey = "chatMultiInputs"
+
+// CardToAdaptiveCard converts a card to an Adaptive Card, with emoji
+// placeholders as Unicode. A nil emoji resolver means the well-known emoji.
+//
+// Buttons go to the card's action bar unless content follows them, in which
+// case every group of buttons is drawn in place, so a button stays next to
+// what it acts on.
+func CardToAdaptiveCard(c *card.Card, emoji *chat.EmojiResolver) (Object, error) {
+	if emoji == nil {
+		emoji = chat.NewEmojiResolver(nil)
+	}
+	r := &cardRenderer{emoji: emoji, inline: hasContentAfterButtons(c.Children)}
+	var body []Object
+	if c.Title != "" {
+		body = append(body, Object{"type": "TextBlock", "text": r.text(c.Title), "weight": "Bolder", "size": "Large", "wrap": true})
+	}
+	if c.Subtitle != "" {
+		body = append(body, Object{"type": "TextBlock", "text": r.text(c.Subtitle), "isSubtle": true, "wrap": true})
+	}
+	if c.ImageURL != "" {
+		body = append(body, Object{"type": "Image", "url": c.ImageURL, "size": "Stretch"})
+	}
+	for _, child := range c.Children {
+		elems, err := r.child(child)
+		if err != nil {
+			return nil, err
+		}
+		body = append(body, elems...)
+	}
+	ac := Object{
+		"type":    "AdaptiveCard",
+		"$schema": adaptiveCardSchema,
+		"version": adaptiveCardVersion,
+		"body":    nonNil(body),
+	}
+	if c.Width == card.WidthFull {
+		ac["msteams"] = Object{"width": "full"}
+	}
+	if len(r.actions) > 0 {
+		ac["actions"] = r.actions
+	}
+	if len(r.multiInputs) > 0 {
+		markMultiInputs(ac, r.multiInputs)
+	}
+	return ac, nil
+}
+
+// markMultiInputs adds the IDs of the multi-choice inputs to the data of
+// every Action.Submit in o, so that their choices can be split again.
+func markMultiInputs(o any, ids []string) {
+	switch v := o.(type) {
+	case Object:
+		if v["type"] == "Action.Submit" {
+			if data, ok := v["data"].(Object); ok {
+				data[multiInputsKey] = ids
+			}
+		}
+		for _, child := range v {
+			markMultiInputs(child, ids)
+		}
+	case []Object:
+		for _, child := range v {
+			markMultiInputs(child, ids)
+		}
+	case []any:
+		for _, child := range v {
+			markMultiInputs(child, ids)
+		}
+	}
+}
+
+// cardFallbackText renders a card as Markdown text, for notifications and
+// clients that can't draw the card.
+func cardFallbackText(c *card.Card, emoji *chat.EmojiResolver) string {
+	var parts []string
+	if c.Title != "" {
+		parts = append(parts, "**"+c.Title+"**")
+	}
+	if c.Subtitle != "" {
+		parts = append(parts, c.Subtitle)
+	}
+	for _, child := range c.Children {
+		if t := card.ChildFallbackText(child); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	return unicodeEmoji(strings.Join(parts, "\n\n"), emoji)
+}
+
+// cardRenderer converts one card. actions collects the card's action bar.
+type cardRenderer struct {
+	emoji           *chat.EmojiResolver
+	inline          bool // draw buttons in place; see hasContentAfterButtons
+	actions         []Object
+	autoSubmitAdded bool
+	multiInputs     []string // IDs of inputs that take several choices
+}
+
+func (r *cardRenderer) child(child card.Child) ([]Object, error) {
+	switch c := child.(type) {
+	case card.Text:
+		return []Object{textBlock(c, r.emoji)}, nil
+	case card.Image:
+		return []Object{{"type": "Image", "url": c.URL, "altText": firstNonEmpty(c.Alt, "Image"), "size": "Auto"}}, nil
+	case card.Divider:
+		return []Object{{"type": "Container", "separator": true, "items": []Object{}}}, nil
+	case card.Actions:
+		return r.actionsBlock(c), nil
+	case card.Section:
+		var items []Object
+		for _, sc := range c {
+			elems, err := r.child(sc)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, elems...)
+		}
+		if len(items) == 0 {
+			return nil, nil
+		}
+		return []Object{{"type": "Container", "items": items}}, nil
+	case card.Fields:
+		facts := make([]Object, len(c))
+		for i, f := range c {
+			facts[i] = Object{"title": r.text(f.Label), "value": r.text(f.Value)}
+		}
+		return []Object{{"type": "FactSet", "facts": facts}}, nil
+	case card.Link:
+		return []Object{{"type": "TextBlock", "text": "[" + r.text(c.Label) + "](" + c.URL + ")", "wrap": true}}, nil
+	case card.Table:
+		return r.table(c), nil
+	case card.TextInput:
+		if slices.Contains(buttonSubmitKeys, c.ID) {
+			return nil, fmt.Errorf("teams: a card TextInput can't use the ID %q, which buttons use for their own submit data", c.ID)
+		}
+		return []Object{textInput(c, r.emoji)}, nil
+	}
+	if text := card.ChildFallbackText(child); text != "" {
+		return []Object{{"type": "TextBlock", "text": text, "wrap": true}}, nil
+	}
+	return nil, nil
+}
+
+// actionsBlock converts a group of buttons and selects. Selects are drawn in
+// the body; buttons go to the action bar, or in place when r.inline.
+func (r *cardRenderer) actionsBlock(a card.Actions) []Object {
+	var buttons, elems []Object
+	hasButtons, hasInputs := false, false
+	for _, action := range a {
+		switch b := action.(type) {
+		case card.Button:
+			hasButtons = true
+			buttons = append(buttons, r.button(b))
+		case card.LinkButton:
+			buttons = append(buttons, r.linkButton(b))
+		case card.Select:
+			hasInputs = true
+			elems = append(elems, r.choiceSet(b.ID, b.Label, b.Placeholder, b.Options, b.InitialOption, b.Optional, "compact"))
+		case card.RadioSelect:
+			hasInputs = true
+			elems = append(elems, r.choiceSet(b.ID, b.Label, "", b.Options, b.InitialOption, b.Optional, "expanded"))
+		case card.Checkboxes:
+			hasInputs = true
+			r.multiInputs = append(r.multiInputs, b.ID)
+			set := r.choiceSet(b.ID, b.Label, "", encodeChoices(b.Options), joinChoices(b.InitialOptions), b.Optional, "expanded")
+			set["isMultiSelect"] = true
+			elems = append(elems, set)
+		case card.MultiSelect:
+			hasInputs = true
+			r.multiInputs = append(r.multiInputs, b.ID)
+			set := r.choiceSet(b.ID, b.Label, b.Placeholder, encodeChoices(b.Options), joinChoices(b.InitialOptions), b.Optional, "compact")
+			set["isMultiSelect"] = true
+			elems = append(elems, set)
+		}
+	}
+	switch {
+	case !r.inline:
+		r.actions = append(r.actions, buttons...)
+	case len(buttons) > 0:
+		elems = append(elems, Object{"type": "ActionSet", "actions": buttons})
+	}
+	// Every submit sends every input on the card, so one added Submit, in
+	// the action bar below all the inputs, serves them all.
+	if hasInputs && !hasButtons && !r.autoSubmitAdded {
+		r.autoSubmitAdded = true
+		r.actions = append(r.actions, Object{"type": "Action.Submit", "title": "Submit", "data": Object{"actionId": AutoSubmitActionID}})
+	}
+	return elems
+}
+
+func (r *cardRenderer) button(b card.Button) Object {
+	data := Object{"actionId": b.ID}
+	if b.Value != "" {
+		data["value"] = b.Value
+	}
+	o := r.actionOptions(b.Label, b.Style, b.Tooltip)
+	o["type"], o["data"] = "Action.Submit", data
+	if b.OpensModal {
+		data["msteams"] = Object{"type": "task/fetch"}
+		// The dialog collects its own input, and Teams would otherwise
+		// refuse to open it while a required input on the card is empty.
+		o["associatedInputs"] = "none"
+	}
+	return o
+}
+
+func (r *cardRenderer) linkButton(b card.LinkButton) Object {
+	o := r.actionOptions(b.Label, b.Style, b.Tooltip)
+	o["type"], o["url"] = "Action.OpenUrl", b.URL
+	return o
+}
+
+func (r *cardRenderer) actionOptions(label string, style card.ButtonStyle, tooltip string) Object {
+	o := Object{"title": r.text(label)}
+	switch style {
+	case card.Primary:
+		o["style"] = "positive"
+	case card.Danger:
+		o["style"] = "destructive"
+	}
+	if tooltip != "" {
+		o["tooltip"] = r.text(tooltip)
+	}
+	return o
+}
+
+func (r *cardRenderer) choiceSet(id, label, placeholder string, options []card.Option, initial string, optional bool, style string) Object {
+	choices := make([]Object, len(options))
+	for i, opt := range options {
+		choices[i] = Object{"title": r.text(opt.Label), "value": opt.Value}
+	}
+	o := Object{
+		"type":       "Input.ChoiceSet",
+		"id":         id,
+		"label":      r.text(label),
+		"style":      style,
+		"isRequired": !optional,
+		"choices":    choices,
+	}
+	setIf(o, "placeholder", placeholder)
+	setIf(o, "value", initial)
+	return o
+}
+
+// table converts a table to an Adaptive Card Table. The widest row sets
+// the column count, and shorter rows are padded with empty cells.
+func (r *cardRenderer) table(t card.Table) []Object {
+	cols := len(t.Headers)
+	for _, row := range t.Rows {
+		cols = max(cols, len(row))
+	}
+	if cols == 0 {
+		return nil
+	}
+	columns := make([]Object, cols)
+	for i := range columns {
+		// Teams reads a width as a weight only when it is a positive integer.
+		width := 1
+		if i < len(t.Widths) && t.Widths[i] > 0 {
+			width = t.Widths[i]
+		}
+		columns[i] = Object{"width": width}
+		if i < len(t.Align) {
+			if a := horizontalAlignment[t.Align[i]]; a != "" {
+				columns[i]["horizontalCellContentAlignment"] = a
+			}
+		}
+	}
+	row := func(cells []string, bold bool) Object {
+		out := make([]Object, cols)
+		for i := range out {
+			text := ""
+			if i < len(cells) {
+				text = cells[i]
+			}
+			block := Object{"type": "TextBlock", "text": r.text(text), "wrap": true}
+			if bold {
+				block["weight"] = "Bolder"
+			}
+			out[i] = Object{"type": "TableCell", "items": []Object{block}}
+		}
+		return Object{"type": "TableRow", "cells": out}
+	}
+	var rows []Object
+	if len(t.Headers) > 0 {
+		rows = append(rows, row(t.Headers, true))
+	}
+	for _, cells := range t.Rows {
+		rows = append(rows, row(cells, false))
+	}
+	table := Object{
+		"type":    "Table",
+		"columns": columns,
+		// Adaptive Cards reads firstRowAsHeaders, plural, and defaults it to
+		// true, so a table without headers must say false.
+		"firstRowAsHeaders": len(t.Headers) > 0,
+		"rows":              nonNil(rows),
+		"showGridLines":     !t.HideGridLines,
+	}
+	setIf(table, "gridStyle", string(t.GridStyle))
+	if a := verticalAlignment[t.VerticalAlign]; a != "" {
+		table["verticalCellContentAlignment"] = a
+	}
+	return []Object{table}
+}
+
+func (r *cardRenderer) text(s string) string { return unicodeEmoji(s, r.emoji) }
+
+// textBlock converts card text to a TextBlock. Cards and dialogs share it,
+// so text looks the same in both.
+func textBlock(t card.Text, emoji *chat.EmojiResolver) Object {
+	o := Object{"type": "TextBlock", "text": unicodeEmoji(t.Content, emoji), "wrap": true}
+	switch t.Style {
+	case card.Bold:
+		o["weight"] = "Bolder"
+	case card.Muted:
+		o["isSubtle"] = true
+	}
+	if c := textColor[t.Color]; c != "" {
+		o["color"] = c
+	}
+	return o
+}
+
+// textInput converts a text input to Input.Text, the same on cards and in
+// dialogs. An input is required unless it is optional; on a card, Teams
+// then also holds back the buttons beside it until it is filled.
+func textInput(t card.TextInput, emoji *chat.EmojiResolver) Object {
+	o := Object{
+		"type":        "Input.Text",
+		"id":          t.ID,
+		"label":       unicodeEmoji(t.Label, emoji),
+		"isMultiline": t.Multiline,
+		"isRequired":  !t.Optional,
+	}
+	setIf(o, "placeholder", t.Placeholder)
+	setIf(o, "value", t.InitialValue)
+	if t.MaxLength > 0 {
+		o["maxLength"] = t.MaxLength
+	}
+	return o
+}
+
+// hasContentAfterButtons reports whether anything is drawn after the first
+// group of buttons, looking into sections. The action bar sits below the
+// whole card, so then buttons are drawn in place instead, as Slack draws an
+// actions block. A select after a button counts as content.
+func hasContentAfterButtons(children []card.Child) bool {
+	var leaves []card.Child
+	var flatten func([]card.Child)
+	flatten = func(cs []card.Child) {
+		for _, c := range cs {
+			if s, ok := c.(card.Section); ok {
+				flatten(s)
+			} else {
+				leaves = append(leaves, c)
+			}
+		}
+	}
+	flatten(children)
+	first := slices.IndexFunc(leaves, func(c card.Child) bool {
+		a, ok := c.(card.Actions)
+		return ok && slices.ContainsFunc(a, isButton)
+	})
+	if first < 0 {
+		return false
+	}
+	probe := &cardRenderer{emoji: chat.NewEmojiResolver(nil)}
+	for _, c := range leaves[first+1:] {
+		if a, ok := c.(card.Actions); ok {
+			if slices.ContainsFunc(a, isInput) {
+				return true
+			}
+			continue
+		}
+		if elems, err := probe.child(c); err != nil || len(elems) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isButton(a card.Action) bool {
+	switch a.(type) {
+	case card.Button, card.LinkButton:
+		return true
+	}
+	return false
+}
+
+func isInput(a card.Action) bool {
+	switch a.(type) {
+	case card.Select, card.RadioSelect, card.Checkboxes, card.MultiSelect:
+		return true
+	}
+	return false
+}
+
+// cardInputValues returns the input values of an Action.Submit payload,
+// skipping the reserved keys. Numbers are given as strings, as in a dialog
+// submission. It returns nil when there are none.
+func cardInputValues(data map[string]any, reserved []string) map[string]string {
+	values := map[string]string{}
+	for k, v := range data {
+		if slices.Contains(reserved, k) {
+			continue
+		}
+		if s, ok := submitValue(v); ok {
+			values[k] = s
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	return values
+}
+
+// singleValues returns values without the multi-choice inputs, which
+// ActionEvent.MultiValues holds.
+func singleValues(values map[string]string, multi map[string][]string) map[string]string {
+	for k := range multi {
+		delete(values, k)
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	return values
+}
+
+// cardMultiValues returns the choices of the multi-choice inputs an
+// Action.Submit payload names, split at commas, or nil.
+func cardMultiValues(data map[string]any) map[string][]string {
+	ids, _ := data[multiInputsKey].([]any)
+	multi := map[string][]string{}
+	for _, id := range ids {
+		key, _ := id.(string)
+		raw, ok := data[key].(string)
+		if key == "" || !ok {
+			continue
+		}
+		multi[key] = []string{}
+		if raw != "" {
+			for _, v := range strings.Split(raw, ",") {
+				multi[key] = append(multi[key], choiceDecoder.Replace(v))
+			}
+		}
+	}
+	if len(multi) == 0 {
+		return nil
+	}
+	return multi
+}
+
+// Teams joins the choices of a multi-select input with commas, so a value
+// with a comma in it is sent with the comma, and the percent sign that
+// escapes it, percent-encoded.
+var (
+	choiceEncoder = strings.NewReplacer("%", "%25", ",", "%2C")
+	choiceDecoder = strings.NewReplacer("%2C", ",", "%25", "%")
+)
+
+// encodeChoices returns options with their values encoded for a
+// multi-select input.
+func encodeChoices(options []card.Option) []card.Option {
+	out := slices.Clone(options)
+	for i := range out {
+		out[i].Value = choiceEncoder.Replace(out[i].Value)
+	}
+	return out
+}
+
+// joinChoices joins the initial choices of a multi-select input.
+func joinChoices(values []string) string {
+	encoded := make([]string, len(values))
+	for i, v := range values {
+		encoded[i] = choiceEncoder.Replace(v)
+	}
+	return strings.Join(encoded, ",")
+}
+
+// submitValue returns a submitted string or number as a string.
+func submitValue(v any) (string, bool) {
+	switch v := v.(type) {
+	case string:
+		return v, true
+	case float64:
+		return formatNumber(v), true
+	}
+	return "", false
+}
+
+var (
+	textColor = map[card.TextColor]string{
+		card.ColorAccent:    "Accent",
+		card.ColorGood:      "Good",
+		card.ColorWarning:   "Warning",
+		card.ColorAttention: "Attention",
+	}
+	horizontalAlignment = map[card.Alignment]string{
+		card.AlignLeft:   "Left",
+		card.AlignCenter: "Center",
+		card.AlignRight:  "Right",
+	}
+	verticalAlignment = map[card.VerticalAlignment]string{
+		card.AlignTop:    "Top",
+		card.AlignMiddle: "Center",
+		card.AlignBottom: "Bottom",
+	}
+)
+
+func unicodeEmoji(s string, emoji *chat.EmojiResolver) string {
+	return chat.ReplaceEmojiPlaceholders(s, emoji.Unicode)
+}
+
+func setIf(o Object, key, value string) {
+	if value != "" {
+		o[key] = value
+	}
+}
+
+// nonNil returns s, or an empty slice for nil, so it encodes as [].
+func nonNil(s []Object) []Object {
+	if s == nil {
+		return []Object{}
+	}
+	return s
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// formatNumber formats a number as JavaScript's String does for the values
+// a form submits.
+func formatNumber(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }

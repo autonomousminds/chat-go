@@ -1,0 +1,416 @@
+package telegram
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// RichMessageLimit is the most characters (Unicode code points) of a rich
+// message's Markdown.
+const RichMessageLimit = 32768
+
+// fitsRich reports whether md fits in one rich message.
+func fitsRich(md string) bool {
+	return len(md) <= RichMessageLimit || utf8.RuneCountInString(md) <= RichMessageLimit
+}
+
+// truncateRich cuts md to the rich message limit, closing any formatting
+// the cut leaves open and ending it with "...".
+func truncateRich(md string) string {
+	if fitsRich(md) {
+		return md
+	}
+	runes := []rune(md)
+	end := RichMessageLimit - 3
+	for end > 0 {
+		var r markdown.StreamRenderer
+		r.Push(string(runes[:end]))
+		out := r.Finish() + "..."
+		n := utf8.RuneCountInString(out)
+		if n <= RichMessageLimit {
+			return out
+		}
+		end -= n - RichMessageLimit
+	}
+	return "..."
+}
+
+// RichToMarkdown renders an incoming rich message as Markdown.
+func RichToMarkdown(m *RichMessage) string {
+	return joinBlocks(m.Blocks, richBlock, "\n\n")
+}
+
+// RichToText renders an incoming rich message as plain text.
+func RichToText(m *RichMessage) string {
+	return joinBlocks(m.Blocks, plainBlock, "\n\n")
+}
+
+// joinBlocks renders blocks, drops the empty ones and joins the rest.
+func joinBlocks(blocks []RichBlock, render func(RichBlock) string, sep string) string {
+	var parts []string
+	for _, b := range blocks {
+		if s := render(b); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, sep))
+}
+
+var (
+	markdownPunctuation = regexp.MustCompile("[!-/:-@\\[-`{-~]")
+	backtickRuns        = regexp.MustCompile("`+")
+)
+
+func richText(t *RichText) string {
+	if t == nil {
+		return ""
+	}
+	if t.Type == "" {
+		if t.IsArray || t.Parts != nil {
+			var b strings.Builder
+			for i := range t.Parts {
+				b.WriteString(richText(&t.Parts[i]))
+			}
+			return b.String()
+		}
+		return markdownPunctuation.ReplaceAllString(t.Plain, `\$0`)
+	}
+	inner := func() string { return richText(t.Text) }
+	switch t.Type {
+	case "bold":
+		return "**" + inner() + "**"
+	case "italic":
+		return "_" + inner() + "_"
+	case "underline":
+		return "<u>" + inner() + "</u>"
+	case "strikethrough":
+		return "~~" + inner() + "~~"
+	case "spoiler":
+		return "||" + inner() + "||"
+	case "subscript":
+		return "<sub>" + inner() + "</sub>"
+	case "superscript":
+		return "<sup>" + inner() + "</sup>"
+	case "marked":
+		return "==" + inner() + "=="
+	case "code":
+		return inlineCode(plainText(t.Text))
+	case "custom_emoji":
+		return t.Value
+	case "mathematical_expression":
+		return "$" + t.Value + "$"
+	case "url":
+		return "[" + inner() + "](" + linkDestination(t.URL) + ")"
+	case "email_address":
+		return "[" + inner() + "](" + linkDestination("mailto:"+t.Value) + ")"
+	case "phone_number":
+		return "[" + inner() + "](" + linkDestination("tel:"+t.Value) + ")"
+	case "anchor":
+		return ""
+	}
+	// date_time, text_mention, mention, hashtag, cashtag, bot_command,
+	// bank_card_number, anchor_link, reference and reference_link show
+	// their text.
+	return inner()
+}
+
+func plainText(t *RichText) string {
+	if t == nil {
+		return ""
+	}
+	switch t.Type {
+	case "":
+		if t.IsArray || t.Parts != nil {
+			var b strings.Builder
+			for i := range t.Parts {
+				b.WriteString(plainText(&t.Parts[i]))
+			}
+			return b.String()
+		}
+		return t.Plain
+	case "custom_emoji", "mathematical_expression":
+		return t.Value
+	case "anchor":
+		return ""
+	}
+	return plainText(t.Text)
+}
+
+// inlineCode writes value as a code span, with a fence longer than any run
+// of backticks inside it.
+func inlineCode(value string) string {
+	if value == "" {
+		return ""
+	}
+	size := 1
+	for _, run := range backtickRuns.FindAllString(value, -1) {
+		size = max(size, len(run)+1)
+	}
+	marker := strings.Repeat("`", size)
+	padding := ""
+	boundarySpace := strings.HasPrefix(value, " ") && strings.HasSuffix(value, " ") && strings.TrimSpace(value) != ""
+	if strings.HasPrefix(value, "`") || strings.HasSuffix(value, "`") || boundarySpace {
+		padding = " "
+	}
+	return marker + padding + value + padding + marker
+}
+
+func codeBlock(value, language string) string {
+	size := 3
+	for _, run := range backtickRuns.FindAllString(value, -1) {
+		size = max(size, len(run)+1)
+	}
+	marker := strings.Repeat("`", size)
+	info := strings.ReplaceAll(strings.NewReplacer("\r", " ", "\n", " ").Replace(language), "`", "")
+	return marker + info + "\n" + value + "\n" + marker
+}
+
+// linkDestination writes url as a <…> link destination.
+func linkDestination(url string) string {
+	return "<" + strings.NewReplacer(`\`, "%5C", "<", "%3C", ">", "%3E", "\r", "%0D", "\n", "%0A").Replace(url) + ">"
+}
+
+func richCaption(c *RichCaption, text func(*RichText) string) string {
+	if c == nil {
+		return ""
+	}
+	s := text(&c.Text)
+	if c.Credit != nil {
+		s += "\n" + text(c.Credit)
+	}
+	return s
+}
+
+// richItem renders a list item. The Markdown form keeps empty blocks; the
+// plain one (dropEmpty) leaves them out.
+func richItem(item RichItem, render func(RichBlock) string, sep string, dropEmpty bool) string {
+	checked := ""
+	if item.HasCheckbox {
+		checked = "[ ] "
+		if item.IsChecked {
+			checked = "[x] "
+		}
+	}
+	var parts []string
+	for _, b := range item.Blocks {
+		s := render(b)
+		if s == "" && dropEmpty {
+			continue
+		}
+		parts = append(parts, s)
+	}
+	content := strings.ReplaceAll(strings.Join(parts, sep), "\n", "\n  ")
+	return strings.TrimRight(item.Label+" "+checked+content, " \t\n")
+}
+
+func quote(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		lines[i] = "> " + l
+	}
+	return strings.Join(lines, "\n")
+}
+
+func richBlock(b RichBlock) string {
+	switch b.Type {
+	case "paragraph", "footer", "thinking":
+		return richText(b.Text)
+	case "heading":
+		return strings.Repeat("#", min(6, max(1, b.Size))) + " " + richText(b.Text)
+	case "pre":
+		return codeBlock(plainText(b.Text), b.Language)
+	case "divider":
+		return "---"
+	case "mathematical_expression":
+		return "$$" + b.Expression + "$$"
+	case "list":
+		items := make([]string, len(b.Items))
+		for i, item := range b.Items {
+			items[i] = richItem(item, richBlock, "\n\n", false)
+		}
+		return strings.Join(items, "\n")
+	case "blockquote":
+		content := allBlocks(b.Blocks, richBlock, "\n\n")
+		if b.Credit != nil {
+			content += "\n\n" + richText(b.Credit)
+		}
+		return quote(content)
+	case "pullquote":
+		content := richText(b.Text)
+		if b.Credit != nil {
+			content += "\n\n" + richText(b.Credit)
+		}
+		return quote(content)
+	case "collage", "slideshow":
+		return joinNonEmpty("\n\n", joinBlocksRaw(b.Blocks, richBlock), richCaption(b.Caption, richText))
+	case "table":
+		return richTable(b)
+	case "details":
+		return richText(b.Summary) + "\n\n" + allBlocks(b.Blocks, richBlock, "\n\n")
+	case "map", "animation", "audio", "photo", "video", "voice_note":
+		return richCaption(b.Caption, richText)
+	}
+	return ""
+}
+
+func plainBlock(b RichBlock) string {
+	switch b.Type {
+	case "paragraph", "footer", "thinking", "heading", "pre":
+		return plainText(b.Text)
+	case "mathematical_expression":
+		return b.Expression
+	case "list":
+		items := make([]string, len(b.Items))
+		for i, item := range b.Items {
+			items[i] = richItem(item, plainBlock, "\n", true)
+		}
+		return strings.Join(items, "\n")
+	case "blockquote":
+		content := joinBlocksRaw(b.Blocks, plainBlock)
+		if b.Credit != nil {
+			content += "\n\n" + plainText(b.Credit)
+		}
+		return content
+	case "pullquote":
+		content := plainText(b.Text)
+		if b.Credit != nil {
+			content += "\n\n" + plainText(b.Credit)
+		}
+		return content
+	case "collage", "slideshow":
+		return joinNonEmpty("\n\n", joinBlocksRaw(b.Blocks, plainBlock), richCaption(b.Caption, plainText))
+	case "table":
+		rows := make([]string, len(b.Cells))
+		for i, row := range b.Cells {
+			cells := make([]string, len(row))
+			for j, c := range row {
+				cells[j] = plainText(c.Text)
+			}
+			rows[i] = strings.Join(cells, "\t")
+		}
+		content := strings.Join(rows, "\n")
+		if b.TableCaption != nil {
+			return plainText(b.TableCaption) + "\n\n" + content
+		}
+		return content
+	case "details":
+		return plainText(b.Summary) + "\n\n" + joinBlocksRaw(b.Blocks, plainBlock)
+	case "map", "animation", "audio", "photo", "video", "voice_note":
+		return richCaption(b.Caption, plainText)
+	}
+	return ""
+}
+
+// allBlocks renders and joins blocks, keeping empty ones.
+func allBlocks(blocks []RichBlock, render func(RichBlock) string, sep string) string {
+	parts := make([]string, len(blocks))
+	for i, b := range blocks {
+		parts[i] = render(b)
+	}
+	return strings.Join(parts, sep)
+}
+
+// joinBlocksRaw renders blocks and joins the non-empty ones with blank
+// lines, without trimming.
+func joinBlocksRaw(blocks []RichBlock, render func(RichBlock) string) string {
+	var parts []string
+	for _, b := range blocks {
+		if s := render(b); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func richTable(b RichBlock) string {
+	caption := ""
+	if b.TableCaption != nil {
+		caption = richText(b.TableCaption)
+	}
+	if len(b.Cells) == 0 {
+		return caption
+	}
+	columns := 0
+	rows := make([]string, len(b.Cells))
+	for i, row := range b.Cells {
+		columns = max(columns, len(row))
+		cells := make([]string, len(row))
+		for j, c := range row {
+			cells[j] = richText(c.Text)
+		}
+		rows[i] = "| " + strings.Join(cells, " | ") + " |"
+	}
+	sep := make([]string, columns)
+	for i := range sep {
+		sep[i] = "---"
+	}
+	content := strings.Join(slices.Insert(rows, 1, "| "+strings.Join(sep, " | ")+" |"), "\n")
+	if caption != "" {
+		return caption + "\n\n" + content
+	}
+	return content
+}
+
+// richMedia lists the files of a rich message as attachments, depth first.
+func richMedia(blocks []RichBlock, out []richFile) []richFile {
+	for _, b := range blocks {
+		switch b.Type {
+		case "list":
+			for _, item := range b.Items {
+				out = richMedia(item.Blocks, out)
+			}
+		case "blockquote", "collage", "slideshow", "details":
+			out = richMedia(b.Blocks, out)
+		case "animation":
+			if m := b.Animation; m != nil {
+				kind := chat.AttachmentVideo
+				if strings.HasPrefix(m.MIMEType, "image/") {
+					kind = chat.AttachmentImage
+				}
+				out = append(out, richFile{m.File, kind, m.FileName, m.MIMEType, m.Width, m.Height})
+			}
+		case "audio":
+			if m := b.Audio; m != nil {
+				out = append(out, richFile{m.File, chat.AttachmentAudio, m.FileName, m.MIMEType, 0, 0})
+			}
+		case "photo":
+			if n := len(b.Photo); n > 0 {
+				p := b.Photo[n-1]
+				out = append(out, richFile{p.File, chat.AttachmentImage, "", "image/jpeg", p.Width, p.Height})
+			}
+		case "video":
+			if m := b.Video; m != nil {
+				out = append(out, richFile{m.File, chat.AttachmentVideo, m.FileName, m.MIMEType, m.Width, m.Height})
+			}
+		case "voice_note":
+			if m := b.VoiceNote; m != nil {
+				out = append(out, richFile{m.File, chat.AttachmentAudio, "", m.MIMEType, 0, 0})
+			}
+		}
+	}
+	return out
+}
+
+// richFile is a file found in a rich message.
+type richFile struct {
+	file          File
+	kind          chat.AttachmentType
+	name          string
+	mimeType      string
+	width, height int
+}
+
+func joinNonEmpty(sep string, parts ...string) string {
+	var kept []string
+	for _, p := range parts {
+		if p != "" {
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, sep)
+}

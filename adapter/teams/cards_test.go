@@ -1,0 +1,224 @@
+package teams
+
+import (
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
+)
+
+func TestCardToAdaptiveCardStructure(t *testing.T) {
+	got := render(t, &card.Card{
+		Title:    "Order #1234",
+		Subtitle: "Status update",
+		ImageURL: "https://example.com/hero.png",
+		Children: []card.Child{
+			card.Text{Content: "Muted", Style: card.Muted, Color: card.ColorGood},
+			card.Fields{{Label: "Total", Value: "$50"}},
+			card.Image{URL: "https://example.com/a.png"},
+			card.Divider{},
+			card.Link{Label: "Docs", URL: "https://example.com/docs"},
+			card.Actions{
+				card.Button{ID: "approve", Label: "Approve", Style: card.Primary, Value: "1", Tooltip: "Ship it"},
+				card.Button{ID: "form", Label: "Open", OpensModal: true},
+				card.LinkButton{Label: "View", URL: "https://example.com", Style: card.Danger},
+			},
+		},
+	})
+	want := `{"$schema":"http://adaptivecards.io/schemas/adaptive-card.json",` +
+		`"actions":[` +
+		`{"data":{"actionId":"approve","value":"1"},"style":"positive","title":"Approve","tooltip":"Ship it","type":"Action.Submit"},` +
+		`{"associatedInputs":"none","data":{"actionId":"form","msteams":{"type":"task/fetch"}},"title":"Open","type":"Action.Submit"},` +
+		`{"style":"destructive","title":"View","type":"Action.OpenUrl","url":"https://example.com"}],` +
+		`"body":[` +
+		`{"size":"Large","text":"Order #1234","type":"TextBlock","weight":"Bolder","wrap":true},` +
+		`{"isSubtle":true,"text":"Status update","type":"TextBlock","wrap":true},` +
+		`{"size":"Stretch","type":"Image","url":"https://example.com/hero.png"},` +
+		`{"color":"Good","isSubtle":true,"text":"Muted","type":"TextBlock","wrap":true},` +
+		`{"facts":[{"title":"Total","value":"$50"}],"type":"FactSet"},` +
+		`{"altText":"Image","size":"Auto","type":"Image","url":"https://example.com/a.png"},` +
+		`{"items":[],"separator":true,"type":"Container"},` +
+		`{"text":"[Docs](https://example.com/docs)","type":"TextBlock","wrap":true}],` +
+		`"type":"AdaptiveCard","version":"1.5"}`
+	if got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestCardButtonPlacement(t *testing.T) {
+	radio := card.RadioSelect{ID: "status", Label: "Status", Options: []card.Option{{Label: "On", Value: "on"}}}
+	tests := []struct {
+		name        string
+		children    []card.Child
+		wantBody    []string
+		wantActions int
+	}{
+		{
+			name: "trailing buttons stay in the action bar",
+			children: []card.Child{
+				card.Text{Content: "Deploy?"},
+				card.Actions{card.Button{ID: "approve", Label: "Approve"}},
+				card.Actions{card.Button{ID: "deny", Label: "Deny"}},
+			},
+			wantBody: []string{"TextBlock"}, wantActions: 2,
+		},
+		{
+			name: "content after a button draws every group in place",
+			children: []card.Child{
+				card.Text{Content: "Goal 1"},
+				card.Actions{card.Button{ID: "on", Label: "On track", Value: "g1"}},
+				card.Divider{},
+				card.Text{Content: "Goal 2"},
+				card.Actions{card.Button{ID: "on", Label: "On track", Value: "g2"}},
+			},
+			wantBody: []string{"TextBlock", "ActionSet", "Container", "TextBlock", "ActionSet"},
+		},
+		{
+			name: "an input after a button counts as content",
+			children: []card.Child{
+				card.Actions{card.Button{ID: "go", Label: "Go"}},
+				card.Actions{radio},
+			},
+			wantBody: []string{"ActionSet", "Input.ChoiceSet"}, wantActions: 1, // the added Submit
+		},
+		{
+			name: "an empty section after a button is not content",
+			children: []card.Child{
+				card.Actions{card.Button{ID: "go", Label: "Go"}},
+				card.Section{},
+			},
+			wantBody: []string{}, wantActions: 1,
+		},
+		{
+			name: "several groups of inputs share one added Submit",
+			children: []card.Child{
+				card.Actions{radio},
+				card.Actions{card.Select{ID: "s", Label: "S", Options: []card.Option{{Label: "A", Value: "a"}}}},
+			},
+			wantBody: []string{"Input.ChoiceSet", "Input.ChoiceSet"}, wantActions: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ac, err := CardToAdaptiveCard(&card.Card{Children: tt.children}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var types []string
+			for _, e := range ac["body"].([]Object) {
+				types = append(types, e["type"].(string))
+			}
+			if types == nil {
+				types = []string{}
+			}
+			if !reflect.DeepEqual(types, tt.wantBody) {
+				t.Errorf("body = %v, want %v", types, tt.wantBody)
+			}
+			actions, _ := ac["actions"].([]Object)
+			if len(actions) != tt.wantActions {
+				t.Errorf("actions = %v, want %d", actions, tt.wantActions)
+			}
+		})
+	}
+}
+
+func TestCardTable(t *testing.T) {
+	tests := []struct {
+		name  string
+		table card.Table
+		want  string
+	}{
+		{
+			name:  "headers, widths and alignment",
+			table: card.Table{Headers: []string{"Name", "Score"}, Rows: [][]string{{"Alice", "98"}, {"Bob"}}, Widths: []int{2, 0}, Align: []card.Alignment{"", card.AlignRight}},
+			want: `[{"columns":[{"width":2},{"horizontalCellContentAlignment":"Right","width":1}],"firstRowAsHeaders":true,"rows":[` +
+				`{"cells":[{"items":[{"text":"Name","type":"TextBlock","weight":"Bolder","wrap":true}],"type":"TableCell"},{"items":[{"text":"Score","type":"TextBlock","weight":"Bolder","wrap":true}],"type":"TableCell"}],"type":"TableRow"},` +
+				`{"cells":[{"items":[{"text":"Alice","type":"TextBlock","wrap":true}],"type":"TableCell"},{"items":[{"text":"98","type":"TextBlock","wrap":true}],"type":"TableCell"}],"type":"TableRow"},` +
+				`{"cells":[{"items":[{"text":"Bob","type":"TextBlock","wrap":true}],"type":"TableCell"},{"items":[{"text":"","type":"TextBlock","wrap":true}],"type":"TableCell"}],"type":"TableRow"}],` +
+				`"showGridLines":true,"type":"Table"}]`,
+		},
+		{
+			name:  "headerless, no grid lines, styled",
+			table: card.Table{Rows: [][]string{{"x"}}, HideGridLines: true, GridStyle: card.GridAccent, VerticalAlign: card.AlignBottom},
+			want: `[{"columns":[{"width":1}],"firstRowAsHeaders":false,"gridStyle":"accent","rows":[{"cells":[{"items":[{"text":"x","type":"TextBlock","wrap":true}],"type":"TableCell"}],"type":"TableRow"}],` +
+				`"showGridLines":false,"type":"Table","verticalCellContentAlignment":"Bottom"}]`,
+		},
+		{name: "no columns", table: card.Table{}, want: `[]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ac, err := CardToAdaptiveCard(&card.Card{Children: []card.Child{tt.table}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := mustJSON(t, ac["body"]); got != tt.want {
+				t.Errorf("got\n%s\nwant\n%s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCardTextInput(t *testing.T) {
+	got := render(t, &card.Card{Children: []card.Child{
+		card.TextInput{ID: "comment", Label: "Comment {{emoji:wave}}", Multiline: true, Placeholder: "Say", MaxLength: 200, InitialValue: "hi"},
+	}})
+	if !strings.Contains(got, `{"id":"comment","isMultiline":true,"isRequired":true,"label":"Comment 👋","maxLength":200,"placeholder":"Say","type":"Input.Text","value":"hi"}`) {
+		t.Errorf("got %s", got)
+	}
+	if _, err := CardToAdaptiveCard(&card.Card{Children: []card.Child{card.TextInput{ID: "value", Label: "V"}}}, nil); err == nil {
+		t.Error("a TextInput with a reserved ID was accepted")
+	}
+}
+
+func TestCardFallbackText(t *testing.T) {
+	c := &card.Card{Title: "Order", Subtitle: "Shipped", Children: []card.Child{
+		card.Text{Content: "On its way {{emoji:rocket}}"},
+		card.Fields{{Label: "ETA", Value: "Monday"}},
+		card.Actions{card.Button{ID: "x", Label: "Track"}},
+	}}
+	want := "**Order**\n\nShipped\n\nOn its way 🚀\n\nETA: Monday"
+	if got := cardFallbackText(c, chat.NewEmojiResolver(nil)); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestCardInputValues(t *testing.T) {
+	data := map[string]any{"actionId": "a", "value": "v", "msteams": map[string]any{}, "name": "Ann", "age": 42.0, "flag": true}
+	got := cardInputValues(data, buttonSubmitKeys)
+	want := map[string]string{"name": "Ann", "age": "42"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("button inputs = %v, want %v", got, want)
+	}
+	if got := cardInputValues(map[string]any{"actionId": AutoSubmitActionID, "value": "x"}, autoSubmitKeys); got["value"] != "x" {
+		t.Errorf("auto-submit inputs = %v; an input named value must be kept", got)
+	}
+}
+
+func render(t *testing.T, c *card.Card) string {
+	t.Helper()
+	ac, err := CardToAdaptiveCard(c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mustJSON(t, ac)
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestFileTypeMIME(t *testing.T) {
+	for in, want := range map[string]string{"pdf": "application/pdf", "PNG": "image/png", "": "", "nosuchtype": ""} {
+		if got := fileTypeMIME(in); got != want {
+			t.Errorf("fileTypeMIME(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

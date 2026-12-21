@@ -1,0 +1,397 @@
+package instagram
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"iter"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"path"
+	"strings"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/graph"
+	"github.com/autonomousminds/chat-go/internal/linktext"
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// Instagram's media size limits.
+const (
+	maxImageSize = 8 << 20
+	maxOtherSize = 25 << 20
+)
+
+// PostMessage sends m within the 24-hour messaging window. Files and
+// attachments are sent first, one message each, then the card or text; the
+// SentMessage is the last message sent, and its Raw the *SendResponse. A
+// card becomes quick replies or a template when one can show it (see
+// CardToMessage). Text over MessageLimit is cut.
+//
+// When the window has closed, the error wraps ErrWindowClosed.
+func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	return a.post(ctx, threadID, m, false)
+}
+
+// PostHumanAgentMessage sends m as PostMessage does, tagged HUMAN_AGENT,
+// which lets a person answer up to 7 days after the customer's last
+// message. Meta permits the tag for human support only, audits its use,
+// and requires the app to have the Human Agent permission.
+func (a *Adapter) PostHumanAgentMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	return a.post(ctx, threadID, m, true)
+}
+
+func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMessage, humanAgent bool) (*chat.SentMessage, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	if m.Native != nil {
+		return nil, chat.NotSupported("instagram", "native messages")
+	}
+	var last *chat.SentMessage
+	send := func(message map[string]any) error {
+		sent, err := a.send(ctx, t, message, humanAgent)
+		if err == nil {
+			last = sent
+		}
+		return err
+	}
+	for _, f := range m.Files {
+		media, err := a.uploadFile(ctx, f.Filename, f.MIMEType, f.Data)
+		if err != nil {
+			return last, err
+		}
+		if err := send(media.message()); err != nil {
+			return last, err
+		}
+	}
+	for _, att := range m.Attachments {
+		media, err := a.resolveAttachment(ctx, att)
+		if err != nil {
+			return last, err
+		}
+		if err := send(media.message()); err != nil {
+			return last, err
+		}
+	}
+
+	var message map[string]any
+	if m.Card != nil {
+		cm := CardToMessage(m.Card)
+		switch {
+		case cm.Template != nil:
+			message = map[string]any{"attachment": map[string]any{"type": "template", "payload": a.emojiTemplate(cm.Template)}}
+		case len(cm.QuickReplies) > 0:
+			message = map[string]any{"text": a.cut(cm.Text), "quick_replies": cm.QuickReplies}
+		default:
+			message = a.textMessage(cm.Text)
+		}
+	} else {
+		message = a.textMessage(a.renderText(m))
+	}
+	if message == nil {
+		if last != nil {
+			return last, nil
+		}
+		return nil, ErrEmptyMessage
+	}
+	if err := send(message); err != nil {
+		return last, err
+	}
+	return last, nil
+}
+
+// SendResponse is the Send API's answer.
+type SendResponse struct {
+	RecipientID string `json:"recipient_id"`
+	MessageID   string `json:"message_id"`
+}
+
+// Stream sends a streamed reply once it is complete: Instagram messages
+// cannot be edited as text arrives.
+func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
+	var text strings.Builder
+	for c, err := range chunks {
+		if err != nil {
+			return nil, err
+		}
+		text.WriteString(c.Markdown)
+	}
+	if strings.TrimSpace(text.String()) == "" {
+		return &chat.SentMessage{ThreadID: threadID}, nil
+	}
+	return a.PostMessage(ctx, threadID, chat.Markdown(text.String()))
+}
+
+// EditMessage returns an error wrapping chat.ErrNotSupported: Instagram
+// messages cannot be edited.
+func (a *Adapter) EditMessage(context.Context, string, string, chat.PostableMessage) (*chat.SentMessage, error) {
+	return nil, chat.NotSupported("instagram", "editing messages")
+}
+
+// DeleteMessage returns an error wrapping chat.ErrNotSupported.
+func (a *Adapter) DeleteMessage(context.Context, string, string) error {
+	return chat.NotSupported("instagram", "deleting messages")
+}
+
+// AddReaction returns an error wrapping chat.ErrNotSupported.
+func (a *Adapter) AddReaction(context.Context, string, string, chat.Emoji) error {
+	return chat.NotSupported("instagram", "reactions")
+}
+
+// RemoveReaction returns an error wrapping chat.ErrNotSupported.
+func (a *Adapter) RemoveReaction(context.Context, string, string, chat.Emoji) error {
+	return chat.NotSupported("instagram", "reactions")
+}
+
+// StartTyping shows the typing indicator to the person.
+func (a *Adapter) StartTyping(ctx context.Context, threadID string, _ chat.TypingOptions) error {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return err
+	}
+	body := map[string]any{"recipient": map[string]string{"id": t.UserID}, "sender_action": "typing_on"}
+	return a.call(ctx, "send typing", "/"+t.AccountID+"/messages", body, nil)
+}
+
+// send posts one message to the person in t.
+func (a *Adapter) send(ctx context.Context, t ThreadID, message map[string]any, humanAgent bool) (*chat.SentMessage, error) {
+	body := map[string]any{"recipient": map[string]string{"id": t.UserID}, "message": message, "messaging_type": "RESPONSE"}
+	if humanAgent {
+		body["messaging_type"], body["tag"] = "MESSAGE_TAG", "HUMAN_AGENT"
+	}
+	var res SendResponse
+	if err := a.call(ctx, "send message", "/"+t.AccountID+"/messages", body, &res); err != nil {
+		return nil, err
+	}
+	return &chat.SentMessage{ID: res.MessageID, ThreadID: t.String(), Raw: &res}, nil
+}
+
+// call posts body as JSON, reporting a closed messaging window as
+// ErrWindowClosed.
+func (a *Adapter) call(ctx context.Context, op, path string, body, out any) error {
+	err := a.graph.PostJSON(ctx, op, path, body, out)
+	if gerr, ok := errors.AsType[*graph.Error](err); ok && windowClosed(gerr) {
+		return fmt.Errorf("%w: %w", ErrWindowClosed, gerr)
+	}
+	return err
+}
+
+// windowClosed reports whether Meta refused a message for being outside
+// the 24-hour window.
+func windowClosed(e *graph.Error) bool {
+	return e.Code == 1545041 || e.Subcode == 2018278 || e.Subcode == 2534022 ||
+		strings.Contains(strings.ToLower(e.Message), "outside the allowed window")
+}
+
+// renderText renders m as plain text. Text is sent as it is; Markdown and
+// AST are flattened with links written out.
+func (a *Adapter) renderText(m chat.PostableMessage) string {
+	switch {
+	case m.Text != "":
+		return m.Text
+	case m.Markdown != "":
+		return a.RenderMarkdown(markdown.Parse(m.Markdown))
+	case m.AST != nil:
+		return a.RenderMarkdown(m.AST)
+	}
+	return ""
+}
+
+// textMessage is a text message, or nil when text is blank.
+func (a *Adapter) textMessage(text string) map[string]any {
+	text = a.cut(text)
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	return map[string]any{"text": text}
+}
+
+// cut replaces emoji placeholders and cuts text to MessageLimit.
+func (a *Adapter) cut(text string) string {
+	return linktext.TruncateBytes(chat.ReplaceEmojiPlaceholders(text, a.emoji.Unicode), MessageLimit)
+}
+
+// emojiTemplate replaces emoji placeholders in the texts of tmpl.
+func (a *Adapter) emojiTemplate(tmpl *Template) *Template {
+	r := func(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
+	out := *tmpl
+	out.Text = r(out.Text)
+	out.Buttons = emojiButtons(out.Buttons, r)
+	out.Elements = make([]TemplateElement, len(tmpl.Elements))
+	for i, e := range tmpl.Elements {
+		e.Title, e.Subtitle = r(e.Title), r(e.Subtitle)
+		e.Buttons = emojiButtons(e.Buttons, r)
+		out.Elements[i] = e
+	}
+	return &out
+}
+
+func emojiButtons(in []TemplateButton, r func(string) string) []TemplateButton {
+	if in == nil {
+		return nil
+	}
+	out := make([]TemplateButton, len(in))
+	for i, b := range in {
+		b.Title = r(b.Title)
+		out[i] = b
+	}
+	return out
+}
+
+// media is a file ready to send: uploaded, with an attachment ID, or at a
+// public URL Instagram fetches.
+type media struct {
+	kind         string // "image", "video", "audio" or "file"
+	attachmentID string
+	url          string
+}
+
+func (m media) message() map[string]any {
+	payload := map[string]string{"url": m.url}
+	if m.attachmentID != "" {
+		payload = map[string]string{"attachment_id": m.attachmentID}
+	}
+	return map[string]any{"attachment": map[string]any{"type": m.kind, "payload": payload}}
+}
+
+// resolveAttachment uploads an attachment that can be fetched, and sends
+// one with only a URL by its URL, which must be public HTTPS.
+func (a *Adapter) resolveAttachment(ctx context.Context, att chat.Attachment) (media, error) {
+	kind := mediaKind(string(att.Type))
+	if att.Fetch == nil {
+		if !strings.HasPrefix(att.URL, "https://") {
+			return media{}, ErrNoMediaSource
+		}
+		if err := checkSize(kind, att.Size); err != nil {
+			return media{}, err
+		}
+		return media{kind: kind, url: att.URL}, nil
+	}
+	body, err := att.Fetch(ctx)
+	if err != nil {
+		return media{}, fmt.Errorf("instagram: fetching attachment %q: %w", att.Name, err)
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, maxOtherSize+1))
+	if err != nil {
+		return media{}, fmt.Errorf("instagram: fetching attachment %q: %w", att.Name, err)
+	}
+	name := att.Name
+	if name == "" {
+		name = "attachment." + extension(kind)
+	}
+	mimeType := att.MIMEType
+	if mimeType == "" {
+		mimeType = mimeTypeOf(name)
+	}
+	if err := checkSize(kind, int64(len(data))); err != nil {
+		return media{}, err
+	}
+	id, err := a.upload(ctx, kind, name, mimeType, data)
+	return media{kind: kind, attachmentID: id}, err
+}
+
+// uploadFile uploads a file to send, its kind taken from its MIME type.
+func (a *Adapter) uploadFile(ctx context.Context, filename, mimeType string, data []byte) (media, error) {
+	if mimeType == "" {
+		mimeType = mimeTypeOf(filename)
+	}
+	kind := mediaKind(strings.SplitN(mimeType, "/", 2)[0])
+	if err := checkSize(kind, int64(len(data))); err != nil {
+		return media{}, err
+	}
+	id, err := a.upload(ctx, kind, filename, mimeType, data)
+	return media{kind: kind, attachmentID: id}, err
+}
+
+// upload sends a file to the Attachment Upload API and returns its
+// reusable attachment ID.
+func (a *Adapter) upload(ctx context.Context, kind, filename, mimeType string, data []byte) (string, error) {
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	message, err := json.Marshal(map[string]any{"attachment": map[string]any{"type": kind, "payload": map[string]bool{"is_reusable": true}}})
+	if err != nil {
+		return "", err
+	}
+	if err := w.WriteField("message", string(message)); err != nil {
+		return "", err
+	}
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="filedata"; filename=%q`, filename))
+	h.Set("Content-Type", mimeType)
+	part, err := w.CreatePart(h)
+	if err != nil {
+		return "", err
+	}
+	if _, err := part.Write(data); err != nil {
+		return "", err
+	}
+	if err := w.Close(); err != nil {
+		return "", err
+	}
+	var res struct {
+		AttachmentID string `json:"attachment_id"`
+	}
+	if err := a.graph.Do(ctx, "upload attachment", http.MethodPost, "/"+a.cfg.AccountID+"/message_attachments", &body, w.FormDataContentType(), &res); err != nil {
+		return "", err
+	}
+	if res.AttachmentID == "" {
+		return "", errors.New("instagram: upload attachment: the API returned no attachment ID")
+	}
+	return res.AttachmentID, nil
+}
+
+// mediaKind maps an attachment type or the top-level part of a MIME type
+// to the kind of media Instagram sends.
+func mediaKind(t string) string {
+	switch t {
+	case "image", "video", "audio":
+		return t
+	}
+	return "file"
+}
+
+func checkSize(kind string, size int64) error {
+	limit := int64(maxOtherSize)
+	if kind == "image" {
+		limit = maxImageSize
+	}
+	if size > limit {
+		return fmt.Errorf("%w: %s of %d bytes, limit %d MB", ErrMediaTooLarge, kind, size, limit>>20)
+	}
+	return nil
+}
+
+// mimeTypes are the MIME types of the file extensions Instagram sends,
+// fixed rather than read from the system so that they do not vary.
+var mimeTypes = map[string]string{
+	".aac": "audio/aac", ".avi": "video/x-msvideo", ".jpeg": "image/jpeg", ".jpg": "image/jpeg",
+	".m4a": "audio/mp4", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".mp4": "video/mp4",
+	".ogg": "audio/ogg", ".pdf": "application/pdf", ".png": "image/png", ".wav": "audio/wav",
+	".webm": "video/webm",
+}
+
+func mimeTypeOf(filename string) string {
+	if t, ok := mimeTypes[strings.ToLower(path.Ext(filename))]; ok {
+		return t
+	}
+	return "application/octet-stream"
+}
+
+func extension(kind string) string {
+	switch kind {
+	case "image":
+		return "jpg"
+	case "video":
+		return "mp4"
+	case "audio":
+		return "m4a"
+	}
+	return "pdf"
+}

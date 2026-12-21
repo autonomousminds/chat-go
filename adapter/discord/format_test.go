@@ -1,0 +1,60 @@
+package discord
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+func TestRenderMarkdownSource(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"**bold text**", "**bold text**"},
+		{"*italic text*", "*italic text*"},
+		{"_italic text_", "*italic text*"},
+		{"~~strikethrough~~", "~~strikethrough~~"},
+		{"[link text](https://example.com)", "[link text](https://example.com)"},
+		{"https://example.com", "https://example.com"},
+		{"<https://example.com>", "<https://example.com>"},
+		{"[link text](<https://example.com>)", "[link text](<https://example.com>)"},
+		{"[https://example.com](<https://example.com>)", "[https://example.com](<https://example.com>)"},
+		{"**Bold** and *italic* and [link](https://x.com)", "**Bold** and *italic* and [link](https://x.com)"},
+		{"Hello @someone", "Hello <@someone>"},
+		{"Contact me at user@example.com", "Contact me at user@example.com"},
+		{"read the docs.@everyone please", "read the docs.<@everyone> please"},
+		{"see https://github.com/@vercel here", "see https://github.com/@vercel here"},
+		{"run `ping @here`", "run `ping @here`"},
+		{"> quoted\n>\n> more", "> quoted\n> \n> more"},
+		{"```go\nx := 1\n```", "```go\nx := 1\n```"},
+	}
+	for _, tt := range tests {
+		if got := renderMarkdownSource(tt.in); got != tt.want {
+			t.Errorf("renderMarkdownSource(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestRenderMarkdownTableIsAFence(t *testing.T) {
+	got := RenderMarkdown(markdown.Parse("| Name | Age |\n|---|---|\n| Alice | 30 |"))
+	if !strings.HasPrefix(got, "```\n") || !strings.Contains(got, "Alice") {
+		t.Errorf("table rendered as %q", got)
+	}
+}
+
+func TestParseMessage(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"Hello <@123456789>", "Hello @123456789"},
+		{"Hello <@!123456789>", "Hello @123456789"},
+		{"Check <#987654321>", "Check #987654321"},
+		{"Hey <@&111222333>", "Hey @&111222333"},
+		{"Nice <:thumbsup:123>", "Nice :thumbsup:"},
+		{"Cool <a:wave:456>", "Cool :wave:"},
+		{"Secret ||hidden text||", "Secret [spoiler: hidden text]"},
+		{"**Bold** and *italic*", "Bold and italic"},
+	}
+	for _, tt := range tests {
+		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {
+			t.Errorf("plain text of %q = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}

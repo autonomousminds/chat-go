@@ -1,0 +1,260 @@
+package whatsapp
+
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/autonomousminds/chat-go/internal/codefence"
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// WhatsApp formatting is Markdown-like with its own markers:
+//
+//	*bold*  _italic_  ~strikethrough~  ```monospace```
+//
+// It has no headings, rules or tables, and no escape syntax: text stays
+// literal unless it would turn into formatting.
+
+// maxParseLength is the longest incoming text read as Markdown; longer text
+// is kept as one plain text node.
+const maxParseLength = 16 << 10
+
+// ParseMessage reads the text of an incoming WhatsApp message as a Markdown
+// tree: *bold* becomes strong and ~strike~ becomes deleted text, and code
+// fences are moved onto their own lines so the first line of code is kept.
+func ParseMessage(text string) *markdown.Root {
+	if len(text) > maxParseLength {
+		return markdown.Doc(markdown.P(markdown.T(text)))
+	}
+	return markdown.Parse(ToMarkdown(text))
+}
+
+// ToMarkdown converts WhatsApp markup to standard Markdown.
+func ToMarkdown(text string) string {
+	return codefence.Normalize(text, func(s string) string {
+		return doubleMarkers(doubleMarkers(s, '*'), '~')
+	})
+}
+
+// RenderMarkdown renders a Markdown tree as WhatsApp markup. Headings
+// become bold lines, rules a line of "━━━" and tables monospace blocks.
+func RenderMarkdown(root *markdown.Root) string {
+	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{
+		Bullet:   '-',
+		Emphasis: '_',
+		Handlers: handlers,
+	}))
+}
+
+var handlers = map[string]func(*markdown.Writer, markdown.Node) string{
+	"paragraph": func(w *markdown.Writer, n markdown.Node) string {
+		return inline(w, markdown.Children(n), "\n", "\n")
+	},
+	"heading": func(w *markdown.Writer, n markdown.Node) string {
+		// A bold line; bold inside the heading is flattened to avoid "***".
+		var children []markdown.Node
+		for _, c := range markdown.Children(n) {
+			if s, ok := c.(*markdown.Strong); ok {
+				children = append(children, s.Children...)
+			} else {
+				children = append(children, c)
+			}
+		}
+		return w.Node(markdown.P(markdown.B(children...)))
+	},
+	"thematicBreak": func(*markdown.Writer, markdown.Node) string { return "━━━" },
+	"table": func(w *markdown.Writer, n markdown.Node) string {
+		return w.Node(markdown.CodeBlock(markdown.TableASCII(n.(*markdown.Table)), ""))
+	},
+	"strong":   wrap("*"),
+	"emphasis": wrap("_"),
+	"delete":   wrap("~"),
+	"break":    func(*markdown.Writer, markdown.Node) string { return "\n" },
+	// Text reaches the default writers only inside a link label.
+	"text": func(_ *markdown.Writer, n markdown.Node) string {
+		return escapeText(n.(*markdown.Text).Value, "[", "]")
+	},
+}
+
+// wrap returns the handler of a formatting node written between two
+// markers.
+func wrap(marker string) func(*markdown.Writer, markdown.Node) string {
+	return func(w *markdown.Writer, n markdown.Node) string {
+		return marker + inline(w, markdown.Children(n), marker, marker) + marker
+	}
+}
+
+// inline writes inline nodes that sit between the text before and after.
+// Text is escaped knowing the characters next to it, so it is rendered
+// after its siblings.
+func inline(w *markdown.Writer, nodes []markdown.Node, before, after string) string {
+	out := make([]string, len(nodes))
+	for i, n := range nodes {
+		if _, ok := n.(*markdown.Text); !ok {
+			out[i] = w.Node(n)
+		}
+	}
+	for i, n := range nodes {
+		t, ok := n.(*markdown.Text)
+		if !ok {
+			continue
+		}
+		prev := before
+		if i > 0 {
+			prev = out[i-1]
+		}
+		next := after
+		if i+1 < len(nodes) {
+			next = out[i+1]
+			if nt, ok := nodes[i+1].(*markdown.Text); ok {
+				next = nt.Value
+			}
+		}
+		out[i] = escapeText(t.Value, lastRune(prev), firstRune(next))
+	}
+	return strings.Join(out, "")
+}
+
+const inlineMarkers = "*_~`"
+
+// escapeText escapes the characters of value that WhatsApp would otherwise
+// read as formatting, given the characters before and after it.
+func escapeText(value, before, after string) string {
+	ctxBefore, ctxAfter := boundary(before), boundary(after)
+	for _, m := range inlineMarkers {
+		marker := string(m)
+		touches := (strings.HasPrefix(value, marker) && isMarker(before)) ||
+			(strings.HasSuffix(value, marker) && isMarker(after))
+		if touches || (strings.Contains(value, marker) && formsPair(ctxBefore+value+ctxAfter, byte(m))) {
+			value = strings.ReplaceAll(value, marker, `\`+marker)
+		}
+	}
+	return escapeBlockStarts(value, before)
+}
+
+// formsPair reports whether s holds marker…marker that WhatsApp would
+// format: an opening marker at the start of a line or after a character that
+// is not a letter or digit, followed by a non-space, and a closing marker on
+// the same line after a non-space and not followed by a letter or digit.
+func formsPair(s string, marker byte) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != marker || (i > 0 && s[i-1] != '\n' && isWordRuneBefore(s, i)) {
+			continue
+		}
+		if i+1 >= len(s) || isSpaceByte(s[i+1]) {
+			continue
+		}
+		for j := i + 2; j < len(s) && s[j] != '\n'; j++ {
+			if s[j] == marker && !isSpaceByte(s[j-1]) && !isWordRuneAt(s, j+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// escapeBlockStarts escapes "> ", "* ", "- " and "1. " at the start of a
+// line, where WhatsApp would show a quote or a list. At the very start of
+// value that is only a line start when before is a newline.
+func escapeBlockStarts(value, before string) string {
+	var b strings.Builder
+	lineStart := 0
+	for {
+		line := value[lineStart:]
+		atStart := lineStart > 0 || before == "\n"
+		if atStart {
+			if len(line) >= 2 && strings.ContainsRune(">*-", rune(line[0])) && line[1] == ' ' {
+				b.WriteString(`\`)
+			} else if d := leadingDigits(line); d > 0 && len(line) > d+1 && line[d] == '.' && line[d+1] == ' ' {
+				b.WriteString(line[:d])
+				b.WriteString(`\`)
+				line = line[d:]
+				lineStart += d
+			}
+		}
+		nl := strings.IndexByte(line, '\n')
+		if nl == -1 {
+			b.WriteString(line)
+			return b.String()
+		}
+		b.WriteString(line[:nl+1])
+		lineStart += nl + 1
+	}
+}
+
+// doubleMarkers turns each single-marker span such as *bold*, which does not
+// cross a line or touch another marker, into its standard **bold** form.
+func doubleMarkers(s string, marker byte) string {
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] != marker || (i > 0 && s[i-1] == marker) || (i+1 < len(s) && s[i+1] == marker) {
+			continue
+		}
+		j := i + 1
+		for j < len(s) && s[j] != marker && s[j] != '\n' {
+			j++
+		}
+		if j >= len(s) || s[j] != marker || (j+1 < len(s) && s[j+1] == marker) {
+			continue
+		}
+		b.WriteString(s[last:i])
+		b.WriteByte(marker)
+		b.WriteString(s[i : j+1])
+		b.WriteByte(marker)
+		last = j + 1
+		i = j
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// boundary returns the context character c stands for in formsPair: the
+// markers around a text belong to formatting nodes, so they count as space.
+func boundary(c string) string {
+	if isMarker(c) {
+		return " "
+	}
+	return c
+}
+
+func isMarker(c string) bool { return len(c) == 1 && strings.Contains(inlineMarkers, c) }
+
+func isWordRuneBefore(s string, i int) bool {
+	r, _ := utf8.DecodeLastRuneInString(s[:i])
+	return unicode.IsLetter(r) || unicode.IsNumber(r)
+}
+
+func isWordRuneAt(s string, i int) bool {
+	if i >= len(s) {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(s[i:])
+	return unicode.IsLetter(r) || unicode.IsNumber(r)
+}
+
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+}
+
+func leadingDigits(s string) int {
+	n := 0
+	for n < len(s) && s[n] >= '0' && s[n] <= '9' {
+		n++
+	}
+	return n
+}
+
+func firstRune(s string) string {
+	_, size := utf8.DecodeRuneInString(s)
+	return s[:size]
+}
+
+func lastRune(s string) string {
+	_, size := utf8.DecodeLastRuneInString(s)
+	return s[len(s)-size:]
+}

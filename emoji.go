@@ -1,0 +1,370 @@
+package chat
+
+import (
+	"regexp"
+	"strings"
+)
+
+// Emoji is a reaction or inline emoji, named in the SDK's own vocabulary
+// ("thumbs_up") rather than any one platform's. Adapters translate names to
+// and from their platform with an EmojiResolver.
+//
+// Emoji's String method returns a placeholder that adapters replace with the
+// platform's form when a message is posted, so emoji can go straight into
+// text:
+//
+//	thread.Post(ctx, chat.Text(fmt.Sprintf("%v Shipped!", chat.EmojiRocket)))
+//	// Slack: ":rocket: Shipped!"  Teams: "🚀 Shipped!"
+type Emoji string
+
+// String returns the placeholder "{{emoji:name}}".
+func (e Emoji) String() string { return "{{emoji:" + string(e) + "}}" }
+
+// Well-known emoji. Every adapter can send and recognise these.
+const (
+	EmojiThumbsUp     Emoji = "thumbs_up"
+	EmojiThumbsDown   Emoji = "thumbs_down"
+	EmojiClap         Emoji = "clap"
+	EmojiWave         Emoji = "wave"
+	EmojiPray         Emoji = "pray"
+	EmojiMuscle       Emoji = "muscle"
+	EmojiOkHand       Emoji = "ok_hand"
+	EmojiPointUp      Emoji = "point_up"
+	EmojiPointDown    Emoji = "point_down"
+	EmojiPointLeft    Emoji = "point_left"
+	EmojiPointRight   Emoji = "point_right"
+	EmojiRaisedHands  Emoji = "raised_hands"
+	EmojiShrug        Emoji = "shrug"
+	EmojiFacepalm     Emoji = "facepalm"
+	EmojiHeart        Emoji = "heart"
+	EmojiSmile        Emoji = "smile"
+	EmojiLaugh        Emoji = "laugh"
+	EmojiThinking     Emoji = "thinking"
+	EmojiSad          Emoji = "sad"
+	EmojiCry          Emoji = "cry"
+	EmojiAngry        Emoji = "angry"
+	EmojiLoveEyes     Emoji = "love_eyes"
+	EmojiCool         Emoji = "cool"
+	EmojiWink         Emoji = "wink"
+	EmojiSurprised    Emoji = "surprised"
+	EmojiWorried      Emoji = "worried"
+	EmojiConfused     Emoji = "confused"
+	EmojiNeutral      Emoji = "neutral"
+	EmojiSleeping     Emoji = "sleeping"
+	EmojiSick         Emoji = "sick"
+	EmojiMindBlown    Emoji = "mind_blown"
+	EmojiRelieved     Emoji = "relieved"
+	EmojiGrimace      Emoji = "grimace"
+	EmojiRollingEyes  Emoji = "rolling_eyes"
+	EmojiHug          Emoji = "hug"
+	EmojiZany         Emoji = "zany"
+	EmojiCheck        Emoji = "check"
+	EmojiX            Emoji = "x"
+	EmojiQuestion     Emoji = "question"
+	EmojiExclamation  Emoji = "exclamation"
+	EmojiWarning      Emoji = "warning"
+	EmojiStop         Emoji = "stop"
+	EmojiInfo         Emoji = "info"
+	EmojiHundred      Emoji = "100"
+	EmojiFire         Emoji = "fire"
+	EmojiStar         Emoji = "star"
+	EmojiSparkles     Emoji = "sparkles"
+	EmojiLightning    Emoji = "lightning"
+	EmojiBoom         Emoji = "boom"
+	EmojiEyes         Emoji = "eyes"
+	EmojiGreenCircle  Emoji = "green_circle"
+	EmojiYellowCircle Emoji = "yellow_circle"
+	EmojiRedCircle    Emoji = "red_circle"
+	EmojiBlueCircle   Emoji = "blue_circle"
+	EmojiWhiteCircle  Emoji = "white_circle"
+	EmojiBlackCircle  Emoji = "black_circle"
+	EmojiRocket       Emoji = "rocket"
+	EmojiParty        Emoji = "party"
+	EmojiConfetti     Emoji = "confetti"
+	EmojiBalloon      Emoji = "balloon"
+	EmojiGift         Emoji = "gift"
+	EmojiTrophy       Emoji = "trophy"
+	EmojiMedal        Emoji = "medal"
+	EmojiLightbulb    Emoji = "lightbulb"
+	EmojiGear         Emoji = "gear"
+	EmojiWrench       Emoji = "wrench"
+	EmojiHammer       Emoji = "hammer"
+	EmojiBug          Emoji = "bug"
+	EmojiLink         Emoji = "link"
+	EmojiLock         Emoji = "lock"
+	EmojiUnlock       Emoji = "unlock"
+	EmojiKey          Emoji = "key"
+	EmojiPin          Emoji = "pin"
+	EmojiMemo         Emoji = "memo"
+	EmojiClipboard    Emoji = "clipboard"
+	EmojiCalendar     Emoji = "calendar"
+	EmojiClock        Emoji = "clock"
+	EmojiHourglass    Emoji = "hourglass"
+	EmojiBell         Emoji = "bell"
+	EmojiMegaphone    Emoji = "megaphone"
+	EmojiSpeechBubble Emoji = "speech_bubble"
+	EmojiEmail        Emoji = "email"
+	EmojiInbox        Emoji = "inbox"
+	EmojiOutbox       Emoji = "outbox"
+	EmojiPackage      Emoji = "package"
+	EmojiFolder       Emoji = "folder"
+	EmojiFile         Emoji = "file"
+	EmojiChartUp      Emoji = "chart_up"
+	EmojiChartDown    Emoji = "chart_down"
+	EmojiCoffee       Emoji = "coffee"
+	EmojiPizza        Emoji = "pizza"
+	EmojiBeer         Emoji = "beer"
+	EmojiArrowUp      Emoji = "arrow_up"
+	EmojiArrowDown    Emoji = "arrow_down"
+	EmojiArrowLeft    Emoji = "arrow_left"
+	EmojiArrowRight   Emoji = "arrow_right"
+	EmojiRefresh      Emoji = "refresh"
+	EmojiSun          Emoji = "sun"
+	EmojiCloud        Emoji = "cloud"
+	EmojiRain         Emoji = "rain"
+	EmojiSnow         Emoji = "snow"
+	EmojiRainbow      Emoji = "rainbow"
+)
+
+// EmojiFormats is how one emoji is written on each platform family. The first
+// entry of each list is used when sending; all are recognised when receiving.
+type EmojiFormats struct {
+	// Slack lists Slack shortcodes without colons, such as "+1".
+	Slack []string
+	// Unicode lists Unicode forms, used by Google Chat, Teams, Discord,
+	// WhatsApp and most other platforms.
+	Unicode []string
+}
+
+// An EmojiResolver translates emoji between the SDK's names and each
+// platform's. The zero value is not usable; call NewEmojiResolver.
+//
+// An EmojiResolver is immutable and safe for concurrent use.
+type EmojiResolver struct {
+	formats     map[Emoji]EmojiFormats
+	fromSlack   map[string]Emoji
+	fromUnicode map[string]Emoji
+}
+
+// NewEmojiResolver returns a resolver for the well-known emoji plus custom,
+// whose entries add to or replace the well-known ones.
+func NewEmojiResolver(custom map[Emoji]EmojiFormats) *EmojiResolver {
+	r := &EmojiResolver{
+		formats:     make(map[Emoji]EmojiFormats, len(wellKnownEmoji)+len(custom)),
+		fromSlack:   make(map[string]Emoji),
+		fromUnicode: make(map[string]Emoji),
+	}
+	for _, e := range wellKnownEmoji {
+		r.formats[e.name] = EmojiFormats{Slack: e.slack, Unicode: e.unicode}
+	}
+	for name, f := range custom {
+		r.formats[name] = f
+	}
+	for name, f := range r.formats {
+		for _, s := range f.Slack {
+			r.fromSlack[strings.ToLower(s)] = name
+		}
+		for _, u := range f.Unicode {
+			r.fromUnicode[u] = name
+		}
+	}
+	return r
+}
+
+// FromSlack returns the emoji for a Slack shortcode, with or without colons.
+// A shortcode with no mapping is returned as its own Emoji.
+func (r *EmojiResolver) FromSlack(code string) Emoji {
+	if e, ok := r.fromSlack[strings.ToLower(strings.Trim(code, ":"))]; ok {
+		return e
+	}
+	return Emoji(code)
+}
+
+// FromUnicode returns the emoji for a Unicode character. A character with no
+// mapping is returned as its own Emoji.
+func (r *EmojiResolver) FromUnicode(char string) Emoji {
+	if e, ok := r.fromUnicode[char]; ok {
+		return e
+	}
+	return Emoji(char)
+}
+
+// FromTeams returns the emoji for a Microsoft Teams reaction type such as
+// "like".
+func (r *EmojiResolver) FromTeams(reaction string) Emoji {
+	switch reaction {
+	case "like":
+		return EmojiThumbsUp
+	case "heart", "laugh", "surprised", "sad", "angry":
+		return Emoji(reaction)
+	}
+	return Emoji(reaction)
+}
+
+// Slack returns e's Slack shortcode, without colons. An emoji with no mapping
+// is returned by name.
+func (r *EmojiResolver) Slack(e Emoji) string {
+	if f, ok := r.formats[e]; ok && len(f.Slack) > 0 {
+		return f.Slack[0]
+	}
+	return string(e)
+}
+
+// Unicode returns e as a Unicode character. An emoji with no mapping is
+// returned by name.
+func (r *EmojiResolver) Unicode(e Emoji) string {
+	if f, ok := r.formats[e]; ok && len(f.Unicode) > 0 {
+		return f.Unicode[0]
+	}
+	return string(e)
+}
+
+// Matches reports whether raw, in Slack or Unicode form, is the emoji e.
+func (r *EmojiResolver) Matches(raw string, e Emoji) bool {
+	f, ok := r.formats[e]
+	if !ok {
+		return raw == string(e)
+	}
+	cleaned := strings.ToLower(strings.Trim(raw, ":"))
+	for _, s := range f.Slack {
+		if strings.ToLower(s) == cleaned {
+			return true
+		}
+	}
+	for _, u := range f.Unicode {
+		if u == raw {
+			return true
+		}
+	}
+	return false
+}
+
+// ReplaceEmojiPlaceholders replaces every "{{emoji:name}}" placeholder in text
+// with render(name). Adapters call it with their resolver's Slack or Unicode
+// method, or a function of their own.
+func ReplaceEmojiPlaceholders(text string, render func(Emoji) string) string {
+	if !strings.Contains(text, "{{emoji:") {
+		return text
+	}
+	return emojiPlaceholder.ReplaceAllStringFunc(text, func(m string) string {
+		return render(Emoji(strings.ToLower(m[len("{{emoji:") : len(m)-2])))
+	})
+}
+
+var emojiPlaceholder = regexp.MustCompile(`(?i)\{\{emoji:[a-z0-9_]+\}\}`)
+
+var wellKnownEmoji = [...]struct {
+	name    Emoji
+	slack   []string
+	unicode []string
+}{
+	// Reactions & Gestures
+	{EmojiThumbsUp, []string{"+1", "thumbsup"}, []string{"👍"}},
+	{EmojiThumbsDown, []string{"-1", "thumbsdown"}, []string{"👎"}},
+	{EmojiClap, []string{"clap"}, []string{"👏"}},
+	{EmojiWave, []string{"wave"}, []string{"👋"}},
+	{EmojiPray, []string{"pray"}, []string{"🙏"}},
+	{EmojiMuscle, []string{"muscle"}, []string{"💪"}},
+	{EmojiOkHand, []string{"ok_hand"}, []string{"👌"}},
+	{EmojiPointUp, []string{"point_up"}, []string{"👆"}},
+	{EmojiPointDown, []string{"point_down"}, []string{"👇"}},
+	{EmojiPointLeft, []string{"point_left"}, []string{"👈"}},
+	{EmojiPointRight, []string{"point_right"}, []string{"👉"}},
+	{EmojiRaisedHands, []string{"raised_hands"}, []string{"🙌"}},
+	{EmojiShrug, []string{"shrug"}, []string{"🤷"}},
+	{EmojiFacepalm, []string{"facepalm"}, []string{"🤦"}},
+	// Emotions & Faces
+	{EmojiHeart, []string{"heart"}, []string{"❤️", "❤"}},
+	{EmojiSmile, []string{"smile", "slightly_smiling_face"}, []string{"😊"}},
+	{EmojiLaugh, []string{"laughing", "satisfied", "joy"}, []string{"😂", "😆"}},
+	{EmojiThinking, []string{"thinking_face"}, []string{"🤔"}},
+	{EmojiSad, []string{"cry", "sad", "white_frowning_face"}, []string{"😢"}},
+	{EmojiCry, []string{"sob"}, []string{"😭"}},
+	{EmojiAngry, []string{"angry"}, []string{"😠"}},
+	{EmojiLoveEyes, []string{"heart_eyes"}, []string{"😍"}},
+	{EmojiCool, []string{"sunglasses"}, []string{"😎"}},
+	{EmojiWink, []string{"wink"}, []string{"😉"}},
+	{EmojiSurprised, []string{"open_mouth"}, []string{"😮"}},
+	{EmojiWorried, []string{"worried"}, []string{"😟"}},
+	{EmojiConfused, []string{"confused"}, []string{"😕"}},
+	{EmojiNeutral, []string{"neutral_face"}, []string{"😐"}},
+	{EmojiSleeping, []string{"sleeping"}, []string{"😴"}},
+	{EmojiSick, []string{"nauseated_face"}, []string{"🤢"}},
+	{EmojiMindBlown, []string{"exploding_head"}, []string{"🤯"}},
+	{EmojiRelieved, []string{"relieved"}, []string{"😌"}},
+	{EmojiGrimace, []string{"grimacing"}, []string{"😬"}},
+	{EmojiRollingEyes, []string{"rolling_eyes"}, []string{"🙄"}},
+	{EmojiHug, []string{"hugging_face"}, []string{"🤗"}},
+	{EmojiZany, []string{"zany_face"}, []string{"🤪"}},
+	// Status & Symbols
+	{EmojiCheck, []string{"white_check_mark", "heavy_check_mark"}, []string{"✅", "✔️"}},
+	{EmojiX, []string{"x", "heavy_multiplication_x"}, []string{"❌", "✖️"}},
+	{EmojiQuestion, []string{"question"}, []string{"❓", "?"}},
+	{EmojiExclamation, []string{"exclamation"}, []string{"❗"}},
+	{EmojiWarning, []string{"warning"}, []string{"⚠️"}},
+	{EmojiStop, []string{"octagonal_sign"}, []string{"🛑"}},
+	{EmojiInfo, []string{"information_source"}, []string{"ℹ️"}},
+	{EmojiHundred, []string{"100"}, []string{"💯"}},
+	{EmojiFire, []string{"fire"}, []string{"🔥"}},
+	{EmojiStar, []string{"star"}, []string{"⭐"}},
+	{EmojiSparkles, []string{"sparkles"}, []string{"✨"}},
+	{EmojiLightning, []string{"zap"}, []string{"⚡"}},
+	{EmojiBoom, []string{"boom"}, []string{"💥"}},
+	{EmojiEyes, []string{"eyes"}, []string{"👀"}},
+	// Status Indicators (colored circles)
+	{EmojiGreenCircle, []string{"large_green_circle"}, []string{"🟢"}},
+	{EmojiYellowCircle, []string{"large_yellow_circle"}, []string{"🟡"}},
+	{EmojiRedCircle, []string{"red_circle"}, []string{"🔴"}},
+	{EmojiBlueCircle, []string{"large_blue_circle"}, []string{"🔵"}},
+	{EmojiWhiteCircle, []string{"white_circle"}, []string{"⚪"}},
+	{EmojiBlackCircle, []string{"black_circle"}, []string{"⚫"}},
+	// Objects & Tools
+	{EmojiRocket, []string{"rocket"}, []string{"🚀"}},
+	{EmojiParty, []string{"tada", "partying_face"}, []string{"🎉", "🥳"}},
+	{EmojiConfetti, []string{"confetti_ball"}, []string{"🎊"}},
+	{EmojiBalloon, []string{"balloon"}, []string{"🎈"}},
+	{EmojiGift, []string{"gift"}, []string{"🎁"}},
+	{EmojiTrophy, []string{"trophy"}, []string{"🏆"}},
+	{EmojiMedal, []string{"first_place_medal"}, []string{"🥇"}},
+	{EmojiLightbulb, []string{"bulb"}, []string{"💡"}},
+	{EmojiGear, []string{"gear"}, []string{"⚙️"}},
+	{EmojiWrench, []string{"wrench"}, []string{"🔧"}},
+	{EmojiHammer, []string{"hammer"}, []string{"🔨"}},
+	{EmojiBug, []string{"bug"}, []string{"🐛"}},
+	{EmojiLink, []string{"link"}, []string{"🔗"}},
+	{EmojiLock, []string{"lock"}, []string{"🔒"}},
+	{EmojiUnlock, []string{"unlock"}, []string{"🔓"}},
+	{EmojiKey, []string{"key"}, []string{"🔑"}},
+	{EmojiPin, []string{"pushpin"}, []string{"📌"}},
+	{EmojiMemo, []string{"memo"}, []string{"📝"}},
+	{EmojiClipboard, []string{"clipboard"}, []string{"📋"}},
+	{EmojiCalendar, []string{"calendar"}, []string{"📅"}},
+	{EmojiClock, []string{"clock1"}, []string{"🕐"}},
+	{EmojiHourglass, []string{"hourglass"}, []string{"⏳"}},
+	{EmojiBell, []string{"bell"}, []string{"🔔"}},
+	{EmojiMegaphone, []string{"mega"}, []string{"📢"}},
+	{EmojiSpeechBubble, []string{"speech_balloon"}, []string{"💬"}},
+	{EmojiEmail, []string{"email"}, []string{"📧"}},
+	{EmojiInbox, []string{"inbox_tray"}, []string{"📥"}},
+	{EmojiOutbox, []string{"outbox_tray"}, []string{"📤"}},
+	{EmojiPackage, []string{"package"}, []string{"📦"}},
+	{EmojiFolder, []string{"file_folder"}, []string{"📁"}},
+	{EmojiFile, []string{"page_facing_up"}, []string{"📄"}},
+	{EmojiChartUp, []string{"chart_with_upwards_trend"}, []string{"📈"}},
+	{EmojiChartDown, []string{"chart_with_downwards_trend"}, []string{"📉"}},
+	{EmojiCoffee, []string{"coffee"}, []string{"☕"}},
+	{EmojiPizza, []string{"pizza"}, []string{"🍕"}},
+	{EmojiBeer, []string{"beer"}, []string{"🍺"}},
+	// Arrows & Directions
+	{EmojiArrowUp, []string{"arrow_up"}, []string{"⬆️"}},
+	{EmojiArrowDown, []string{"arrow_down"}, []string{"⬇️"}},
+	{EmojiArrowLeft, []string{"arrow_left"}, []string{"⬅️"}},
+	{EmojiArrowRight, []string{"arrow_right"}, []string{"➡️"}},
+	{EmojiRefresh, []string{"arrows_counterclockwise"}, []string{"🔄"}},
+	// Nature & Weather
+	{EmojiSun, []string{"sunny"}, []string{"☀️"}},
+	{EmojiCloud, []string{"cloud"}, []string{"☁️"}},
+	{EmojiRain, []string{"rain_cloud"}, []string{"🌧️"}},
+	{EmojiSnow, []string{"snowflake"}, []string{"❄️"}},
+	{EmojiRainbow, []string{"rainbow"}, []string{"🌈"}},
+}

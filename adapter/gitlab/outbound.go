@@ -1,0 +1,197 @@
+package gitlab
+
+import (
+	"context"
+	"net/url"
+	"strconv"
+	"strings"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/mdcard"
+)
+
+// PostMessage implements chat.Adapter: a new top-level comment in a merge
+// request or issue thread, or a reply in a discussion thread (which turns
+// a top-level comment into a thread). Files are uploaded to the project
+// and linked below the text.
+//
+// See https://docs.gitlab.com/api/notes/ and https://docs.gitlab.com/api/discussions/
+func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	body, err := a.render(m)
+	if err != nil {
+		return nil, err
+	}
+	parts := []string{body}
+	for _, f := range m.Files {
+		ref, err := a.upload(ctx, t.ProjectID, f)
+		if err != nil {
+			return nil, err
+		}
+		parts = append(parts, ref)
+	}
+	if len(m.Attachments) > 0 {
+		return nil, chat.NotSupported("gitlab", "attachments")
+	}
+	body = joinNonEmpty("\n\n", parts...)
+	if strings.TrimSpace(body) == "" {
+		return nil, ErrEmptyComment
+	}
+	path := t.path() + "/notes"
+	if t.DiscussionID != "" {
+		path = t.path() + "/discussions/" + url.PathEscape(t.DiscussionID) + "/notes"
+	}
+	var n Note
+	if _, err := a.request(ctx, "POST", path, map[string]string{"body": body}, &n); err != nil {
+		return nil, err
+	}
+	if n.Author.ID != 0 {
+		a.botUserID.CompareAndSwap(0, n.Author.ID)
+	}
+	return a.sent(n, t, threadID), nil
+}
+
+// EditMessage implements chat.Adapter.
+func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	t, path, err := notePath(threadID, msgID)
+	if err != nil {
+		return nil, err
+	}
+	body, err := a.render(m)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(body) == "" {
+		return nil, ErrEmptyComment
+	}
+	var n Note
+	if _, err := a.request(ctx, "PUT", path, map[string]string{"body": body}, &n); err != nil {
+		return nil, err
+	}
+	return a.sent(n, t, threadID), nil
+}
+
+// DeleteMessage implements chat.Adapter.
+func (a *Adapter) DeleteMessage(ctx context.Context, threadID, msgID string) error {
+	_, path, err := notePath(threadID, msgID)
+	if err != nil {
+		return err
+	}
+	_, err = a.request(ctx, "DELETE", path, nil, nil)
+	return err
+}
+
+// AddReaction implements chat.Adapter: it awards an emoji to a comment.
+// An award the bot already gave counts as added.
+//
+// See https://docs.gitlab.com/api/emoji_reactions/
+func (a *Adapter) AddReaction(ctx context.Context, threadID, msgID string, e chat.Emoji) error {
+	_, path, err := notePath(threadID, msgID)
+	if err != nil {
+		return err
+	}
+	path += "/award_emoji"
+	name := a.awardName(e)
+	_, err = a.request(ctx, "POST", path, map[string]string{"name": name}, nil)
+	if err == nil || !isNotFound(err) || a.botUserID.Load() == 0 {
+		return err
+	}
+	// GitLab answers 404 both for an unknown emoji and for an award the
+	// bot already gave.
+	if award, ferr := a.findAward(ctx, path, name); ferr != nil || award == nil {
+		return err
+	}
+	return nil
+}
+
+// RemoveReaction implements chat.Adapter. It does nothing when the bot
+// gave no such award.
+func (a *Adapter) RemoveReaction(ctx context.Context, threadID, msgID string, e chat.Emoji) error {
+	_, path, err := notePath(threadID, msgID)
+	if err != nil {
+		return err
+	}
+	path += "/award_emoji"
+	if a.botUserID.Load() == 0 {
+		if err := a.detectBotUser(ctx, false); err != nil {
+			return err
+		}
+		if a.botUserID.Load() == 0 {
+			return ErrUnknownBot
+		}
+	}
+	award, err := a.findAward(ctx, path, a.awardName(e))
+	if err != nil || award == nil {
+		return err
+	}
+	_, err = a.request(ctx, "DELETE", path+"/"+strconv.FormatInt(award.ID, 10), nil, nil)
+	return err
+}
+
+// findAward returns the bot's award of the given name, or nil.
+func (a *Adapter) findAward(ctx context.Context, path, name string) (*AwardEmoji, error) {
+	awards, err := requestAll[AwardEmoji](ctx, a, path)
+	if err != nil {
+		return nil, err
+	}
+	bot := a.botUserID.Load()
+	for i, aw := range awards {
+		if aw.Name == name && aw.User != nil && aw.User.ID == bot {
+			return &awards[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// render renders a message as a comment's Markdown. Markdown is sent as
+// written.
+func (a *Adapter) render(m chat.PostableMessage) (string, error) {
+	var body string
+	switch {
+	case m.Native != nil:
+		return "", chat.NotSupported("gitlab", "native messages")
+	case m.Card != nil:
+		body = mdcard.Render(m.Card, escapeURL)
+	case m.Text != "":
+		body = m.Text
+	case m.Markdown != "":
+		body = m.Markdown
+	case m.AST != nil:
+		body = a.RenderMarkdown(m.AST)
+	}
+	return chat.ReplaceEmojiPlaceholders(body, a.emoji.Unicode), nil
+}
+
+// escapeURL percent-encodes the characters that end a Markdown link
+// destination.
+func escapeURL(u string) string {
+	return urlEscaper.Replace(u)
+}
+
+var urlEscaper = strings.NewReplacer(" ", "%20", "\t", "%09", "\n", "%0A", "\r", "%0D", "(", "%28", ")", "%29", "<", "%3C", ">", "%3E")
+
+func (a *Adapter) sent(n Note, t ThreadID, threadID string) *chat.SentMessage {
+	return &chat.SentMessage{ID: strconv.FormatInt(n.ID, 10), ThreadID: threadID, Raw: rawOf(n, t)}
+}
+
+func notePath(threadID, msgID string) (ThreadID, string, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return t, "", err
+	}
+	path, err := t.notePath(msgID)
+	return t, path, err
+}
+
+func joinNonEmpty(sep string, parts ...string) string {
+	var out []string
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, sep)
+}

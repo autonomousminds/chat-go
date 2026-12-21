@@ -1,0 +1,570 @@
+package gchat
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// maxBodySize caps the size of a webhook request.
+const maxBodySize = 4 << 20
+
+// ServeHTTP receives Google Chat events and Pub/Sub pushes of Workspace
+// Events on one endpoint. Each kind is verified by its own verifier, so
+// that a request cannot pass as the kind that is not checked.
+func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	host, err := a.hostOf()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
+	if err != nil {
+		http.Error(w, "cannot read body", http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+	var push PubSubPush
+	if err := json.Unmarshal(body, &push); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if push.Message.Data != "" && push.Subscription != "" {
+		if err := a.checkPush(ctx, r); err != nil {
+			host.Logger().WarnContext(ctx, "gchat: refused a Pub/Sub push", "error", err)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		a.handlePush(ctx, host, &push)
+		writeJSON(w, map[string]bool{"success": true})
+		return
+	}
+
+	if err := a.checkWebhook(ctx, r); err != nil {
+		host.Logger().WarnContext(ctx, "gchat: refused a webhook", "error", err)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	a.learnEndpoint(r)
+	e, err := decodeEvent(body)
+	if err != nil {
+		http.Error(w, "invalid event", http.StatusBadRequest)
+		return
+	}
+	if e != nil {
+		a.handleEvent(ctx, host, e)
+	}
+	// An empty object acknowledges the event without a synchronous reply.
+	writeJSON(w, struct{}{})
+}
+
+// decodeEvent decodes an interaction event in the add-on format or, for a
+// Chat app that is not an add-on, the legacy one. It returns nil for an
+// event the adapter does not handle.
+func decodeEvent(body []byte) (*Event, error) {
+	var e Event
+	if err := json.Unmarshal(body, &e); err != nil {
+		return nil, err
+	}
+	if e.Chat != nil || e.CommonEventObject != nil {
+		return &e, nil
+	}
+	var legacy legacyEvent
+	if err := json.Unmarshal(body, &legacy); err != nil {
+		return nil, err
+	}
+	return legacy.addOn(), nil
+}
+
+// checkPush verifies a Pub/Sub push, or lets it through when verification
+// is disabled.
+func (a *Adapter) checkPush(ctx context.Context, r *http.Request) error {
+	switch {
+	case a.cfg.PubSubAudience != "":
+		return a.verifyPush(ctx, r)
+	case a.cfg.DisableSignatureVerification:
+		return nil
+	}
+	return fmt.Errorf("%w: PubSubAudience is not set", chat.ErrUnauthorized)
+}
+
+// checkWebhook verifies a direct webhook, or lets it through when
+// verification is disabled.
+func (a *Adapter) checkWebhook(ctx context.Context, r *http.Request) error {
+	switch {
+	case a.cfg.ProjectNumber != "" || a.cfg.EndpointURL != "":
+		return a.verifyWebhook(ctx, r)
+	case a.cfg.DisableSignatureVerification:
+		return nil
+	}
+	return fmt.Errorf("%w: neither ProjectNumber nor EndpointURL is set", chat.ErrUnauthorized)
+}
+
+// learnEndpoint remembers the URL of a verified request as the function of
+// card buttons, when EndpointURL is not set. It is never used to verify a
+// token: the Host header is the caller's to choose.
+func (a *Adapter) learnEndpoint(r *http.Request) {
+	if a.cfg.EndpointURL != "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.endpoint != "" {
+		return
+	}
+	scheme := "http"
+	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+		scheme = "https"
+	}
+	a.endpoint = scheme + "://" + r.Host + r.URL.RequestURI()
+}
+
+// handleEvent dispatches a direct Google Chat event.
+func (a *Adapter) handleEvent(ctx context.Context, host chat.Host, e *Event) {
+	if e.Chat == nil && e.CommonEventObject == nil {
+		return
+	}
+	if e.Chat != nil && e.Chat.AddedToSpacePayload != nil {
+		space := e.Chat.AddedToSpacePayload.Space.Name
+		host.Go(ctx, func(ctx context.Context) error { return a.EnsureSpaceSubscription(ctx, space) })
+	}
+	clicked := e.Chat != nil && e.Chat.ButtonClickedPayload != nil
+	if clicked || e.CommonEventObject != nil && e.CommonEventObject.InvokedFunction != "" {
+		a.handleClick(ctx, host, e)
+		return
+	}
+	if e.Chat != nil && e.Chat.MessagePayload != nil {
+		p := e.Chat.MessagePayload
+		threadID := a.eventThreadID(&p.Space, &p.Message)
+		if err := a.users.set(ctx, p.Message.Sender); err != nil {
+			host.Logger().WarnContext(ctx, "gchat: caching the sender", "error", err)
+		}
+		host.ProcessMessage(ctx, a, threadID, a.parseMessage(&p.Message, threadID, p.Message.senderName(), p.Message.senderEmail(), e))
+	}
+}
+
+// handleClick delivers a card button press or selection as an action. For
+// an HTTP endpoint app the action's ID is in the "actionId" parameter,
+// since the function is the endpoint; otherwise it is the function.
+func (a *Adapter) handleClick(ctx context.Context, host chat.Host, e *Event) {
+	var params map[string]string
+	var invoked string
+	if c := e.CommonEventObject; c != nil {
+		params, invoked = c.Parameters, c.InvokedFunction
+	}
+	actionID := firstNonEmpty(params["actionId"], invoked)
+	if actionID == "" {
+		host.Logger().DebugContext(ctx, "gchat: card click without an action ID")
+		return
+	}
+	var space *Space
+	var msg *Message
+	var user *User
+	if e.Chat != nil {
+		user = e.Chat.User
+		if p := e.Chat.ButtonClickedPayload; p != nil {
+			space, msg = &p.Space, &p.Message
+			if p.User != nil {
+				user = p.User
+			}
+		}
+	}
+	if space == nil || space.Name == "" {
+		host.Logger().WarnContext(ctx, "gchat: card click without a space", "action", actionID)
+		return
+	}
+	values, multi := formValues(e)
+	value, ok := params["value"]
+	if !ok && len(multi[actionID]) > 0 {
+		value = multi[actionID][0]
+	}
+	ev := chat.ActionEvent{
+		Adapter:     a,
+		ThreadID:    a.eventThreadID(space, msg),
+		ActionID:    actionID,
+		Value:       value,
+		Values:      values,
+		MultiValues: multi,
+		User:        author(user, false),
+		Raw:         e,
+	}
+	if msg != nil {
+		ev.MessageID = msg.Name
+	}
+	host.ProcessAction(ctx, ev)
+}
+
+// formValues returns the card's inputs: each input's first value, and all
+// its values, for checkboxes and multi-selects.
+func formValues(e *Event) (map[string]string, map[string][]string) {
+	if e.CommonEventObject == nil || len(e.CommonEventObject.FormInputs) == 0 {
+		return nil, nil
+	}
+	single, multi := map[string]string{}, map[string][]string{}
+	for id, input := range e.CommonEventObject.FormInputs {
+		if input.StringInputs == nil {
+			continue
+		}
+		v := input.StringInputs.Value
+		multi[id] = v
+		if len(v) > 0 {
+			single[id] = v[0]
+		}
+	}
+	return single, multi
+}
+
+// Workspace Events the adapter handles; others are acknowledged unread.
+var pushEventTypes = []string{
+	"google.workspace.chat.message.v1.created",
+	"google.workspace.chat.reaction.v1.created",
+	"google.workspace.chat.reaction.v1.deleted",
+}
+
+// handlePush dispatches a Workspace Events notification. A push that cannot
+// be decoded is logged and acknowledged, since Pub/Sub would only send it
+// again.
+func (a *Adapter) handlePush(ctx context.Context, host chat.Host, push *PubSubPush) {
+	if t := push.Message.Attributes["ce-type"]; t != "" && !slices.Contains(pushEventTypes, t) {
+		return
+	}
+	n, err := DecodePush(push)
+	if err != nil {
+		host.Logger().WarnContext(ctx, "gchat: undecodable Pub/Sub push", "subscription", push.Subscription, "error", err)
+		return
+	}
+	space := n.spaceName()
+	if n.Message != nil {
+		if space != "" {
+			host.Go(ctx, func(ctx context.Context) error { return a.EnsureSpaceSubscription(ctx, space) })
+		}
+		msgSpace := Space{Name: space}
+		if n.Space != nil {
+			msgSpace = *n.Space
+			msgSpace.Name = firstNonEmpty(space, n.Space.Name)
+		}
+		threadID := a.eventThreadID(&msgSpace, n.Message)
+		// Pub/Sub messages carry no display names: they come from the
+		// cache. Names are cosmetic, so a failed lookup falls back.
+		name, email, err := a.users.resolve(ctx, n.Message.senderID(), n.Message.senderName(), a.cfg.BotUserID, a.UserName())
+		if err != nil {
+			host.Logger().WarnContext(ctx, "gchat: looking up the sender", "error", err)
+			name = strings.Replace(n.Message.senderID(), "users/", "User ", 1)
+		}
+		host.ProcessMessage(ctx, a, threadID, a.parseMessage(n.Message, threadID, name, firstNonEmpty(n.Message.senderEmail(), email), n))
+	}
+	if n.Reaction != nil {
+		host.Go(ctx, func(ctx context.Context) error { return a.handleReaction(ctx, host, n, space) })
+	}
+}
+
+// reactionMessage matches the message part of a reaction's name.
+var reactionMessage = regexp.MustCompile(`^(spaces/[^/]+/messages/[^/]+)`)
+
+// handleReaction delivers a reaction. It fetches the message to find its
+// thread, which the notification does not say.
+func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notification, space string) error {
+	r := n.Reaction
+	var messageName string
+	if m := reactionMessage.FindStringSubmatch(r.Name); m != nil {
+		messageName = m[1]
+	}
+	var msg *Message
+	if messageName != "" {
+		var fetched Message
+		if err := a.call(ctx, asBot, "spaces.messages.get", http.MethodGet, a.api, resourcePath(messageName), nil, nil, &fetched); err != nil {
+			// The reaction is still worth delivering, at the space's top level.
+			host.Logger().WarnContext(ctx, "gchat: fetching a reacted-to message", "message", messageName, "error", err)
+		} else {
+			msg = &fetched
+		}
+	}
+	var thread string
+	var msgSpace *Space
+	if msg != nil {
+		if msg.Thread != nil {
+			thread = msg.Thread.Name
+		}
+		msgSpace = msg.Space
+		space = firstNonEmpty(space, spaceOf(msg))
+	}
+	dm := n.Space.isDM(msgSpace.isDM(false))
+	userID := "unknown"
+	var user User
+	if r.User != nil {
+		user = *r.User
+		userID = firstNonEmpty(user.Name, userID)
+	}
+	who := author(&user, a.cfg.BotUserID != "" && user.Name == a.cfg.BotUserID)
+	if cached, err := a.users.get(ctx, userID); err != nil {
+		host.Logger().WarnContext(ctx, "gchat: looking up the reacting user", "error", err)
+	} else if cached != nil {
+		who.Email = cached.Email
+	}
+	host.ProcessReaction(ctx, chat.ReactionEvent{
+		Adapter:   a,
+		ThreadID:  conversationID(space, thread, dm),
+		MessageID: messageName,
+		Emoji:     a.emoji.FromUnicode(r.Emoji.Unicode),
+		RawEmoji:  r.Emoji.Unicode,
+		Added:     strings.HasSuffix(n.EventType, ".created"),
+		User:      who,
+		Raw:       n,
+	})
+	return nil
+}
+
+// DecodePush decodes the Workspace Events notification a Pub/Sub push
+// carries. Its metadata comes from the push's CloudEvents attributes.
+func DecodePush(push *PubSubPush) (*Notification, error) {
+	data, err := base64.StdEncoding.DecodeString(push.Message.Data)
+	if err != nil {
+		return nil, fmt.Errorf("gchat: push data: %w", err)
+	}
+	var payload struct {
+		Message  *Message  `json:"message"`
+		Reaction *Reaction `json:"reaction"`
+		Space    *Space    `json:"space"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, fmt.Errorf("gchat: push data: %w", err)
+	}
+	attrs := push.Message.Attributes
+	return &Notification{
+		Subscription:   push.Subscription,
+		TargetResource: attrs["ce-subject"],
+		EventType:      attrs["ce-type"],
+		EventTime:      firstNonEmpty(attrs["ce-time"], push.Message.PublishTime),
+		Message:        payload.Message,
+		Reaction:       payload.Reaction,
+		Space:          payload.Space,
+	}, nil
+}
+
+// eventThreadID returns the conversation of a message from an event: its
+// thread, or the message itself when it has none.
+func (a *Adapter) eventThreadID(space *Space, msg *Message) string {
+	var thread string
+	var msgSpace *Space
+	if msg != nil {
+		thread = msg.Name
+		if msg.Thread != nil && msg.Thread.Name != "" {
+			thread = msg.Thread.Name
+		}
+		msgSpace = msg.Space
+	}
+	return conversationID(space.Name, thread, space.isDM(msgSpace.isDM(false)))
+}
+
+// parseMessage converts a Google Chat message in threadID. name and email
+// are the sender's, which Pub/Sub and fetched messages lack.
+func (a *Adapter) parseMessage(m *Message, threadID, name, email string, raw any) *chat.Message {
+	formatted := ParseMessage(a.normalizeMentions(m))
+	isMention, checked := a.mentionsBot(m)
+	sender := author(m.Sender, a.isFromSelf(m))
+	sender.UserName, sender.FullName = firstNonEmpty(name, "unknown"), firstNonEmpty(name, "unknown")
+	sender.Email = email
+	out := &chat.Message{
+		ID:             m.Name,
+		ThreadID:       threadID,
+		Text:           markdown.PlainText(formatted),
+		Formatted:      formatted,
+		Raw:            raw,
+		Author:         sender,
+		Metadata:       chat.MessageMetadata{DateSent: m.created()},
+		IsMention:      isMention,
+		MentionChecked: checked,
+	}
+	for _, att := range m.Attachment {
+		out.Attachments = append(out.Attachments, a.attachment(att))
+	}
+	return out
+}
+
+// normalizeMentions rewrites mentions of the bot as "@" + UserName, since
+// Google Chat writes the app's display name and handlers match the bot's
+// name. Only mentions of BotUserID are rewritten.
+func (a *Adapter) normalizeMentions(m *Message) string {
+	text := m.Text
+	var mentions []Annotation
+	for _, an := range m.Annotations {
+		if a.isBotMention(an) {
+			mentions = append(mentions, an)
+		}
+	}
+	// From the end backwards, so each rewrite leaves earlier offsets valid.
+	slices.SortStableFunc(mentions, func(x, y Annotation) int { return deref(y.StartIndex, -1) - deref(x.StartIndex, -1) })
+	replacement := "@" + a.UserName()
+	for _, an := range mentions {
+		if an.StartIndex != nil && an.Length != nil {
+			start := utf16.ByteOffset(text, *an.StartIndex)
+			end := utf16.ByteOffset(text, *an.StartIndex+*an.Length)
+			text = text[:start] + replacement + text[end:]
+			continue
+		}
+		if u := an.UserMention.User; u.DisplayName != "" {
+			text = strings.Replace(text, "@"+u.DisplayName, replacement, 1)
+		}
+	}
+	return text
+}
+
+// mentionsBot reports whether the message's mention annotations mention the
+// bot, and whether that answer is definitive. Without BotUserID the bot
+// cannot be identified: a message mentioning only humans does not mention
+// it, and otherwise the Chat looks for "@name" in the text.
+func (a *Adapter) mentionsBot(m *Message) (mentioned, checked bool) {
+	var mentions []Annotation
+	for _, an := range m.Annotations {
+		if an.Type == "USER_MENTION" {
+			mentions = append(mentions, an)
+		}
+	}
+	if a.cfg.BotUserID == "" {
+		onlyHumans := len(mentions) > 0 && !slices.ContainsFunc(mentions, func(an Annotation) bool {
+			return an.UserMention == nil || an.UserMention.User == nil || an.UserMention.User.Type != "HUMAN"
+		})
+		return false, onlyHumans
+	}
+	return slices.ContainsFunc(mentions, a.isBotMention), true
+}
+
+func (a *Adapter) isBotMention(an Annotation) bool {
+	return a.cfg.BotUserID != "" && an.Type == "USER_MENTION" &&
+		an.UserMention != nil && an.UserMention.User != nil && an.UserMention.User.Name == a.cfg.BotUserID
+}
+
+// isFromSelf reports whether the bot sent m. Without BotUserID any app's
+// message counts, so that the bot never answers itself in a loop.
+func (a *Adapter) isFromSelf(m *Message) bool {
+	if m.Sender == nil {
+		return false
+	}
+	if a.cfg.BotUserID != "" {
+		return m.Sender.Name == a.cfg.BotUserID
+	}
+	return m.Sender.Type == "BOT"
+}
+
+// attachment converts a message attachment. Its data is downloaded through
+// the media API by its resource name; a download URI alone needs the
+// user's own sign-in, so it gives no Fetch.
+func (a *Adapter) attachment(att Attachment) chat.Attachment {
+	c := chat.Attachment{
+		Type:     attachmentType(att.ContentType),
+		URL:      att.DownloadURI,
+		Name:     att.ContentName,
+		MIMEType: att.ContentType,
+	}
+	meta := map[string]string{}
+	if att.DownloadURI != "" {
+		meta["url"] = att.DownloadURI
+	}
+	if att.AttachmentDataRef != nil && att.AttachmentDataRef.ResourceName != "" {
+		meta["resourceName"] = att.AttachmentDataRef.ResourceName
+	}
+	if len(meta) > 0 {
+		c.FetchMetadata = meta
+	}
+	return a.RehydrateAttachment(c)
+}
+
+// RehydrateAttachment implements chat.AttachmentRehydrater: it restores
+// Fetch from the attachment's resource name.
+func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
+	name := att.FetchMetadata["resourceName"]
+	if name == "" {
+		return att
+	}
+	att.Fetch = func(ctx context.Context) (io.ReadCloser, error) { return a.download(ctx, name) }
+	return att
+}
+
+func attachmentType(contentType string) chat.AttachmentType {
+	switch {
+	case strings.HasPrefix(contentType, "image/"):
+		return chat.AttachmentImage
+	case strings.HasPrefix(contentType, "video/"):
+		return chat.AttachmentVideo
+	case strings.HasPrefix(contentType, "audio/"):
+		return chat.AttachmentAudio
+	}
+	return chat.AttachmentFile
+}
+
+// author converts a Google Chat user.
+func author(u *User, isMe bool) chat.Author {
+	if u == nil {
+		u = &User{}
+	}
+	name := firstNonEmpty(u.DisplayName, "unknown")
+	bot := chat.NotBot
+	if u.Type == "BOT" {
+		bot = chat.Bot
+	}
+	return chat.Author{
+		UserID:   firstNonEmpty(u.Name, "unknown"),
+		UserName: name,
+		FullName: name,
+		Email:    u.Email,
+		IsBot:    bot,
+		IsMe:     isMe,
+	}
+}
+
+func (m *Message) senderID() string {
+	if m.Sender == nil {
+		return "unknown"
+	}
+	return firstNonEmpty(m.Sender.Name, "unknown")
+}
+
+func (m *Message) senderName() string {
+	if m.Sender == nil {
+		return ""
+	}
+	return m.Sender.DisplayName
+}
+
+func (m *Message) senderEmail() string {
+	if m.Sender == nil {
+		return ""
+	}
+	return m.Sender.Email
+}
+
+func spaceOf(m *Message) string {
+	if m.Space != nil {
+		return m.Space.Name
+	}
+	if t, _, ok := strings.Cut(m.Name, "/messages/"); ok {
+		return t
+	}
+	return ""
+}
+
+func deref(p *int, fallback int) int {
+	if p == nil {
+		return fallback
+	}
+	return *p
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}

@@ -1,0 +1,40 @@
+package codefence
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestNormalize(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{"first code line survives", "```first line\nsecond line```", "```\nfirst line\nsecond line\n```"},
+		{"fences leave surrounding text", "before ```code``` after", "before \n```\ncode\n```\n after"},
+		{"no fences", "plain text", "plain text"},
+		{"unpaired fence", "use ``` to fence code", "use ``` to fence code"},
+		{"fence in inline code", "`use ``` here`", "`use ``` here`"},
+		{"fence on a quote line", "> a ```c``` b", "> a ```c``` b"},
+		{"quote after fence", "```x``` > note", "```\nx\n```\n \\> note"},
+		{"heading after fence", "```x``` # heading", "```\nx\n```\n \\# heading"},
+		{"bullet after fence", "```x``` - item", "```\nx\n```\n \\- item"},
+		{"ordered item after fence", "```x``` 1. item", "```\nx\n```\n 1\\. item"},
+		{"fence after fence", "```a``` ``` b", "```\na\n```\n \\``` b"},
+		{"tab after fence", "see ```x```\tresult is 5", "see \n```\nx\n```\n result is 5"},
+		{"spaces after fence", "see ```x```     result is 5", "see \n```\nx\n```\n result is 5"},
+		{"thematic break after fence", "```x```***", "```\nx\n```\n\\***"},
+	}
+	for _, tt := range tests {
+		if got := Normalize(tt.in, nil); got != tt.want {
+			t.Errorf("%s: Normalize(%q) = %q, want %q", tt.name, tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestNormalizeConvertsOnlyText(t *testing.T) {
+	double := func(s string) string { return strings.ReplaceAll(s, "*", "**") }
+	if got, want := Normalize("*a* ```*b*``` *c*", double), "**a** \n```\n*b*\n```\n **c**"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if got, want := Normalize("*a*", double), "**a**"; got != want {
+		t.Errorf("fenceless: got %q, want %q", got, want)
+	}
+}

@@ -1,0 +1,120 @@
+package whatsapp
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/autonomousminds/chat-go/card"
+)
+
+func TestCardText(t *testing.T) {
+	tests := []struct {
+		name string
+		card *card.Card
+		want string
+	}{
+		{"title", &card.Card{Title: "Hello World"}, "*Hello World*"},
+		{"subtitle", &card.Card{Title: "Order #1234", Subtitle: "Status update"}, "*Order #1234*\nStatus update"},
+		{"text", &card.Card{Title: "Notification", Children: []card.Child{card.Text{Content: "Your order has been shipped!"}}},
+			"*Notification*\n\nYour order has been shipped!"},
+		{"fields", &card.Card{Children: []card.Child{card.Fields{{Label: "Order ID", Value: "12345"}, {Label: "Status", Value: "Shipped"}}}},
+			"*Order ID:* 12345\n*Status:* Shipped"},
+		{"buttons", &card.Card{Children: []card.Child{card.Actions{
+			card.LinkButton{Label: "Track Order", URL: "https://example.com/track"},
+			card.Button{ID: "approve", Label: "Approve"},
+		}}}, "Track Order: https://example.com/track | [Approve]"},
+		{"image and divider", &card.Card{Title: "Pic", ImageURL: "https://example.com/a.png", Children: []card.Child{
+			card.Image{URL: "https://example.com/b.png", Alt: "B"}, card.Divider{}, card.Text{Content: "end", Style: card.Muted},
+		}}, "*Pic*\n\nhttps://example.com/a.png\n\nB: https://example.com/b.png\n\n---\n\n_end_"},
+		{"escaping", &card.Card{Title: "a*b", Children: []card.Child{card.Text{Content: "snake_case ~x~", Style: card.Bold}}},
+			"*a\\*b*\n\n*snake\\_case \\~x\\~*"},
+	}
+	for _, tt := range tests {
+		if got := CardText(tt.card); got != tt.want {
+			t.Errorf("%s: CardText = %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestRenderCard(t *testing.T) {
+	yesNo := card.Actions{card.Button{ID: "btn_yes", Label: "Yes"}, card.Button{ID: "btn_no", Label: "No", Value: "n"}}
+	visit := card.Actions{card.LinkButton{Label: "Visit", URL: "https://example.com"}}
+	tests := []struct {
+		name string
+		card *card.Card
+		opts CardOptions
+		want string // JSON of the interactive message, or "text"
+	}{
+		{"reply buttons", &card.Card{Title: "Choose an action", Children: []card.Child{card.Text{Content: "What would you like to do?"}, yesNo}}, CardOptions{},
+			`{"type":"button","header":{"type":"text","text":"Choose an action"},"body":{"text":"What would you like to do?"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"btn_yes\"}","title":"Yes"}},{"type":"reply","reply":{"id":"chat:{\"a\":\"btn_no\",\"v\":\"n\"}","title":"No"}}]}}`},
+		{"at most three buttons", &card.Card{Children: []card.Child{card.Actions{
+			card.Button{ID: "1", Label: "One"}, card.Button{ID: "2", Label: "Two"}, card.Button{ID: "3", Label: "Three"}, card.Button{ID: "4", Label: "Four"},
+		}}}, CardOptions{},
+			`{"type":"button","body":{"text":"Please choose an option"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"1\"}","title":"One"}},{"type":"reply","reply":{"id":"chat:{\"a\":\"2\"}","title":"Two"}},{"type":"reply","reply":{"id":"chat:{\"a\":\"3\"}","title":"Three"}}]}}`},
+		{"link buttons listed in the body", &card.Card{Children: []card.Child{card.Text{Content: "Pick one"}, card.Actions{
+			card.Button{ID: "approve", Label: "Approve"}, card.LinkButton{Label: "Docs", URL: "https://example.com/docs"},
+		}}}, CardOptions{},
+			`{"type":"button","body":{"text":"Pick one\nDocs: https://example.com/docs"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"approve\"}","title":"Approve"}}]}}`},
+		{"buttons in a section", &card.Card{Children: []card.Child{card.Section{card.Text{Content: "Hi"}, yesNo}}}, CardOptions{},
+			`{"type":"button","body":{"text":"Hi"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"btn_yes\"}","title":"Yes"}},{"type":"reply","reply":{"id":"chat:{\"a\":\"btn_no\",\"v\":\"n\"}","title":"No"}}]}}`},
+		{"one link button", &card.Card{Title: "Links only", Children: []card.Child{visit}}, CardOptions{},
+			`{"type":"cta_url","header":{"type":"text","text":"Links only"},"body":{"text":"Open link"},"action":{"name":"cta_url","parameters":{"display_text":"Visit","url":"https://example.com"}}}`},
+		{"one link button with content", &card.Card{Children: []card.Child{card.Text{Content: "Dates"}, card.Fields{{Label: "When", Value: "May"}}, card.Section{visit}}}, CardOptions{},
+			`{"type":"cta_url","body":{"text":"Dates\nWhen: May"},"action":{"name":"cta_url","parameters":{"display_text":"Visit","url":"https://example.com"}}}`},
+		{"cta disabled", &card.Card{Children: []card.Child{visit}}, CardOptions{NoCTAURL: true}, "text"},
+		{"two link buttons", &card.Card{Children: []card.Child{visit, visit}}, CardOptions{}, "text"},
+		{"not a web link", &card.Card{Children: []card.Child{card.Actions{card.LinkButton{Label: "Mail", URL: "mailto:a@b.c"}}}}, CardOptions{}, "text"},
+		{"blank label", &card.Card{Children: []card.Child{card.Actions{card.LinkButton{Label: " ", URL: "https://example.com"}}}}, CardOptions{}, "text"},
+		{"header image", &card.Card{ImageURL: "https://example.com/a.png", Children: []card.Child{visit}}, CardOptions{}, "text"},
+		{"image element", &card.Card{Children: []card.Child{card.Image{URL: "https://example.com/a.png"}, visit}}, CardOptions{}, "text"},
+		{"table", &card.Card{Children: []card.Child{card.Table{Headers: []string{"a"}}, visit}}, CardOptions{}, "text"},
+		{"no actions", &card.Card{Title: "Info only", Children: []card.Child{card.Text{Content: "Just some info"}}}, CardOptions{}, "text"},
+	}
+	for _, tt := range tests {
+		in, text := RenderCard(tt.card, tt.opts)
+		if tt.want == "text" {
+			if in != nil || text == "" {
+				t.Errorf("%s: got interactive %+v, want text", tt.name, in)
+			}
+			continue
+		}
+		got, _ := json.Marshal(in)
+		if string(got) != tt.want || text != "" {
+			t.Errorf("%s:\n got %s\nwant %s", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestRenderCardFitsLimits(t *testing.T) {
+	tests := []struct {
+		header, body       int
+		wantHead, wantBody string
+	}{
+		{60, 1024, strings.Repeat("h", 60), strings.Repeat("b", 1024)},
+		{61, 1025, strings.Repeat("h", 59) + "…", strings.Repeat("b", 1023) + "…"},
+	}
+	for _, tt := range tests {
+		in, _ := RenderCard(&card.Card{Title: strings.Repeat("h", tt.header), Children: []card.Child{
+			card.Text{Content: strings.Repeat("b", tt.body)},
+			card.Actions{card.Button{ID: "fits", Label: strings.Repeat("a", 20)}, card.Button{ID: "long", Label: strings.Repeat("b", 21)}},
+		}}, CardOptions{})
+		if in.Header.Text != tt.wantHead || in.Body.Text != tt.wantBody {
+			t.Errorf("header %d, body %d: got %d and %d characters", tt.header, tt.body, len(in.Header.Text), len(in.Body.Text))
+		}
+		if got := in.Action.Buttons[0].Reply.Title; got != strings.Repeat("a", 20) {
+			t.Errorf("20-character title cut to %q", got)
+		}
+		if got := in.Action.Buttons[1].Reply.Title; got != strings.Repeat("b", 19)+"…" {
+			t.Errorf("21-character title = %q", got)
+		}
+	}
+}
+
+func TestRenderCardConvertsEmojiBeforeCutting(t *testing.T) {
+	in, _ := RenderCard(&card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", Label: "{{emoji:thumbs_up}} Yes please, go on now"}}}},
+		CardOptions{Emoji: func(s string) string { return strings.ReplaceAll(s, "{{emoji:thumbs_up}}", "👍") }})
+	if got := in.Action.Buttons[0].Reply.Title; got != "👍 Yes please, go o…" {
+		t.Errorf("title = %q", got)
+	}
+}

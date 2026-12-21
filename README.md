@@ -26,7 +26,7 @@ go test -race ./...
 go vet ./...
 ```
 
-Requires Go 1.24 or later.
+Requires Go 1.26 or later.
 
 ## License
 

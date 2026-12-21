@@ -1,0 +1,267 @@
+// Package redis is a chat.StateStore kept in Redis.
+//
+// It shares state between every instance of a bot, and lays its keys out
+// like the TypeScript SDK's RedisStateAdapter, so Go and TypeScript bots can
+// use one Redis with the same key prefix:
+//
+//	{prefix}:subscriptions   set of subscribed thread IDs
+//	{prefix}:lock:{id}       handler lock, holding the holder's token
+//	{prefix}:cache:{key}     JSON value
+//	{prefix}:list:{key}      list of JSON values
+//	{prefix}:queue:{id}      list of queued messages
+//
+// Locks, conditional writes and list trimming run as Lua scripts, so each is
+// atomic. Every script touches one key, so the store also works with Redis
+// Cluster.
+package redis
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	chat "github.com/autonomousminds/chat-go"
+)
+
+// DefaultPrefix is the key prefix used when Options.Prefix is empty. It is
+// the TypeScript SDK's default.
+const DefaultPrefix = "chat-sdk"
+
+// Options configure a Store.
+type Options struct {
+	// Prefix starts every key the store writes. Empty means DefaultPrefix.
+	Prefix string
+}
+
+// Store is a chat.StateStore backed by a Redis client. Create one with New.
+type Store struct {
+	client redis.UniversalClient
+	prefix string
+}
+
+var _ chat.StateStore = (*Store)(nil)
+
+// New returns a Store that uses client, which may be a *redis.Client,
+// *redis.ClusterClient or *redis.Ring. The caller keeps ownership of client
+// and closes it when done.
+func New(client redis.UniversalClient, opts Options) *Store {
+	prefix := opts.Prefix
+	if prefix == "" {
+		prefix = DefaultPrefix
+	}
+	return &Store{client: client, prefix: prefix}
+}
+
+// Subscribe implements chat.StateStore.
+func (s *Store) Subscribe(ctx context.Context, threadID string) error {
+	return s.client.SAdd(ctx, s.subscriptionsKey(), threadID).Err()
+}
+
+// Unsubscribe implements chat.StateStore.
+func (s *Store) Unsubscribe(ctx context.Context, threadID string) error {
+	return s.client.SRem(ctx, s.subscriptionsKey(), threadID).Err()
+}
+
+// IsSubscribed implements chat.StateStore.
+func (s *Store) IsSubscribed(ctx context.Context, threadID string) (bool, error) {
+	return s.client.SIsMember(ctx, s.subscriptionsKey(), threadID).Result()
+}
+
+// AcquireLock implements chat.StateStore.
+func (s *Store) AcquireLock(ctx context.Context, id string, ttl time.Duration) (*chat.Lock, error) {
+	token := "redis_" + rand.Text()
+	// Start the local deadline before the round trip, so it never runs past
+	// the one Redis keeps.
+	expires := time.Now().Add(ttl)
+	ok, err := s.client.SetNX(ctx, s.key("lock", id), token, ttl).Result()
+	if err != nil || !ok {
+		return nil, err
+	}
+	return &chat.Lock{ID: id, Token: token, ExpiresAt: expires}, nil
+}
+
+// ExtendLock implements chat.StateStore.
+func (s *Store) ExtendLock(ctx context.Context, lock *chat.Lock, ttl time.Duration) (bool, error) {
+	n, err := extendScript.Run(ctx, s.client, []string{s.key("lock", lock.ID)}, lock.Token, ttl.Milliseconds()).Int()
+	if err != nil {
+		return false, err
+	}
+	if n == 1 {
+		lock.ExpiresAt = time.Now().Add(ttl)
+	}
+	return n == 1, nil
+}
+
+// ReleaseLock implements chat.StateStore.
+func (s *Store) ReleaseLock(ctx context.Context, lock *chat.Lock) error {
+	return releaseScript.Run(ctx, s.client, []string{s.key("lock", lock.ID)}, lock.Token).Err()
+}
+
+// ForceReleaseLock implements chat.StateStore.
+func (s *Store) ForceReleaseLock(ctx context.Context, id string) error {
+	return s.client.Del(ctx, s.key("lock", id)).Err()
+}
+
+// Get implements chat.StateStore.
+func (s *Store) Get(ctx context.Context, key string) (json.RawMessage, error) {
+	v, err := s.client.Get(ctx, s.key("cache", key)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return asJSON(v), nil
+}
+
+// Set implements chat.StateStore.
+func (s *Store) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
+	return s.client.Set(ctx, s.key("cache", key), []byte(value), ttl).Err()
+}
+
+// SetIfNotExists implements chat.StateStore.
+func (s *Store) SetIfNotExists(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) (bool, error) {
+	return s.client.SetNX(ctx, s.key("cache", key), []byte(value), ttl).Result()
+}
+
+// SetMax implements chat.StateStore. It returns an error for NaN and
+// infinities, which JSON cannot hold.
+func (s *Store) SetMax(ctx context.Context, key string, value float64, ttl time.Duration) error {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return fmt.Errorf("redis: SetMax of %v: value must be finite", value)
+	}
+	v := strconv.FormatFloat(value, 'f', -1, 64)
+	return setMaxScript.Run(ctx, s.client, []string{s.key("cache", key)}, v, ttl.Milliseconds()).Err()
+}
+
+// Delete implements chat.StateStore.
+func (s *Store) Delete(ctx context.Context, key string) error {
+	return s.client.Del(ctx, s.key("cache", key)).Err()
+}
+
+// AppendToList implements chat.StateStore.
+func (s *Store) AppendToList(ctx context.Context, key string, value json.RawMessage, maxLength int, ttl time.Duration) error {
+	return appendScript.Run(ctx, s.client, []string{s.listKey(key)}, []byte(value), maxLength, ttl.Milliseconds()).Err()
+}
+
+// List implements chat.StateStore.
+func (s *Store) List(ctx context.Context, key string) ([]json.RawMessage, error) {
+	values, err := s.client.LRange(ctx, s.listKey(key), 0, -1).Result()
+	if err != nil {
+		return nil, err
+	}
+	list := make([]json.RawMessage, len(values))
+	for i, v := range values {
+		list[i] = asJSON([]byte(v))
+	}
+	return list, nil
+}
+
+// Enqueue implements chat.StateStore. The queue expires when its newest
+// entry does, and lives at least a minute.
+func (s *Store) Enqueue(ctx context.Context, id string, entry chat.QueueEntry, maxSize int) (int, error) {
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return 0, err
+	}
+	ttl := max(time.Until(entry.ExpiresAt), time.Minute)
+	return enqueueScript.Run(ctx, s.client, []string{s.key("queue", id)}, data, maxSize, ttl.Milliseconds()).Int()
+}
+
+// Dequeue implements chat.StateStore.
+func (s *Store) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error) {
+	data, err := s.client.LPop(ctx, s.key("queue", id)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var entry chat.QueueEntry
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return nil, fmt.Errorf("redis: decoding queue entry for %s: %w", id, err)
+	}
+	return &entry, nil
+}
+
+// QueueDepth implements chat.StateStore.
+func (s *Store) QueueDepth(ctx context.Context, id string) (int, error) {
+	n, err := s.client.LLen(ctx, s.key("queue", id)).Result()
+	return int(n), err
+}
+
+func (s *Store) key(kind, id string) string { return s.prefix + ":" + kind + ":" + id }
+
+func (s *Store) listKey(key string) string { return s.prefix + ":list:" + key }
+
+func (s *Store) subscriptionsKey() string { return s.prefix + ":subscriptions" }
+
+// The scripts are the TypeScript SDK's, so both SDKs agree on what a lock or
+// a trimmed list is.
+var (
+	releaseScript = redis.NewScript(`
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("del", KEYS[1])
+end
+return 0`)
+
+	extendScript = redis.NewScript(`
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("pexpire", KEYS[1], ARGV[2])
+end
+return 0`)
+
+	setMaxScript = redis.NewScript(`
+local current = redis.call("get", KEYS[1])
+local next_val = tonumber(ARGV[1])
+if current ~= false then
+  local cur_val = tonumber(current)
+  if cur_val ~= nil and cur_val >= next_val then
+    return 0
+  end
+end
+local ttl = tonumber(ARGV[2])
+if ttl > 0 then
+  redis.call("set", KEYS[1], ARGV[1], "PX", ttl)
+else
+  redis.call("set", KEYS[1], ARGV[1])
+end
+return 1`)
+
+	appendScript = redis.NewScript(`
+redis.call("rpush", KEYS[1], ARGV[1])
+if tonumber(ARGV[2]) > 0 then
+  redis.call("ltrim", KEYS[1], -tonumber(ARGV[2]), -1)
+end
+if tonumber(ARGV[3]) > 0 then
+  redis.call("pexpire", KEYS[1], tonumber(ARGV[3]))
+end
+return 1`)
+
+	enqueueScript = redis.NewScript(`
+local depth = redis.call("rpush", KEYS[1], ARGV[1])
+local maxSize = tonumber(ARGV[2])
+if maxSize > 0 and depth > maxSize then
+  redis.call("ltrim", KEYS[1], -maxSize, -1)
+  depth = maxSize
+end
+redis.call("pexpire", KEYS[1], ARGV[3])
+return depth`)
+)
+
+// asJSON returns v, or v as a JSON string when it is not JSON. The
+// TypeScript SDK reads values the same way.
+func asJSON(v []byte) json.RawMessage {
+	if json.Valid(v) {
+		return v
+	}
+	s, _ := json.Marshal(string(v)) // a string always encodes
+	return s
+}

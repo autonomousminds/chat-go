@@ -1,0 +1,37 @@
+package gitlab
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+)
+
+var (
+	// ErrMessageID means a message ID is not a GitLab note ID.
+	ErrMessageID = errors.New("gitlab: message ID is not a GitLab comment ID")
+	// ErrEmptyComment means a message has no text, which GitLab refuses.
+	ErrEmptyComment = errors.New("gitlab: empty comment")
+	// ErrUnknownBot means the bot's user ID is unknown, so its own
+	// reactions cannot be found. Set Config.BotUserID.
+	ErrUnknownBot = errors.New("gitlab: the bot's user ID is unknown")
+)
+
+// APIError is an error response from the GitLab REST API.
+type APIError struct {
+	Method, Path string
+	StatusCode   int
+	Message      string
+}
+
+func (e *APIError) Error() string {
+	msg := fmt.Sprintf("gitlab: %s %s: HTTP %d", e.Method, e.Path, e.StatusCode)
+	if e.Message != "" {
+		msg += ": " + e.Message
+	}
+	return msg
+}
+
+func isNotFound(err error) bool {
+	var api *APIError
+	return errors.As(err, &api) && api.StatusCode == http.StatusNotFound
+}

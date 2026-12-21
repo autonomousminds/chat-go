@@ -1,0 +1,246 @@
+package markdown_test
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+func TestParse(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string // mdast JSON
+	}{
+		{
+			name: "inline formatting",
+			in:   "**bold** *it* ~~gone~~ `code`",
+			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"strong","children":[{"type":"text","value":"bold"}]},{"type":"text","value":" "},{"type":"emphasis","children":[{"type":"text","value":"it"}]},{"type":"text","value":" "},{"type":"delete","children":[{"type":"text","value":"gone"}]},{"type":"text","value":" "},{"type":"inlineCode","value":"code"}]}]}`,
+		},
+		{
+			name: "escapes and references become one text node",
+			in:   `a \*b\* &amp; &#169; \&copy;`,
+			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"a *b* & © &copy;"}]}]}`,
+		},
+		{
+			name: "soft and hard breaks",
+			in:   "one\ntwo  \nthree",
+			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"one\ntwo"},{"type":"break"},{"type":"text","value":"three"}]}]}`,
+		},
+		{
+			name: "bare URL autolink",
+			in:   "see www.example.com",
+			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"see "},{"type":"link","children":[{"type":"text","value":"www.example.com"}],"url":"http://www.example.com"}]}]}`,
+		},
+		{
+			name: "task list",
+			in:   "- [x] done\n- todo",
+			want: `{"type":"root","children":[{"type":"list","children":[{"type":"listItem","children":[{"type":"paragraph","children":[{"type":"text","value":"done"}]}],"spread":false,"checked":true},{"type":"listItem","children":[{"type":"paragraph","children":[{"type":"text","value":"todo"}]}],"spread":false}],"ordered":false,"spread":false}]}`,
+		},
+		{
+			name: "fenced code with info",
+			in:   "```go title=x\nfmt.Println()\n```",
+			want: `{"type":"root","children":[{"type":"code","value":"fmt.Println()","lang":"go","meta":"title=x"}]}`,
+		},
+		{
+			name: "table",
+			in:   "| a | b |\n|:-|-:|\n| 1 | 2 |",
+			want: `{"type":"root","children":[{"type":"table","children":[{"type":"tableRow","children":[{"type":"tableCell","children":[{"type":"text","value":"a"}]},{"type":"tableCell","children":[{"type":"text","value":"b"}]}]},{"type":"tableRow","children":[{"type":"tableCell","children":[{"type":"text","value":"1"}]},{"type":"tableCell","children":[{"type":"text","value":"2"}]}]}],"align":["left","right"]}]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := markdown.Parse(tt.in).MarshalJSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("Parse(%q)\n got: %s\nwant: %s", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestStringRoundTrips(t *testing.T) {
+	inputs := []string{
+		"Hello **world**",
+		"snake_case stays, but _this_ is emphasis",
+		"a \\*literal\\* star and AT&T and \\&copy;",
+		"1\\. not a list\n\n\\# not a heading",
+		"* one\n* two\n  * nested",
+		"1. first\n2. second",
+		"* [x] done\n* [ ] todo",
+		"> quoted\n>\n> two paragraphs",
+		"```go\ncode\n\nwith blank line\n```",
+		"| a | b |\n| :- | -: |\n| 1 | 2 |",
+		"[label](https://example.com \"title\") and <https://bare.example.com>",
+		"![alt](https://example.com/i.png)",
+		"`` code with ` tick ``",
+		"line\\\nbreak",
+	}
+	for _, in := range inputs {
+		first := markdown.String(markdown.Parse(in))
+		second := markdown.String(markdown.Parse(first))
+		if first != second {
+			t.Errorf("not stable for %q\nfirst:  %q\nsecond: %q", in, first, second)
+		}
+		a, _ := json.Marshal(markdown.Parse(in))
+		b, _ := json.Marshal(markdown.Parse(first))
+		if string(a) != string(b) {
+			t.Errorf("tree changed for %q\nbefore: %s\nafter:  %s", in, a, b)
+		}
+	}
+}
+
+func TestPlainText(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"**Hello** _world_", "Hello world"},
+		{"# Title\n\nBody", "Title\n\nBody"},
+		{"- a\n- b", "a\nb"},
+		{"| x | y |\n|-|-|\n| 1 |  |", "x\ty\n1\t"},
+		{"![a cat](c.png)", "a cat"},
+		{"[link](https://x.y)", "link"},
+	}
+	for _, tt := range tests {
+		if got := markdown.FromMarkdownToPlainText(tt.in); got != tt.want {
+			t.Errorf("PlainText(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestJSONRoundTrip(t *testing.T) {
+	in := markdown.Parse("# Hi\n\n1. a\n2. [b](u)\n\n| x |\n|:-:|\n| y |\n\n> q `c`")
+	data, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out markdown.Root
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	if markdown.String(in) != markdown.String(&out) {
+		t.Errorf("JSON round trip changed the tree:\n%s\n%s", markdown.String(in), markdown.String(&out))
+	}
+}
+
+func TestTableASCII(t *testing.T) {
+	root := markdown.Parse("| Name | Age |\n|-|-|\n| Alice | 30 |\n| Bob | 5 |")
+	got := markdown.TableASCII(root.Children[0].(*markdown.Table))
+	want := "Name  | Age\n------|----\nAlice | 30\nBob   | 5"
+	if got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestAllAndTransform(t *testing.T) {
+	root := markdown.Parse("a [x](u1) b [y](u2)")
+	var urls []string
+	for n := range markdown.All(root) {
+		if l, ok := n.(*markdown.Link); ok {
+			urls = append(urls, l.URL)
+		}
+	}
+	if len(urls) != 2 || urls[0] != "u1" || urls[1] != "u2" {
+		t.Fatalf("All found %v", urls)
+	}
+	markdown.Transform(root, func(n markdown.Node) []markdown.Node {
+		if l, ok := n.(*markdown.Link); ok {
+			return l.Children
+		}
+		return []markdown.Node{n}
+	})
+	if got := markdown.String(root); got != "a x b y\n" {
+		t.Errorf("Transform left %q", got)
+	}
+}
+
+func TestHeal(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"Hello **wor", "Hello **wor**"},
+		{"Hello *wor", "Hello *wor*"},
+		{"run `go te", "run `go te`"},
+		{"~~gone", "~~gone~~"},
+		{"**bold *both", "**bold *both***"},
+		{"see [the docs](https://exa", "see the docs"},
+		{"see [the do", "see the do"},
+		{"```go\nfmt.", "```go\nfmt.\n```"},
+		{"snake_case is fine", "snake_case is fine"},
+		{"* a list item", "* a list item"},
+		{"complete **bold** text", "complete **bold** text"},
+	}
+	for _, tt := range tests {
+		if got := markdown.Heal(tt.in); got != tt.want {
+			t.Errorf("Heal(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestStreamRendererHoldsBackTables(t *testing.T) {
+	var r markdown.StreamRenderer
+	r.Push("Intro\n\n| a | b |\n")
+	if got := r.Render(); got != "Intro\n\n" {
+		t.Errorf("table header shown before its separator: %q", got)
+	}
+	r.Push("|---|---|\n| 1 | 2 |\n")
+	if got := r.Render(); got != "Intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n" {
+		t.Errorf("table not shown after its separator: %q", got)
+	}
+	r.Push("Partial **li")
+	if got := r.Finish(); got != "Intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\nPartial **li**" {
+		t.Errorf("Finish = %q", got)
+	}
+}
+
+func TestStrikethroughRunsCloseRunsOfTheirLength(t *testing.T) {
+	tests := []struct {
+		in   string
+		want markdown.Node
+	}{
+		{"~a~", markdown.P(markdown.S(markdown.T("a")))},
+		{"~~a~~", markdown.P(markdown.S(markdown.T("a")))},
+		{"~~rate ~5 per day~~", markdown.P(markdown.S(markdown.T("rate ~5 per day")))},
+		{`~~y\~~~`, markdown.P(markdown.S(markdown.T("y~")))},
+		{"~~a~ b", markdown.P(markdown.T("~~a~ b"))},
+	}
+	for _, tt := range tests {
+		got, _ := json.Marshal(markdown.Parse(tt.in))
+		want, _ := json.Marshal(markdown.Doc(tt.want))
+		if string(got) != string(want) {
+			t.Errorf("Parse(%q) = %s, want %s", tt.in, got, want)
+		}
+	}
+}
+
+func TestPlainTextWithLinks(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"See [the docs](https://x.dev/guide).", "See the docs (https://x.dev/guide)."},
+		{"Visit https://x.dev today", "Visit https://x.dev today"},
+		{"Visit www.x.dev today", "Visit www.x.dev today"},
+		{"Mail a@x.dev", "Mail a@x.dev"},
+		{"![A chart](https://x.dev/c.png)", "A chart (https://x.dev/c.png)"},
+		{"[](https://x.dev)", "https://x.dev"},
+		{"[Top](#top) and [rel](/docs) and [img](data:image/png;base64,AA)", "Top and rel and img"},
+		{"[Write](mailto:a@x.dev) or [**call**](tel:+1555)", "Write (mailto:a@x.dev) or call (tel:+1555)"},
+		{"[ref][r]\n\n[r]: https://x.dev/ref", "ref (https://x.dev/ref)"},
+	}
+	for _, tt := range tests {
+		if got := markdown.PlainTextWithLinks(markdown.Parse(tt.in)); got != tt.want {
+			t.Errorf("PlainTextWithLinks(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	if got := markdown.PlainText(markdown.Parse("See [the docs](https://x.dev).")); got != "See the docs." {
+		t.Errorf("PlainText = %q", got)
+	}
+}
+
+func TestRenderListIndentsByCharacters(t *testing.T) {
+	root := markdown.Parse("- one\n  two\n  - nested")
+	convert := func(n markdown.Node) string {
+		return markdown.RenderChildren(n, func(c markdown.Node) string { return markdown.Value(c) })
+	}
+	got := markdown.RenderList(root.Children[0].(*markdown.List), convert, markdown.ListStyle{Bullet: "•", IndentContinuation: true})
+	if want := "• one\n  two\n  • nested"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

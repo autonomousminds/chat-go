@@ -1,0 +1,317 @@
+package gchat
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+
+	chat "github.com/autonomousminds/chat-go"
+)
+
+// Reading message history needs the chat.messages.readonly scope, which an
+// app has only with ImpersonateUser; history calls are made as that user
+// when it is set.
+
+// FetchMessages implements chat.Adapter: one page of a thread's messages,
+// oldest first, from the newest back (chat.Backward) or from the oldest on
+// (chat.Forward). Limit defaults to 100.
+func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	query := url.Values{"pageSize": {strconv.Itoa(min(limit, 1000))}, "orderBy": {"createTime desc"}}
+	if opts.Direction == chat.Forward {
+		query.Set("orderBy", "createTime asc")
+	}
+	if opts.Cursor != "" {
+		query.Set("pageToken", opts.Cursor)
+	}
+	if t.Thread != "" {
+		query.Set("filter", "thread.name = "+jsonString(t.Thread))
+	}
+	list, err := a.listMessages(ctx, t.Space, query)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Direction != chat.Forward {
+		slices.Reverse(list.Messages)
+	}
+	page := &chat.MessagePage{NextCursor: list.NextPageToken}
+	for i := range list.Messages {
+		page.Messages = append(page.Messages, a.parseListed(ctx, &list.Messages[i], t.Space, t.DM))
+	}
+	return page, nil
+}
+
+// FetchMessage implements chat.MessageFetcher. The message's ThreadID is
+// the thread Google reports it in, not threadID, so a caller can check
+// where it belongs. It returns nil and no error when there is no such
+// message.
+func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) (*chat.Message, error) {
+	t, err := checkMessageInSpace(threadID, messageID)
+	if err != nil {
+		return nil, err
+	}
+	var m Message
+	if err := a.call(ctx, asBot, "spaces.messages.get", http.MethodGet, a.api, resourcePath(messageID), nil, nil, &m); err != nil {
+		if isNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return a.parseListed(ctx, &m, t.Space, false), nil
+}
+
+// FetchThread implements chat.Adapter with the thread's space.
+func (a *Adapter) FetchThread(ctx context.Context, threadID string) (*chat.ThreadInfo, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	space, err := a.getSpace(ctx, t.Space)
+	if err != nil {
+		return nil, err
+	}
+	return &chat.ThreadInfo{
+		ID:          threadID,
+		ChannelID:   "gchat:" + t.Space,
+		ChannelName: space.DisplayName,
+		IsDM:        space.isDM(t.DM),
+		Metadata:    map[string]any{"space": space},
+	}, nil
+}
+
+// FetchChannelInfo implements chat.ChannelFetcher with the space's details.
+// MemberCount is not set: Google Chat does not count members.
+func (a *Adapter) FetchChannelInfo(ctx context.Context, channelID string) (*chat.ChannelInfo, error) {
+	name, err := spaceOfChannel(channelID)
+	if err != nil {
+		return nil, err
+	}
+	space, err := a.getSpace(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return &chat.ChannelInfo{
+		ID:   channelID,
+		Name: space.DisplayName,
+		IsDM: space.isDM(false),
+		Metadata: map[string]any{
+			"spaceType":           space.SpaceType,
+			"spaceThreadingState": space.SpaceThreadingState,
+			"raw":                 space,
+		},
+	}, nil
+}
+
+// FetchChannelMessages implements chat.ChannelFetcher: one page of the
+// space's top-level messages, the first message of each thread, oldest
+// first. Google Chat cannot filter for them, so pages of all messages are
+// read until there are enough.
+func (a *Adapter) FetchChannelMessages(ctx context.Context, channelID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
+	space, err := spaceOfChannel(channelID)
+	if err != nil {
+		return nil, err
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	order := "createTime desc"
+	if opts.Direction == chat.Forward {
+		order = "createTime asc"
+	}
+	// The cursor is a page token and how many thread roots of that page
+	// were already returned, so a page is never skipped half read.
+	token, skip := decodeCursor(opts.Cursor)
+	var roots []Message
+	next := ""
+	for len(roots) < limit {
+		query := url.Values{"pageSize": {strconv.Itoa(min(limit*3, 1000))}, "orderBy": {order}}
+		if token != "" {
+			query.Set("pageToken", token)
+		}
+		list, err := a.listMessages(ctx, space, query)
+		if err != nil {
+			return nil, err
+		}
+		var pageRoots []Message
+		for _, m := range list.Messages {
+			if isThreadRoot(&m) {
+				pageRoots = append(pageRoots, m)
+			}
+		}
+		pageRoots = pageRoots[min(skip, len(pageRoots)):]
+		take := min(len(pageRoots), limit-len(roots))
+		roots = append(roots, pageRoots[:take]...)
+		if take < len(pageRoots) {
+			next = encodeCursor(token, skip+take)
+			break
+		}
+		token, skip = list.NextPageToken, 0
+		if token == "" {
+			break
+		}
+		next = token
+	}
+	if opts.Direction != chat.Forward {
+		slices.Reverse(roots)
+	}
+	page := &chat.MessagePage{NextCursor: next}
+	for i := range roots {
+		page.Messages = append(page.Messages, a.parseListed(ctx, &roots[i], space, false))
+	}
+	return page, nil
+}
+
+// ListThreads implements chat.ThreadLister from one page of the space's
+// newest messages, grouped by conversation. Limit defaults to 50.
+func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, limit int) (*chat.ThreadPage, error) {
+	space, err := spaceOfChannel(channelID)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	query := url.Values{"pageSize": {strconv.Itoa(min(limit*3, 1000))}, "orderBy": {"createTime desc"}}
+	if cursor != "" {
+		query.Set("pageToken", cursor)
+	}
+	list, err := a.listMessages(ctx, space, query)
+	if err != nil {
+		return nil, err
+	}
+	type group struct {
+		newest *Message
+		dm     bool
+		count  int
+	}
+	var order []string
+	groups := map[string]*group{}
+	for i := range list.Messages {
+		m := &list.Messages[i]
+		dm := m.Space.isDM(false)
+		if (m.Thread == nil || m.Thread.Name == "") && !dm {
+			continue
+		}
+		var thread string
+		if m.Thread != nil {
+			thread = m.Thread.Name
+		}
+		id := conversationID(space, thread, dm)
+		if g, ok := groups[id]; ok {
+			g.count++
+			continue
+		}
+		groups[id] = &group{newest: m, dm: dm, count: 1}
+		order = append(order, id)
+	}
+	page := &chat.ThreadPage{NextCursor: list.NextPageToken}
+	for _, id := range order[:min(len(order), limit)] {
+		g := groups[id]
+		page.Threads = append(page.Threads, chat.ThreadSummary{
+			ID:          id,
+			RootMessage: a.parseListed(ctx, g.newest, space, g.dm),
+			ReplyCount:  g.count,
+			LastReplyAt: g.newest.created(),
+		})
+	}
+	return page, nil
+}
+
+// OnThreadSubscribe implements chat.SubscriptionObserver: it subscribes the
+// thread's space to Workspace Events, when PubSubTopic is set, so that the
+// app receives every message there.
+func (a *Adapter) OnThreadSubscribe(ctx context.Context, threadID string) error {
+	if a.cfg.PubSubTopic == "" {
+		return nil
+	}
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return err
+	}
+	return a.EnsureSpaceSubscription(ctx, t.Space)
+}
+
+type messageList struct {
+	Messages      []Message `json:"messages"`
+	NextPageToken string    `json:"nextPageToken"`
+}
+
+func (a *Adapter) listMessages(ctx context.Context, space string, query url.Values) (*messageList, error) {
+	var list messageList
+	if err := a.call(ctx, asUser, "spaces.messages.list", http.MethodGet, a.api, resourcePath(space)+"/messages", query, nil, &list); err != nil {
+		return nil, err
+	}
+	return &list, nil
+}
+
+func (a *Adapter) getSpace(ctx context.Context, name string) (*Space, error) {
+	var space Space
+	if err := a.call(ctx, asBot, "spaces.get", http.MethodGet, a.api, resourcePath(name), nil, nil, &space); err != nil {
+		return nil, err
+	}
+	return &space, nil
+}
+
+// parseListed converts a message from the REST API, which lacks the
+// sender's display name: it comes from the user cache. List responses may
+// leave out the space's type, so dm says whether the caller knows the
+// space to be a direct message.
+func (a *Adapter) parseListed(ctx context.Context, m *Message, space string, dm bool) *chat.Message {
+	var thread string
+	if m.Thread != nil {
+		thread = m.Thread.Name
+	}
+	threadID := conversationID(space, thread, m.Space.isDM(dm))
+	name, email, err := a.users.resolve(ctx, m.senderID(), m.senderName(), a.cfg.BotUserID, a.UserName())
+	if err != nil {
+		// Names are cosmetic: the message is still worth returning.
+		if host, hostErr := a.hostOf(); hostErr == nil {
+			host.Logger().WarnContext(ctx, "gchat: looking up a sender", "error", err)
+		}
+		name = strings.Replace(m.senderID(), "users/", "User ", 1)
+	}
+	return a.parseMessage(m, threadID, name, firstNonEmpty(m.senderEmail(), email), m)
+}
+
+// isThreadRoot reports whether m starts its thread: its ID,
+// "{thread}.{message}", names its thread twice. A message without a thread
+// or a dotted ID is top-level.
+func isThreadRoot(m *Message) bool {
+	if m.Thread == nil || m.Thread.Name == "" || m.Name == "" {
+		return true
+	}
+	threadID := m.Thread.Name[strings.LastIndexByte(m.Thread.Name, '/')+1:]
+	msgID := m.Name[strings.LastIndexByte(m.Name, '/')+1:]
+	head, tail, dotted := strings.Cut(msgID, ".")
+	return !dotted || head == tail && head == threadID
+}
+
+func encodeCursor(token string, skip int) string {
+	if skip == 0 {
+		return token
+	}
+	return token + "|" + strconv.Itoa(skip)
+}
+
+func decodeCursor(cursor string) (string, int) {
+	token, n, ok := strings.Cut(cursor, "|")
+	if !ok {
+		return cursor, 0
+	}
+	skip, err := strconv.Atoi(n)
+	if err != nil || skip < 0 {
+		return token, 0
+	}
+	return token, skip
+}

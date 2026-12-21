@@ -1,0 +1,177 @@
+package tokenstore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/state/memory"
+)
+
+func TestRefreshesOnceAndShares(t *testing.T) {
+	state := memory.New()
+	r := &refresher{}
+	s := newStore(state, r)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if got, err := s.AccessToken(t.Context()); got != "access-1" || err != nil {
+				t.Errorf("AccessToken = %q, %v", got, err)
+			}
+		})
+	}
+	wg.Wait()
+	if r.calls != 1 || r.seen[0] != "initial" {
+		t.Errorf("refreshes %v", r.seen)
+	}
+	// A second instance uses the saved token.
+	idle := &refresher{}
+	if got, err := newStore(state, idle).AccessToken(t.Context()); got != "access-1" || err != nil || idle.calls != 0 {
+		t.Errorf("other instance = %q, %v (%d refreshes)", got, err, idle.calls)
+	}
+}
+
+func TestUsesTheStoredRefreshToken(t *testing.T) {
+	state := memory.New()
+	save(t, state, `{"accessToken":"old","expiresAt":0,"refreshToken":"rotated"}`)
+	r := &refresher{}
+	if _, err := newStore(state, r).AccessToken(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if r.seen[0] != "rotated" {
+		t.Errorf("refreshed with %q", r.seen[0])
+	}
+	var saved map[string]any
+	raw, _ := state.Get(t.Context(), "key")
+	_ = json.Unmarshal(raw, &saved)
+	if saved["accessToken"] != "access-1" || saved["refreshToken"] != "refresh-1" {
+		t.Errorf("saved %s", raw)
+	}
+}
+
+func TestSeedAndInvalidate(t *testing.T) {
+	state := memory.New()
+	save(t, state, fmt.Sprintf(`{"accessToken":"other-bot","expiresAt":%d,"refreshToken":"x","seed":"old"}`, time.Now().Add(time.Hour).UnixMilli()))
+	r := &refresher{}
+	s := newStore(state, r)
+	s.Seed = "new"
+	if got, _ := s.AccessToken(t.Context()); got != "access-1" {
+		t.Errorf("used a token of another seed: %q", got)
+	}
+	s.Invalidate("access-1")
+	if got, _ := s.AccessToken(t.Context()); got != "access-2" || r.calls != 2 {
+		t.Errorf("after Invalidate = %q (%d refreshes)", got, r.calls)
+	}
+	s.Invalidate("access-1") // an older token's refusal changes nothing
+	if got, _ := s.AccessToken(t.Context()); got != "access-2" {
+		t.Errorf("older refusal = %q", got)
+	}
+}
+
+func TestInitialAccessToken(t *testing.T) {
+	r := &refresher{}
+	s := newStore(memory.New(), r)
+	s.Initial = Token{AccessToken: "configured", RefreshToken: "initial", ExpiresAt: time.Now().Add(100 * 365 * 24 * time.Hour)}
+	if got, _ := s.AccessToken(t.Context()); got != "configured" || r.calls != 0 {
+		t.Errorf("AccessToken = %q", got)
+	}
+}
+
+func TestEncryptionAndExpiry(t *testing.T) {
+	state := memory.New()
+	s := newStore(state, &refresher{})
+	s.EncryptionKey = make([]byte, 32)
+	s.Expire = true
+	if _, err := s.AccessToken(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := state.Get(t.Context(), "key")
+	if strings.Contains(string(raw), "access-1") {
+		t.Fatalf("saved in the clear: %s", raw)
+	}
+	plain := newStore(state, &refresher{})
+	if _, err := plain.AccessToken(t.Context()); err == nil {
+		t.Error("read an encrypted token without the key")
+	}
+}
+
+func TestFailures(t *testing.T) {
+	refuse := errors.New("refused")
+	s := newStore(memory.New(), &refresher{err: refuse})
+	if _, err := s.AccessToken(t.Context()); !errors.Is(err, refuse) {
+		t.Errorf("refresh error: %v", err)
+	}
+
+	state := &failingSet{StateStore: memory.New()}
+	r := &refresher{}
+	s = newStore(state, r)
+	if _, err := s.AccessToken(t.Context()); err == nil {
+		t.Fatal("an unsaved rotation succeeded")
+	}
+	state.ok = true
+	if got, err := s.AccessToken(t.Context()); got != "access-1" || err != nil || r.calls != 1 {
+		t.Errorf("retry = %q, %v (%d refreshes)", got, err, r.calls)
+	}
+	if raw, _ := state.Get(t.Context(), "key"); raw == nil {
+		t.Error("the token was not saved on the retry")
+	}
+}
+
+// refresher mints access-N and refresh-N, recording the refresh tokens it
+// was given.
+type refresher struct {
+	err   error
+	mu    sync.Mutex
+	calls int
+	seen  []string
+}
+
+func (r *refresher) refresh(_ context.Context, current Token) (Token, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.err != nil {
+		return Token{}, r.err
+	}
+	r.calls++
+	r.seen = append(r.seen, current.RefreshToken)
+	return Token{
+		AccessToken:  fmt.Sprintf("access-%d", r.calls),
+		RefreshToken: fmt.Sprintf("refresh-%d", r.calls),
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}, nil
+}
+
+func newStore(state chat.StateStore, r *refresher) *Store {
+	return &Store{
+		Key:     "key",
+		State:   func() (chat.StateStore, error) { return state, nil },
+		Refresh: r.refresh,
+		Initial: Token{RefreshToken: "initial"},
+	}
+}
+
+func save(t *testing.T, state chat.StateStore, raw string) {
+	t.Helper()
+	if err := state.Set(t.Context(), "key", json.RawMessage(raw), 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// failingSet fails every Set until ok.
+type failingSet struct {
+	chat.StateStore
+	ok bool
+}
+
+func (f *failingSet) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
+	if !f.ok {
+		return errors.New("store down")
+	}
+	return f.StateStore.Set(ctx, key, value, ttl)
+}

@@ -1,0 +1,130 @@
+package discord
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/autonomousminds/chat-go/card"
+)
+
+func TestCardAsEmbed(t *testing.T) {
+	got := renderJSON(t, &card.Card{
+		Title:    "Order {{emoji:wave}}",
+		Subtitle: "Status",
+		ImageURL: "https://example.com/hero.png",
+		Children: []card.Child{
+			card.Text{Content: "Shipped", Style: card.Bold},
+			card.Text{Content: "quietly", Style: card.Muted},
+			card.Divider{},
+			card.Fields{{Label: "Total", Value: "$50"}},
+			card.Link{Label: "Docs", URL: "https://example.com/docs"},
+			card.Actions{
+				card.Button{ID: "approve", Label: "Approve", Style: card.Primary},
+				card.Button{ID: "reject", Label: "Reject", Style: card.Danger, Value: "order-1", Disabled: true},
+				card.Select{ID: "ignored", Label: "Not in embeds", Options: []card.Option{{Label: "A", Value: "a"}}},
+				card.LinkButton{Label: "View", URL: "https://example.com"},
+			},
+		},
+	}, ContentEmbeds)
+	want := `{"embeds":[{"title":"Order 👋","description":"Status\n\n**Shipped**\n\n*quietly*\n\n───────────\n\n[Docs](https://example.com/docs)",` +
+		`"color":5793266,"image":{"url":"https://example.com/hero.png"},"fields":[{"name":"Total","value":"$50","inline":true}]}],` +
+		`"components":[{"type":1,"components":[` +
+		`{"type":2,"style":1,"label":"Approve","custom_id":"approve"},` +
+		`{"type":2,"style":4,"label":"Reject","custom_id":"reject\norder-1","disabled":true},` +
+		`{"type":2,"style":5,"label":"View","url":"https://example.com"}]}]}`
+	if got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestCardButtonsWrapAtFive(t *testing.T) {
+	var actions card.Actions
+	for _, id := range []string{"a", "b", "c", "d", "e", "f", "g"} {
+		actions = append(actions, card.Button{ID: id, Label: id})
+	}
+	p, err := RenderCard(&card.Card{Children: []card.Child{actions}}, ContentEmbeds, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Components) != 2 || len(p.Components[0].Components) != 5 || len(p.Components[1].Components) != 2 {
+		t.Errorf("rows %+v", p.Components)
+	}
+}
+
+func TestCardAsComponentsV2(t *testing.T) {
+	got := renderJSON(t, &card.Card{
+		Title: "Deploy",
+		Children: []card.Child{
+			card.Section{
+				card.Text{Content: "Build 42 passed"},
+				card.Actions{card.Button{ID: "ship", Label: "Ship", Style: card.Primary}},
+			},
+			card.Divider{},
+			card.Actions{
+				card.Button{ID: "retry", Label: "Retry"},
+				card.Select{ID: "env", Label: "Environment", InitialOption: "prod", Options: []card.Option{
+					{Label: "Staging", Value: "staging", Description: "Test first"}, {Label: "Production", Value: "prod"},
+				}},
+				card.Checkboxes{ID: "notify", Label: "Notify", Options: []card.Option{{Label: "Team", Value: "team"}, {Label: "Owner", Value: "owner"}}},
+			},
+			card.Image{URL: "https://example.com/chart.png", Alt: "Chart"},
+		},
+	}, ContentComponentsV2)
+	want := `{"components":[{"type":17,"components":[` +
+		`{"type":10,"content":"# Deploy"},` +
+		`{"type":9,"components":[{"type":10,"content":"Build 42 passed"}],"accessory":{"type":2,"style":1,"label":"Ship","custom_id":"ship"}},` +
+		`{"type":14,"divider":true,"spacing":1},` +
+		`{"type":1,"components":[{"type":2,"style":2,"label":"Retry","custom_id":"retry"}]},` +
+		`{"type":1,"components":[{"type":3,"custom_id":"env","options":[{"label":"Staging","value":"staging","description":"Test first"},{"label":"Production","value":"prod","default":true}],"placeholder":"Environment","max_values":1}]},` +
+		`{"type":1,"components":[{"type":3,"custom_id":"notify","options":[{"label":"Team","value":"team"},{"label":"Owner","value":"owner"}],"placeholder":"Notify","min_values":0,"max_values":2}]},` +
+		`{"type":12,"items":[{"media":{"url":"https://example.com/chart.png"},"description":"Chart"}]}` +
+		`],"accent_color":5793266}],"flags":32768}`
+	if got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestCardLimits(t *testing.T) {
+	long := card.Button{ID: "approve", Label: "Approve", Value: strings.Repeat("x", 100)}
+	if _, err := RenderCard(&card.Card{Children: []card.Child{card.Actions{long}}}, ContentEmbeds, nil); !errors.Is(err, ErrCustomIDTooLong) {
+		t.Errorf("long custom_id: %v", err)
+	}
+	var many []card.Child
+	for range 41 {
+		many = append(many, card.Text{Content: "x"})
+	}
+	if _, err := RenderCard(&card.Card{Children: many}, ContentComponentsV2, nil); !errors.Is(err, ErrCardTooLarge) {
+		t.Errorf("41 components: %v", err)
+	}
+	if _, err := RenderCard(&card.Card{Children: []card.Child{card.Text{Content: strings.Repeat("x", 4001)}}}, ContentComponentsV2, nil); !errors.Is(err, ErrCardTooLarge) {
+		t.Errorf("4,001 characters: %v", err)
+	}
+}
+
+func TestCustomIDRoundTrip(t *testing.T) {
+	id, err := EncodeCustomID("approve", "order\n1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action, value := DecodeCustomID(id); action != "approve" || value != "order\n1" {
+		t.Errorf("decoded %q, %q", action, value)
+	}
+	if action, value := DecodeCustomID("plain"); action != "plain" || value != "" {
+		t.Errorf("decoded %q, %q", action, value)
+	}
+}
+
+func renderJSON(t *testing.T, c *card.Card, format ContentFormat) string {
+	t.Helper()
+	p, err := RenderCard(c, format, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
