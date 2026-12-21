@@ -1,0 +1,627 @@
+package discord
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/state/memory"
+)
+
+func TestThreadIDMatchesTypeScript(t *testing.T) {
+	tests := []struct {
+		id   ThreadID
+		want string
+	}{
+		{ThreadID{Guild: "111", Channel: "222"}, "discord:111:222"},
+		{ThreadID{Guild: "111", Channel: "222", Thread: "333"}, "discord:111:222:333"},
+		{ThreadID{Guild: "@me", Channel: "444"}, "discord:@me:444"},
+	}
+	for _, tt := range tests {
+		if got := tt.id.String(); got != tt.want {
+			t.Errorf("%+v encodes as %q, want %q", tt.id, got, tt.want)
+		}
+		if back, err := DecodeThreadID(tt.want); err != nil || back != tt.id {
+			t.Errorf("DecodeThreadID(%q) = %+v, %v", tt.want, back, err)
+		}
+	}
+	for _, bad := range []string{"", "discord:111", "slack:C1:T1", "discord:111:../x", "discord:111:222:333:444", "discord:x:222"} {
+		if _, err := DecodeThreadID(bad); !errors.Is(err, chat.ErrInvalidThreadID) {
+			t.Errorf("DecodeThreadID(%q) error %v", bad, err)
+		}
+	}
+}
+
+func TestInteractionSignature(t *testing.T) {
+	b := newTestBot(t, Config{})
+	ping := []byte(`{"type":1,"id":"1","token":"tok"}`)
+	w := b.serveSigned(ping)
+	if w.Code != http.StatusOK || w.Body.String() != `{"type":1}`+"\n" {
+		t.Errorf("ping: %d %q", w.Code, w.Body.String())
+	}
+	_, otherKey, _ := ed25519.GenerateKey(rand.Reader)
+	tests := map[string]http.Header{
+		"no headers":    {},
+		"bad signature": signedHeaders(otherKey, "1700000000", ping),
+		"other body":    signedHeaders(b.key, "1700000000", []byte(`{"type":2}`)),
+	}
+	for name, h := range tests {
+		r := httptest.NewRequest(http.MethodPost, "/discord", strings.NewReader(string(ping)))
+		r.Header = h
+		w := httptest.NewRecorder()
+		b.chat.Webhook("discord").ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status %d", name, w.Code)
+		}
+	}
+}
+
+func TestButtonPressBecomesAnAction(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got []*chat.ActionEvent
+	b.chat.OnAction("", func(_ context.Context, e *chat.ActionEvent) error {
+		got = append(got, e)
+		return nil
+	})
+	press := interaction(InteractionMessageComponent, `{"custom_id":"approve\norder-1","component_type":2}`)
+	w := b.serveSigned(press)
+	if w.Body.String() != `{"type":6}`+"\n" {
+		t.Errorf("response %q", w.Body.String())
+	}
+	pick := interaction(InteractionMessageComponent, `{"custom_id":"env","component_type":3,"values":["prod"]}`)
+	b.serveSigned(pick)
+	if len(got) != 2 {
+		t.Fatalf("%d actions", len(got))
+	}
+	want := "discord:111:222:333"
+	if e := got[0]; e.ActionID != "approve" || e.Value != "order-1" || e.ThreadID != want || e.MessageID != "900" || e.User.UserID != "500" || e.User.FullName != "Alice" {
+		t.Errorf("press %+v", e)
+	}
+	if e := got[1]; e.ActionID != "env" || e.Value != "prod" || e.Values["env"] != "prod" {
+		t.Errorf("pick %+v", e)
+	}
+}
+
+func TestSlashCommandIsAnsweredThroughTheInteraction(t *testing.T) {
+	b := newTestBot(t, Config{InteractionFlags: func(c InteractionContext) int {
+		if c.Command == "/project issue create" {
+			return FlagEphemeral
+		}
+		return 0
+	}})
+	var got *chat.SlashCommandEvent
+	b.chat.OnSlashCommand("", func(ctx context.Context, e *chat.SlashCommandEvent) error {
+		got = e
+		if _, err := e.Channel.Post(ctx, chat.Markdown("Created **ISSUE-1**")); err != nil {
+			return err
+		}
+		_, err := e.Channel.Post(ctx, chat.Text("and assigned it"))
+		return err
+	})
+	cmd := interaction(InteractionApplicationCommand, `{"name":"project","options":[{"name":"issue","type":2,"options":[`+
+		`{"name":"create","type":1,"options":[{"name":"title","type":3,"value":"Login fails"},{"name":"urgent","type":5,"value":true}]}]}]}`)
+	w := b.serveSigned(cmd)
+	if w.Body.String() != `{"data":{"flags":64},"type":5}`+"\n" {
+		t.Errorf("response %q", w.Body.String())
+	}
+	if got == nil {
+		t.Fatal("slash command handler did not run")
+	}
+	if got.Command != "/project issue create" || got.Text != "Login fails true" || got.ChannelID != "discord:111:222:333" {
+		t.Errorf("command %q %q in %s", got.Command, got.Text, got.ChannelID)
+	}
+	first := b.api.callsTo(http.MethodPatch, "/webhooks/"+testAppID+"/int-token/messages/@original")
+	if len(first) != 1 || first[0].JSON["content"] != "Created **ISSUE-1**" || first[0].JSON["flags"] != float64(FlagEphemeral) || first[0].Auth != "" {
+		t.Errorf("first answer %+v", first)
+	}
+	followUps := b.api.callsTo(http.MethodPost, "/webhooks/"+testAppID+"/int-token")
+	if len(followUps) != 1 || followUps[0].Query.Get("wait") != "true" || followUps[0].JSON["content"] != "and assigned it" {
+		t.Errorf("follow-ups %+v", followUps)
+	}
+	if posts := b.api.callsTo(http.MethodPost, "/channels/333/messages"); len(posts) != 0 {
+		t.Errorf("posted to the channel as well: %+v", posts)
+	}
+}
+
+func TestForwardedMentionStartsAThread(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got *chat.Message
+	b.chat.OnMention(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		got = m
+		_, err := th.Post(ctx, chat.Markdown("On it @alice {{emoji:rocket}}"))
+		return err
+	})
+	msg := gatewayMessage("700", "222", "<@"+testAppID+"> deploy please")
+	b.mustForward("GATEWAY_MESSAGE_CREATE", msg)
+	if got == nil {
+		t.Fatal("mention handler did not run")
+	}
+	if got.ThreadID != "discord:111:222:700" || got.Text != "@"+testAppID+" deploy please" || !got.IsMention || got.Author.FullName != "Alice" {
+		t.Errorf("message %q in %s, mention %v, by %+v", got.Text, got.ThreadID, got.IsMention, got.Author)
+	}
+	threads := b.api.callsTo(http.MethodPost, "/channels/222/messages/700/threads")
+	if len(threads) != 1 || threads[0].JSON["auto_archive_duration"] != float64(1440) {
+		t.Errorf("thread starts %+v", threads)
+	}
+	posts := b.api.callsTo(http.MethodPost, "/channels/700/messages")
+	if len(posts) != 1 || posts[0].JSON["content"] != "On it <@alice> 🚀" || posts[0].Auth != "Bot bot-token" {
+		t.Errorf("posts %+v", posts)
+	}
+
+	r := b.forward("GATEWAY_MESSAGE_CREATE", msg, "wrong-token")
+	if r.Code != http.StatusUnauthorized {
+		t.Errorf("wrong gateway token: %d", r.Code)
+	}
+}
+
+func TestMessageInAThreadStaysThere(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got *chat.Message
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		got = m
+		return nil
+	})
+	b.mustForward("GATEWAY_MESSAGE_CREATE", gatewayMessage("701", "333", "<@"+testAppID+"> again"))
+	if got == nil || got.ThreadID != "discord:111:222:333" {
+		t.Fatalf("message %+v", got)
+	}
+	if n := len(b.api.callsTo(http.MethodPost, "/channels/333/messages/701/threads")); n != 0 {
+		t.Errorf("started %d threads inside a thread", n)
+	}
+	// The thread's parent is cached: a second message needs no lookup.
+	b.mustForward("GATEWAY_MESSAGE_CREATE", gatewayMessage("702", "333", "<@"+testAppID+"> more"))
+	if n := len(b.api.callsTo(http.MethodGet, "/channels/333")); n != 1 {
+		t.Errorf("%d channel lookups", n)
+	}
+}
+
+func TestForwardedReaction(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got *chat.ReactionEvent
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
+		got = e
+		return nil
+	})
+	b.mustForward("GATEWAY_MESSAGE_REACTION_ADD", map[string]any{
+		"user_id": "500", "channel_id": "333", "message_id": "701", "guild_id": "111",
+		"member": map[string]any{"user": map[string]any{"id": "500", "username": "alice"}},
+		"emoji":  map[string]any{"name": "👍"},
+		"thread": map[string]any{"id": "333", "parent_id": "222"},
+	})
+	if got == nil {
+		t.Fatal("reaction handler did not run")
+	}
+	if got.ThreadID != "discord:111:222:333" || got.Emoji != chat.EmojiThumbsUp || !got.Added || got.User.UserID != "500" {
+		t.Errorf("reaction %+v", got)
+	}
+}
+
+func TestGatewayDeliversMessagesAndReconnects(t *testing.T) {
+	gw := newFakeGateway(t)
+	b := newTestBot(t, Config{GatewayURL: gw.url()})
+	got := make(chan *chat.Message, 4)
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		got <- m
+		return nil
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- b.adapter.RunGateway(ctx) }()
+
+	select {
+	case m := <-got:
+		if m.ID != "801" || m.ThreadID != "discord:111:222:333" {
+			t.Errorf("message %s in %s", m.ID, m.ThreadID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no message from the Gateway")
+	}
+	// The fake asks for a reconnect after the first message; the adapter
+	// resumes the session and gets the second.
+	select {
+	case m := <-got:
+		if m.ID != "802" {
+			t.Errorf("second message %s", m.ID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no message after the reconnect")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("RunGateway returned %v", err)
+	}
+	if first, second := gw.login(0), gw.login(1); first.Op != opIdentify || second.Op != opResume {
+		t.Errorf("logins %d then %d", first.Op, second.Op)
+	} else if !strings.Contains(string(second.D), `"session_id":"sess-1"`) || !strings.Contains(string(first.D), `"intents":46593`) {
+		t.Errorf("logins %s then %s", first.D, second.D)
+	}
+}
+
+func TestGatewayStopsOnABadToken(t *testing.T) {
+	gw := newFakeGateway(t)
+	gw.closeCode = 4004
+	b := newTestBot(t, Config{GatewayURL: gw.url()})
+	err := b.adapter.RunGateway(t.Context())
+	if !errors.Is(err, ErrGatewayClosed) || websocket.CloseStatus(err) != 4004 {
+		t.Errorf("RunGateway returned %v", err)
+	}
+}
+
+func TestThreadMustBelongToItsChannel(t *testing.T) {
+	b := newTestBot(t, Config{})
+	if _, err := b.adapter.PostMessage(t.Context(), "discord:111:999:333", chat.Text("x")); !errors.Is(err, chat.ErrInvalidThreadID) {
+		t.Errorf("error %v", err)
+	}
+	if posts := b.api.callsTo(http.MethodPost, "/channels/333/messages"); len(posts) != 0 {
+		t.Errorf("posted %+v", posts)
+	}
+	if err := b.adapter.DeleteMessage(t.Context(), "discord:111:222", "1/../2"); err == nil {
+		t.Error("a malformed message ID was accepted")
+	}
+}
+
+func TestEditReplacesACardWithText(t *testing.T) {
+	b := newTestBot(t, Config{ContentFormat: ContentComponentsV2})
+	if _, err := b.adapter.EditMessage(t.Context(), "discord:111:222", "900", chat.Text("done")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.adapter.EditMessage(t.Context(), "discord:111:222", "901", chat.CardMessage(&card.Card{Title: "Done"})); err != nil {
+		t.Fatal(err)
+	}
+	text := b.api.callsTo(http.MethodPatch, "/channels/222/messages/900")
+	if len(text) != 1 || string(text[0].Body) != `{"components":[],"content":"done","embeds":[]}` {
+		t.Errorf("text edit %s", text[0].Body)
+	}
+	cardEdit := b.api.callsTo(http.MethodPatch, "/channels/222/messages/901")
+	if len(cardEdit) != 1 || !strings.Contains(string(cardEdit[0].Body), `"content":null`) || cardEdit[0].JSON["flags"] != float64(flagIsComponentsV2) {
+		t.Errorf("card edit %s", cardEdit[0].Body)
+	}
+}
+
+func TestThreadStarterMessageIsEditedInTheChannel(t *testing.T) {
+	b := newTestBot(t, Config{})
+	// A thread started on message 700 has the ID 700, and the message
+	// itself lives in the parent channel.
+	b.adapter.channels.remember("700", "222")
+	if err := b.adapter.AddReaction(t.Context(), "discord:111:222:700", "700", chat.EmojiThumbsUp); err != nil {
+		t.Fatal(err)
+	}
+	inThread := b.api.callsTo(http.MethodPut, "/channels/700/messages/700/reactions/👍/@me")
+	inChannel := b.api.callsTo(http.MethodPut, "/channels/222/messages/700/reactions/👍/@me")
+	if len(inThread) != 1 || len(inChannel) != 1 {
+		t.Errorf("tried the thread %d times and the channel %d times", len(inThread), len(inChannel))
+	}
+}
+
+func TestFilesInAComponentsV2Card(t *testing.T) {
+	b := newTestBot(t, Config{ContentFormat: ContentComponentsV2})
+	m := chat.CardMessage(&card.Card{Title: "Report"})
+	m.Files = []chat.FileUpload{{Filename: "chart.png", MIMEType: "image/png", Data: []byte("png")}, {Filename: "data.csv", Data: []byte("a,b")}}
+	if _, err := b.adapter.PostMessage(t.Context(), "discord:111:222", m); err != nil {
+		t.Fatal(err)
+	}
+	posts := b.api.callsTo(http.MethodPost, "/channels/222/messages")
+	if len(posts) != 1 || !strings.HasPrefix(posts[0].ContentType, "multipart/form-data") {
+		t.Fatalf("posts %+v", posts)
+	}
+	payload := posts[0].Form["payload_json"]
+	for _, want := range []string{`"url":"attachment://chart.png"`, `"file":{"url":"attachment://data.csv"}`, `"flags":32768`} {
+		if !strings.Contains(payload, want) {
+			t.Errorf("payload lacks %s: %s", want, payload)
+		}
+	}
+	if posts[0].Form["files[1]"] != "a,b" {
+		t.Errorf("files %v", posts[0].Form)
+	}
+}
+
+func TestFetchMessagesOldestFirst(t *testing.T) {
+	b := newTestBot(t, Config{})
+	page, err := b.adapter.FetchMessages(t.Context(), "discord:111:222:333", chat.FetchOptions{Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 2 || page.Messages[0].ID != "601" || page.Messages[1].ID != "602" || page.NextCursor != "601" {
+		t.Fatalf("page %+v", page)
+	}
+	if !page.Messages[1].Author.IsMe || !page.Messages[1].Metadata.Edited {
+		t.Errorf("newest %+v", page.Messages[1])
+	}
+	q := b.api.callsTo(http.MethodGet, "/channels/333/messages")[0].Query
+	if q.Get("limit") != "2" {
+		t.Errorf("query %v", q)
+	}
+}
+
+func TestRateLimit(t *testing.T) {
+	b := newTestBot(t, Config{})
+	_, err := b.adapter.PostMessage(t.Context(), "discord:111:429", chat.Text("x"))
+	var rl *chat.RateLimitError
+	if !errors.As(err, &rl) || rl.RetryAfter != 1500*time.Millisecond {
+		t.Errorf("error %v", err)
+	}
+}
+
+const testAppID = "100"
+
+type testBot struct {
+	t       *testing.T
+	chat    *chat.Chat
+	adapter *Adapter
+	api     *fakeDiscord
+	key     ed25519.PrivateKey
+}
+
+func newTestBot(t *testing.T, cfg Config) *testBot {
+	t.Helper()
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := newFakeDiscord(t)
+	cfg.BotToken = "bot-token"
+	cfg.ApplicationID = testAppID
+	cfg.PublicKey = hex.EncodeToString(pub)
+	cfg.UserName = "Bot"
+	cfg.APIURL = api.srv.URL
+	a := New(cfg)
+	c, err := chat.New(t.Context(), chat.Config{
+		UserName: "Bot",
+		Adapters: []chat.Adapter{a},
+		State:    memory.New(),
+		Go:       func(task func()) { task() },
+		Logger:   slog.New(slog.DiscardHandler),
+		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Shutdown(context.Background()) })
+	return &testBot{t: t, chat: c, adapter: a, api: api, key: key}
+}
+
+// serveSigned posts a signed interaction.
+func (b *testBot) serveSigned(body []byte) *httptest.ResponseRecorder {
+	b.t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/discord", strings.NewReader(string(body)))
+	r.Header = signedHeaders(b.key, "1700000000", body)
+	w := httptest.NewRecorder()
+	b.chat.Webhook("discord").ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		b.t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	return w
+}
+
+func (b *testBot) forward(eventType string, data any, token string) *httptest.ResponseRecorder {
+	raw, _ := json.Marshal(data)
+	body, _ := json.Marshal(ForwardedEvent{Type: eventType, Timestamp: 1700000000000, Data: raw})
+	r := httptest.NewRequest(http.MethodPost, "/discord", strings.NewReader(string(body)))
+	r.Header.Set("X-Discord-Gateway-Token", token)
+	w := httptest.NewRecorder()
+	b.chat.Webhook("discord").ServeHTTP(w, r)
+	return w
+}
+
+func (b *testBot) mustForward(eventType string, data any) {
+	b.t.Helper()
+	if w := b.forward(eventType, data, "bot-token"); w.Code != http.StatusOK {
+		b.t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func signedHeaders(key ed25519.PrivateKey, timestamp string, body []byte) http.Header {
+	sig := ed25519.Sign(key, append([]byte(timestamp), body...))
+	return http.Header{
+		"X-Signature-Ed25519":   {hex.EncodeToString(sig)},
+		"X-Signature-Timestamp": {timestamp},
+		"Content-Type":          {"application/json"},
+	}
+}
+
+// interaction is one by Alice in thread 333 of channel 222, on message 900.
+func interaction(typ int, data string) []byte {
+	b, _ := json.Marshal(map[string]any{
+		"id": "1", "application_id": testAppID, "type": typ, "token": "int-token",
+		"guild_id": "111", "channel_id": "333",
+		"channel": map[string]any{"id": "333", "type": ChannelPublicThread, "parent_id": "222"},
+		"member":  map[string]any{"user": map[string]any{"id": "500", "username": "alice", "global_name": "Alice"}},
+		"message": map[string]any{"id": "900", "channel_id": "333"},
+		"data":    json.RawMessage(data),
+	})
+	return b
+}
+
+// gatewayMessage is a message from Alice in guild 111.
+func gatewayMessage(id, channel, content string) map[string]any {
+	m := map[string]any{
+		"id": id, "channel_id": channel, "guild_id": "111", "content": content,
+		"timestamp": "2026-12-21T10:00:00.000000+00:00", "type": 0,
+		"author": map[string]any{"id": "500", "username": "alice", "global_name": "Alice"},
+	}
+	if strings.Contains(content, "<@"+testAppID+">") {
+		m["mentions"] = []any{map[string]any{"id": testAppID, "username": "Bot", "bot": true}}
+	}
+	return m
+}
+
+// fakeDiscord is the Discord REST API: channel 222 in guild 111 has thread
+// 333, channel 429 is rate limited, and calls are recorded.
+type fakeDiscord struct {
+	srv *httptest.Server
+
+	mu    sync.Mutex
+	calls []apiCall
+}
+
+type apiCall struct {
+	Method, Path, Auth, ContentType string
+	Query                           url.Values
+	Body                            []byte
+	JSON                            map[string]any
+	Form                            map[string]string
+}
+
+func newFakeDiscord(t *testing.T) *fakeDiscord {
+	f := &fakeDiscord{}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := apiCall{Method: r.Method, Path: r.URL.Path, Auth: r.Header.Get("Authorization"), ContentType: r.Header.Get("Content-Type"), Query: r.URL.Query()}
+		if strings.HasPrefix(call.ContentType, "multipart/") {
+			if err := r.ParseMultipartForm(1 << 20); err == nil {
+				call.Form = map[string]string{}
+				for k, v := range r.MultipartForm.Value {
+					call.Form[k] = v[0]
+				}
+				for k, files := range r.MultipartForm.File {
+					fh, _ := files[0].Open()
+					data, _ := io.ReadAll(fh)
+					call.Form[k] = string(data)
+				}
+			}
+		} else {
+			call.Body, _ = io.ReadAll(r.Body)
+			_ = json.Unmarshal(call.Body, &call.JSON)
+		}
+		f.mu.Lock()
+		f.calls = append(f.calls, call)
+		f.mu.Unlock()
+		path := r.URL.Path
+		switch {
+		case r.Method == http.MethodGet && path == "/channels/333":
+			_, _ = io.WriteString(w, `{"id":"333","type":11,"parent_id":"222","guild_id":"111","name":"deploys"}`)
+		case r.Method == http.MethodGet && path == "/channels/222":
+			_, _ = io.WriteString(w, `{"id":"222","type":0,"guild_id":"111","name":"general"}`)
+		case path == "/channels/429/messages":
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"message":"You are being rate limited.","retry_after":1.5,"global":false}`)
+		case r.Method == http.MethodGet && path == "/channels/333/messages":
+			_, _ = io.WriteString(w, `[`+
+				`{"id":"602","channel_id":"333","content":"second","timestamp":"2026-12-21T10:01:00+00:00","edited_timestamp":"2026-12-21T10:02:00+00:00","author":{"id":"`+testAppID+`","username":"Bot","bot":true}},`+
+				`{"id":"601","channel_id":"333","content":"first","timestamp":"2026-12-21T10:00:00+00:00","author":{"id":"500","username":"alice"}}]`)
+		case r.Method == http.MethodPost && strings.HasSuffix(path, "/threads"):
+			parts := strings.Split(path, "/")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": parts[4], "type": ChannelPublicThread, "parent_id": parts[2]})
+		case r.Method == http.MethodPut && path == "/channels/700/messages/700/reactions/👍/@me":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"Unknown Message","code":10008}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(path, "/messages"),
+			r.Method == http.MethodPatch, strings.HasPrefix(path, "/webhooks/"):
+			_, _ = io.WriteString(w, `{"id":"sent-1","channel_id":"1","content":"","timestamp":"2026-12-21T10:00:00+00:00","author":{"id":"`+testAppID+`","username":"Bot"}}`)
+		case r.Method == http.MethodPut || r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"404: Not Found","code":0}`)
+		}
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeDiscord) callsTo(method, path string) []apiCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []apiCall
+	for _, c := range f.calls {
+		if c.Method == method && c.Path == path {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// fakeGateway is a Discord Gateway. On its first connection it sends READY,
+// a bot's message (to be ignored), a mention in thread 333 and then asks
+// for a reconnect; on its second it sends another mention. With closeCode
+// set it closes every connection with that code after hello.
+type fakeGateway struct {
+	srv       *httptest.Server
+	closeCode websocket.StatusCode
+
+	mu     sync.Mutex
+	logins []payload
+}
+
+func newFakeGateway(t *testing.T) *fakeGateway {
+	g := &fakeGateway{}
+	g.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+		_ = wsjson.Write(ctx, conn, map[string]any{"op": opHello, "d": map[string]any{"heartbeat_interval": 45000}})
+		if g.closeCode != 0 {
+			conn.Close(g.closeCode, "Authentication failed.")
+			return
+		}
+		var login payload
+		if err := wsjson.Read(ctx, conn, &login); err != nil {
+			return
+		}
+		g.mu.Lock()
+		g.logins = append(g.logins, login)
+		n := len(g.logins)
+		g.mu.Unlock()
+		seq := int64(0)
+		send := func(t string, d any) {
+			seq++
+			raw, _ := json.Marshal(d)
+			_ = wsjson.Write(ctx, conn, payload{Op: opDispatch, T: t, S: &seq, D: raw})
+		}
+		if n == 1 {
+			send("READY", map[string]any{"session_id": "sess-1", "resume_gateway_url": g.url()})
+			send("GUILD_CREATE", map[string]any{"id": "111", "threads": []any{map[string]any{"id": "333", "type": ChannelPublicThread, "parent_id": "222"}}})
+			bot := gatewayMessage("800", "333", "<@"+testAppID+"> from a bot")
+			bot["author"] = map[string]any{"id": "999", "username": "otherbot", "bot": true}
+			send("MESSAGE_CREATE", bot)
+			send("MESSAGE_CREATE", gatewayMessage("801", "333", "<@"+testAppID+"> first"))
+			_ = wsjson.Write(ctx, conn, map[string]any{"op": opReconnect})
+		} else {
+			send("RESUMED", map[string]any{})
+			send("MESSAGE_CREATE", gatewayMessage("802", "333", "<@"+testAppID+"> second"))
+		}
+		// Answer heartbeats until the client goes away.
+		for {
+			var p payload
+			if err := wsjson.Read(ctx, conn, &p); err != nil {
+				return
+			}
+			if p.Op == opHeartbeat {
+				_ = wsjson.Write(ctx, conn, map[string]any{"op": opHeartbeatACK})
+			}
+		}
+	}))
+	t.Cleanup(g.srv.Close)
+	return g
+}
+
+func (g *fakeGateway) url() string { return "ws" + strings.TrimPrefix(g.srv.URL, "http") }
+
+func (g *fakeGateway) login(i int) payload {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if i >= len(g.logins) {
+		return payload{Op: -1}
+	}
+	return g.logins[i]
+}

@@ -1,0 +1,226 @@
+package discord
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// The Discord API objects the adapter reads, with the fields it uses.
+//
+// See https://discord.com/developers/docs/resources/message
+
+// Message is a Discord message, from the REST API or a Gateway
+// MESSAGE_CREATE event.
+type Message struct {
+	ID              string       `json:"id"`
+	ChannelID       string       `json:"channel_id"`
+	GuildID         string       `json:"guild_id,omitempty"`
+	Author          User         `json:"author"`
+	Content         string       `json:"content"`
+	Timestamp       string       `json:"timestamp"`
+	EditedTimestamp *string      `json:"edited_timestamp,omitempty"`
+	Type            int          `json:"type"`
+	Mentions        []User       `json:"mentions,omitempty"`
+	MentionRoles    []string     `json:"mention_roles,omitempty"`
+	MentionEveryone bool         `json:"mention_everyone,omitempty"`
+	Attachments     []Attachment `json:"attachments,omitempty"`
+	// ReferencedMessage is the message a reply or thread starter points to.
+	ReferencedMessage *Message `json:"referenced_message,omitempty"`
+	// MessageSnapshots hold the content of forwarded messages.
+	MessageSnapshots []struct {
+		Message struct {
+			Content     string       `json:"content"`
+			Attachments []Attachment `json:"attachments,omitempty"`
+		} `json:"message"`
+	} `json:"message_snapshots,omitempty"`
+
+	// Thread and ChannelType are added by a Gateway forwarder when it knows
+	// them; Discord itself does not send them.
+	Thread      *ForwardedThread `json:"thread,omitempty"`
+	ChannelType *int             `json:"channel_type,omitempty"`
+}
+
+// sent returns when the message was sent, or the zero time.
+func (m *Message) sent() time.Time {
+	t, _ := time.Parse(time.RFC3339Nano, m.Timestamp)
+	return t
+}
+
+// User is a Discord user or bot.
+type User struct {
+	ID         string `json:"id"`
+	Username   string `json:"username"`
+	GlobalName string `json:"global_name,omitempty"`
+	Avatar     string `json:"avatar,omitempty"`
+	Bot        bool   `json:"bot,omitempty"`
+}
+
+// displayName is the user's global display name, else their user name.
+func (u *User) displayName() string { return firstNonEmpty(u.GlobalName, u.Username) }
+
+// Member is a user's membership of a guild.
+type Member struct {
+	User *User  `json:"user,omitempty"`
+	Nick string `json:"nick,omitempty"`
+}
+
+// Attachment is a file attached to a message.
+type Attachment struct {
+	ID          string `json:"id"`
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type,omitempty"`
+	URL         string `json:"url"`
+	Size        int64  `json:"size"`
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+}
+
+// Channel is a Discord channel: a guild text channel, a thread or a DM.
+type Channel struct {
+	ID               string `json:"id"`
+	Type             int    `json:"type"`
+	GuildID          string `json:"guild_id,omitempty"`
+	Name             string `json:"name,omitempty"`
+	ParentID         string `json:"parent_id,omitempty"`
+	MemberCount      int    `json:"member_count,omitempty"`
+	MessageCount     int    `json:"message_count,omitempty"`
+	TotalMessageSent int    `json:"total_message_sent,omitempty"`
+	ThreadMetadata   *struct {
+		ArchiveTimestamp string `json:"archive_timestamp,omitempty"`
+	} `json:"thread_metadata,omitempty"`
+}
+
+// Channel types the adapter tells apart.
+//
+// See https://discord.com/developers/docs/resources/channel#channel-object-channel-types
+const (
+	ChannelGuildText     = 0
+	ChannelDM            = 1
+	ChannelGroupDM       = 3
+	ChannelAnnouncement  = 5
+	ChannelAnnouncementT = 10 // announcement thread
+	ChannelPublicThread  = 11
+	ChannelPrivateThread = 12
+)
+
+// isThread reports whether a channel type is a thread.
+func isThread(channelType int) bool {
+	return channelType == ChannelPublicThread || channelType == ChannelPrivateThread || channelType == ChannelAnnouncementT
+}
+
+// ForwardedThread names the thread a forwarded event happened in.
+type ForwardedThread struct {
+	ID       string `json:"id"`
+	ParentID string `json:"parent_id"`
+}
+
+// Reaction is a Gateway MESSAGE_REACTION_ADD or MESSAGE_REACTION_REMOVE
+// event.
+type Reaction struct {
+	UserID    string  `json:"user_id"`
+	ChannelID string  `json:"channel_id"`
+	MessageID string  `json:"message_id"`
+	GuildID   string  `json:"guild_id,omitempty"`
+	Member    *Member `json:"member,omitempty"`
+	Emoji     struct {
+		ID   string `json:"id,omitempty"`
+		Name string `json:"name,omitempty"`
+	} `json:"emoji"`
+
+	// User, Thread and ChannelType are added by a Gateway forwarder.
+	User        *User            `json:"user,omitempty"`
+	Thread      *ForwardedThread `json:"thread,omitempty"`
+	ChannelType *int             `json:"channel_type,omitempty"`
+}
+
+// Interaction is a slash command, a component press or a ping.
+//
+// See https://discord.com/developers/docs/interactions/receiving-and-responding
+type Interaction struct {
+	ID            string          `json:"id"`
+	ApplicationID string          `json:"application_id"`
+	Type          int             `json:"type"`
+	Data          json.RawMessage `json:"data,omitempty"`
+	GuildID       string          `json:"guild_id,omitempty"`
+	ChannelID     string          `json:"channel_id,omitempty"`
+	Channel       *Channel        `json:"channel,omitempty"`
+	Member        *Member         `json:"member,omitempty"`
+	User          *User           `json:"user,omitempty"`
+	Token         string          `json:"token"`
+	Message       *Message        `json:"message,omitempty"`
+}
+
+// user returns who triggered the interaction: the member's user in a
+// guild, else the user.
+func (i *Interaction) user() *User {
+	if i.Member != nil && i.Member.User != nil {
+		return i.Member.User
+	}
+	return i.User
+}
+
+// Interaction types.
+const (
+	InteractionPing               = 1
+	InteractionApplicationCommand = 2
+	InteractionMessageComponent   = 3
+)
+
+// Interaction response types.
+const (
+	responsePong                   = 1
+	responseDeferredChannelMessage = 5
+	responseDeferredUpdateMessage  = 6
+)
+
+// Message flags.
+const (
+	flagEphemeral      = 1 << 6
+	flagIsComponentsV2 = 1 << 15
+)
+
+// API error codes the adapter recovers from.
+const (
+	errUnknownMessage       = 10008
+	errThreadAlreadyCreated = 160004
+)
+
+const (
+	// messageTypeThreadStarter is the first message of a thread made from
+	// a channel message: it refers to that message.
+	messageTypeThreadStarter = 21
+	// maxContentLength is the most characters a message's content holds.
+	maxContentLength = 2000
+)
+
+// CommandData is the data of an application command interaction.
+type CommandData struct {
+	Name    string          `json:"name"`
+	Options []CommandOption `json:"options,omitempty"`
+}
+
+// CommandOption is an option of a slash command, or a subcommand with its
+// own options.
+type CommandOption struct {
+	Name    string          `json:"name"`
+	Type    int             `json:"type"`
+	Value   json.RawMessage `json:"value,omitempty"`
+	Options []CommandOption `json:"options,omitempty"`
+}
+
+// ComponentData is the data of a message component interaction.
+type ComponentData struct {
+	CustomID      string   `json:"custom_id"`
+	ComponentType int      `json:"component_type"`
+	Values        []string `json:"values,omitempty"`
+}
+
+// ForwardedEvent is a Gateway event a listener forwarded to the webhook, in
+// the TypeScript SDK's format.
+type ForwardedEvent struct {
+	// Type is "GATEWAY_" followed by the Gateway event name, such as
+	// "GATEWAY_MESSAGE_CREATE".
+	Type      string          `json:"type"`
+	Timestamp int64           `json:"timestamp"`
+	Data      json.RawMessage `json:"data"`
+}

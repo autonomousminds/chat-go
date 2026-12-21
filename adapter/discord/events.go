@@ -1,0 +1,243 @@
+package discord
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// handleForwarded dispatches a Gateway event that a listener forwarded.
+// Events other than new messages and reactions are acknowledged unread.
+func (a *Adapter) handleForwarded(ctx context.Context, host chat.Host, ev *ForwardedEvent) error {
+	switch ev.Type {
+	case "GATEWAY_MESSAGE_CREATE":
+		var m Message
+		if err := json.Unmarshal(ev.Data, &m); err != nil {
+			return fmt.Errorf("discord: forwarded message: %w", err)
+		}
+		a.handleMessage(ctx, host, &m)
+	case "GATEWAY_MESSAGE_REACTION_ADD", "GATEWAY_MESSAGE_REACTION_REMOVE":
+		var r Reaction
+		if err := json.Unmarshal(ev.Data, &r); err != nil {
+			return fmt.Errorf("discord: forwarded reaction: %w", err)
+		}
+		a.handleReaction(ctx, host, &r, ev.Type == "GATEWAY_MESSAGE_REACTION_ADD")
+	}
+	return nil
+}
+
+// handleMessage delivers a new message. A mention outside a thread starts a
+// Discord thread on the message, where the conversation goes on.
+func (a *Adapter) handleMessage(ctx context.Context, host chat.Host, m *Message) {
+	guild := firstNonEmpty(m.GuildID, dmGuild)
+	parent, thread := a.conversation(ctx, host, guild, m.ChannelID, m.Thread, m.ChannelType)
+	mentioned := a.isMentioned(m, parent)
+	if thread == "" && mentioned && guild != dmGuild {
+		created, err := a.startThread(ctx, m.ChannelID, m.ID)
+		if err != nil {
+			// The reply goes to the channel instead.
+			host.Logger().WarnContext(ctx, "discord: starting a thread for a mention", "message", m.ID, "error", err)
+		} else {
+			thread = created
+		}
+	}
+	threadID := ThreadID{Guild: guild, Channel: parent, Thread: thread}.String()
+	msg := a.parseMessage(m, threadID)
+	msg.IsMention = mentioned
+	// A ping, a role mention, @everyone or an allowlisted channel settles
+	// it; otherwise the Chat may still find "@name" in the text.
+	msg.MentionChecked = mentioned
+	host.ProcessMessage(ctx, a, threadID, msg)
+}
+
+// handleReaction delivers a reaction added or removed.
+func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, r *Reaction, added bool) {
+	guild := firstNonEmpty(r.GuildID, dmGuild)
+	parent, thread := a.conversation(ctx, host, guild, r.ChannelID, r.Thread, r.ChannelType)
+	user := r.User
+	if user == nil && r.Member != nil {
+		user = r.Member.User
+	}
+	if user == nil {
+		// Discord leaves the user out of reactions in direct messages.
+		user = &User{ID: r.UserID}
+		if info, err := a.fetchUser(ctx, r.UserID); err == nil {
+			user = info
+		} else {
+			host.Logger().WarnContext(ctx, "discord: looking up a reacting user", "user", r.UserID, "error", err)
+		}
+	}
+	if user.ID == "" {
+		host.Logger().WarnContext(ctx, "discord: reaction without a user", "message", r.MessageID)
+		return
+	}
+	name := firstNonEmpty(r.Emoji.Name, "unknown")
+	raw := name
+	if r.Emoji.ID != "" {
+		raw = "<:" + name + ":" + r.Emoji.ID + ">"
+	}
+	who := a.author(user)
+	who.FullName = user.Username
+	host.ProcessReaction(ctx, chat.ReactionEvent{
+		Adapter:   a,
+		ThreadID:  ThreadID{Guild: guild, Channel: parent, Thread: thread}.String(),
+		MessageID: r.MessageID,
+		Emoji:     a.emoji.FromUnicode(name),
+		RawEmoji:  raw,
+		Added:     added,
+		User:      who,
+		Raw:       r,
+	})
+}
+
+// conversation returns the parent channel and thread of an event in
+// channel: the thread a forwarder named, else what the channel cache or a
+// channel lookup says. A channel that is not a thread is its own parent.
+// A failed lookup is logged and the channel taken as not a thread.
+func (a *Adapter) conversation(ctx context.Context, host chat.Host, guild, channel string, forwarded *ForwardedThread, channelType *int) (parent, thread string) {
+	switch {
+	case forwarded != nil && forwarded.ID != "" && forwarded.ParentID != "":
+		a.channels.remember(forwarded.ID, forwarded.ParentID)
+		return forwarded.ParentID, forwarded.ID
+	case guild == dmGuild:
+		return channel, ""
+	case channelType != nil && !isThread(*channelType):
+		return channel, ""
+	}
+	if p, ok := a.channels.parent(channel); ok {
+		if p == "" {
+			return channel, ""
+		}
+		return p, channel
+	}
+	c, err := a.fetchChannel(ctx, channel)
+	if err != nil {
+		host.Logger().WarnContext(ctx, "discord: looking up a channel", "channel", channel, "error", err)
+		return channel, ""
+	}
+	if isThread(c.Type) && c.ParentID != "" {
+		a.channels.remember(channel, c.ParentID)
+		return c.ParentID, channel
+	}
+	a.channels.remember(channel, "")
+	return channel, ""
+}
+
+// startThread starts a thread on a message and returns its ID. When the
+// message already has one, its ID is the message's.
+func (a *Adapter) startThread(ctx context.Context, channel, messageID string) (string, error) {
+	body := map[string]any{
+		"name":                  "Thread " + a.now().UTC().Format("2006-01-02 15:04"),
+		"auto_archive_duration": 1440, // minutes
+	}
+	var created Channel
+	err := a.call(ctx, "POST /channels/{id}/messages/{id}/threads", http.MethodPost, "/channels/"+channel+"/messages/"+messageID+"/threads", body, &created)
+	switch {
+	case hasCode(err, errThreadAlreadyCreated):
+		created.ID = messageID
+	case err != nil:
+		return "", err
+	}
+	a.channels.remember(created.ID, channel)
+	return created.ID, nil
+}
+
+// parseMessage converts a Discord message in threadID. A thread's starter
+// message stands for the message it refers to. Forwarded messages'
+// content and files are appended.
+func (a *Adapter) parseMessage(raw *Message, threadID string) *chat.Message {
+	m := raw
+	if raw.Type == messageTypeThreadStarter && raw.ReferencedMessage != nil {
+		m = raw.ReferencedMessage
+	}
+	texts := []string{m.Content}
+	files := m.Attachments
+	for _, s := range m.MessageSnapshots {
+		texts = append(texts, s.Message.Content)
+		files = append(files[:len(files):len(files)], s.Message.Attachments...)
+	}
+	text := joinNonEmpty(texts, "\n\n")
+	formatted := ParseMessage(text)
+	out := &chat.Message{
+		ID:        m.ID,
+		ThreadID:  threadID,
+		Text:      markdown.PlainText(formatted),
+		Formatted: formatted,
+		Raw:       raw,
+		Author:    a.author(&m.Author),
+		Metadata:  chat.MessageMetadata{DateSent: m.sent()},
+	}
+	if m.EditedTimestamp != nil && *m.EditedTimestamp != "" {
+		out.Metadata.Edited = true
+		out.Metadata.EditedAt = (&Message{Timestamp: *m.EditedTimestamp}).sent()
+	}
+	for _, f := range files {
+		out.Attachments = append(out.Attachments, a.RehydrateAttachment(chat.Attachment{
+			Type:          attachmentType(f.ContentType),
+			URL:           f.URL,
+			Name:          f.Filename,
+			MIMEType:      f.ContentType,
+			Size:          f.Size,
+			Width:         f.Width,
+			Height:        f.Height,
+			FetchMetadata: map[string]string{"url": f.URL},
+		}))
+	}
+	return out
+}
+
+// RehydrateAttachment implements chat.AttachmentRehydrater. Discord's
+// attachment URLs are signed, so Fetch needs no token; they expire after a
+// day.
+func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
+	url := firstNonEmpty(att.FetchMetadata["url"], att.URL)
+	if !strings.HasPrefix(url, "https://") {
+		return att
+	}
+	att.Fetch = func(ctx context.Context) (io.ReadCloser, error) { return a.download(ctx, url) }
+	return att
+}
+
+func (a *Adapter) download(ctx context.Context, url string) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return nil, &chat.PlatformError{Adapter: "discord", Op: "download", Err: err}
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, &chat.PlatformError{Adapter: "discord", Op: "download", StatusCode: resp.StatusCode}
+	}
+	return resp.Body, nil
+}
+
+func attachmentType(contentType string) chat.AttachmentType {
+	switch {
+	case strings.HasPrefix(contentType, "image/"):
+		return chat.AttachmentImage
+	case strings.HasPrefix(contentType, "video/"):
+		return chat.AttachmentVideo
+	case strings.HasPrefix(contentType, "audio/"):
+		return chat.AttachmentAudio
+	}
+	return chat.AttachmentFile
+}
+
+func joinNonEmpty(parts []string, sep string) string {
+	var kept []string
+	for _, p := range parts {
+		if p != "" {
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, sep)
+}

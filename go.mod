@@ -3,6 +3,7 @@ module github.com/autonomousminds/chat-go
 go 1.26.0
 
 require (
+	github.com/coder/websocket v1.8.17
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/yuin/goldmark v1.8.8

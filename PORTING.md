@@ -22,7 +22,8 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-whatsapp` (4k) | `adapter/whatsapp` | ✅ webhooks with signature checks, messages, media both ways, reply buttons and call-to-action cards, templates, reactions, typing and read receipts, delivery statuses, user-ID (BSUID) identity linking |
 | `adapter-twilio` (3k) | `adapter/twilio` | ✅ SMS, MMS, RCS and WhatsApp over Programmable Messaging: signed webhooks, media both ways, rich cards through the Content API (cached by hash, plain-text fallback), templates, button taps, typing on WhatsApp/RCS, two-way history. Voice (TwiML) not yet ported |
 | `adapter-gchat` (≈5k) | `adapter/gchat` | ✅ HTTP endpoint (add-on event format) and Pub/Sub pushes of Workspace Events, each verified by its own token check (endpoint ID token, project-number token, push ID token); mentions, card clicks with form inputs, reactions, cards v2, posting in threads, ephemeral messages, edits, DMs (find or set up), history and thread listing, Workspace Events subscriptions kept alive per space, user name cache |
-| `adapter-discord`, `adapter-telegram` | `adapter/...` | planned |
+| `adapter-discord` (≈4.4k) | `adapter/discord` | ✅ Ed25519-signed interactions (buttons, selects, slash commands answered through the interaction), a native Gateway client (`RunGateway`: identify, heartbeats, resume, per-channel ordering), forwarded Gateway events from a TypeScript listener, mentions that start threads, reactions, embeds and Components v2 cards, files, edits, DMs, history and thread listing |
+| `adapter-telegram` | `adapter/telegram` | planned |
 | `adapter-github`, `adapter-gitlab`, `adapter-linear`, `adapter-notion` | `adapter/...` | planned |
 | `adapter-gmail`, `adapter-messenger`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
@@ -102,6 +103,26 @@ Google Chat, not yet ported or different on purpose:
   skips the thread roots that a filtered page left out; forward channel
   fetches read one page. Channel info has no member count.
 - `PostableMessage.Native` takes `[]gchat.CardV2`.
+
+Discord, not yet ported or different on purpose:
+
+- The Gateway is a client of its own (github.com/coder/websocket), not
+  discord.js. `RunGateway` delivers events directly and runs for as long as
+  its context; the serverless pattern of a short-lived listener that
+  forwards events to the webhook is not ported, but the webhook accepts
+  events forwarded by the TypeScript listener.
+- Bot token and application ID are strings, not functions.
+- Thread IDs are checked to be snowflakes, and a thread must belong to the
+  channel its ID names.
+- A channel's kind (thread or not) comes from Gateway events or a cached
+  channel lookup, so a forwarded message without `channel_type` still finds
+  its thread.
+- Components v2 cards also draw `Checkboxes` and `MultiSelect` (as
+  multi-value selects), and select picks fill `Values` and `MultiValues`.
+- Links written `<url>` or `[text](<url>)` keep that form for Markdown
+  postables only; the parsed tree does not keep it, so suppression is by URL.
+- `ListThreads` pages by offset; `PostableMessage.Native` takes a
+  `discord.MessagePayload`; attachments by URL return `ErrNotSupported`.
 
 Go additions beyond the TypeScript SDK, made for genbi-backend's move to
 chat-go:
