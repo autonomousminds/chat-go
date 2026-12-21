@@ -285,6 +285,18 @@ func (t *Thread) AllMessages(ctx context.Context) iter.Seq2[*Message, error] {
 	return t.iterate(ctx, Forward, 100)
 }
 
+// FetchMessages returns one page of the thread's messages, oldest first
+// within the page. For adapters that keep history in the state store
+// (Traits.PersistThreadHistory), a platform page with no messages is served
+// from that history instead.
+func (t *Thread) FetchMessages(ctx context.Context, opts FetchOptions) (*MessagePage, error) {
+	page, err := t.adapter.FetchMessages(ctx, t.id, opts)
+	if err != nil {
+		return nil, err
+	}
+	return t.chat.historyPage(ctx, t.adapter, t.id, page, opts)
+}
+
 // Participants returns the people, not bots, who wrote in the thread.
 func (t *Thread) Participants(ctx context.Context) ([]Author, error) {
 	seen := map[string]bool{}

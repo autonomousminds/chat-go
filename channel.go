@@ -99,6 +99,33 @@ func (ch *Channel) Info(ctx context.Context) (*ChannelInfo, error) {
 	return &ChannelInfo{ID: ch.id, IsDM: ch.isDM, Visibility: VisibilityUnknown}, nil
 }
 
+// FetchMessages returns one page of the channel's top-level messages,
+// oldest first within the page; see Thread.FetchMessages.
+func (ch *Channel) FetchMessages(ctx context.Context, opts FetchOptions) (*MessagePage, error) {
+	var page *MessagePage
+	var err error
+	if f, ok := ch.adapter.(ChannelFetcher); ok {
+		page, err = f.FetchChannelMessages(ctx, ch.id, opts)
+	} else {
+		page, err = ch.adapter.FetchMessages(ctx, ch.id, opts)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return ch.chat.historyPage(ctx, ch.adapter, ch.id, page, opts)
+}
+
+// ListThreads returns one page of the channel's threads, most recently
+// active first; limit zero means the adapter's default. It returns an error
+// wrapping ErrNotSupported on platforms that cannot list threads.
+func (ch *Channel) ListThreads(ctx context.Context, cursor string, limit int) (*ThreadPage, error) {
+	l, ok := ch.adapter.(ThreadLister)
+	if !ok {
+		return nil, NotSupported(ch.adapter.Name(), "listing threads")
+	}
+	return l.ListThreads(ctx, ch.id, cursor, limit)
+}
+
 // Messages iterates over the channel's top-level messages, newest first.
 func (ch *Channel) Messages(ctx context.Context) iter.Seq2[*Message, error] {
 	return func(yield func(*Message, error) bool) {

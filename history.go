@@ -25,6 +25,27 @@ func ThreadHistory(ctx context.Context, s StateStore, threadID string, limit int
 	return history(ctx, s, threadID, limit)
 }
 
+// historyPage returns page, or when it is empty and a has its history in
+// the state store, a page of that history for id: the newest opts.Limit
+// messages going backward, the oldest going forward.
+func (c *Chat) historyPage(ctx context.Context, a Adapter, id string, page *MessagePage, opts FetchOptions) (*MessagePage, error) {
+	if len(page.Messages) > 0 || opts.Cursor != "" || !c.traits(a).PersistThreadHistory {
+		return page, nil
+	}
+	cached, err := history(ctx, c.state, id, 0)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Limit > 0 && len(cached) > opts.Limit {
+		if opts.Direction == Forward {
+			cached = cached[:opts.Limit]
+		} else {
+			cached = cached[len(cached)-opts.Limit:]
+		}
+	}
+	return &MessagePage{Messages: cached}, nil
+}
+
 // appendHistory records m in the history of id, without its raw payload.
 func appendHistory(ctx context.Context, s StateStore, id string, m *Message) error {
 	stored := *m
