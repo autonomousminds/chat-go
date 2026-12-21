@@ -30,7 +30,8 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-notion` (≈2k) | `adapter/notion` | ✅ Signed webhooks with event dedupe and the verification handshake; comments on pages and on blocks, followed to their page; mention by name, every comment, or keywords; posting new discussions or replies (split at 1,900 characters), files and imported URLs as attachments, edits and deletes after an ownership check, streaming by timed edits, history both ways, a rate limiter and 429/529 retries, `Request` for other API calls |
 | `adapter-messenger` (≈1.4k) | `adapter/messenger` | ✅ Signed Page webhooks and the subscription handshake; messages, postbacks (chat callback data or legacy payloads) and reactions; text cut at 2,000 characters; cards as generic or button templates, or text; streaming sent once complete; typing and mark-seen; profiles for thread names; history recorded by the Chat |
 | `adapter-instagram` (≈1.5k) | `adapter/instagram` | ✅ Signed webhooks and the subscription handshake; messages with attachments and story replies, quick replies and postbacks as actions, reactions; plain text with links written out, cut at 1,000 bytes without breaking a URL; cards as quick replies, generic or button templates, or text; files uploaded and sent first; `PostHumanAgentMessage`; `ErrWindowClosed` for the 24-hour window; profiles; history recorded by the Chat |
-| `adapter-gmail`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
+| `adapter-gmail` (≈2.1k) | `adapter/gmail` | ✅ Label-based handoff: Pub/Sub pushes verified by ID token (or a custom verifier), `Watch` and `Sync` with the saved cursor, coalescing to the newest email of a conversation, durable delivered and failed receipts under the TypeScript state keys, a renewed sync lock, rescan of an expired cursor; replies with In-Reply-To and References, reply-all, recipient routes, `PostPrivate`, `Reply`, history paging, attachments restored from Gmail; the API client, MIME parsing and composing, and `Continuation` work without a Chat |
+| `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
 
 ## Translation rules
@@ -216,6 +217,24 @@ Instagram, not yet ported or different on purpose:
 - `toPlainTextWithLinks`, `formatPlainTextLink` and the URL-safe truncation
   of `@chat-adapter/shared` are `markdown.PlainTextWithLinks`,
   `markdown.LinkText` and `internal/linktext`.
+
+Gmail, not yet ported or different on purpose:
+
+- Configuration is explicit: no `GMAIL_*` environment variables. `Token`
+  (`StaticToken`, `TokenFunc` or any `TokenSource`) or `OAuth` supplies
+  access tokens; `VerifyRequest(r, body) error` is the custom verifier.
+- `postEphemeral` is `PostPrivate(ctx, threadID, address, m)`. The Chat's
+  ephemeral fallback opens a recipient route, so it starts a new email
+  instead of staying in the thread.
+- The Chat runs handlers in the background, so a handler that fails is not
+  recorded as a `handler` failure: its error goes to `Config.OnError`, and
+  the email counts as delivered.
+- `hasMixedThreadHistory` has no Go equivalent yet: it only matters to
+  `ai.decide`, which is not ported.
+- The MIME parser is the standard library's, with `golang.org/x/text` for
+  charsets; HTML-only email is read with `golang.org/x/net/html`'s tokenizer
+  instead of html-to-text. A sent message's `Raw` is its `*Reference`, not
+  the composed email parsed back.
 
 Notion, not yet ported or different on purpose:
 

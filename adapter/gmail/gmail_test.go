@@ -1,0 +1,792 @@
+package gmail
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/jwt"
+	"github.com/autonomousminds/chat-go/state/memory"
+)
+
+func TestThreadIDs(t *testing.T) {
+	b := newTestBot(t, nil)
+	a := b.adapter
+	id := a.ThreadIDString(ThreadID{ThreadID: "t1"})
+	if id != "gmail:YWdlbnRAZXhhbXBsZS5jb20:t1" {
+		t.Fatalf("thread ID %q", id)
+	}
+	dm, err := a.OpenDM(t.Context(), "Person@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.DecodeThreadID(dm); err != nil || got.Recipient != "Person@example.com" || !a.IsDM(dm) || a.IsDM(id) {
+		t.Errorf("route %q decodes to %+v, %v", dm, got, err)
+	}
+	other := "gmail:" + base64.RawURLEncoding.EncodeToString([]byte("other@example.com")) + ":t1"
+	if _, err := a.DecodeThreadID(other); !errors.Is(err, ErrOtherMailbox) {
+		t.Errorf("other mailbox: %v", err)
+	}
+	for _, bad := range []string{"slack:C1", id + "/x", a.channel() + ":dm:!!"} {
+		if _, err := a.DecodeThreadID(bad); !errors.Is(err, chat.ErrInvalidThreadID) {
+			t.Errorf("DecodeThreadID(%q) = %v", bad, err)
+		}
+	}
+	if _, err := a.OpenDM(t.Context(), "Two <a@example.com>, b@example.com"); !errors.Is(err, chat.ErrInvalidThreadID) {
+		t.Errorf("OpenDM of a list: %v", err)
+	}
+}
+
+func TestConfigIsChecked(t *testing.T) {
+	ok := testConfig("")
+	for name, change := range map[string]func(*Config){
+		"me":              func(c *Config) { c.Mailbox = "me" },
+		"label":           func(c *Config) { c.LabelID = "" },
+		"subscription":    func(c *Config) { c.Subscription = "gmail-webhook" },
+		"credentials":     func(c *Config) { c.Token = nil },
+		"audience":        func(c *Config) { c.PubSubAudience = "" },
+		"service account": func(c *Config) { c.PubSubServiceAccountEmail = "" },
+	} {
+		cfg := ok
+		change(&cfg)
+		if err := New(cfg).Initialize(t.Context(), nil); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	custom := ok
+	custom.PubSubAudience, custom.PubSubServiceAccountEmail = "", ""
+	custom.VerifyRequest = func(*http.Request, []byte) error { return nil }
+	if err := New(custom).Initialize(t.Context(), nil); err != nil {
+		t.Errorf("custom verifier: %v", err)
+	}
+}
+
+func TestWatchSeedsTheCursorOnce(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.profile = Profile{EmailAddress: "Agent@example.com", HistoryID: "50"}
+	b.api.watch = Watch{HistoryID: "100", Expiration: "1788481753000"}
+	if _, err := b.adapter.Watch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b.api.watch.HistoryID = "200"
+	w, err := b.adapter.Watch(t.Context())
+	if err != nil || w.HistoryID != "200" {
+		t.Fatal(w, err)
+	}
+	if got := b.state(t, "cursor"); got != `"100"` {
+		t.Errorf("cursor %s, want the first watch's", got)
+	}
+	if body := b.api.bodiesTo("POST watch"); len(body) != 2 || body[0] != `{"labelFilterBehavior":"include","labelIds":["Label_1"],"topicName":"projects/acme/topics/gmail"}` {
+		t.Errorf("watch bodies %v", body)
+	}
+	b.api.profile.EmailAddress = "someone@example.com"
+	if _, err := b.adapter.Watch(t.Context()); err == nil || !strings.Contains(err.Error(), "not the configured mailbox") {
+		t.Errorf("other account: %v", err)
+	}
+}
+
+func TestSyncHandsOffTheNewestEmailOfAConversation(t *testing.T) {
+	b := newTestBot(t, nil)
+	var got []*chat.Message
+	var replies []string
+	b.chat.OnMention(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		got = append(got, m)
+		sent, err := th.Post(ctx, chat.Markdown("Thanks, **on it**."))
+		if err == nil {
+			replies = append(replies, sent.ID)
+		}
+		return err
+	})
+	b.api.addEmail("m1", "t1", []string{"INBOX", "Label_1"}, "Message-ID: <m1@example.com>", "From: Ann <ann@example.com>", "Subject: help", "", "first")
+	b.api.addEmail("m2", "t1", []string{"INBOX", "Label_1"}, "Message-ID: <m2@example.com>", "From: Ann <ann@example.com>", "Subject: help", "References: <m1@example.com>", "", "second")
+	b.api.addEmail("m3", "t2", []string{"INBOX", "Label_1", "SPAM"}, "Message-ID: <m3@example.com>", "From: spam@example.com", "", "buy")
+	b.api.addEmail("m4", "t3", []string{"INBOX"}, "Message-ID: <m4@example.com>", "From: other@example.com", "", "unlabelled")
+	// Gmail lists the label on the newer message first, over two pages.
+	b.api.history = []History{
+		{History: []HistoryRecord{{ID: "101", LabelsAdded: []LabelsChange{{Message: Reference{ID: "m2", ThreadID: "t1"}, LabelIDs: []string{"Label_1"}}}}}, HistoryID: "102", NextPageToken: "p2"},
+		{History: []HistoryRecord{{ID: "102", MessagesAdded: []MessageChange{{Message: Reference{ID: "m1", ThreadID: "t1"}}, {Message: Reference{ID: "m3", ThreadID: "t2"}}, {Message: Reference{ID: "m4", ThreadID: "t3"}}}}}, HistoryID: "110"},
+	}
+	b.seedCursor(t, "100")
+	if err := b.adapter.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Text != "second" || got[0].Author.FullName != "Ann" || got[0].ID != b.adapter.encodeMessageID("m2") {
+		t.Fatalf("handed off %+v", got)
+	}
+	if b.state(t, "cursor") != `"110"` || b.state(t, "delivered:m1") != "true" || b.state(t, "delivered:m2") != "true" {
+		t.Errorf("state: cursor %s, m1 %s, m2 %s", b.state(t, "cursor"), b.state(t, "delivered:m1"), b.state(t, "delivered:m2"))
+	}
+	for _, id := range []string{"m3", "m4"} {
+		if b.api.fetched(id) {
+			t.Errorf("the body of %s was fetched", id)
+		}
+	}
+	// The reply continues the email being handled, without reading it again.
+	sent := b.api.sent()
+	if len(sent) != 1 || sent[0].ThreadID != "t1" {
+		t.Fatalf("sent %+v", sent)
+	}
+	reply := sent[0].Email
+	if addresses(reply.To)[0] != "ann@example.com" || reply.Subject != "help" || reply.References != "<m1@example.com> <m2@example.com>" || strings.TrimSpace(reply.Text) != "Thanks, **on it**." {
+		t.Errorf("reply %+v", reply)
+	}
+	if len(replies) != 1 || replies[0] != b.adapter.encodeMessageID("sent1") {
+		t.Errorf("replies %v", replies)
+	}
+
+	// The same changes again hand off nothing.
+	b.api.history = []History{{History: []HistoryRecord{{ID: "111", MessagesAdded: []MessageChange{{Message: Reference{ID: "m2", ThreadID: "t1"}}}}}, HistoryID: "112"}}
+	if err := b.adapter.Sync(t.Context()); err != nil || len(got) != 1 {
+		t.Errorf("redelivery: %d handed off, %v", len(got), err)
+	}
+}
+
+func TestSyncRechecksTheLabel(t *testing.T) {
+	b := newTestBot(t, nil)
+	var got int
+	b.chat.OnMention(func(context.Context, *chat.Thread, *chat.Message) error { got++; return nil })
+	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: a@example.com", "", "hi")
+	b.api.history = []History{{History: []HistoryRecord{{ID: "101", MessagesAdded: []MessageChange{{Message: Reference{ID: "m1", ThreadID: "t1"}}}}}, HistoryID: "101"}}
+	b.seedCursor(t, "100")
+	if err := b.adapter.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got != 0 || b.api.fetched("m1") {
+		t.Errorf("an email without the label was handed off or fetched")
+	}
+}
+
+func TestSyncRecordsEmailThatCannotBeParsed(t *testing.T) {
+	b := newTestBot(t, nil)
+	var got []string
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error { got = append(got, m.Text); return nil })
+	b.api.addEmail("m1", "t1", []string{"Label_1"}, "Message-ID: <m1@example.com>", "From: a@example.com", "", "older")
+	b.api.addRaw("m2", "t1", []string{"Label_1"}, base64.RawURLEncoding.EncodeToString([]byte("X-Big: "+strings.Repeat("a", maxHeaderSize)+"\r\n\r\nx")))
+	b.api.history = []History{{History: []HistoryRecord{{ID: "101", MessagesAdded: []MessageChange{{Message: Reference{ID: "m1", ThreadID: "t1"}}, {Message: Reference{ID: "m2", ThreadID: "t1"}}}}}, HistoryID: "105"}}
+	b.seedCursor(t, "100")
+	if err := b.adapter.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// The newer email failed, so the older one is not handed off instead.
+	if len(got) != 0 || b.state(t, "failed:m2") != `"format"` || b.state(t, "delivered:m1") != "true" || b.state(t, "cursor") != `"105"` {
+		t.Errorf("handed off %v; failed %s; m1 %s", got, b.state(t, "failed:m2"), b.state(t, "delivered:m1"))
+	}
+	if !strings.Contains(b.logs.String(), "messageId=m2") || strings.Contains(b.logs.String(), "older") {
+		t.Errorf("log %q", b.logs.String())
+	}
+}
+
+func TestSyncRescansAnExpiredCursor(t *testing.T) {
+	b := newTestBot(t, nil)
+	var got []string
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error { got = append(got, m.Text); return nil })
+	b.api.addEmail("m1", "t1", []string{"Label_1"}, "Message-ID: <m1@example.com>", "From: a@example.com", "", "labelled")
+	b.api.historyStatus = http.StatusNotFound
+	b.api.profile = Profile{EmailAddress: "agent@example.com", HistoryID: "900"}
+	b.api.listing = Listing{Messages: []Reference{{ID: "m1", ThreadID: "t1"}}}
+	b.seedCursor(t, "1")
+	if err := b.adapter.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || b.state(t, "cursor") != `"900"` {
+		t.Errorf("handed off %v; cursor %s", got, b.state(t, "cursor"))
+	}
+}
+
+func TestSyncNeedsACursorAndTheLock(t *testing.T) {
+	b := newTestBot(t, nil)
+	if err := b.adapter.Sync(t.Context()); !errors.Is(err, ErrNotWatched) {
+		t.Errorf("without a cursor: %v", err)
+	}
+	b.seedCursor(t, "100")
+	lock, err := b.store.AcquireLock(t.Context(), b.adapter.syncKey(""), time.Minute)
+	if err != nil || lock == nil {
+		t.Fatal(lock, err)
+	}
+	if err := b.adapter.Sync(t.Context()); !errors.Is(err, ErrSyncRunning) {
+		t.Errorf("while locked: %v", err)
+	}
+	if n := len(b.api.calls()); n != 0 {
+		t.Errorf("%d API calls", n)
+	}
+	_ = b.store.ReleaseLock(t.Context(), lock)
+	b.api.historyStatus = http.StatusInternalServerError
+	if err := b.adapter.Sync(t.Context()); err == nil {
+		t.Error("a failed history read was not returned")
+	}
+	if got := b.state(t, "cursor"); got != `"100"` {
+		t.Errorf("cursor moved to %s after a failure", got)
+	}
+	if lock, _ := b.store.AcquireLock(t.Context(), b.adapter.syncKey(""), time.Minute); lock == nil {
+		t.Error("the lock was not released")
+	}
+}
+
+func TestWebhook(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.seedCursor(t, "100")
+	b.api.history = []History{{HistoryID: "101"}}
+	push := pushBody("projects/acme/subscriptions/gmail", "agent@example.com", 101)
+	tests := []struct {
+		name  string
+		token string
+		body  string
+		want  int
+	}{
+		{"valid", b.idToken(t, nil), push, http.StatusNoContent},
+		{"no token", "", push, http.StatusUnauthorized},
+		{"other key", b.idTokenWith(t, otherKey(t), nil), push, http.StatusUnauthorized},
+		{"other audience", b.idToken(t, map[string]any{"aud": "https://evil.example"}), push, http.StatusUnauthorized},
+		{"other account", b.idToken(t, map[string]any{"email": "someone@acme.iam.gserviceaccount.com"}), push, http.StatusUnauthorized},
+		{"unverified email", b.idToken(t, map[string]any{"email_verified": false}), push, http.StatusUnauthorized},
+		{"expired", b.idToken(t, map[string]any{"exp": time.Now().Add(-time.Hour).Unix()}), push, http.StatusUnauthorized},
+		{"other subscription", b.idToken(t, nil), pushBody("projects/acme/subscriptions/other", "agent@example.com", 101), http.StatusForbidden},
+		{"other mailbox", b.idToken(t, nil), pushBody("projects/acme/subscriptions/gmail", "other@example.com", 101), http.StatusForbidden},
+		{"not a push", b.idToken(t, nil), `{"subscription":"projects/acme/subscriptions/gmail"}`, http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		r := httptest.NewRequest(http.MethodPost, "/webhooks/gmail", strings.NewReader(tt.body))
+		if tt.token != "" {
+			r.Header.Set("Authorization", "Bearer "+tt.token)
+		}
+		w := httptest.NewRecorder()
+		b.chat.Webhook("gmail").ServeHTTP(w, r)
+		if w.Code != tt.want {
+			t.Errorf("%s: status %d, want %d", tt.name, w.Code, tt.want)
+		}
+	}
+	w := httptest.NewRecorder()
+	b.chat.Webhook("gmail").ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/webhooks/gmail", nil))
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Errorf("GET: %d", w.Code)
+	}
+	// A failed synchronization asks Pub/Sub to retry.
+	b.api.historyStatus = http.StatusInternalServerError
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/gmail", strings.NewReader(push))
+	r.Header.Set("Authorization", "Bearer "+b.idToken(t, nil))
+	w = httptest.NewRecorder()
+	b.chat.Webhook("gmail").ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("failed sync: %d", w.Code)
+	}
+}
+
+func TestCustomVerifier(t *testing.T) {
+	var seen []byte
+	b := newTestBot(t, func(c *Config) {
+		c.PubSubAudience, c.PubSubServiceAccountEmail = "", ""
+		c.VerifyRequest = func(r *http.Request, body []byte) error {
+			seen = body
+			if r.Header.Get("X-Forwarder-Key") != "secret" {
+				return errors.New("unknown forwarder")
+			}
+			return nil
+		}
+	})
+	b.seedCursor(t, "100")
+	b.api.history = []History{{HistoryID: "101"}}
+	push := pushBody("projects/acme/subscriptions/gmail", "agent@example.com", 101)
+	for key, want := range map[string]int{"secret": http.StatusNoContent, "wrong": http.StatusUnauthorized} {
+		r := httptest.NewRequest(http.MethodPost, "/webhooks/gmail", strings.NewReader(push))
+		r.Header.Set("X-Forwarder-Key", key)
+		w := httptest.NewRecorder()
+		b.chat.Webhook("gmail").ServeHTTP(w, r)
+		if w.Code != want || string(seen) != push {
+			t.Errorf("key %s: status %d, want %d", key, w.Code, want)
+		}
+	}
+}
+
+func TestParseNotification(t *testing.T) {
+	for _, id := range []string{`"101"`, `101`} {
+		data := base64.StdEncoding.EncodeToString([]byte(`{"emailAddress":"Agent@Example.com","historyId":` + id + `}`))
+		n, err := ParseNotification([]byte(`{"subscription":"projects/a/subscriptions/b","message":{"messageId":"9","data":"` + data + `","publishTime":"2026-12-21T10:00:00Z","attributes":{"k":"v"}}}`))
+		if err != nil || n.EmailAddress != "agent@example.com" || n.HistoryID != "101" || n.MessageID != "9" || n.Attributes["k"] != "v" {
+			t.Errorf("historyId %s: %+v, %v", id, n, err)
+		}
+	}
+	for _, bad := range []string{`{}`, `{"subscription":"x","message":{"messageId":"1","data":"e30="}}`, `{"subscription":"projects/a/subscriptions/b","message":{"messageId":"1","data":"e30="}}`} {
+		if _, err := ParseNotification([]byte(bad)); err == nil {
+			t.Errorf("ParseNotification(%s) accepted it", bad)
+		}
+	}
+}
+
+func TestPostingOutsideAHandler(t *testing.T) {
+	b := newTestBot(t, func(c *Config) { c.ReplyAll = true })
+	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "To: agent@example.com, bob@example.com", "Subject: plan", "", "first")
+	b.api.addEmail("m2", "t1", []string{"SENT"}, "Message-ID: <m2@example.com>", "From: agent@example.com", "To: ann@example.com", "Subject: plan", "", "our reply")
+	th := b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"})
+	if _, err := b.adapter.PostMessage(t.Context(), th, chat.PostableMessage{Text: "update", Files: []chat.FileUpload{{Filename: "a.csv", MIMEType: "text/csv", Data: []byte("x,y")}}}); err != nil {
+		t.Fatal(err)
+	}
+	sent := b.api.sent()[0]
+	if sent.ThreadID != "t1" || !slices.Equal(addresses(sent.Email.To), []string{"ann@example.com", "bob@example.com"}) || sent.Email.References != "<m1@example.com>" ||
+		len(sent.Email.Attachments) != 1 || string(sent.Email.Attachments[0].Data) != "x,y" {
+		t.Errorf("sent %+v", sent.Email)
+	}
+
+	// A private email keeps the thread but goes to one person only.
+	if _, err := b.adapter.PostPrivate(t.Context(), th, "bob@example.com", chat.Text("Your code is 1234")); err != nil {
+		t.Fatal(err)
+	}
+	private := b.api.sent()[1]
+	if private.ThreadID != "t1" || !slices.Equal(addresses(private.Email.To), []string{"bob@example.com"}) || private.Email.Cc != nil ||
+		!strings.HasPrefix(private.Email.Text, "(private only)\n\nYour code") || private.Email.Subject != "plan" {
+		t.Errorf("private %+v", private.Email)
+	}
+
+	// A route starts a new email.
+	dm, _ := b.adapter.OpenDM(t.Context(), "carol@example.com")
+	sentDM, err := b.adapter.PostMessage(t.Context(), dm, chat.Text("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newEmail := b.api.sent()[2]
+	if newEmail.ThreadID != "" || newEmail.Email.Subject != "Private message" || sentDM.ThreadID != b.adapter.ThreadIDString(ThreadID{ThreadID: "new-thread"}) {
+		t.Errorf("new email %+v, sent %+v", newEmail, sentDM)
+	}
+
+	if _, err := b.adapter.PostMessage(t.Context(), th, chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{{URL: "https://x.dev/a.png"}}}); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("attachment by URL: %v", err)
+	}
+	b.api.addEmail("m9", "t9", []string{"SENT"}, "Message-ID: <m9@example.com>", "From: agent@example.com", "To: ann@example.com", "", "only ours")
+	if _, err := b.adapter.PostMessage(t.Context(), b.adapter.ThreadIDString(ThreadID{ThreadID: "t9"}), chat.Text("x")); !errors.Is(err, ErrNoIncomingMessage) {
+		t.Errorf("no incoming message: %v", err)
+	}
+}
+
+func TestStreamSendsOnce(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "", "hi")
+	th := b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"})
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		for _, s := range []string{"Part one, ", "part two."} {
+			if !yield(chat.TextChunk(s), nil) {
+				return
+			}
+		}
+	}
+	if _, err := b.adapter.Stream(t.Context(), th, chunks, chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	failing := func(yield func(chat.StreamChunk, error) bool) {
+		if yield(chat.TextChunk("partial"), nil) {
+			yield(chat.StreamChunk{}, errors.New("model failed"))
+		}
+	}
+	if _, err := b.adapter.Stream(t.Context(), th, failing, chat.StreamOptions{}); err == nil {
+		t.Error("a failed stream was sent")
+	}
+	if sent := b.api.sent(); len(sent) != 1 || strings.TrimSpace(sent[0].Email.Text) != "Part one, part two." {
+		t.Errorf("sent %+v", sent)
+	}
+}
+
+func TestHistoryPages(t *testing.T) {
+	b := newTestBot(t, nil)
+	for i := 1; i <= 5; i++ {
+		id := fmt.Sprintf("m%d", i)
+		b.api.addEmail(id, "t1", []string{"INBOX"}, "Message-ID: <"+id+"@example.com>", "From: ann@example.com", "", "text "+id)
+	}
+	th := b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"})
+	page, err := b.adapter.FetchMessages(t.Context(), th, chat.FetchOptions{Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if texts(page) != "text m4,text m5" || page.NextCursor != b.adapter.encodeMessageID("m4") {
+		t.Fatalf("newest page %q, cursor %q", texts(page), page.NextCursor)
+	}
+	page, err = b.adapter.FetchMessages(t.Context(), th, chat.FetchOptions{Limit: 2, Cursor: page.NextCursor})
+	if err != nil || texts(page) != "text m2,text m3" {
+		t.Errorf("older page %q, %v", texts(page), err)
+	}
+	page, err = b.adapter.FetchMessages(t.Context(), th, chat.FetchOptions{Limit: 3, Direction: chat.Forward})
+	if err != nil || texts(page) != "text m1,text m2,text m3" || page.NextCursor != b.adapter.encodeMessageID("m3") {
+		t.Errorf("forward page %q, %v", texts(page), err)
+	}
+	if _, err := b.adapter.FetchMessages(t.Context(), th, chat.FetchOptions{Cursor: b.adapter.encodeMessageID("gone")}); err == nil {
+		t.Error("a deleted cursor was accepted")
+	}
+	b.api.addEmail("x1", "t2", []string{"INBOX"}, "Message-ID: <x1@example.com>", "", "elsewhere")
+	if _, err := b.adapter.FetchMessage(t.Context(), th, b.adapter.encodeMessageID("x1")); err == nil {
+		t.Error("a message of another thread was returned")
+	}
+	dm, _ := b.adapter.OpenDM(t.Context(), "ann@example.com")
+	if page, err := b.adapter.FetchMessages(t.Context(), dm, chat.FetchOptions{}); err != nil || len(page.Messages) != 0 {
+		t.Errorf("route history %+v, %v", page, err)
+	}
+}
+
+func TestAttachmentsAreRestoredFromGmail(t *testing.T) {
+	b := newTestBot(t, nil)
+	raw, err := Compose(Outgoing{From: "ann@example.com", To: []Address{{Address: "agent@example.com"}}, Text: "see file",
+		Attachments: []File{{Filename: "r.pdf", MIMEType: "application/pdf", Data: []byte("%PDF")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.api.addRaw("m1", "t1", []string{"INBOX"}, raw)
+	m, err := b.adapter.FetchMessage(t.Context(), b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"}), b.adapter.encodeMessageID("m1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	att := m.Attachments[0]
+	if att.Type != chat.AttachmentFile || att.Name != "r.pdf" || att.Size != 4 || att.FetchMetadata["messageId"] != "m1" {
+		t.Fatalf("attachment %+v", att)
+	}
+	att.Fetch = nil
+	restored := b.adapter.RehydrateAttachment(att)
+	if data := readAll(t, restored); data != "%PDF" {
+		t.Errorf("restored %q", data)
+	}
+	att.FetchMetadata = map[string]string{"mailbox": "other@example.com", "messageId": "m1", "index": "0"}
+	if _, err := b.adapter.RehydrateAttachment(att).Fetch(t.Context()); !errors.Is(err, ErrOtherMailbox) {
+		t.Errorf("other mailbox: %v", err)
+	}
+}
+
+func TestErrors(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.historyStatus = http.StatusTooManyRequests
+	b.api.retryAfter = "9"
+	_, err := b.adapter.Client().History(t.Context(), HistoryOptions{StartHistoryID: "1"})
+	var rl *chat.RateLimitError
+	if !errors.As(err, &rl) || rl.RetryAfter != 9*time.Second {
+		t.Errorf("rate limit: %v", err)
+	}
+
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.Form.Get("refresh_token") == "revoked" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"access_token":"at-`+r.Form.Get("refresh_token")+`","expires_in":3600}`)
+	}))
+	t.Cleanup(tokens.Close)
+	src := RefreshTokenSource(OAuthConfig{ClientID: "c", ClientSecret: "s", RefreshToken: "good", TokenURL: tokens.URL})
+	for range 2 {
+		if tok, err := src.Token(t.Context()); err != nil || tok != "at-good" {
+			t.Errorf("token %q, %v", tok, err)
+		}
+	}
+	_, err = RefreshTokenSource(OAuthConfig{ClientID: "c", ClientSecret: "s", RefreshToken: "revoked", TokenURL: tokens.URL}).Token(t.Context())
+	if apiErr, ok := errors.AsType[*APIError](err); !ok || !apiErr.AuthFailed() {
+		t.Errorf("revoked: %v", err)
+	}
+}
+
+type testBot struct {
+	chat    *chat.Chat
+	adapter *Adapter
+	api     *fakeGmail
+	store   *memory.Store
+	key     *rsa.PrivateKey
+	logs    *strings.Builder
+}
+
+func testConfig(apiURL string) Config {
+	return Config{
+		Mailbox:                   "Agent@example.com",
+		LabelID:                   "Label_1",
+		Token:                     StaticToken("gmail-token"),
+		Subscription:              "projects/acme/subscriptions/gmail",
+		TopicName:                 "projects/acme/topics/gmail",
+		PubSubAudience:            "https://bot.example.com/webhooks/gmail",
+		PubSubServiceAccountEmail: "gmail-push@acme.iam.gserviceaccount.com",
+		APIURL:                    apiURL,
+	}
+}
+
+func newTestBot(t *testing.T, configure func(*Config)) *testBot {
+	t.Helper()
+	api := newFakeGmail(t)
+	cfg := testConfig(api.srv.URL + "/gmail/v1")
+	if configure != nil {
+		configure(&cfg)
+	}
+	a := New(cfg)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.keys = staticKeys{"k1": &key.PublicKey}
+	store := memory.New()
+	logs := &strings.Builder{}
+	var logMu sync.Mutex
+	c, err := chat.New(t.Context(), chat.Config{
+		UserName: "agent",
+		Adapters: []chat.Adapter{a},
+		State:    store,
+		Go:       func(task func()) { task() },
+		Logger:   slog.New(slog.NewTextHandler(lockedWriter{logs, &logMu}, nil)),
+		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Shutdown(context.Background()) })
+	return &testBot{chat: c, adapter: a, api: api, store: store, key: key, logs: logs}
+}
+
+func (b *testBot) seedCursor(t *testing.T, cursor string) {
+	t.Helper()
+	if err := b.store.Set(t.Context(), b.adapter.syncKey("cursor"), jsonString(cursor), 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (b *testBot) state(t *testing.T, suffix string) string {
+	t.Helper()
+	v, err := b.store.Get(t.Context(), b.adapter.syncKey(suffix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(v)
+}
+
+// idToken is a Pub/Sub push token, with claims changed by changes.
+func (b *testBot) idToken(t *testing.T, changes map[string]any) string {
+	return b.idTokenWith(t, b.key, changes)
+}
+
+func (b *testBot) idTokenWith(t *testing.T, key *rsa.PrivateKey, changes map[string]any) string {
+	t.Helper()
+	claims := map[string]any{
+		"iss": "https://accounts.google.com", "aud": "https://bot.example.com/webhooks/gmail", "sub": "1234",
+		"email": "gmail-push@acme.iam.gserviceaccount.com", "email_verified": true,
+		"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
+	}
+	for k, v := range changes {
+		claims[k] = v
+	}
+	tok, err := jwt.Sign(key, "k1", claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+func otherKey(t *testing.T) *rsa.PrivateKey {
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func pushBody(subscription, mailbox string, historyID int) string {
+	data := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, `{"emailAddress":%q,"historyId":%d}`, mailbox, historyID))
+	return fmt.Sprintf(`{"subscription":%q,"message":{"messageId":"m-1","data":%q,"publishTime":"2026-12-21T10:00:00Z"}}`, subscription, data)
+}
+
+type staticKeys map[string]*rsa.PublicKey
+
+func (k staticKeys) Key(_ context.Context, kid string) (*jwt.Key, error) {
+	if pub, ok := k[kid]; ok {
+		return &jwt.Key{Public: pub}, nil
+	}
+	return nil, errors.New("unknown key")
+}
+
+type lockedWriter struct {
+	b  *strings.Builder
+	mu *sync.Mutex
+}
+
+func (w lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func texts(p *chat.MessagePage) string {
+	var out []string
+	for _, m := range p.Messages {
+		out = append(out, m.Text)
+	}
+	return strings.Join(out, ",")
+}
+
+func readAll(t *testing.T, att chat.Attachment) string {
+	t.Helper()
+	r, err := att.Fetch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// fakeGmail is the Gmail API for the mailbox agent@example.com.
+type fakeGmail struct {
+	srv *httptest.Server
+
+	mu            sync.Mutex
+	messages      map[string]*Message
+	threads       map[string][]string
+	profile       Profile
+	watch         Watch
+	history       []History // pages, in order
+	historyStatus int
+	retryAfter    string
+	listing       Listing
+	log           []string
+	bodies        map[string][]string
+	sends         []sentEmail
+}
+
+type sentEmail struct {
+	ThreadID string
+	Email    *Email
+}
+
+func newFakeGmail(t *testing.T) *fakeGmail {
+	f := &fakeGmail{messages: map[string]*Message{}, threads: map[string][]string{}, bodies: map[string][]string{},
+		profile: Profile{EmailAddress: "agent@example.com", HistoryID: "1"}, watch: Watch{HistoryID: "1", Expiration: "1"}}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeGmail) addEmail(id, threadID string, labels []string, lines ...string) {
+	f.addRaw(id, threadID, labels, base64.RawURLEncoding.EncodeToString([]byte(strings.Join(lines, "\r\n"))))
+}
+
+func (f *fakeGmail) addRaw(id, threadID string, labels []string, raw string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.messages[id] = &Message{Reference: Reference{ID: id, ThreadID: threadID, LabelIDs: labels}, InternalDate: "1788481753000", Raw: raw}
+	f.threads[threadID] = append(f.threads[threadID], id)
+}
+
+func (f *fakeGmail) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer gmail-token" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	path, ok := strings.CutPrefix(r.URL.Path, "/gmail/v1/users/agent@example.com/")
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	call := r.Method + " " + path
+	f.log = append(f.log, call+"?"+r.URL.RawQuery)
+	body, _ := io.ReadAll(r.Body)
+	f.bodies[call] = append(f.bodies[call], string(body))
+	reply := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	q := r.URL.Query()
+	switch {
+	case call == "GET profile":
+		reply(f.profile)
+	case call == "POST watch":
+		reply(f.watch)
+	case call == "GET history":
+		if f.historyStatus != 0 {
+			w.Header().Set("Retry-After", f.retryAfter)
+			w.WriteHeader(f.historyStatus)
+			return
+		}
+		if q.Get("labelId") != "Label_1" && q.Get("labelId") != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		i := 0
+		if tok := q.Get("pageToken"); tok != "" {
+			fmt.Sscanf(tok, "p%d", &i)
+			i--
+		}
+		if i >= len(f.history) {
+			reply(History{HistoryID: q.Get("startHistoryId")})
+			return
+		}
+		reply(f.history[i])
+	case call == "GET messages":
+		reply(f.listing)
+	case call == "POST messages/send":
+		var req struct{ Raw, ThreadID string }
+		_ = json.Unmarshal(body, &req)
+		e, err := ParseMessage(&Message{Reference: Reference{ID: "sent", ThreadID: req.ThreadID}, Raw: req.Raw})
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		f.sends = append(f.sends, sentEmail{ThreadID: req.ThreadID, Email: e})
+		threadID := req.ThreadID
+		if threadID == "" {
+			threadID = "new-thread"
+		}
+		reply(Reference{ID: fmt.Sprintf("sent%d", len(f.sends)), ThreadID: threadID})
+	case strings.HasPrefix(path, "messages/") && r.Method == http.MethodGet:
+		m, ok := f.messages[strings.TrimPrefix(path, "messages/")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if q.Get("format") == "minimal" {
+			reply(m.Reference)
+			return
+		}
+		reply(m)
+	case strings.HasPrefix(path, "threads/"):
+		id := strings.TrimPrefix(path, "threads/")
+		ids, ok := f.threads[id]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		th := Thread{ID: id}
+		for _, m := range ids {
+			th.Messages = append(th.Messages, Reference{ID: m, ThreadID: id})
+		}
+		reply(th)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (f *fakeGmail) calls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.log)
+}
+
+func (f *fakeGmail) bodiesTo(call string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.bodies[call])
+}
+
+func (f *fakeGmail) sent() []sentEmail {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.sends)
+}
+
+// fetched reports whether a message's MIME source was read.
+func (f *fakeGmail) fetched(id string) bool {
+	want := "GET messages/" + id + "?" + url.Values{"format": {"raw"}}.Encode()
+	return slices.Contains(f.calls(), want)
+}
