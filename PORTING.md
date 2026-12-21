@@ -18,7 +18,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-shared` | `adapter/internal/shared` | planned |
 | `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | ✅ all pass the `statetest` conformance suite; redis uses go-redis (any `UniversalClient`), pg uses `database/sql` with any driver. ioredis needs no port. |
 | `adapter-slack` (16.5k) | `adapter/slack` | 🟡 core ported: webhooks, events, interactivity, slash commands, posting, cards, modals, fetching, multi-workspace installs, native streaming |
-| `adapter-teams` (9k) | `adapter/teams` | planned |
+| `adapter-teams` (9k) | `adapter/teams` | 🟡 core ported: Bot Framework token checks, messages, edits, reactions, card actions, dialogs, typeahead, feedback, installs, posting, DMs, native streaming in 1:1 chats |
 | `adapter-whatsapp` (4k), `adapter-twilio` (3k) | `adapter/whatsapp`, `adapter/twilio` | planned |
 | `adapter-gchat`, `adapter-discord`, `adapter-telegram` | `adapter/...` | planned |
 | `adapter-github`, `adapter-gitlab`, `adapter-linear`, `adapter-notion` | `adapter/...` | planned |
@@ -62,3 +62,12 @@ Slack, not yet ported:
   `user_change` events.
 - Configurable feedback buttons and caller-supplied stream-end blocks.
 - The mrkdwn parse budget beyond the 16 KiB length cap.
+
+Teams, not yet ported:
+
+- Microsoft Graph: message history (FetchMessages, channel messages, thread
+  lists, channel info), user lookup with email, and Graph-hosted files.
+- Agent 365 (Entra-issued) inbound tokens, and certificate credentials.
+- Targeted (ephemeral) messages and the post-ephemeral fallback.
+- Raw Adaptive Card messages (`adaptiveCard` postables) and the
+  dependency-free `cards-primitives` subpath.

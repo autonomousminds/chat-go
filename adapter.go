@@ -75,7 +75,8 @@ type Adapter interface {
 // The Process methods return quickly: handlers run in the background, so the
 // adapter can acknowledge the webhook within the platform's deadline.
 type Host interface {
-	// ProcessMessage delivers a new message.
+	// ProcessMessage delivers a new message. The Chat owns m from then on:
+	// the adapter must not read or change it.
 	ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message)
 	// ProcessMessageUpdated delivers an edited message. previous is nil when
 	// the platform does not send the old version.

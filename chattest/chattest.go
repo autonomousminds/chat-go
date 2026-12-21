@@ -79,7 +79,9 @@ func (a *Adapter) ReceiveFrom(ctx context.Context, threadID string, author chat.
 	a.mu.Lock()
 	a.history[threadID] = append(a.history[threadID], m)
 	a.mu.Unlock()
-	host.ProcessMessage(ctx, a, threadID, m)
+	// The Chat owns what it is given, so it gets its own copy.
+	delivered := *m
+	host.ProcessMessage(ctx, a, threadID, &delivered)
 	return m
 }
 
