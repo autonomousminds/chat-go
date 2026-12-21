@@ -16,7 +16,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `chat/src/ai` | `ai` | planned |
 | `chat/src/otel` | `otel` | planned |
 | `adapter-shared` | `adapter/internal/shared` | planned |
-| `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | 🟡 memory ✅ with the `statetest` conformance suite; redis, pg next |
+| `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | ✅ all pass the `statetest` conformance suite; redis uses go-redis (any `UniversalClient`), pg uses `database/sql` with any driver. ioredis needs no port. |
 | `adapter-slack` (16.5k) | `adapter/slack` | planned, first adapter |
 | `adapter-teams` (9k) | `adapter/teams` | planned |
 | `adapter-whatsapp` (4k), `adapter-twilio` (3k) | `adapter/whatsapp`, `adapter/twilio` | planned |
@@ -47,3 +47,5 @@ Known gaps, to close before calling the core complete:
 - Cancellation scopes beyond a single turn.
 - `PostableObject`, `Plan` and `StreamingPlan`.
 - The `history`/transcripts API, `ai` and `otel` packages.
+- `state/pg` does not yet check table grants at start-up, as the TypeScript
+  adapter's `verifySchema` does.
