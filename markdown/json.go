@@ -114,7 +114,11 @@ func decode(j *jsonNode) []Node {
 	case "blockquote":
 		return []Node{&Blockquote{kids}}
 	case "list":
-		return []Node{&List{Container: kids, Ordered: deref(j.Ordered), Start: deref(j.Start), Spread: deref(j.Spread)}}
+		l := &List{Container: kids, Ordered: deref(j.Ordered), Start: deref(j.Start), Spread: deref(j.Spread)}
+		if l.Ordered && j.Start == nil {
+			l.Start = 1 // mdast's default
+		}
+		return []Node{l}
 	case "listItem":
 		return []Node{&ListItem{Container: kids, Spread: deref(j.Spread), Checked: j.Checked}}
 	case "code":

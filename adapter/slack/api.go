@@ -1,0 +1,341 @@
+package slack
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+)
+
+// DefaultAPIURL is the base URL of the Slack Web API.
+const DefaultAPIURL = "https://slack.com/api/"
+
+// A Client calls the Slack Web API. The adapter makes one from its Config;
+// Adapter.Client returns it for calls the adapter does not wrap.
+//
+// A Client is safe for concurrent use.
+type Client struct {
+	httpClient *http.Client
+	apiURL     string
+	token      func(context.Context) (string, error)
+}
+
+// Args are the arguments of a Web API call. Strings, numbers and booleans
+// are sent as they are; any other value is sent as JSON. Nil values are
+// left out.
+type Args map[string]any
+
+// Response is the envelope of every Web API response. Embed it in the
+// struct a call decodes into.
+type Response struct {
+	OK               bool   `json:"ok"`
+	Error            string `json:"error,omitempty"`
+	Needed           string `json:"needed,omitempty"`
+	Provided         string `json:"provided,omitempty"`
+	ResponseMetadata struct {
+		NextCursor string   `json:"next_cursor,omitempty"`
+		Messages   []string `json:"messages,omitempty"`
+		Warnings   []string `json:"warnings,omitempty"`
+	} `json:"response_metadata"`
+}
+
+// Call calls the Web API method with args and decodes the response into
+// out, which must embed Response; nil discards it. The token comes from
+// the context (see WithToken) or from the adapter's Config.
+//
+// A response with ok false returns a *chat.PlatformError whose Code is
+// Slack's error, such as "channel_not_found". HTTP 429 returns a
+// *chat.RateLimitError.
+func (c *Client) Call(ctx context.Context, method string, args Args, out any) error {
+	token, err := c.tokenFor(ctx)
+	if err != nil {
+		return err
+	}
+	form, err := encodeArgs(args)
+	if err != nil {
+		return &chat.PlatformError{Adapter: "slack", Op: method, Err: err}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL+method, strings.NewReader(form))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return &chat.PlatformError{Adapter: "slack", Op: method, Err: err}
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
+	if err != nil {
+		return &chat.PlatformError{Adapter: "slack", Op: method, StatusCode: resp.StatusCode, Err: err}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return &chat.RateLimitError{
+			RetryAfter: retryAfter(resp.Header.Get("Retry-After")),
+			Err:        &chat.PlatformError{Adapter: "slack", Op: method, Code: "ratelimited", StatusCode: resp.StatusCode},
+		}
+	}
+	var env Response
+	if err := json.Unmarshal(body, &env); err != nil {
+		return &chat.PlatformError{Adapter: "slack", Op: method, StatusCode: resp.StatusCode, Err: err}
+	}
+	if resp.StatusCode != http.StatusOK || !env.OK {
+		code := env.Error
+		if code == "" {
+			code = "unknown_error"
+		}
+		perr := &chat.PlatformError{Adapter: "slack", Op: method, Code: code, StatusCode: resp.StatusCode}
+		if code == "ratelimited" {
+			return &chat.RateLimitError{Err: perr}
+		}
+		return perr
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return &chat.PlatformError{Adapter: "slack", Op: method, Err: err}
+	}
+	return nil
+}
+
+// WithToken returns a context whose Slack calls use token. The adapter sets
+// it for each event from a workspace that installed the app (see
+// Installation); call it yourself to act for a given workspace outside an
+// event.
+func WithToken(ctx context.Context, token string) context.Context {
+	return context.WithValue(ctx, tokenKey{}, token)
+}
+
+// TokenFrom returns the token WithToken stored in ctx.
+func TokenFrom(ctx context.Context) (string, bool) {
+	t, ok := ctx.Value(tokenKey{}).(string)
+	return t, ok && t != ""
+}
+
+type tokenKey struct{}
+
+// uploadFile is a file to share with uploadFiles.
+type uploadFile struct {
+	name, title, altText string
+	data                 []byte
+}
+
+// uploadFiles shares files in channelID (and thread threadTS, if set)
+// using Slack's external upload flow, and returns their file IDs.
+func (c *Client) uploadFiles(ctx context.Context, files []uploadFile, channelID, threadTS string, blocks any) ([]string, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	token, err := c.tokenFor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	type uploaded struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	shared := make([]uploaded, 0, len(files))
+	for _, f := range files {
+		var up struct {
+			Response
+			UploadURL string `json:"upload_url"`
+			FileID    string `json:"file_id"`
+		}
+		args := Args{"filename": f.name, "length": len(f.data)}
+		if f.altText != "" {
+			args["alt_txt"] = f.altText
+		}
+		if err := c.Call(ctx, "files.getUploadURLExternal", args, &up); err != nil {
+			return nil, err
+		}
+		if up.UploadURL == "" || up.FileID == "" {
+			return nil, &chat.PlatformError{Adapter: "slack", Op: "files.getUploadURLExternal", Err: errors.New("no upload URL in response")}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, up.UploadURL, bytes.NewReader(f.data))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/octet-stream")
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, &chat.PlatformError{Adapter: "slack", Op: "files.upload", Err: err}
+		}
+		io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseSize))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, &chat.PlatformError{Adapter: "slack", Op: "files.upload", StatusCode: resp.StatusCode}
+		}
+		title := f.title
+		if title == "" {
+			title = f.name
+		}
+		shared = append(shared, uploaded{up.FileID, title})
+	}
+	args := Args{"files": shared, "channel_id": channelID}
+	if threadTS != "" {
+		args["thread_ts"] = threadTS
+	}
+	if blocks != nil {
+		args["blocks"] = blocks
+	}
+	if err := c.Call(ctx, "files.completeUploadExternal", args, nil); err != nil {
+		return nil, err
+	}
+	ids := make([]string, len(shared))
+	for i, s := range shared {
+		ids[i] = s.ID
+	}
+	return ids, nil
+}
+
+// fetchFile downloads a file Slack hosts. It sends the token only to
+// Slack's own file hosts.
+func (c *Client) fetchFile(ctx context.Context, fileURL string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.isAuthURL(fileURL) {
+		token, err := c.tokenFor(ctx)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, &chat.PlatformError{Adapter: "slack", Op: "files.fetch", Err: err}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &chat.PlatformError{Adapter: "slack", Op: "files.fetch", StatusCode: resp.StatusCode}
+	}
+	return io.ReadAll(resp.Body)
+}
+
+// postResponseURL posts payload to an interaction's response_url, which
+// must be one of Slack's hosts.
+func (c *Client) postResponseURL(ctx context.Context, responseURL string, payload any) error {
+	if !isTrustedResponseURL(responseURL) {
+		return &chat.PlatformError{Adapter: "slack", Op: "response_url", Err: fmt.Errorf("untrusted response URL %q", responseURL)}
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, responseURL, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return &chat.PlatformError{Adapter: "slack", Op: "response_url", Err: err}
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseSize))
+	if resp.StatusCode != http.StatusOK {
+		return &chat.PlatformError{Adapter: "slack", Op: "response_url", StatusCode: resp.StatusCode}
+	}
+	return nil
+}
+
+func (c *Client) tokenFor(ctx context.Context) (string, error) {
+	if t, ok := TokenFrom(ctx); ok {
+		return t, nil
+	}
+	if c.token == nil {
+		return "", ErrNoToken
+	}
+	return c.token(ctx)
+}
+
+// isAuthURL reports whether u is on one of Slack's file hosts, or on the
+// configured API host, where the bot token may be sent.
+func (c *Client) isAuthURL(u string) bool {
+	origin := originOf(u)
+	if origin == "" {
+		return false
+	}
+	switch origin {
+	case "https://files.slack.com", "https://files.slack-gov.com",
+		"https://slack-files.com", "https://slack-files-gov.com",
+		"https://slack.com", "https://slack-gov.com":
+		return true
+	}
+	return origin == originOf(c.apiURL)
+}
+
+func originOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func isTrustedResponseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "hooks.slack.com", "hooks.slack-gov.com":
+		return true
+	}
+	return false
+}
+
+// encodeArgs encodes args as a form, the encoding every Web API method
+// accepts.
+func encodeArgs(args Args) (string, error) {
+	form := url.Values{}
+	for k, v := range args {
+		switch v := v.(type) {
+		case nil:
+			continue
+		case string:
+			form.Set(k, v)
+		case bool:
+			form.Set(k, strconv.FormatBool(v))
+		case int:
+			form.Set(k, strconv.Itoa(v))
+		case int64:
+			form.Set(k, strconv.FormatInt(v, 10))
+		case float64:
+			form.Set(k, strconv.FormatFloat(v, 'f', -1, 64))
+		case json.RawMessage:
+			form.Set(k, string(v))
+		default:
+			b, err := json.Marshal(v)
+			if err != nil {
+				return "", fmt.Errorf("encoding argument %s: %w", k, err)
+			}
+			form.Set(k, string(b))
+		}
+	}
+	return form.Encode(), nil
+}
+
+func retryAfter(header string) time.Duration {
+	secs, err := strconv.Atoi(strings.TrimSpace(header))
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// maxResponseSize bounds how much of a response body is read.
+const maxResponseSize = 32 << 20
