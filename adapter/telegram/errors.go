@@ -75,7 +75,10 @@ func richUnavailable(err error, method string) bool {
 		return false
 	}
 	d := strings.ToLower(e.Description)
-	return (strings.Contains(d, "method") && strings.Contains(d, "not found")) ||
+	// A Bot API without rich messages knows editMessageText but ignores
+	// rich_message, so an edit with only that has no text.
+	richOnlyEdit := method == "editMessageText" && strings.Contains(d, "text is empty")
+	return richOnlyEdit || (strings.Contains(d, "method") && strings.Contains(d, "not found")) ||
 		(strings.Contains(d, "rich message") && strings.Contains(d, "unsupported"))
 }
 

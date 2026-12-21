@@ -26,8 +26,8 @@ func (a *Adapter) FetchChannelMessages(_ context.Context, channelID string, opts
 
 // FetchMessage implements chat.MessageFetcher, from the messages this
 // process has seen. It returns nil when the message is not among them.
-func (a *Adapter) FetchMessage(_ context.Context, _, msgID string) (*chat.Message, error) {
-	return a.cache.get(msgID), nil
+func (a *Adapter) FetchMessage(_ context.Context, threadID, msgID string) (*chat.Message, error) {
+	return a.cache.get(threadID, msgID), nil
 }
 
 // FetchThread implements chat.Adapter.

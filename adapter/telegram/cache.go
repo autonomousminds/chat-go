@@ -26,7 +26,7 @@ type messageCache struct {
 
 	mu      sync.Mutex
 	threads map[string][]*chat.Message
-	// where maps a message ID to its thread.
+	// where maps a message's key, from whereKey, to its thread.
 	where map[string]string
 	size  int
 }
@@ -46,7 +46,7 @@ func (c *messageCache) put(m *chat.Message) {
 	m = shallowCopy(m)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if thread, ok := c.where[m.ID]; ok {
+	if thread, ok := c.where[whereKey(m.ThreadID, m.ID)]; ok {
 		c.removeLocked(thread, m.ID)
 	}
 	msgs := c.threads[m.ThreadID]
@@ -56,7 +56,7 @@ func (c *messageCache) put(m *chat.Message) {
 		i++
 	}
 	c.threads[m.ThreadID] = slices.Insert(msgs, i, m)
-	c.where[m.ID] = m.ThreadID
+	c.where[whereKey(m.ThreadID, m.ID)] = m.ThreadID
 	c.size++
 	if len(c.threads[m.ThreadID]) > c.perThread {
 		c.removeLocked(m.ThreadID, c.threads[m.ThreadID][0].ID)
@@ -72,11 +72,12 @@ func (c *messageCache) put(m *chat.Message) {
 	}
 }
 
-// get returns the cached message with the ID, or nil.
-func (c *messageCache) get(id string) *chat.Message {
+// get returns the cached message with the ID in threadID's conversation,
+// or nil.
+func (c *messageCache) get(threadID, id string) *chat.Message {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	thread, ok := c.where[id]
+	thread, ok := c.where[whereKey(threadID, id)]
 	if !ok {
 		return nil
 	}
@@ -88,11 +89,11 @@ func (c *messageCache) get(id string) *chat.Message {
 	return nil
 }
 
-// remove drops the message with the ID.
-func (c *messageCache) remove(id string) {
+// remove drops the message with the ID in threadID's conversation.
+func (c *messageCache) remove(threadID, id string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if thread, ok := c.where[id]; ok {
+	if thread, ok := c.where[whereKey(threadID, id)]; ok {
 		c.removeLocked(thread, id)
 	}
 }
@@ -109,8 +110,17 @@ func (c *messageCache) removeLocked(thread, id string) {
 	} else {
 		c.threads[thread] = msgs
 	}
-	delete(c.where, id)
+	delete(c.where, whereKey(thread, id))
 	c.size--
+}
+
+// whereKey keys a message by its ID and its business connection: a
+// customer's chat through a business has the chat ID and message numbers
+// of the customer's own chat with the bot. The connection, unlike the
+// thread, does not change between a message and its topic.
+func whereKey(threadID, id string) string {
+	t, _ := DecodeThreadID(threadID)
+	return t.BusinessConnectionID + "|" + id
 }
 
 // thread returns a copy of a thread's messages, oldest first.

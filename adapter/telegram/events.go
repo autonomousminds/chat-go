@@ -48,7 +48,10 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) {
 	if u.Message != nil && u.Message.MediaGroupID == "" {
 		handled = a.slashCommand(ctx, host, u.Message, threadOf(u.Message, nil).String())
 	}
-	if msg != nil && !handled {
+	switch {
+	case msg != nil && (u.EditedMessage != nil || u.EditedChannelPost != nil):
+		a.edited(ctx, host, msg, threadOf(msg, nil).String())
+	case msg != nil && !handled:
 		a.incoming(ctx, host, msg, threadOf(msg, nil).String())
 	}
 	if u.CallbackQuery != nil {
@@ -101,6 +104,16 @@ func (a *Adapter) incoming(ctx context.Context, host chat.Host, m *Message, thre
 	parsed := a.parseMessage(m, threadID, nil)
 	a.cache.put(parsed)
 	host.ProcessMessage(ctx, a, threadID, parsed)
+}
+
+// edited delivers an edited message with the version it replaces, when the
+// adapter has seen that one. Telegram sends an edit with the original's
+// message ID, so as a new message it would be dropped as a duplicate.
+func (a *Adapter) edited(ctx context.Context, host chat.Host, m *Message, threadID string) {
+	parsed := a.parseMessage(m, threadID, nil)
+	previous := a.cache.get(threadID, parsed.ID)
+	a.cache.put(parsed)
+	host.ProcessMessageUpdated(ctx, a, threadID, parsed, previous)
 }
 
 // typeInPrivate shows the typing indicator while a private message is
@@ -366,13 +379,14 @@ func (a *Adapter) businessMessage(ctx context.Context, host chat.Host, m *Messag
 		return nil
 	}
 	threadID := ThreadID{ChatID: strconv.FormatInt(m.Chat.ID, 10), BusinessConnectionID: m.BusinessConnectionID}.String()
-	if m.MediaGroupID != "" {
+	switch {
+	case isEdit:
+		a.edited(ctx, host, m, threadID)
+	case m.MediaGroupID != "":
 		return a.collectMediaGroup(ctx, host, m, threadID)
+	case !a.slashCommand(ctx, host, m, threadID):
+		a.incoming(ctx, host, m, threadID)
 	}
-	if !isEdit && a.slashCommand(ctx, host, m, threadID) {
-		return nil
-	}
-	a.incoming(ctx, host, m, threadID)
 	return nil
 }
 

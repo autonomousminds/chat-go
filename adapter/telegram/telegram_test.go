@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -324,6 +325,22 @@ func TestStreamEditsOneMessage(t *testing.T) {
 	}
 }
 
+func TestRichEditFallsBackOnABotAPIWithoutRichMessages(t *testing.T) {
+	b := newTestBot(t, Config{})
+	// An older Bot API ignores rich_message and finds no text.
+	b.api.failOnce("editMessageText", http.StatusBadRequest, "Bad Request: message text is empty")
+	if _, err := b.adapter.EditMessage(t.Context(), "telegram:-100", "-100:7", chat.Markdown("**done**")); err != nil {
+		t.Fatal(err)
+	}
+	edits := b.api.callsTo("editMessageText")
+	if len(edits) != 2 || edits[0].JSON["rich_message"] == nil || edits[1].JSON["text"] != "*done*" {
+		t.Fatalf("edits %v", edits)
+	}
+	if !b.adapter.richOff.Load() {
+		t.Error("the adapter keeps trying rich messages")
+	}
+}
+
 func TestStreamWaitsOutARateLimitBeforeTheLastEdit(t *testing.T) {
 	b := newTestBot(t, Config{StreamingEditInterval: -1})
 	b.adapter.richOff.Store(true)
@@ -400,6 +417,47 @@ func TestBusinessMessagesAreAnsweredThroughTheConnection(t *testing.T) {
 	sends := b.api.callsTo("sendMessage")
 	if len(sends) != 1 || sends[0].JSON["business_connection_id"] != "conn" || sends[0].JSON["chat_id"] != "800" {
 		t.Errorf("sends %v", sends)
+	}
+}
+
+func TestEditsReachTheUpdateHandler(t *testing.T) {
+	b := newTestBot(t, Config{BusinessMode: true})
+	var mu sync.Mutex
+	var edits []string
+	b.chat.OnMessageUpdated(func(_ context.Context, th *chat.Thread, m, previous *chat.Message) error {
+		mu.Lock()
+		defer mu.Unlock()
+		was := "?"
+		if previous != nil {
+			was = previous.Text
+		}
+		edits = append(edits, th.ID()+": "+was+" -> "+m.Text)
+		return nil
+	})
+	b.mustPost([]byte(`{"update_id":1,"message":` + groupMessage(10, "deploy east") + `}`))
+	b.mustPost([]byte(`{"update_id":2,"edited_message":` + groupMessage(10, "deploy west") + `}`))
+	customer := `"chat":{"id":800,"type":"private","first_name":"Carol"},"from":{"id":800,"is_bot":false,"first_name":"Carol"}`
+	b.mustPost([]byte(`{"update_id":3,"business_message":{"message_id":5,"date":1,"business_connection_id":"conn",` + customer + `,"text":"red"}}`))
+	b.mustPost([]byte(`{"update_id":4,"edited_business_message":{"message_id":5,"date":1,"edit_date":2,"business_connection_id":"conn",` + customer + `,"text":"blue"}}`))
+	b.wait()
+	slices.Sort(edits)
+	want := []string{"telegram:-100: deploy east -> deploy west", "telegram:biz:conn:800: red -> blue"}
+	if !slices.Equal(edits, want) {
+		t.Errorf("edits %q, want %q", edits, want)
+	}
+}
+
+func TestCacheKeepsABusinessChatApartFromTheBotChat(t *testing.T) {
+	c := newMessageCache(10, 100)
+	direct := ThreadID{ChatID: "800"}.String()
+	business := ThreadID{ChatID: "800", BusinessConnectionID: "conn"}.String()
+	c.put(&chat.Message{ID: "800:42", ThreadID: direct, Text: "to the bot"})
+	c.put(&chat.Message{ID: "800:42", ThreadID: business, Text: "to the shop"})
+	if m := c.get(direct, "800:42"); m == nil || m.Text != "to the bot" {
+		t.Errorf("direct message %+v", m)
+	}
+	if m := c.get(business, "800:42"); m == nil || m.Text != "to the shop" {
+		t.Errorf("business message %+v", m)
 	}
 }
 

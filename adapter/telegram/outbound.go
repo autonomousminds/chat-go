@@ -534,7 +534,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	if string(result) == "true" {
 		// Telegram confirmed the edit without returning the message.
 		composite := messageID(thread.ChatID, id)
-		existing := a.cache.get(composite)
+		existing := a.cache.get(thread.String(), composite)
 		if existing == nil {
 			return nil, fmt.Errorf("%w: %s", ErrNoCachedMessage, composite)
 		}
@@ -579,7 +579,7 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, msgID string) err
 	if err != nil {
 		return err
 	}
-	a.cache.remove(messageID(thread.ChatID, id))
+	a.cache.remove(thread.String(), messageID(thread.ChatID, id))
 	return nil
 }
 
