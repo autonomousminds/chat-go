@@ -1,0 +1,196 @@
+// Package mdcard renders cards and finds mentions for platforms whose
+// messages are Markdown documents, such as issue trackers: GitHub, GitLab
+// and Linear comments.
+package mdcard
+
+import (
+	"regexp"
+	"strings"
+
+	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// Render renders a card as Markdown: a bold title, its elements separated
+// by blank lines, buttons as bold labels (a comment cannot be clicked) and
+// link buttons as links. Labels and values are escaped; Text content is
+// Markdown and passes through. escapeURL, when not nil, escapes link and
+// image URLs.
+func Render(c *card.Card, escapeURL func(string) string) string {
+	if escapeURL == nil {
+		escapeURL = func(u string) string { return u }
+	}
+	var lines []string
+	if c.Title != "" {
+		lines = append(lines, "**"+escape(c.Title)+"**")
+	}
+	if c.Subtitle != "" {
+		lines = append(lines, escape(c.Subtitle))
+	}
+	if len(lines) > 0 && len(c.Children) > 0 {
+		lines = append(lines, "")
+	}
+	if c.ImageURL != "" {
+		lines = append(lines, "![]("+escapeURL(c.ImageURL)+")", "")
+	}
+	for i, child := range c.Children {
+		childLines := renderChild(child, escapeURL)
+		if len(childLines) == 0 {
+			continue
+		}
+		lines = append(lines, childLines...)
+		if i < len(c.Children)-1 {
+			lines = append(lines, "")
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// MentionsUser reports whether a Markdown document @-mentions userName or
+// userID outside code, block quotes and raw HTML.
+func MentionsUser(root *markdown.Root, userName, userID string) bool {
+	text := mentionableText(root)
+	for _, name := range []string{userName, userID} {
+		if name == "" {
+			continue
+		}
+		re := regexp.MustCompile(`(?i)@` + regexp.QuoteMeta(name))
+		for _, loc := range re.FindAllStringIndex(text, -1) {
+			if loc[0] > 0 && isWordByte(text[loc[0]-1]) {
+				continue
+			}
+			if loc[1] < len(text) && (isWordByte(text[loc[1]]) || text[loc[1]] == '-') {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func renderChild(child card.Child, escapeURL func(string) string) []string {
+	switch c := child.(type) {
+	case card.Text:
+		switch c.Style {
+		case card.Bold:
+			return []string{"**" + c.Content + "**"}
+		case card.Muted:
+			return []string{"_" + c.Content + "_"}
+		}
+		return []string{c.Content}
+	case card.Fields:
+		lines := make([]string, len(c))
+		for i, f := range c {
+			lines[i] = "**" + escape(f.Label) + ":** " + escape(f.Value)
+		}
+		return lines
+	case card.Actions:
+		var labels []string
+		for _, action := range c {
+			if l, ok := actionLabel(action, escapeURL); ok {
+				labels = append(labels, l)
+			}
+		}
+		return []string{strings.Join(labels, " • ")}
+	case card.Section:
+		var lines []string
+		for _, item := range c {
+			lines = append(lines, renderChild(item, escapeURL)...)
+		}
+		return lines
+	case card.Image:
+		return []string{"![" + escape(c.Alt) + "](" + escapeURL(c.URL) + ")"}
+	case card.Link:
+		return []string{"[" + escape(c.Label) + "](" + escapeURL(c.URL) + ")"}
+	case card.Divider:
+		return []string{"---"}
+	case card.Table:
+		return gfmTable(c)
+	}
+	if text := card.ChildFallbackText(child); text != "" {
+		return []string{text}
+	}
+	return nil
+}
+
+// actionLabel is how an action reads in a comment: a link for a link
+// button, the bold label of anything else.
+func actionLabel(a card.Action, escapeURL func(string) string) (string, bool) {
+	var label string
+	switch a := a.(type) {
+	case card.LinkButton:
+		return "[" + escape(a.Label) + "](" + escapeURL(a.URL) + ")", true
+	case card.Button:
+		label = a.Label
+	case card.Select:
+		label = a.Label
+	case card.RadioSelect:
+		label = a.Label
+	case card.Checkboxes:
+		label = a.Label
+	case card.MultiSelect:
+		label = a.Label
+	default:
+		return "", false
+	}
+	return "**[" + escape(label) + "]**", true
+}
+
+// gfmTable renders a table as GitHub Flavored Markdown.
+func gfmTable(t card.Table) []string {
+	row := func(cells []string) string {
+		escaped := make([]string, len(cells))
+		for i, c := range cells {
+			escaped[i] = tableCell.Replace(c)
+		}
+		return "| " + strings.Join(escaped, " | ") + " |"
+	}
+	rule := make([]string, len(t.Headers))
+	for i := range rule {
+		rule[i] = "---"
+	}
+	lines := []string{row(t.Headers), row(rule)}
+	for _, r := range t.Rows {
+		lines = append(lines, row(r))
+	}
+	return lines
+}
+
+var (
+	special   = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `_`, `\_`, `[`, `\[`, `]`, `\]`)
+	tableCell = strings.NewReplacer(`\`, `\\`, `|`, `\|`, "\r\n", " ", "\r", " ", "\n", " ")
+)
+
+func escape(s string) string { return special.Replace(s) }
+
+// mentionableText is a document's text without code, quotes and HTML,
+// which still separate their neighbours.
+func mentionableText(n markdown.Node) string {
+	switch n := n.(type) {
+	case *markdown.Code, *markdown.InlineCode, *markdown.Blockquote, *markdown.HTML:
+		return " "
+	case *markdown.Break:
+		return "\n"
+	case *markdown.Text:
+		return n.Value
+	}
+	if _, ok := n.(markdown.Parent); !ok {
+		return " "
+	}
+	children := markdown.Children(n)
+	sep := "\n"
+	switch n.(type) {
+	case *markdown.Paragraph, *markdown.Heading, *markdown.Emphasis, *markdown.Strong,
+		*markdown.Delete, *markdown.Link, *markdown.TableCell:
+		sep = ""
+	}
+	parts := make([]string, len(children))
+	for i, c := range children {
+		parts[i] = mentionableText(c)
+	}
+	return strings.Join(parts, sep)
+}
+
+func isWordByte(b byte) bool {
+	return b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}

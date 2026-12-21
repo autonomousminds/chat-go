@@ -24,7 +24,8 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-gchat` (≈5k) | `adapter/gchat` | ✅ HTTP endpoint (add-on event format) and Pub/Sub pushes of Workspace Events, each verified by its own token check (endpoint ID token, project-number token, push ID token); mentions, card clicks with form inputs, reactions, cards v2, posting in threads, ephemeral messages, edits, DMs (find or set up), history and thread listing, Workspace Events subscriptions kept alive per space, user name cache |
 | `adapter-discord` (≈4.4k) | `adapter/discord` | ✅ Ed25519-signed interactions (buttons, selects, slash commands answered through the interaction), a native Gateway client (`RunGateway`: identify, heartbeats, resume, per-channel ordering), forwarded Gateway events from a TypeScript listener, mentions that start threads, reactions, embeds and Components v2 cards, files, edits, DMs, history and thread listing |
 | `adapter-telegram` (≈7.3k) | `adapter/telegram` | ✅ Webhook with secret token and update dedupe, long polling (`RunPolling`), mentions and bot commands, inline-keyboard cards and callback queries, reactions, albums collected into one message, Telegram Business accounts, rich messages with MarkdownV2 and plain-text fallbacks, long messages truncated or split, streaming by edits or native drafts, files and albums, forum topics, history from a message cache |
-| `adapter-github`, `adapter-gitlab`, `adapter-linear`, `adapter-notion` | `adapter/...` | planned |
+| `adapter-github` (≈2.4k) | `adapter/github` | ✅ Signed webhooks; new issues, issue and pull request comments, review comment threads; personal access token, GitHub App (one installation or learnt per repository) or installation tokens from a function; cards as Markdown, reactions, edits, history with page cursors, open pull requests as threads |
+| `adapter-gitlab`, `adapter-linear`, `adapter-notion` | `adapter/...` | planned |
 | `adapter-gmail`, `adapter-messenger`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
 
@@ -123,6 +124,17 @@ Discord, not yet ported or different on purpose:
   postables only; the parsed tree does not keep it, so suppression is by URL.
 - `ListThreads` pages by offset; `PostableMessage.Native` takes a
   `discord.MessagePayload`; attachments by URL return `ErrNotSupported`.
+
+GitHub, not yet ported or different on purpose:
+
+- Configuration is explicit: no `GITHUB_*` environment variables.
+- `fetchSubject` is not ported (the Go core has no subjects); `FetchRepository`
+  returns the repository in place of `fetchChannelInfo`, as the Go
+  `ChannelFetcher` also needs channel messages, which GitHub has not.
+- History pages for real: backward from the last page of comments with the
+  page number as cursor, where TypeScript returns the first page only.
+- A message with files returns `ErrNotSupported` instead of dropping them.
+- `FetchUser` returns `ErrNoInstallation` in multi-tenant mode.
 
 Telegram, not yet ported or different on purpose:
 
