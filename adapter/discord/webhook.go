@@ -225,7 +225,7 @@ func parseCommand(name string, options []CommandOption) (command, text string) {
 				values = append(values, optionValue(o.Value))
 				continue
 			}
-			if len(o.Options) > 0 {
+			if o.Type == optionSubcommand || o.Type == optionSubcommandGroup {
 				path = append(path, o.Name)
 				collect(o.Options)
 			}

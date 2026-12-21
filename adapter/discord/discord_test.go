@@ -293,6 +293,41 @@ func TestEditReplacesACardWithText(t *testing.T) {
 	if len(cardEdit) != 1 || !strings.Contains(string(cardEdit[0].Body), `"content":null`) || cardEdit[0].JSON["flags"] != float64(flagIsComponentsV2) {
 		t.Errorf("card edit %s", cardEdit[0].Body)
 	}
+	// The Components v2 flag stays on 901, so text goes in a text display.
+	if _, err := b.adapter.EditMessage(t.Context(), "discord:111:222", "901", chat.Text("deployed")); err != nil {
+		t.Fatal(err)
+	}
+	textOnCard := b.api.callsTo(http.MethodPatch, "/channels/222/messages/901")[1]
+	if string(textOnCard.Body) != `{"components":[{"type":10,"content":"deployed"}],"content":null,"embeds":[],"flags":32768}` {
+		t.Errorf("text edit of a Components v2 card %s", textOnCard.Body)
+	}
+}
+
+func TestSubcommandWithoutArguments(t *testing.T) {
+	tests := []struct {
+		options     string
+		wantCommand string
+	}{
+		{`[{"name":"list","type":1}]`, "/project list"},
+		{`[{"name":"issue","type":2,"options":[{"name":"list","type":1}]}]`, "/project issue list"},
+		{`[{"name":"title","type":3,"value":"x"}]`, "/project"},
+	}
+	for _, tt := range tests {
+		var options []CommandOption
+		if err := json.Unmarshal([]byte(tt.options), &options); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := parseCommand("project", options); got != tt.wantCommand {
+			t.Errorf("parseCommand(%s) = %q, want %q", tt.options, got, tt.wantCommand)
+		}
+	}
+}
+
+func TestErrorsDoNotCarryTheInteractionToken(t *testing.T) {
+	err := withoutURL(&url.Error{Op: "Post", URL: "https://discord.com/api/v10/webhooks/100/secret-token", Err: context.DeadlineExceeded})
+	if strings.Contains(err.Error(), "secret-token") || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error %q", err)
+	}
 }
 
 func TestThreadStarterMessageIsEditedInTheChannel(t *testing.T) {
@@ -345,8 +380,14 @@ func TestFetchMessagesOldestFirst(t *testing.T) {
 		t.Errorf("newest %+v", page.Messages[1])
 	}
 	q := b.api.callsTo(http.MethodGet, "/channels/333/messages")[0].Query
-	if q.Get("limit") != "2" {
+	if q.Get("limit") != "2" || q.Has("after") {
 		t.Errorf("query %v", q)
+	}
+	if _, err := b.adapter.FetchMessages(t.Context(), "discord:111:222:333", chat.FetchOptions{Limit: 2, Direction: chat.Forward}); err != nil {
+		t.Fatal(err)
+	}
+	if q := b.api.callsTo(http.MethodGet, "/channels/333/messages")[1].Query; q.Get("after") != "0" {
+		t.Errorf("reading forward without a cursor: query %v, want after=0", q)
 	}
 }
 

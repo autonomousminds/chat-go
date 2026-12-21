@@ -2,10 +2,12 @@ package discord
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/mention"
@@ -63,6 +65,9 @@ func (a *Adapter) create(ctx context.Context, channel, threadID string, payload 
 	if err != nil {
 		return nil, err
 	}
+	if err := a.rememberFormat(ctx, sent.ID, payload); err != nil {
+		return nil, err
+	}
 	return &chat.SentMessage{ID: sent.ID, ThreadID: threadID, Raw: &sent}, nil
 }
 
@@ -88,6 +93,9 @@ func (a *Adapter) answerCommand(ctx context.Context, c *commandReply, threadID s
 		err = a.callInteraction(ctx, op, method, path, &body, &sent)
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := a.rememberFormat(ctx, sent.ID, &body); err != nil {
 		return nil, err
 	}
 	return &chat.SentMessage{ID: sent.ID, ThreadID: threadID, Raw: &sent}, nil
@@ -122,7 +130,19 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 			body["flags"] = payload.Flags
 		}
 	default:
-		body["content"] = payload.Content
+		// Discord never takes the Components v2 flag off a message, and
+		// such a message shows text only in a text display component.
+		v2, err := a.isComponentsV2(ctx, messageID)
+		if err != nil {
+			return nil, err
+		}
+		if v2 {
+			body["components"] = []Component{textDisplay(payload.Content)}
+			body["content"] = nil
+			body["flags"] = flagIsComponentsV2
+		} else {
+			body["content"] = payload.Content
+		}
 	}
 	var edited Message
 	err = a.withMessageChannel(ctx, threadID, messageID, func(channel string) error {
@@ -131,8 +151,48 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	if err != nil {
 		return nil, err
 	}
+	if err := a.rememberFormat(ctx, messageID, payload); err != nil {
+		return nil, err
+	}
 	return &chat.SentMessage{ID: edited.ID, ThreadID: threadID, Raw: &edited}, nil
 }
+
+// rememberFormat records that the message id was sent as a Components v2
+// message, when payload is one, so a later text edit keeps that format.
+func (a *Adapter) rememberFormat(ctx context.Context, id string, payload *MessagePayload) error {
+	if payload.Flags&flagIsComponentsV2 == 0 || id == "" {
+		return nil
+	}
+	host, err := a.hostOf()
+	if err != nil {
+		return err
+	}
+	if err := host.State().Set(ctx, componentsV2KeyPrefix+id, json.RawMessage("true"), componentsV2TTL); err != nil {
+		return fmt.Errorf("discord: recording the format of message %s: %w", id, err)
+	}
+	return nil
+}
+
+// isComponentsV2 reports whether the message id was sent as a Components v2
+// message.
+func (a *Adapter) isComponentsV2(ctx context.Context, id string) (bool, error) {
+	host, err := a.hostOf()
+	if err != nil {
+		return false, err
+	}
+	v, err := host.State().Get(ctx, componentsV2KeyPrefix+id)
+	if err != nil {
+		return false, fmt.Errorf("discord: reading the format of message %s: %w", id, err)
+	}
+	return v != nil, nil
+}
+
+// componentsV2KeyPrefix keys the record of a message sent as Components v2.
+const componentsV2KeyPrefix = "discord:components-v2:"
+
+// componentsV2TTL is how long that record is kept: long enough for any
+// edit a bot makes to its own message.
+const componentsV2TTL = 30 * 24 * time.Hour
 
 // DeleteMessage implements chat.Adapter.
 func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string) error {

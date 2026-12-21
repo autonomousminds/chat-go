@@ -173,6 +173,12 @@ const (
 	responseDeferredUpdateMessage  = 6
 )
 
+// Application command option types that nest other options.
+const (
+	optionSubcommand      = 1
+	optionSubcommandGroup = 2
+)
+
 // Message flags.
 const (
 	flagEphemeral      = 1 << 6

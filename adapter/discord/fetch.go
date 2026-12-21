@@ -57,6 +57,10 @@ func (a *Adapter) messagePage(ctx context.Context, channel, threadID string, opt
 		} else {
 			query.Set("before", opts.Cursor)
 		}
+	} else if opts.Direction == chat.Forward {
+		// Without a cursor Discord returns the newest page; reading
+		// forward starts at the oldest message.
+		query.Set("after", "0")
 	}
 	var list []Message
 	if err := a.call(ctx, "GET /channels/{id}/messages", http.MethodGet, "/channels/"+channel+"/messages?"+query.Encode(), nil, &list); err != nil {

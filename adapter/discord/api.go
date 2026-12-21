@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -125,7 +126,7 @@ func (a *Adapter) callWithFiles(ctx context.Context, op, method, path string, as
 func (a *Adapter) do(ctx context.Context, op, method, path string, asBot bool, body io.Reader, contentType string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, method, a.api+path, body)
 	if err != nil {
-		return fmt.Errorf("discord: %s: %w", op, err)
+		return fmt.Errorf("discord: %s: %w", op, withoutURL(err))
 	}
 	if asBot {
 		req.Header.Set("Authorization", "Bot "+a.cfg.BotToken)
@@ -136,7 +137,7 @@ func (a *Adapter) do(ctx context.Context, op, method, path string, asBot bool, b
 	req.Header.Set("User-Agent", "DiscordBot (https://github.com/autonomousminds/chat-go, 1)")
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return &chat.PlatformError{Adapter: "discord", Op: op, Err: err}
+		return &chat.PlatformError{Adapter: "discord", Op: op, Err: withoutURL(err)}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
@@ -153,6 +154,16 @@ func (a *Adapter) do(ctx context.Context, op, method, path string, asBot bool, b
 		return &chat.PlatformError{Adapter: "discord", Op: op, Err: fmt.Errorf("response is not valid JSON: %w", err)}
 	}
 	return nil
+}
+
+// withoutURL drops the request URL from err: an interaction webhook's URL
+// holds its token, and errors end up in logs. op names the endpoint
+// instead.
+func withoutURL(err error) error {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		return ue.Err
+	}
+	return err
 }
 
 func responseError(op string, resp *http.Response, data []byte) error {
