@@ -185,7 +185,7 @@ func (a *Adapter) markRead(ctx context.Context, phoneNumberID, messageID string,
 		return err
 	}
 	if !res.Success {
-		return &APIError{Op: "mark message as read", StatusCode: 200, Message: "the API returned success=false"}
+		return &APIError{Adapter: "whatsapp", Op: "mark message as read", StatusCode: 200, Message: "the API returned success=false"}
 	}
 	return nil
 }

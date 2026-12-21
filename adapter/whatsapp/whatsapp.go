@@ -35,6 +35,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -88,8 +89,7 @@ const (
 // Adapter is the WhatsApp chat.Adapter. Create one with New.
 type Adapter struct {
 	cfg   Config
-	graph string // the Graph API base URL, with the version
-	http  *http.Client
+	graph *graph.Client
 	emoji *chat.EmojiResolver
 
 	mu       sync.RWMutex
@@ -128,8 +128,7 @@ func New(cfg Config) *Adapter {
 	}
 	return &Adapter{
 		cfg:      cfg,
-		graph:    apiURL + "/" + version,
-		http:     httpClient,
+		graph:    &graph.Client{Adapter: "whatsapp", BaseURL: apiURL + "/" + version, Token: cfg.AccessToken, HTTP: httpClient},
 		emoji:    emoji,
 		userName: cfg.UserName,
 	}

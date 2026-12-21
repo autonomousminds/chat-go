@@ -15,6 +15,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
@@ -311,11 +312,11 @@ func TestMediaIsDownloadedAndSent(t *testing.T) {
 func TestMediaURLMustBeTrusted(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.mediaURL = "https://evil.example.com/steal"
-	if _, err := b.adapter.DownloadMedia(t.Context(), "media-1"); !errors.Is(err, errUntrustedMediaURL) {
+	if _, err := b.adapter.DownloadMedia(t.Context(), "media-1"); !errors.Is(err, graph.ErrUntrustedURL) {
 		t.Errorf("error = %v", err)
 	}
-	if !b.adapter.trustedMediaURL("https://lookaside.fbsbx.com/x") || b.adapter.trustedMediaURL("https://fbsbx.com.evil.io/x") ||
-		b.adapter.trustedMediaURL("http://lookaside.fbsbx.com/x") {
+	if !b.adapter.graph.Trusted("https://lookaside.fbsbx.com/x") || b.adapter.graph.Trusted("https://fbsbx.com.evil.io/x") ||
+		b.adapter.graph.Trusted("http://lookaside.fbsbx.com/x") {
 		t.Error("trustedMediaURL misjudges a host")
 	}
 }
