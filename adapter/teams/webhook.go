@@ -150,13 +150,13 @@ func (a *Adapter) cardAction(ctx context.Context, host chat.Host, act *Activity,
 	if actionID != AutoSubmitActionID {
 		e.ActionID = actionID
 		e.Value, _ = submitValue(data["value"])
-		e.Values = cardInputValues(data, buttonSubmitKeys)
 		e.MultiValues = cardMultiValues(data)
+		e.Values = singleValues(cardInputValues(data, buttonSubmitKeys), e.MultiValues)
 		host.ProcessAction(ctx, e)
 		return
 	}
-	e.Values = cardInputValues(data, autoSubmitKeys)
 	e.MultiValues = cardMultiValues(data)
+	e.Values = singleValues(cardInputValues(data, autoSubmitKeys), e.MultiValues)
 	for key, v := range data {
 		if slices.Contains(autoSubmitKeys, key) {
 			continue

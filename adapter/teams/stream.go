@@ -23,10 +23,8 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	if err != nil {
 		return nil, err
 	}
-	s := &teamsStream{a: a, thread: t, native: t.isPersonal(), interval: opts.UpdateInterval}
-	if s.interval <= 0 {
-		s.interval = time.Second
-	}
+	// Teams takes at most one request a second on a stream.
+	s := &teamsStream{a: a, thread: t, native: t.isPersonal(), interval: max(opts.UpdateInterval, minStreamInterval)}
 	for c, err := range chunks {
 		if err != nil {
 			return nil, err
@@ -45,6 +43,9 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	}
 	if s.id == "" {
 		return a.PostMessage(ctx, threadID, chat.PostableMessage{Markdown: text, AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons})
+	}
+	if err := s.a.sleep(ctx, s.lastSent.Add(minStreamInterval).Sub(a.now())); err != nil {
+		return nil, err
 	}
 	final := Object{
 		"type":        "message",
@@ -81,6 +82,9 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	return &chat.SentMessage{ID: s.id, ThreadID: threadID, Raw: final}, nil
 }
 
+// minStreamInterval is the shortest time between two requests on a stream.
+const minStreamInterval = time.Second
+
 // teamsStream is one reply streamed into a one-to-one chat.
 type teamsStream struct {
 	a        *Adapter
@@ -89,6 +93,7 @@ type teamsStream struct {
 	interval time.Duration
 
 	text     strings.Builder
+	sent     string // the text of the last update
 	id       string // the streamed message, once Teams has started it
 	sequence int
 	lastSent time.Time
@@ -101,12 +106,19 @@ func (s *teamsStream) update(ctx context.Context) error {
 	if !s.native || now.Sub(s.lastSent) < s.interval {
 		return nil
 	}
+	// Each update must start with the text Teams accepted before, so an
+	// emoji placeholder still arriving is held back rather than sent as
+	// text and replaced once it is complete.
+	text := withoutOpenPlaceholder(s.text.String())
+	if text == s.sent || text == "" {
+		return nil
+	}
 	s.sequence++
 	channelData := Object{"streamType": "streaming", "streamSequence": s.sequence}
 	info := Object{"type": "streaminfo", "streamType": "streaming", "streamSequence": s.sequence}
 	activity := Object{
 		"type":        "typing",
-		"text":        unicodeEmoji(s.text.String(), s.a.emoji),
+		"text":        unicodeEmoji(text, s.a.emoji),
 		"channelData": channelData,
 		"entities":    []Object{info},
 	}
@@ -116,7 +128,7 @@ func (s *teamsStream) update(ctx context.Context) error {
 	id, err := s.a.sendActivity(ctx, s.thread, activity)
 	switch {
 	case err == nil:
-		s.lastSent = now
+		s.lastSent, s.sent = now, text
 		if s.id == "" {
 			s.id = id
 		}
@@ -133,6 +145,15 @@ func (s *teamsStream) update(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+// withoutOpenPlaceholder cuts text before a trailing "{{" that has not been
+// closed, or a trailing "{" that may start one.
+func withoutOpenPlaceholder(text string) string {
+	if i := strings.LastIndex(text, "{{"); i >= 0 && !strings.Contains(text[i:], "}}") {
+		return text[:i]
+	}
+	return strings.TrimSuffix(text, "{")
 }
 
 // streamRefused reports whether Teams refused to start a stream: 400 for

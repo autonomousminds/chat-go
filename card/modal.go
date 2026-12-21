@@ -111,6 +111,8 @@ type MultiSelect struct {
 	Options        []Option
 	InitialOptions []string
 	// MaxSelectedItems is the most choices allowed; zero means no limit.
+	// Slack enforces it. Adaptive Cards have no such limit, so on Teams a
+	// handler that relies on it checks the count itself.
 	MaxSelectedItems int
 	Optional         bool
 	DispatchAction   bool

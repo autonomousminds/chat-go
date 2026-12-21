@@ -202,13 +202,13 @@ func (r *cardRenderer) actionsBlock(a card.Actions) []Object {
 		case card.Checkboxes:
 			hasInputs = true
 			r.multiInputs = append(r.multiInputs, b.ID)
-			set := r.choiceSet(b.ID, b.Label, "", b.Options, strings.Join(b.InitialOptions, ","), b.Optional, "expanded")
+			set := r.choiceSet(b.ID, b.Label, "", encodeChoices(b.Options), joinChoices(b.InitialOptions), b.Optional, "expanded")
 			set["isMultiSelect"] = true
 			elems = append(elems, set)
 		case card.MultiSelect:
 			hasInputs = true
 			r.multiInputs = append(r.multiInputs, b.ID)
-			set := r.choiceSet(b.ID, b.Label, b.Placeholder, b.Options, strings.Join(b.InitialOptions, ","), b.Optional, "compact")
+			set := r.choiceSet(b.ID, b.Label, b.Placeholder, encodeChoices(b.Options), joinChoices(b.InitialOptions), b.Optional, "compact")
 			set["isMultiSelect"] = true
 			elems = append(elems, set)
 		}
@@ -455,6 +455,18 @@ func cardInputValues(data map[string]any, reserved []string) map[string]string {
 	return values
 }
 
+// singleValues returns values without the multi-choice inputs, which
+// ActionEvent.MultiValues holds.
+func singleValues(values map[string]string, multi map[string][]string) map[string]string {
+	for k := range multi {
+		delete(values, k)
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	return values
+}
+
 // cardMultiValues returns the choices of the multi-choice inputs an
 // Action.Submit payload names, split at commas, or nil.
 func cardMultiValues(data map[string]any) map[string][]string {
@@ -468,13 +480,42 @@ func cardMultiValues(data map[string]any) map[string][]string {
 		}
 		multi[key] = []string{}
 		if raw != "" {
-			multi[key] = strings.Split(raw, ",")
+			for _, v := range strings.Split(raw, ",") {
+				multi[key] = append(multi[key], choiceDecoder.Replace(v))
+			}
 		}
 	}
 	if len(multi) == 0 {
 		return nil
 	}
 	return multi
+}
+
+// Teams joins the choices of a multi-select input with commas, so a value
+// with a comma in it is sent with the comma, and the percent sign that
+// escapes it, percent-encoded.
+var (
+	choiceEncoder = strings.NewReplacer("%", "%25", ",", "%2C")
+	choiceDecoder = strings.NewReplacer("%2C", ",", "%25", "%")
+)
+
+// encodeChoices returns options with their values encoded for a
+// multi-select input.
+func encodeChoices(options []card.Option) []card.Option {
+	out := slices.Clone(options)
+	for i := range out {
+		out[i].Value = choiceEncoder.Replace(out[i].Value)
+	}
+	return out
+}
+
+// joinChoices joins the initial choices of a multi-select input.
+func joinChoices(values []string) string {
+	encoded := make([]string, len(values))
+	for i, v := range values {
+		encoded[i] = choiceEncoder.Replace(v)
+	}
+	return strings.Join(encoded, ",")
 }
 
 // submitValue returns a submitted string or number as a string.

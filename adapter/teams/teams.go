@@ -90,6 +90,12 @@ type Cloud struct {
 	OpenIDMetadataURL string
 	// TokenIssuer is the issuer of inbound Bot Framework tokens.
 	TokenIssuer string
+	// ServiceURL is the global Bot Connector endpoint, for a proactive
+	// message to a user whose own service URL is not known. Empty means
+	// there is none, and the service URL must be given.
+	//
+	// See https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/conversations/send-proactive-messages
+	ServiceURL string
 }
 
 // The Microsoft clouds.
@@ -100,13 +106,35 @@ var (
 		BotScope:          "https://api.botframework.com/.default",
 		OpenIDMetadataURL: "https://login.botframework.com/v1/.well-known/openidconfiguration",
 		TokenIssuer:       "https://api.botframework.com",
+		ServiceURL:        "https://smba.trafficmanager.net/teams",
 	}
+	// GCCCloud is Microsoft 365 Government Community Cloud, which signs in
+	// on the public cloud but has its own Bot Connector.
+	GCCCloud = Cloud{
+		LoginEndpoint:     "https://login.microsoftonline.com",
+		LoginTenant:       "botframework.com",
+		BotScope:          "https://api.botframework.com/.default",
+		OpenIDMetadataURL: "https://login.botframework.com/v1/.well-known/openidconfiguration",
+		TokenIssuer:       "https://api.botframework.com",
+		ServiceURL:        "https://smba.infra.gcc.teams.microsoft.com/teams",
+	}
+	// USGovCloud is GCC High.
 	USGovCloud = Cloud{
 		LoginEndpoint:     "https://login.microsoftonline.us",
 		LoginTenant:       "MicrosoftServices.onmicrosoft.us",
 		BotScope:          "https://api.botframework.us/.default",
 		OpenIDMetadataURL: "https://login.botframework.azure.us/v1/.well-known/openidconfiguration",
 		TokenIssuer:       "https://api.botframework.us",
+		ServiceURL:        "https://smba.infra.gov.teams.microsoft.us/teams",
+	}
+	// USGovDoDCloud is the US Department of Defense cloud.
+	USGovDoDCloud = Cloud{
+		LoginEndpoint:     "https://login.microsoftonline.us",
+		LoginTenant:       "MicrosoftServices.onmicrosoft.us",
+		BotScope:          "https://api.botframework.us/.default",
+		OpenIDMetadataURL: "https://login.botframework.azure.us/v1/.well-known/openidconfiguration",
+		TokenIssuer:       "https://api.botframework.us",
+		ServiceURL:        "https://smba.infra.dod.teams.microsoft.us/teams",
 	}
 	ChinaCloud = Cloud{
 		LoginEndpoint:     "https://login.partner.microsoftonline.cn",
@@ -134,8 +162,10 @@ type Adapter struct {
 	// OpenModal, by trigger ID.
 	dialogs sync.Map // string -> chan openedDialog
 
-	// now is the clock for token checks; tests replace it.
-	now func() time.Time
+	// now is the clock for token checks and stream pacing, and sleep waits
+	// for a stream's next request; tests replace them.
+	now   func() time.Time
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 var (
@@ -164,6 +194,7 @@ func New(cfg Config) *Adapter {
 		emoji:    cfg.Emoji,
 		userName: cfg.UserName,
 		now:      time.Now,
+		sleep:    sleep,
 	}
 	if a.emoji == nil {
 		a.emoji = chat.NewEmojiResolver(nil)
@@ -329,4 +360,19 @@ func (a *Adapter) isBot(accountID string) bool {
 	appID := strings.ToLower(a.cfg.AppID)
 	id := strings.ToLower(accountID)
 	return appID != "" && (id == appID || strings.HasSuffix(id, ":"+appID))
+}
+
+// sleep waits for d, or until ctx is done.
+func sleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }

@@ -122,8 +122,8 @@ type DMOptions struct {
 	// learnt from the user's messages, else the app's own.
 	TenantID string
 	// ServiceURL is the Bot Connector service of the user's region. Empty
-	// means the one learnt from the user's messages, else
-	// https://smba.trafficmanager.net/teams.
+	// means the one learnt from the user's messages, else the cloud's
+	// global endpoint, Cloud.ServiceURL.
 	ServiceURL string
 }
 
@@ -151,7 +151,10 @@ func (a *Adapter) OpenDMWith(ctx context.Context, userID string, opts DMOptions)
 	if tenantID == "" {
 		return "", fmt.Errorf("teams: opening a DM with %s: the user's tenant is unknown; pass it in DMOptions", userID)
 	}
-	serviceURL = firstNonEmpty(serviceURL, defaultServiceURL)
+	serviceURL = firstNonEmpty(serviceURL, a.cloud.ServiceURL, a.cfg.APIURL)
+	if serviceURL == "" {
+		return "", fmt.Errorf("teams: opening a DM with %s: the service URL is unknown; pass it in DMOptions", userID)
+	}
 	id, err := a.createConversation(ctx, serviceURL, userID, tenantID)
 	if err != nil {
 		return "", err
@@ -209,12 +212,12 @@ func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage, w
 	} else {
 		activity["text"] = a.renderText(m)
 		activity["textFormat"] = "markdown"
-		for _, att := range m.Attachments {
-			if att.URL == "" {
-				return nil, fmt.Errorf("teams: attachment %q has no public URL to send", att.Name)
-			}
-			attachments = append(attachments, Object{"contentType": firstNonEmpty(att.MIMEType, "application/octet-stream"), "contentUrl": att.URL, "name": att.Name})
+	}
+	for _, att := range m.Attachments {
+		if att.URL == "" {
+			return nil, fmt.Errorf("teams: attachment %q has no public URL to send", att.Name)
 		}
+		attachments = append(attachments, Object{"contentType": firstNonEmpty(att.MIMEType, "application/octet-stream"), "contentUrl": att.URL, "name": att.Name})
 	}
 	if withFiles {
 		for _, f := range m.Files {

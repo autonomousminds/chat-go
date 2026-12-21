@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -141,6 +142,19 @@ func TestOpenDMWithAnUnknownUser(t *testing.T) {
 	}
 }
 
+func TestOpenDMFallsBackToTheCloudsConnector(t *testing.T) {
+	b := newTestBot(t, Config{AppTenantID: "tenant-1"})
+	b.adapter.cloud.ServiceURL = USGovCloud.ServiceURL
+	b.adapter.cfg.APIURL = b.api.srv.URL // the fake stands in for the connector
+	threadID, err := b.adapter.OpenDMWith(t.Context(), "aad-object-id", DMOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th, _ := DecodeThreadID(threadID); th.ServiceURL != "https://smba.infra.gov.teams.microsoft.us/teams" {
+		t.Errorf("service URL %q, want GCC High's", th.ServiceURL)
+	}
+}
+
 func TestCardActionInvoke(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var got []chat.ActionEvent
@@ -176,7 +190,7 @@ func TestCardActionInvoke(t *testing.T) {
 
 func TestQuestionCardWithCheckboxes(t *testing.T) {
 	c := &card.Card{Title: "Which regions?", Children: []card.Child{
-		card.Actions{card.Checkboxes{ID: "regions", Label: "Regions", Options: []card.Option{{Label: "EU", Value: "eu"}, {Label: "US", Value: "us"}}, InitialOptions: []string{"eu"}}},
+		card.Actions{card.Checkboxes{ID: "regions", Label: "Regions", Options: []card.Option{{Label: "EU", Value: "eu"}, {Label: "US", Value: "us"}, {Label: "Paris", Value: "Paris, France"}}, InitialOptions: []string{"eu"}}},
 		card.TextInput{ID: "notes", Label: "Anything else?", Optional: true},
 		card.Actions{card.Button{ID: "submit", Label: "Submit"}},
 	}}
@@ -185,7 +199,7 @@ func TestQuestionCardWithCheckboxes(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := mustJSON(t, ac)
-	for _, want := range []string{`"isMultiSelect":true`, `"value":"eu"`, `"type":"Input.Text"`, `"chatMultiInputs":["regions"]`} {
+	for _, want := range []string{`"isMultiSelect":true`, `"value":"eu"`, `"value":"Paris%2C France"`, `"type":"Input.Text"`, `"chatMultiInputs":["regions"]`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("card lacks %s: %s", want, got)
 		}
@@ -195,13 +209,16 @@ func TestQuestionCardWithCheckboxes(t *testing.T) {
 	var e *chat.ActionEvent
 	b.chat.OnAction("submit", func(_ context.Context, got *chat.ActionEvent) error { e = got; return nil })
 	act := invokeActivity("adaptiveCard/action", map[string]any{"action": map[string]any{"type": "Action.Submit",
-		"data": map[string]any{"actionId": "submit", "regions": "eu,us", "notes": "soon", multiInputsKey: []any{"regions"}}}})
+		"data": map[string]any{"actionId": "submit", "regions": "eu,Paris%2C France", "notes": "soon", multiInputsKey: []any{"regions"}}}})
 	b.mustServe(b.activity(act))
 	if e == nil {
 		t.Fatal("submit handler did not run")
 	}
-	if e.Values["notes"] != "soon" || strings.Join(e.MultiValues["regions"], "|") != "eu|us" {
+	if e.Values["notes"] != "soon" || strings.Join(e.MultiValues["regions"], "|") != "eu|Paris, France" {
 		t.Errorf("values = %v, multi = %v", e.Values, e.MultiValues)
+	}
+	if _, ok := e.Values["regions"]; ok {
+		t.Errorf("values carry the multi-choice input as well: %v", e.Values)
 	}
 	if _, ok := e.Values[multiInputsKey]; ok {
 		t.Errorf("values carry the reserved key: %v", e.Values)
@@ -211,12 +228,12 @@ func TestQuestionCardWithCheckboxes(t *testing.T) {
 func TestNativeAdaptiveCard(t *testing.T) {
 	b := newTestBot(t, Config{})
 	ac := Object{"type": "AdaptiveCard", "version": "1.5", "body": []Object{{"type": "TextBlock", "text": "raw card"}}}
-	if _, err := b.adapter.PostMessage(t.Context(), ThreadID{ConversationID: "a:1xyz", ServiceURL: b.api.srv.URL, ConversationType: Personal}.String(), chat.PostableMessage{Native: ac, FallbackText: "raw"}); err != nil {
+	if _, err := b.adapter.PostMessage(t.Context(), ThreadID{ConversationID: "a:1xyz", ServiceURL: b.api.srv.URL, ConversationType: Personal}.String(), chat.PostableMessage{Native: ac, FallbackText: "raw", Attachments: []chat.Attachment{{URL: "https://example.com/report.pdf", Name: "report.pdf"}}}); err != nil {
 		t.Fatal(err)
 	}
 	all := b.api.all()
 	last := all[len(all)-1]
-	if got := mustJSON(t, last.Body["attachments"]); !strings.Contains(got, "raw card") || !strings.Contains(got, adaptiveCardType) {
+	if got := mustJSON(t, last.Body["attachments"]); !strings.Contains(got, "raw card") || !strings.Contains(got, adaptiveCardType) || !strings.Contains(got, "report.pdf") {
 		t.Errorf("attachments = %s", got)
 	}
 }
@@ -328,6 +345,66 @@ func TestStreamInAOneToOneChat(t *testing.T) {
 	}
 	if sent.ID != "act-1" {
 		t.Errorf("sent.ID = %q", sent.ID)
+	}
+}
+
+func TestStreamKeepsWhatTeamsAcceptedAsAPrefix(t *testing.T) {
+	b := newTestBot(t, Config{})
+	clock := time.Unix(1_700_000_000, 0)
+	b.adapter.now = func() time.Time { return clock }
+	threadID := ThreadID{ConversationID: "a:personal", ServiceURL: b.api.srv.URL, ConversationType: Personal}.String()
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		for _, s := range []string{"Hello {{emoji:wa", "ve}} there {", "{emoji:thumbs_up}}"} {
+			if !yield(chat.TextChunk(s), nil) {
+				return
+			}
+			clock = clock.Add(2 * time.Second)
+		}
+	}
+	if _, err := b.adapter.Stream(t.Context(), threadID, chunks, chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var texts []string
+	for _, c := range b.api.callsTo("POST", "/v3/conversations/a:personal/activities") {
+		texts = append(texts, c.Body["text"].(string))
+	}
+	want := []string{"Hello ", "Hello 👋 there ", "Hello 👋 there 👍", "Hello 👋 there 👍"}
+	if !slices.Equal(texts, want) {
+		t.Errorf("texts %q, want %q", texts, want)
+	}
+}
+
+func TestStreamSendsAtMostOneRequestASecond(t *testing.T) {
+	b := newTestBot(t, Config{})
+	clock := time.Unix(1_700_000_000, 0)
+	b.adapter.now = func() time.Time { return clock }
+	var waited time.Duration
+	b.adapter.sleep = func(_ context.Context, d time.Duration) error {
+		if d > 0 {
+			waited += d
+			clock = clock.Add(d)
+		}
+		return nil
+	}
+	threadID := ThreadID{ConversationID: "a:personal", ServiceURL: b.api.srv.URL, ConversationType: Personal}.String()
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		for _, s := range []string{"a", "b", "c"} {
+			if !yield(chat.TextChunk(s), nil) {
+				return
+			}
+			clock = clock.Add(600 * time.Millisecond)
+		}
+	}
+	// The Chat's default interval is half a second, twice Teams' limit.
+	if _, err := b.adapter.Stream(t.Context(), threadID, chunks, chat.StreamOptions{UpdateInterval: 500 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	calls := b.api.callsTo("POST", "/v3/conversations/a:personal/activities")
+	if len(calls) != 3 {
+		t.Fatalf("sent %d activities, want updates at 0s and 1.2s and the final message", len(calls))
+	}
+	if waited != 400*time.Millisecond {
+		t.Errorf("waited %v before the final message, want 400ms", waited)
 	}
 }
 
