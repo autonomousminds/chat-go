@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -130,6 +131,43 @@ func TestMentionGetsAThreadedReply(t *testing.T) {
 	}
 	if p.JSON["text"] != "*done* 👍" || p.JSON["thread"].(map[string]any)["name"] != "spaces/S1/threads/T1" {
 		t.Errorf("posted %v", p.JSON)
+	}
+}
+
+func TestLegacyEventsOfAChatAppThatIsNotAnAddOn(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var mentioned *chat.Message
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		mentioned = m
+		return nil
+	})
+	var clicked *chat.ActionEvent
+	b.chat.OnAction("approve", func(_ context.Context, e *chat.ActionEvent) error {
+		clicked = e
+		return nil
+	})
+	// Only apps that are not add-ons authenticate with the project number,
+	// and they get events with the fields at the top level.
+	token := b.chatToken(claims{"aud": testProjectNumber})
+	msg := message("spaces/S1/messages/M1", "spaces/S1/threads/T1", "@Chatbot hi", mention(0, 8))
+	legacyMessage := map[string]any{"type": "MESSAGE", "eventTime": "2026-12-21T10:00:00Z", "space": map[string]any{"name": "spaces/S1", "type": "ROOM"}, "message": msg, "user": msg["sender"]}
+	if w := b.serve(legacyMessage, token); w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	if mentioned == nil || mentioned.Text != "@Bot hi" {
+		t.Fatalf("mention %+v", mentioned)
+	}
+	legacyClick := map[string]any{
+		"type": "CARD_CLICKED", "space": map[string]any{"name": "spaces/S1", "type": "ROOM"},
+		"message": map[string]any{"name": "spaces/S1/messages/C1", "thread": map[string]any{"name": "spaces/S1/threads/T1"}},
+		"user":    msg["sender"],
+		"common":  map[string]any{"invokedFunction": testEndpoint, "parameters": map[string]any{"actionId": "approve", "value": "yes"}},
+	}
+	if w := b.serve(legacyClick, token); w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	if clicked == nil || clicked.Value != "yes" || clicked.User.UserID != "users/alice" {
+		t.Errorf("action %+v", clicked)
 	}
 }
 
@@ -254,13 +292,28 @@ func TestOpenDM(t *testing.T) {
 	if err != nil || id != "gchat:spaces/DMKNOWN:dm" {
 		t.Errorf("existing DM: %q, %v", id, err)
 	}
+	if _, err := b.adapter.OpenDM(t.Context(), "users/new"); !errors.Is(err, ErrCannotOpenDM) {
+		t.Errorf("new DM with an unknown email: %v, want ErrCannotOpenDM", err)
+	}
+	var subjects []string
+	token := b.adapter.tokens.custom
+	b.adapter.tokens.custom = func(ctx context.Context, scopes []string, subject string) (string, error) {
+		subjects = append(subjects, subject)
+		return token(ctx, scopes, subject)
+	}
+	if err := b.adapter.users.set(t.Context(), &User{Name: "users/new", DisplayName: "New", Email: "new@example.com"}); err != nil {
+		t.Fatal(err)
+	}
 	id, err = b.adapter.OpenDM(t.Context(), "users/new")
 	if err != nil || id != "gchat:spaces/DMNEW:dm" {
 		t.Errorf("new DM: %q, %v", id, err)
 	}
 	setups := b.api.callsTo(http.MethodPost, "/v1/spaces:setup")
-	if len(setups) != 1 || setups[0].Auth != "Bearer user-token" {
-		t.Fatalf("setups %+v", setups)
+	if len(setups) != 1 || setups[0].Auth != "Bearer user-token" || !slices.Contains(subjects, "new@example.com") {
+		t.Fatalf("setups %+v as %v", setups, subjects)
+	}
+	if space, _ := setups[0].JSON["space"].(map[string]any); space["singleUserBotDm"] != true || setups[0].JSON["memberships"] != nil {
+		t.Errorf("setup body %v, want an app DM with no memberships", setups[0].JSON)
 	}
 	if !b.adapter.IsDM(id) {
 		t.Errorf("IsDM(%q) = false", id)
@@ -351,7 +404,7 @@ func TestExistingSpaceSubscriptionIsReused(t *testing.T) {
 		t.Errorf("%d subscriptions created", n)
 	}
 	lists := b.api.callsTo(http.MethodGet, "/v1/subscriptions")
-	if len(lists) != 1 || lists[0].Query.Get("filter") != `target_resource="//chat.googleapis.com/spaces/S1"` {
+	if len(lists) != 1 || lists[0].Query.Get("filter") != `event_types:"google.workspace.chat.message.v1.created" AND target_resource="//chat.googleapis.com/spaces/S1"` {
 		t.Errorf("lists %+v", lists)
 	}
 	raw, _ := b.state.Get(t.Context(), "gchat:space-sub:spaces/S1")
@@ -621,6 +674,12 @@ func newFakeGoogle(t *testing.T) *fakeGoogle {
 		case route == "POST /v1/spaces:setup":
 			_, _ = io.WriteString(w, `{"name":"spaces/DMNEW","spaceType":"DIRECT_MESSAGE"}`)
 		case route == "GET /v1/subscriptions":
+			// Google rejects a filter without an event type.
+			if !strings.Contains(r.URL.Query().Get("filter"), "event_types:") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"code":400,"status":"INVALID_ARGUMENT"}}`)
+				return
+			}
 			_, _ = io.WriteString(w, existing)
 		case route == "POST /v1/subscriptions":
 			_, _ = io.WriteString(w, `{"name":"operations/1","done":true,"response":{"name":"subscriptions/new","expireTime":"`+

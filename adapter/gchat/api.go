@@ -59,7 +59,16 @@ const (
 // call makes a JSON request to base + path and decodes the response into
 // out, when out is not nil.
 func (a *Adapter) call(ctx context.Context, as identity, op, method, base, path string, query url.Values, body, out any) error {
-	data, err := a.request(ctx, as, op, method, base, path, query, body)
+	token, err := a.accessToken(ctx, as)
+	if err != nil {
+		return err
+	}
+	return a.callWith(ctx, token, op, method, base, path, query, body, out)
+}
+
+// callWith is call with the given access token.
+func (a *Adapter) callWith(ctx context.Context, token, op, method, base, path string, query url.Values, body, out any) error {
+	data, err := a.request(ctx, token, op, method, base, path, query, body)
 	if err != nil {
 		return err
 	}
@@ -74,11 +83,7 @@ func (a *Adapter) call(ctx context.Context, as identity, op, method, base, path 
 
 // request makes a request and returns its response body, or an error for a
 // response that is not a success.
-func (a *Adapter) request(ctx context.Context, as identity, op, method, base, path string, query url.Values, body any) ([]byte, error) {
-	token, err := a.accessToken(ctx, as)
-	if err != nil {
-		return nil, err
-	}
+func (a *Adapter) request(ctx context.Context, token, op, method, base, path string, query url.Values, body any) ([]byte, error) {
 	target := base + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()

@@ -140,8 +140,10 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string
 func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error { return nil }
 
 // OpenDM implements chat.DMOpener for a user, "users/{id}". It finds the
-// app's direct message with the user, or creates a direct message space,
-// which needs ImpersonateUser with domain-wide delegation.
+// app's direct message with the user. When there is none yet, it sets one
+// up acting as that user, which needs domain-wide delegation (signalled by
+// ImpersonateUser) and the user's email, known once the user has written in
+// a space the app is in; without them it returns ErrCannotOpenDM.
 func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
 	var found Space
 	err := a.call(ctx, asBot, "spaces.findDirectMessage", http.MethodGet, a.api, "/v1/spaces:findDirectMessage", url.Values{"name": {userID}}, nil, &found)
@@ -151,12 +153,25 @@ func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
 	case err != nil && !isNotFound(err):
 		return "", err
 	}
-	body := map[string]any{
-		"space":       map[string]string{"spaceType": "DIRECT_MESSAGE"},
-		"memberships": []any{map[string]any{"member": map[string]string{"name": userID, "type": "HUMAN"}}},
+	if a.cfg.ImpersonateUser == "" {
+		return "", fmt.Errorf("%w: %s: no domain-wide delegation", ErrCannotOpenDM, userID)
 	}
+	user, err := a.users.get(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	if user == nil || user.Email == "" {
+		return "", fmt.Errorf("%w: %s: email unknown", ErrCannotOpenDM, userID)
+	}
+	// A direct message between the app and one user is set up by that
+	// user, with no memberships.
+	token, err := a.tokens.token(ctx, userScopes, user.Email)
+	if err != nil {
+		return "", err
+	}
+	body := map[string]any{"space": map[string]any{"spaceType": "DIRECT_MESSAGE", "singleUserBotDm": true}}
 	var created Space
-	if err := a.call(ctx, asUser, "spaces.setup", http.MethodPost, a.api, "/v1/spaces:setup", nil, body, &created); err != nil {
+	if err := a.callWith(ctx, token, "spaces.setup", http.MethodPost, a.api, "/v1/spaces:setup", nil, body, &created); err != nil {
 		return "", err
 	}
 	if created.Name == "" {

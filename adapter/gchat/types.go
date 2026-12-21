@@ -3,47 +3,133 @@ package gchat
 import "time"
 
 // Event is a Google Chat interaction event in the Workspace add-on format,
-// as Google Chat posts it to an HTTP endpoint app.
+// as Google Chat posts it to an HTTP endpoint app. The handler turns a
+// legacy event, which a Chat app that is not an add-on receives, into this
+// format first.
 //
 // See https://developers.google.com/workspace/add-ons/concepts/event-objects
 type Event struct {
-	Chat *struct {
-		User      *User  `json:"user,omitempty"`
-		EventTime string `json:"eventTime,omitempty"`
-		// MessagePayload is set for a message to the app.
-		MessagePayload *struct {
-			Space   Space   `json:"space"`
-			Message Message `json:"message"`
-		} `json:"messagePayload,omitempty"`
-		// AddedToSpacePayload is set when the app is added to a space.
-		AddedToSpacePayload *struct {
-			Space Space `json:"space"`
-		} `json:"addedToSpacePayload,omitempty"`
-		// RemovedFromSpacePayload is set when the app is removed.
-		RemovedFromSpacePayload *struct {
-			Space Space `json:"space"`
-		} `json:"removedFromSpacePayload,omitempty"`
-		// ButtonClickedPayload is set when a card button is pressed.
-		ButtonClickedPayload *struct {
-			Space   Space   `json:"space"`
-			Message Message `json:"message"`
-			User    *User   `json:"user,omitempty"`
-		} `json:"buttonClickedPayload,omitempty"`
-	} `json:"chat,omitempty"`
-	CommonEventObject *struct {
-		FormInputs map[string]struct {
-			StringInputs *struct {
-				Value []string `json:"value"`
-			} `json:"stringInputs,omitempty"`
-		} `json:"formInputs,omitempty"`
-		UserLocale string `json:"userLocale,omitempty"`
-		HostApp    string `json:"hostApp,omitempty"`
-		Platform   string `json:"platform,omitempty"`
-		// InvokedFunction is the function a card action names.
-		InvokedFunction string `json:"invokedFunction,omitempty"`
-		// Parameters are the card action's parameters.
-		Parameters map[string]string `json:"parameters,omitempty"`
-	} `json:"commonEventObject,omitempty"`
+	Chat              *ChatEvent         `json:"chat,omitempty"`
+	CommonEventObject *CommonEventObject `json:"commonEventObject,omitempty"`
+}
+
+// ChatEvent is the Google Chat part of an add-on event. One payload is set.
+type ChatEvent struct {
+	User      *User  `json:"user,omitempty"`
+	EventTime string `json:"eventTime,omitempty"`
+	// MessagePayload is set for a message to the app.
+	MessagePayload *MessagePayload `json:"messagePayload,omitempty"`
+	// AddedToSpacePayload is set when the app is added to a space.
+	AddedToSpacePayload *SpacePayload `json:"addedToSpacePayload,omitempty"`
+	// RemovedFromSpacePayload is set when the app is removed.
+	RemovedFromSpacePayload *SpacePayload `json:"removedFromSpacePayload,omitempty"`
+	// ButtonClickedPayload is set when a card button is pressed.
+	ButtonClickedPayload *ButtonClickedPayload `json:"buttonClickedPayload,omitempty"`
+}
+
+// MessagePayload is a message to the app and its space.
+type MessagePayload struct {
+	Space   Space   `json:"space"`
+	Message Message `json:"message"`
+}
+
+// SpacePayload names the space an event is about.
+type SpacePayload struct {
+	Space Space `json:"space"`
+}
+
+// ButtonClickedPayload is a card button press, with the card's message.
+type ButtonClickedPayload struct {
+	Space   Space   `json:"space"`
+	Message Message `json:"message"`
+	User    *User   `json:"user,omitempty"`
+}
+
+// CommonEventObject is the part of an add-on event common to all host
+// apps: card form inputs and the invoked action.
+type CommonEventObject struct {
+	FormInputs map[string]FormInput `json:"formInputs,omitempty"`
+	UserLocale string               `json:"userLocale,omitempty"`
+	HostApp    string               `json:"hostApp,omitempty"`
+	Platform   string               `json:"platform,omitempty"`
+	// InvokedFunction is the function a card action names.
+	InvokedFunction string `json:"invokedFunction,omitempty"`
+	// Parameters are the card action's parameters.
+	Parameters map[string]string `json:"parameters,omitempty"`
+}
+
+// FormInput is the value of one card input.
+type FormInput struct {
+	StringInputs *struct {
+		Value []string `json:"value"`
+	} `json:"stringInputs,omitempty"`
+}
+
+// legacyEvent is an interaction event in the format a Chat app that is not
+// an add-on receives, with its fields at the top level.
+//
+// See https://developers.google.com/workspace/chat/api/reference/rest/v1/Event
+type legacyEvent struct {
+	Type      string             `json:"type"`
+	EventTime string             `json:"eventTime,omitempty"`
+	Space     *Space             `json:"space,omitempty"`
+	Message   *Message           `json:"message,omitempty"`
+	User      *User              `json:"user,omitempty"`
+	Common    *CommonEventObject `json:"common,omitempty"`
+	Action    *struct {
+		ActionMethodName string `json:"actionMethodName"`
+		Parameters       []struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		} `json:"parameters"`
+	} `json:"action,omitempty"`
+}
+
+// addOn returns the event in the add-on format, or nil for an event type
+// the adapter does not handle.
+func (l *legacyEvent) addOn() *Event {
+	space := Space{}
+	if l.Space != nil {
+		space = *l.Space
+	}
+	c := &ChatEvent{User: l.User, EventTime: l.EventTime}
+	e := &Event{Chat: c, CommonEventObject: l.Common}
+	switch l.Type {
+	case "MESSAGE":
+		if l.Message == nil {
+			return nil
+		}
+		c.MessagePayload = &MessagePayload{Space: space, Message: *l.Message}
+	case "ADDED_TO_SPACE":
+		c.AddedToSpacePayload = &SpacePayload{Space: space}
+		if l.Message != nil {
+			// An app added with a mention also gets the message.
+			c.MessagePayload = &MessagePayload{Space: space, Message: *l.Message}
+		}
+	case "REMOVED_FROM_SPACE":
+		c.RemovedFromSpacePayload = &SpacePayload{Space: space}
+	case "CARD_CLICKED":
+		var m Message
+		if l.Message != nil {
+			m = *l.Message
+		}
+		c.ButtonClickedPayload = &ButtonClickedPayload{Space: space, Message: m, User: l.User}
+		if e.CommonEventObject == nil {
+			e.CommonEventObject = &CommonEventObject{}
+		}
+		if l.Action != nil && e.CommonEventObject.InvokedFunction == "" {
+			e.CommonEventObject.InvokedFunction = l.Action.ActionMethodName
+			for _, p := range l.Action.Parameters {
+				if e.CommonEventObject.Parameters == nil {
+					e.CommonEventObject.Parameters = map[string]string{}
+				}
+				e.CommonEventObject.Parameters[p.Key] = p.Value
+			}
+		}
+	default:
+		return nil
+	}
+	return e
 }
 
 // Message is a Google Chat message, as events, Pub/Sub notifications and

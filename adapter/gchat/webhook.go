@@ -60,14 +60,34 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.learnEndpoint(r)
-	var e Event
-	if err := json.Unmarshal(body, &e); err != nil {
+	e, err := decodeEvent(body)
+	if err != nil {
 		http.Error(w, "invalid event", http.StatusBadRequest)
 		return
 	}
-	a.handleEvent(ctx, host, &e)
+	if e != nil {
+		a.handleEvent(ctx, host, e)
+	}
 	// An empty object acknowledges the event without a synchronous reply.
 	writeJSON(w, struct{}{})
+}
+
+// decodeEvent decodes an interaction event in the add-on format or, for a
+// Chat app that is not an add-on, the legacy one. It returns nil for an
+// event the adapter does not handle.
+func decodeEvent(body []byte) (*Event, error) {
+	var e Event
+	if err := json.Unmarshal(body, &e); err != nil {
+		return nil, err
+	}
+	if e.Chat != nil || e.CommonEventObject != nil {
+		return &e, nil
+	}
+	var legacy legacyEvent
+	if err := json.Unmarshal(body, &legacy); err != nil {
+		return nil, err
+	}
+	return legacy.addOn(), nil
 }
 
 // checkPush verifies a Pub/Sub push, or lets it through when verification

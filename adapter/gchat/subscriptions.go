@@ -107,7 +107,10 @@ func (s *spaceSubscription) expires() time.Time { return time.UnixMilli(s.Expire
 // findSubscription returns a subscription of the space that lives for at
 // least another hour, or nil.
 func (a *Adapter) findSubscription(ctx context.Context, space string) (*spaceSubscription, error) {
-	query := url.Values{"filter": {`target_resource="` + targetResource(space) + `"`}}
+	// subscriptions.list requires an event_types clause, even with a
+	// target.
+	filter := `event_types:"` + subscriptionEventTypes[0] + `" AND target_resource="` + targetResource(space) + `"`
+	query := url.Values{"filter": {filter}}
 	var page struct {
 		Subscriptions []struct {
 			Name       string `json:"name"`
