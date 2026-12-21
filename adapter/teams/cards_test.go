@@ -137,6 +137,7 @@ func TestCardAutoSubmit(t *testing.T) {
 		{"no button", []card.Child{choice}, []string{AutoSubmitActionID}},
 		{"only a link", []card.Child{choice, card.Actions{card.LinkButton{Label: "Docs", URL: "https://example.com"}}}, []string{AutoSubmitActionID, ""}},
 		{"a button in another row", []card.Child{choice, card.TextInput{ID: "other"}, card.Actions{card.Button{ID: "send", Label: "Send"}}}, []string{"send"}},
+		{"only a dialog", []card.Child{choice, card.Actions{card.Button{ID: "open", Label: "Open", OpensModal: true}}}, []string{AutoSubmitActionID, "open"}},
 		{"a button in a section", []card.Child{choice, card.Section{card.Actions{card.Button{ID: "send", Label: "Send"}}}}, []string{"send"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

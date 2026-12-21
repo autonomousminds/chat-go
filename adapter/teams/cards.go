@@ -420,8 +420,9 @@ func hasContentAfterButtons(children []card.Child) bool {
 	return false
 }
 
-// submitsInputs reports whether the last of the card's selects has a button,
-// other than a link, next to it or below it, looking into sections.
+// submitsInputs reports whether the last of the card's selects has a button
+// that submits it, next to it or below it, looking into sections. Links and
+// buttons that open a dialog don't.
 func submitsInputs(children []card.Child) bool {
 	submits := false
 	var walk func([]card.Child)
@@ -431,7 +432,10 @@ func submitsInputs(children []card.Child) bool {
 			case card.Section:
 				walk(c)
 			case card.Actions:
-				button := slices.ContainsFunc(c, func(a card.Action) bool { _, ok := a.(card.Button); return ok })
+				button := slices.ContainsFunc(c, func(a card.Action) bool {
+					b, ok := a.(card.Button)
+					return ok && !b.OpensModal // the dialog collects its own input
+				})
 				submits = button || submits && !slices.ContainsFunc(c, isInput)
 			}
 		}
