@@ -42,6 +42,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/secret"
+	"github.com/autonomousminds/chat-go/internal/tokenstore"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -118,7 +119,8 @@ type Adapter struct {
 	botID    string
 	userName string
 
-	tokens tokenCache
+	// tokens is the managed token, when Config turns on managed refresh.
+	tokens *tokenstore.Store
 
 	// sent holds the IDs of posts and DMs the adapter created, to tell the
 	// webhook echoes of its own messages.
@@ -216,6 +218,9 @@ func (a *Adapter) Initialize(ctx context.Context, host chat.Host) error {
 			return fmt.Errorf("x: Config.EncryptionKey: %w", err)
 		}
 		a.key = key
+	}
+	if managed {
+		a.tokens = a.newTokenStore()
 	}
 	a.mu.Lock()
 	a.host = host

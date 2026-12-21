@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -121,16 +122,16 @@ const maxResponseSize = 8 << 20
 // response with errors and no data is an *APIError; one with data as well
 // is a partial success, returned as it is.
 func call[T any](ctx context.Context, a *Adapter, method, path string, body any) (*response[T], error) {
-	var reader io.Reader
+	var payload []byte
 	contentType := ""
 	if body != nil {
-		data, err := json.Marshal(body)
-		if err != nil {
+		var err error
+		if payload, err = json.Marshal(body); err != nil {
 			return nil, fmt.Errorf("x: %s %s: %w", method, opPath(path), err)
 		}
-		reader, contentType = bytes.NewReader(data), "application/json"
+		contentType = "application/json"
 	}
-	data, err := a.do(ctx, method, path, reader, contentType)
+	data, err := a.do(ctx, method, path, payload, contentType)
 	if err != nil {
 		return nil, err
 	}
@@ -156,14 +157,34 @@ func requireData[T any](r *response[T], what string) (*T, error) {
 }
 
 // do sends a request with the bot's access token and returns the body of a
-// successful response.
-func (a *Adapter) do(ctx context.Context, method, path string, body io.Reader, contentType string) ([]byte, error) {
-	op := method + " " + opPath(path)
+// successful response. When X refuses a managed token, which happens when
+// it is revoked or expires early, the token is renewed and the request
+// sent once more.
+func (a *Adapter) do(ctx context.Context, method, path string, body []byte, contentType string) ([]byte, error) {
 	token, err := a.accessToken(ctx)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, a.apiURL+path, body)
+	data, err := a.send(ctx, method, path, body, contentType, token)
+	var apiErr *APIError
+	if a.tokens != nil && errors.As(err, &apiErr) && apiErr.AuthFailed() {
+		a.tokens.Invalidate(token)
+		if token, err = a.accessToken(ctx); err != nil {
+			return nil, err
+		}
+		data, err = a.send(ctx, method, path, body, contentType, token)
+	}
+	return data, err
+}
+
+// send sends one request with token.
+func (a *Adapter) send(ctx context.Context, method, path string, body []byte, contentType, token string) ([]byte, error) {
+	op := method + " " + opPath(path)
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, a.apiURL+path, reader)
 	if err != nil {
 		return nil, fmt.Errorf("x: %s: %w", op, err)
 	}

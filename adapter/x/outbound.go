@@ -426,7 +426,7 @@ func (a *Adapter) appendChunk(ctx context.Context, mediaID string, segment int, 
 	if err := w.Close(); err != nil {
 		return err
 	}
-	_, err = a.do(ctx, http.MethodPost, "/2/media/upload/"+escape(mediaID)+"/append", &body, w.FormDataContentType())
+	_, err = a.do(ctx, http.MethodPost, "/2/media/upload/"+escape(mediaID)+"/append", body.Bytes(), w.FormDataContentType())
 	return err
 }
 

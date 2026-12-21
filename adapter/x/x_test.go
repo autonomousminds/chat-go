@@ -707,6 +707,18 @@ func TestManagedRefresh(t *testing.T) {
 		}
 	})
 
+	t.Run("a refused token is renewed once", func(t *testing.T) {
+		b := newTestBot(t, managed)
+		b.api.rejectToken = "fresh-access-1"
+		if err := post(b); err != nil {
+			t.Fatal(err)
+		}
+		posts := b.api.callsTo("POST /2/tweets")
+		if len(posts) != 2 || posts[1].Auth != "Bearer fresh-access-2" {
+			t.Errorf("posts %+v", posts)
+		}
+	})
+
 	t.Run("encrypts the saved token", func(t *testing.T) {
 		cfg := managed
 		cfg.EncryptionKey = base64.StdEncoding.EncodeToString(make([]byte, 32))
@@ -864,6 +876,7 @@ type fakeAPI struct {
 	srv           *httptest.Server
 	fail          func(w http.ResponseWriter) // when set, answers posts and /2/users/me
 	refuseRefresh bool
+	rejectToken   string // answered with 401
 
 	mu      sync.Mutex
 	calls   []apiCall
@@ -913,6 +926,11 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		}
 		f.calls = append(f.calls, call)
 		reply := func(s string) { _, _ = io.WriteString(w, s) }
+		if f.rejectToken != "" && call.Auth == "Bearer "+f.rejectToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			reply(`{"title":"Unauthorized","status":401}`)
+			return
+		}
 		route := call.Route
 		if strings.HasPrefix(route, "POST /2/dm_conversations/with/") && strings.HasSuffix(route, "/messages") {
 			route = "POST DM"
