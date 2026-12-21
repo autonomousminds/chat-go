@@ -1,0 +1,453 @@
+package slack
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/mention"
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// PostMessage implements chat.Adapter. Text goes as plain text, Markdown
+// and trees as markdown_text (Slack renders them), and cards as Block Kit.
+// Files are uploaded to the thread first.
+func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	m, err = a.resolveMentions(ctx, threadID, m)
+	if err != nil {
+		return nil, err
+	}
+	var fileIDs []string
+	if len(m.Files) > 0 {
+		if fileIDs, err = a.client.uploadFiles(ctx, uploads(m.Files), t.Channel, t.ThreadTS, nil); err != nil {
+			return nil, err
+		}
+		if !hasContent(m) {
+			return &chat.SentMessage{ID: "file-" + strings.Join(fileIDs, ","), ThreadID: threadID, Raw: fileIDs}, nil
+		}
+	}
+	args, err := a.messageArgs(m)
+	if err != nil {
+		return nil, err
+	}
+	args["channel"] = t.Channel
+	if t.ThreadTS != "" {
+		args["thread_ts"] = t.ThreadTS
+	}
+	args["unfurl_links"], args["unfurl_media"] = false, false
+	var resp postResponse
+	if err := a.client.Call(ctx, "chat.postMessage", args, &resp); err != nil {
+		return nil, err
+	}
+	return &chat.SentMessage{ID: resp.TS, ThreadID: threadID, Raw: resp.raw()}, nil
+}
+
+// PostChannelMessage implements chat.ChannelPoster: it posts at the top
+// level of a channel.
+func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	channel, ok := strings.CutPrefix(channelID, "slack:")
+	if !ok || channel == "" {
+		return nil, fmt.Errorf("slack: channel %q: %w", channelID, chat.ErrInvalidThreadID)
+	}
+	sent, err := a.PostMessage(ctx, ThreadID{Channel: channel}.String(), m)
+	if err != nil {
+		return nil, err
+	}
+	// The new message starts a thread of its own.
+	sent.ThreadID = ThreadID{Channel: channel, ThreadTS: sent.ID}.String()
+	return sent, nil
+}
+
+// EditMessage implements chat.Adapter. An ephemeral message is replaced
+// through its interaction's response URL.
+func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	m, err = a.resolveMentions(ctx, threadID, m)
+	if err != nil {
+		return nil, err
+	}
+	if ref, ok := decodeEphemeralID(messageID); ok {
+		payload, err := a.responseURLPayload(m)
+		if err != nil {
+			return nil, err
+		}
+		payload["replace_original"] = true
+		if t.ThreadTS != "" {
+			payload["thread_ts"] = t.ThreadTS
+		}
+		if err := a.client.postResponseURL(ctx, ref.ResponseURL, payload); err != nil {
+			return nil, err
+		}
+		return &chat.SentMessage{ID: messageID, ThreadID: threadID}, nil
+	}
+	args, err := a.messageArgs(m)
+	if err != nil {
+		return nil, err
+	}
+	args["channel"], args["ts"] = t.Channel, messageID
+	var resp postResponse
+	if err := a.client.Call(ctx, "chat.update", args, &resp); err != nil {
+		return nil, err
+	}
+	return &chat.SentMessage{ID: firstNonEmpty(resp.TS, messageID), ThreadID: threadID, Raw: resp.raw()}, nil
+}
+
+// DeleteMessage implements chat.Adapter.
+func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string) error {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return err
+	}
+	if ref, ok := decodeEphemeralID(messageID); ok {
+		return a.client.postResponseURL(ctx, ref.ResponseURL, map[string]any{"delete_original": true})
+	}
+	return a.client.Call(ctx, "chat.delete", Args{"channel": t.Channel, "ts": messageID}, nil)
+}
+
+// AddReaction implements chat.Adapter.
+func (a *Adapter) AddReaction(ctx context.Context, threadID, messageID string, e chat.Emoji) error {
+	return a.react(ctx, "reactions.add", threadID, messageID, e)
+}
+
+// RemoveReaction implements chat.Adapter.
+func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string, e chat.Emoji) error {
+	return a.react(ctx, "reactions.remove", threadID, messageID, e)
+}
+
+func (a *Adapter) react(ctx context.Context, method, threadID, messageID string, e chat.Emoji) error {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return err
+	}
+	name := strings.Trim(a.emoji.Slack(e), ":")
+	return a.client.Call(ctx, method, Args{"channel": t.Channel, "timestamp": messageID, "name": name}, nil)
+}
+
+// PostEphemeral implements chat.EphemeralPoster: a message only userID
+// sees, in the thread.
+func (a *Adapter) PostEphemeral(ctx context.Context, threadID, userID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	m, err = a.resolveMentions(ctx, threadID, m)
+	if err != nil {
+		return nil, err
+	}
+	args, err := a.messageArgs(m)
+	if err != nil {
+		return nil, err
+	}
+	args["channel"], args["user"] = t.Channel, userID
+	if t.ThreadTS != "" {
+		args["thread_ts"] = t.ThreadTS
+	}
+	var resp struct {
+		postResponse
+		MessageTS string `json:"message_ts"`
+	}
+	if err := a.client.Call(ctx, "chat.postEphemeral", args, &resp); err != nil {
+		return nil, err
+	}
+	return &chat.SentMessage{ID: resp.MessageTS, ThreadID: threadID, Raw: resp.raw()}, nil
+}
+
+// ScheduleMessage implements chat.Scheduler.
+func (a *Adapter) ScheduleMessage(ctx context.Context, threadID string, m chat.PostableMessage, at time.Time) (*chat.ScheduledMessage, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	if !at.After(time.Now()) {
+		return nil, errors.New("slack: a scheduled message must be in the future")
+	}
+	if len(m.Files) > 0 {
+		return nil, chat.NotSupported("slack", "files in scheduled messages")
+	}
+	m, err = a.resolveMentions(ctx, threadID, m)
+	if err != nil {
+		return nil, err
+	}
+	args, err := a.messageArgs(m)
+	if err != nil {
+		return nil, err
+	}
+	args["channel"], args["post_at"] = t.Channel, at.Unix()
+	if t.ThreadTS != "" {
+		args["thread_ts"] = t.ThreadTS
+	}
+	var resp struct {
+		Response
+		ScheduledMessageID string `json:"scheduled_message_id"`
+		PostAt             int64  `json:"post_at"`
+	}
+	if err := a.client.Call(ctx, "chat.scheduleMessage", args, &resp); err != nil {
+		return nil, err
+	}
+	return &chat.ScheduledMessage{
+		ID: resp.ScheduledMessageID, ChannelID: "slack:" + t.Channel,
+		PostAt: time.Unix(resp.PostAt, 0), Raw: resp,
+	}, nil
+}
+
+// CancelScheduledMessage implements chat.Scheduler.
+func (a *Adapter) CancelScheduledMessage(ctx context.Context, s *chat.ScheduledMessage) error {
+	channel := strings.TrimPrefix(s.ChannelID, "slack:")
+	return a.client.Call(ctx, "chat.deleteScheduledMessage", Args{"channel": channel, "scheduled_message_id": s.ID}, nil)
+}
+
+// OpenModal implements chat.ModalOpener.
+func (a *Adapter) OpenModal(ctx context.Context, triggerID string, m *card.Modal, contextID string) (string, error) {
+	meta := modalMetadata{ContextID: contextID, PrivateMetadata: m.PrivateMetadata}.encode()
+	view, err := ModalToView(m, meta, a.emoji)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Response
+		View struct {
+			ID string `json:"id"`
+		} `json:"view"`
+	}
+	if err := a.client.Call(ctx, "views.open", Args{"trigger_id": triggerID, "view": view}, &resp); err != nil {
+		return "", err
+	}
+	return resp.View.ID, nil
+}
+
+// UpdateModal replaces an open modal's content.
+func (a *Adapter) UpdateModal(ctx context.Context, viewID string, m *card.Modal) error {
+	view, err := ModalToView(m, modalMetadata{PrivateMetadata: m.PrivateMetadata}.encode(), a.emoji)
+	if err != nil {
+		return err
+	}
+	return a.client.Call(ctx, "views.update", Args{"view_id": viewID, "view": view}, nil)
+}
+
+// OpenDM implements chat.DMOpener. The thread ID it returns is the whole
+// conversation, so subscribing to it catches every top-level message.
+func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
+	var resp struct {
+		Response
+		Channel struct {
+			ID string `json:"id"`
+		} `json:"channel"`
+	}
+	if err := a.client.Call(ctx, "conversations.open", Args{"users": userID}, &resp); err != nil {
+		return "", err
+	}
+	return ThreadID{Channel: resp.Channel.ID}.String(), nil
+}
+
+// StartTyping implements chat.Adapter with an assistant thread status, the
+// "is thinking…" line Slack shows under a thread. It needs a thread and the
+// assistant:write scope; outside a thread it does nothing.
+func (a *Adapter) StartTyping(ctx context.Context, threadID, status string) error {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return err
+	}
+	if t.ThreadTS == "" {
+		return nil
+	}
+	if status == "" {
+		status = "Typing..."
+	}
+	return a.client.Call(ctx, "assistant.threads.setStatus", Args{
+		"channel_id": t.Channel, "thread_ts": t.ThreadTS,
+		"status": status, "loading_messages": []string{status},
+	}, nil)
+}
+
+// SetSuggestedPrompts shows prompts a user can click in an assistant
+// thread. title may be empty.
+func (a *Adapter) SetSuggestedPrompts(ctx context.Context, threadID, title string, prompts []SuggestedPrompt) error {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return err
+	}
+	args := Args{"channel_id": t.Channel, "thread_ts": t.ThreadTS, "prompts": prompts}
+	if title != "" {
+		args["title"] = title
+	}
+	return a.client.Call(ctx, "assistant.threads.setSuggestedPrompts", args, nil)
+}
+
+// SuggestedPrompt is a prompt offered in an assistant thread.
+type SuggestedPrompt struct {
+	Title   string `json:"title"`
+	Message string `json:"message"`
+}
+
+// SetAssistantTitle sets the title of an assistant thread.
+func (a *Adapter) SetAssistantTitle(ctx context.Context, threadID, title string) error {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return err
+	}
+	return a.client.Call(ctx, "assistant.threads.setTitle", Args{"channel_id": t.Channel, "thread_ts": t.ThreadTS, "title": title}, nil)
+}
+
+// PublishHomeView publishes userID's App Home tab.
+func (a *Adapter) PublishHomeView(ctx context.Context, userID string, blocks []Block) error {
+	return a.client.Call(ctx, "views.publish", Args{"user_id": userID, "view": Block{"type": "home", "blocks": blocks}}, nil)
+}
+
+// messageArgs renders a message's content as chat.postMessage arguments.
+func (a *Adapter) messageArgs(m chat.PostableMessage) (Args, error) {
+	if m.Card != nil {
+		blocks, err := CardToBlocks(m.Card, a.emoji)
+		if err != nil {
+			return nil, err
+		}
+		fallback := m.FallbackText
+		if fallback == "" {
+			fallback = card.FallbackText(m.Card)
+		}
+		return Args{"blocks": blocks, "text": emojiToSlack(fallback, a.emoji)}, nil
+	}
+	switch {
+	case m.Markdown != "":
+		return Args{"markdown_text": finalize(m.Markdown, a.emoji)}, nil
+	case m.AST != nil:
+		return Args{"markdown_text": finalize(markdown.String(m.AST), a.emoji)}, nil
+	}
+	return Args{"text": finalize(m.Text, a.emoji)}, nil
+}
+
+// responseURLPayload renders a message for a response_url, which takes
+// mrkdwn text but not markdown_text.
+func (a *Adapter) responseURLPayload(m chat.PostableMessage) (map[string]any, error) {
+	if m.Card != nil {
+		args, err := a.messageArgs(m)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any(args), nil
+	}
+	switch {
+	case m.Markdown != "":
+		return map[string]any{"text": renderMrkdwn(markdown.Parse(m.Markdown), a.emoji)}, nil
+	case m.AST != nil:
+		return map[string]any{"text": renderMrkdwn(m.AST, a.emoji)}, nil
+	}
+	return map[string]any{"text": finalize(m.Text, a.emoji)}, nil
+}
+
+// resolveMentions turns bare @name mentions in a message's text into
+// Slack mentions of the users of that name the adapter has seen. A name
+// shared by several users resolves only if one of them is in the thread.
+func (a *Adapter) resolveMentions(ctx context.Context, threadID string, m chat.PostableMessage) (chat.PostableMessage, error) {
+	var text *string
+	switch {
+	case m.Card != nil || m.AST != nil:
+		return m, nil
+	case m.Markdown != "":
+		text = &m.Markdown
+	default:
+		text = &m.Text
+	}
+	names := map[string][]string{}
+	mention.ReplaceBare(*text, func(mention, name string) string {
+		if !userIDPattern.MatchString(name) {
+			names[strings.ToLower(name)] = nil
+		}
+		return mention
+	})
+	if len(names) == 0 {
+		return m, nil
+	}
+	host, err := a.hostOf()
+	if err != nil {
+		return m, err
+	}
+	ambiguous := false
+	for name := range names {
+		ids, err := stringList(ctx, host.State(), "slack:user-by-name:"+cacheScope(ctx)+name)
+		if err != nil {
+			return m, err
+		}
+		names[name] = ids
+		ambiguous = ambiguous || len(ids) > 1
+	}
+	var participants []string
+	if ambiguous {
+		if participants, err = stringList(ctx, host.State(), "slack:thread-participants:"+threadID); err != nil {
+			return m, err
+		}
+	}
+	*text = mention.ReplaceBare(*text, func(mention, name string) string {
+		ids := names[strings.ToLower(name)]
+		if len(ids) > 1 {
+			var inThread []string
+			for _, id := range ids {
+				if slices.Contains(participants, id) {
+					inThread = append(inThread, id)
+				}
+			}
+			ids = inThread
+		}
+		if len(ids) == 1 {
+			return "<@" + ids[0] + ">"
+		}
+		return mention
+	})
+	return m, nil
+}
+
+// userIDPattern matches a Slack user ID, which needs no resolving.
+var userIDPattern = regexp.MustCompile(`^[UW][A-Z0-9]+$`)
+
+// postResponse is the response of chat.postMessage and chat.update.
+type postResponse struct {
+	Response
+	Channel string          `json:"channel"`
+	TS      string          `json:"ts"`
+	Message json.RawMessage `json:"message"`
+}
+
+func (r *postResponse) raw() map[string]any {
+	return map[string]any{"channel": r.Channel, "ts": r.TS, "message": r.Message}
+}
+
+func hasContent(m chat.PostableMessage) bool {
+	return m.Text != "" || m.Markdown != "" || m.AST != nil || m.Card != nil
+}
+
+func uploads(files []chat.FileUpload) []uploadFile {
+	out := make([]uploadFile, len(files))
+	for i, f := range files {
+		out[i] = uploadFile{name: f.Filename, data: f.Data}
+	}
+	return out
+}
+
+// stringList reads a state list of JSON strings, without repeats.
+func stringList(ctx context.Context, s chat.StateStore, key string) ([]string, error) {
+	raw, err := s.List(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, r := range raw {
+		var v string
+		if json.Unmarshal(r, &v) == nil && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out, nil
+}

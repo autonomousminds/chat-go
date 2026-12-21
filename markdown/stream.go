@@ -32,6 +32,22 @@ func (r *StreamRenderer) Render() string {
 	return Heal(committablePrefix(text))
 }
 
+// Committable returns the Markdown that is safe to send to a platform that
+// can only append to a message, such as a native streaming API. It is
+// returned unhealed, and each result begins with the one before: table rows
+// are held back until their separator line arrives, and so is a partial line
+// that could start a table row. After Finish it is everything pushed.
+func (r *StreamRenderer) Committable() string {
+	text := r.text.String()
+	if r.finished {
+		return text
+	}
+	if i := strings.LastIndexByte(text, '\n'); strings.HasPrefix(strings.TrimSpace(text[i+1:]), "|") {
+		text = text[:i+1]
+	}
+	return committablePrefix(text)
+}
+
 // Finish marks the stream complete and returns the final Markdown.
 func (r *StreamRenderer) Finish() string {
 	r.finished = true

@@ -17,7 +17,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `chat/src/otel` | `otel` | planned |
 | `adapter-shared` | `adapter/internal/shared` | planned |
 | `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | ✅ all pass the `statetest` conformance suite; redis uses go-redis (any `UniversalClient`), pg uses `database/sql` with any driver. ioredis needs no port. |
-| `adapter-slack` (16.5k) | `adapter/slack` | planned, first adapter |
+| `adapter-slack` (16.5k) | `adapter/slack` | 🟡 core ported: webhooks, events, interactivity, slash commands, posting, cards, modals, fetching, multi-workspace installs, native streaming |
 | `adapter-teams` (9k) | `adapter/teams` | planned |
 | `adapter-whatsapp` (4k), `adapter-twilio` (3k) | `adapter/whatsapp`, `adapter/twilio` | planned |
 | `adapter-gchat`, `adapter-discord`, `adapter-telegram` | `adapter/...` | planned |
@@ -49,3 +49,16 @@ Known gaps, to close before calling the core complete:
 - The `history`/transcripts API, `ai` and `otel` packages.
 - `state/pg` does not yet check table grants at start-up, as the TypeScript
   adapter's `verifySchema` does.
+
+Slack, not yet ported:
+
+- Socket mode, Slack Code channels and agent view/sessions
+  (`session_status` on streams).
+- Link unfurl enrichment; parsing rich_text, layout blocks and legacy
+  attachments into the message body.
+- Channel and user-group names for incoming `<#C…>` and `<!subteam^…>`
+  mentions (user mentions are named).
+- `member_joined_channel`, `app_uninstalled`, `tokens_revoked` and
+  `user_change` events.
+- Configurable feedback buttons and caller-supplied stream-end blocks.
+- The mrkdwn parse budget beyond the 16 KiB length cap.

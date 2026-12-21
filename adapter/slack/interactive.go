@@ -1,0 +1,406 @@
+package slack
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+)
+
+// interaction is an interactivity payload: a block action, a modal
+// submission or close, or an options request.
+type interaction struct {
+	Type                string `json:"type"`
+	TriggerID           string `json:"trigger_id"`
+	ResponseURL         string `json:"response_url"`
+	ActionID            string `json:"action_id"` // block_suggestion
+	Value               string `json:"value"`     // block_suggestion
+	IsEnterpriseInstall bool   `json:"is_enterprise_install"`
+	Team                *struct {
+		ID string `json:"id"`
+	} `json:"team"`
+	Enterprise *struct {
+		ID string `json:"id"`
+	} `json:"enterprise"`
+	User struct {
+		ID       string `json:"id"`
+		Username string `json:"username"`
+		Name     string `json:"name"`
+		TeamID   string `json:"team_id"`
+	} `json:"user"`
+	Channel *struct {
+		ID string `json:"id"`
+	} `json:"channel"`
+	Container *struct {
+		Type        string `json:"type"`
+		ChannelID   string `json:"channel_id"`
+		MessageTS   string `json:"message_ts"`
+		ThreadTS    string `json:"thread_ts"`
+		IsEphemeral bool   `json:"is_ephemeral"`
+	} `json:"container"`
+	Message *struct {
+		TS       string `json:"ts"`
+		ThreadTS string `json:"thread_ts"`
+	} `json:"message"`
+	Actions []struct {
+		ActionID        string           `json:"action_id"`
+		Value           string           `json:"value"`
+		SelectedOption  *selectedOption  `json:"selected_option"`
+		SelectedOptions []selectedOption `json:"selected_options"`
+	} `json:"actions"`
+	State *struct {
+		Values stateValues `json:"values"`
+	} `json:"state"`
+	View *struct {
+		ID              string `json:"id"`
+		CallbackID      string `json:"callback_id"`
+		PrivateMetadata string `json:"private_metadata"`
+		State           struct {
+			Values stateValues `json:"values"`
+		} `json:"state"`
+	} `json:"view"`
+}
+
+type selectedOption struct {
+	Value string `json:"value"`
+}
+
+// stateValues are the values of a message's or view's inputs, by block ID
+// and then action ID.
+type stateValues map[string]map[string]struct {
+	Value           *string           `json:"value"`
+	SelectedDate    *string           `json:"selected_date"`
+	SelectedOption  *selectedOption   `json:"selected_option"`
+	SelectedOptions *[]selectedOption `json:"selected_options"`
+}
+
+// serveInteraction handles an interactivity request.
+func (a *Adapter) serveInteraction(ctx context.Context, w http.ResponseWriter, host chat.Host, payload string) {
+	if payload == "" {
+		http.Error(w, errNoPayload.Error(), http.StatusBadRequest)
+		return
+	}
+	var p interaction
+	if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		http.Error(w, "invalid payload JSON", http.StatusBadRequest)
+		return
+	}
+	teamID := p.User.TeamID
+	if p.Team != nil && p.Team.ID != "" {
+		teamID = p.Team.ID
+	}
+	var enterpriseID string
+	if p.Enterprise != nil {
+		enterpriseID = p.Enterprise.ID
+	}
+	ctx, ok, err := a.resolveWorkspace(ctx, teamID, enterpriseID, p.IsEnterpriseInstall)
+	if err != nil || !ok {
+		host.Logger().WarnContext(ctx, "slack: no installation for interaction", "team", teamID, "error", err)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	raw := json.RawMessage(payload)
+	user := chat.Author{
+		UserID:   p.User.ID,
+		UserName: firstNonEmpty(p.User.Username, p.User.Name, "unknown"),
+		FullName: firstNonEmpty(p.User.Name, p.User.Username, "unknown"),
+		IsBot:    chat.NotBot,
+	}
+	switch p.Type {
+	case "block_actions":
+		a.blockActions(ctx, host, &p, user, raw)
+		w.WriteHeader(http.StatusOK)
+	case "block_suggestion":
+		user.UserName = firstNonEmpty(p.User.Username, p.User.Name, p.User.ID)
+		user.FullName = firstNonEmpty(p.User.Name, p.User.Username, p.User.ID)
+		writeJSON(w, a.loadOptions(ctx, host, chat.OptionsLoadEvent{Adapter: a, ActionID: p.ActionID, Query: p.Value, User: user, Raw: raw}))
+	case "view_submission":
+		a.viewSubmission(ctx, w, host, &p, user, raw)
+	case "view_closed":
+		if p.View != nil {
+			meta := decodeModalMetadata(p.View.PrivateMetadata)
+			host.ProcessModalClose(ctx, chat.ModalCloseEvent{
+				Adapter: a, CallbackID: p.View.CallbackID, ViewID: p.View.ID,
+				ContextID: meta.ContextID, PrivateMetadata: meta.PrivateMetadata, User: user, Raw: raw,
+			})
+		}
+		w.WriteHeader(http.StatusOK)
+	default:
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// blockActions dispatches each action of a block_actions payload.
+func (a *Adapter) blockActions(ctx context.Context, host chat.Host, p *interaction, user chat.Author, raw json.RawMessage) {
+	var channel, messageTS, threadTS string
+	isView := false
+	if p.Container != nil {
+		channel, messageTS, threadTS = p.Container.ChannelID, p.Container.MessageTS, p.Container.ThreadTS
+		isView = p.Container.Type == "view"
+	}
+	if p.Channel != nil && p.Channel.ID != "" {
+		channel = p.Channel.ID
+	}
+	if p.Message != nil {
+		messageTS = firstNonEmpty(p.Message.TS, messageTS)
+		threadTS = firstNonEmpty(p.Message.ThreadTS, threadTS)
+	}
+	threadTS = firstNonEmpty(threadTS, messageTS)
+	if channel == "" && !isView {
+		host.Logger().WarnContext(ctx, "slack: block action without a channel")
+		return
+	}
+	var threadID string
+	if channel != "" && threadTS != "" {
+		threadID = ThreadID{Channel: channel, ThreadTS: threadTS}.String()
+	}
+	messageID := messageTS
+	if p.Container != nil && p.Container.IsEphemeral && p.ResponseURL != "" && messageTS != "" {
+		if id, ok := encodeEphemeralID(messageTS, p.ResponseURL, p.User.ID); ok {
+			messageID = id
+		}
+	}
+	var values stateValues
+	if p.State != nil {
+		values = p.State.Values
+	} else if p.View != nil {
+		values = p.View.State.Values
+	}
+	single, multi, ambiguous := values.extract(true)
+	for _, action := range p.Actions {
+		value := action.Value
+		if action.SelectedOption != nil {
+			value = action.SelectedOption.Value
+		}
+		multiValues := multi
+		if action.SelectedOptions != nil && !ambiguous[action.ActionID] {
+			multiValues = make(map[string][]string, len(multi)+1)
+			for k, v := range multi {
+				multiValues[k] = v
+			}
+			multiValues[action.ActionID] = optionValues(action.SelectedOptions)
+		}
+		host.ProcessAction(ctx, chat.ActionEvent{
+			Adapter: a, ThreadID: threadID, MessageID: messageID, ActionID: action.ActionID,
+			Value: value, Values: single, MultiValues: nilIfEmpty(multiValues),
+			TriggerID: p.TriggerID, User: user, Raw: raw,
+		})
+	}
+}
+
+// loadOptions runs the options handlers for an external select, giving
+// them until Slack's deadline. A late or failing handler gets no options.
+func (a *Adapter) loadOptions(ctx context.Context, host chat.Host, e chat.OptionsLoadEvent) map[string]any {
+	ctx, cancel := context.WithTimeout(ctx, optionsLoadTimeout)
+	defer cancel()
+	type result struct {
+		groups []chat.OptionGroup
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		groups, err := host.ProcessOptionsLoad(ctx, e)
+		done <- result{groups, err}
+	}()
+	var groups []chat.OptionGroup
+	select {
+	case r := <-done:
+		if r.err != nil {
+			host.Logger().ErrorContext(ctx, "slack: options handler failed", "action", e.ActionID, "error", r.err)
+		}
+		groups = r.groups
+	case <-ctx.Done():
+		host.Logger().WarnContext(ctx, "slack: options handler timed out", "action", e.ActionID)
+	}
+	return optionsResponse(groups)
+}
+
+// optionsResponse is Slack's answer to an options request: option groups
+// when the handler labelled its groups, a flat list otherwise.
+func optionsResponse(groups []chat.OptionGroup) map[string]any {
+	grouped := len(groups) > 1 || len(groups) == 1 && groups[0].Label != ""
+	if !grouped {
+		options := []Block{}
+		if len(groups) == 1 {
+			for _, o := range groups[0].Options[:min(len(groups[0].Options), menuOptionsMax)] {
+				options = append(options, modalOption(o, "plain_text"))
+			}
+		}
+		return map[string]any{"options": options}
+	}
+	out := make([]Block, 0, len(groups))
+	for _, g := range groups[:min(len(groups), menuOptionsMax)] {
+		options := make([]Block, 0, len(g.Options))
+		for _, o := range g.Options[:min(len(g.Options), menuOptionsMax)] {
+			options = append(options, modalOption(o, "plain_text"))
+		}
+		out = append(out, Block{"label": plainText(truncateBytes(g.Label, optionTextMax), false), "options": options})
+	}
+	return map[string]any{"option_groups": out}
+}
+
+// viewSubmission runs the modal's submit handlers and answers with their
+// response.
+func (a *Adapter) viewSubmission(ctx context.Context, w http.ResponseWriter, host chat.Host, p *interaction, user chat.Author, raw json.RawMessage) {
+	if p.View == nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	single, multi, _ := p.View.State.Values.extract(false)
+	meta := decodeModalMetadata(p.View.PrivateMetadata)
+	resp, err := host.ProcessModalSubmit(ctx, chat.ModalSubmitEvent{
+		Adapter: a, CallbackID: p.View.CallbackID, ViewID: p.View.ID,
+		ContextID: meta.ContextID, PrivateMetadata: meta.PrivateMetadata,
+		Values: single, MultiValues: nilIfEmpty(multi), User: user, Raw: raw,
+	})
+	if err != nil {
+		host.Logger().ErrorContext(ctx, "slack: modal submit handler failed", "callback", p.View.CallbackID, "error", err)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	out, err := a.modalResponse(resp, meta.ContextID)
+	if err != nil {
+		host.Logger().ErrorContext(ctx, "slack: rendering modal response", "callback", p.View.CallbackID, "error", err)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if out == nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	writeJSON(w, out)
+}
+
+// modalResponse renders a submit handler's response as Slack's
+// response_action, or nil to close the modal.
+func (a *Adapter) modalResponse(r chat.ModalResponse, contextID string) (map[string]any, error) {
+	switch r.Action {
+	case chat.ModalClear:
+		return map[string]any{"response_action": "clear"}, nil
+	case chat.ModalErrors:
+		return map[string]any{"response_action": "errors", "errors": r.Errors}, nil
+	case chat.ModalUpdate, chat.ModalPush:
+		if r.Modal == nil {
+			return nil, nil
+		}
+		meta := modalMetadata{ContextID: contextID, PrivateMetadata: r.Modal.PrivateMetadata}.encode()
+		view, err := ModalToView(r.Modal, meta, a.emoji)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"response_action": string(r.Action), "view": view}, nil
+	}
+	return nil, nil
+}
+
+// extract flattens input values by action ID: one value for text inputs,
+// pickers and single selects, a list for multi-selects and checkboxes.
+// For actions (forAction), inputs without a value are skipped and an action
+// ID used in two blocks is ambiguous and left out.
+func (v stateValues) extract(forAction bool) (single map[string]string, multi map[string][]string, ambiguous map[string]bool) {
+	single, multi, ambiguous = map[string]string{}, map[string][]string{}, map[string]bool{}
+	seen := map[string]bool{}
+	for _, block := range v {
+		for actionID, input := range block {
+			var value *string
+			switch {
+			case input.Value != nil:
+				value = input.Value
+			case input.SelectedDate != nil:
+				value = input.SelectedDate
+			case input.SelectedOption != nil:
+				value = &input.SelectedOption.Value
+			}
+			if forAction && input.SelectedOptions == nil && value == nil {
+				continue
+			}
+			if forAction && seen[actionID] {
+				ambiguous[actionID] = true
+				delete(single, actionID)
+				delete(multi, actionID)
+				continue
+			}
+			seen[actionID] = true
+			if input.SelectedOptions != nil {
+				multi[actionID] = optionValues(*input.SelectedOptions)
+			} else if value != nil {
+				single[actionID] = *value
+			} else {
+				single[actionID] = ""
+			}
+		}
+	}
+	if len(single) == 0 {
+		single = nil
+	}
+	return single, multi, ambiguous
+}
+
+func optionValues(opts []selectedOption) []string {
+	values := make([]string, len(opts))
+	for i, o := range opts {
+		values[i] = o.Value
+	}
+	return values
+}
+
+// An ephemeral message has no ID Slack can edit it by; it is changed
+// through its interaction's response_url. Its message ID carries that URL:
+// "ephemeral:{ts}:{base64 JSON}".
+func encodeEphemeralID(ts, responseURL, userID string) (string, bool) {
+	if !isTrustedResponseURL(responseURL) {
+		return "", false
+	}
+	data, _ := json.Marshal(ephemeralRef{ResponseURL: responseURL, UserID: userID})
+	return "ephemeral:" + ts + ":" + base64.StdEncoding.EncodeToString(data), true
+}
+
+type ephemeralRef struct {
+	TS          string `json:"-"`
+	ResponseURL string `json:"responseUrl"`
+	UserID      string `json:"userId"`
+}
+
+func decodeEphemeralID(id string) (ephemeralRef, bool) {
+	rest, ok := strings.CutPrefix(id, "ephemeral:")
+	if !ok {
+		return ephemeralRef{}, false
+	}
+	ts, encoded, ok := strings.Cut(rest, ":")
+	if !ok {
+		return ephemeralRef{}, false
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return ephemeralRef{}, false
+	}
+	var ref ephemeralRef
+	if json.Unmarshal(data, &ref) != nil || ref.UserID == "" || !isTrustedResponseURL(ref.ResponseURL) {
+		return ephemeralRef{}, false
+	}
+	ref.TS = ts
+	return ref, true
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func nilIfEmpty[M ~map[K]V, K comparable, V any](m M) M {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
+// optionsLoadTimeout leaves room within Slack's three seconds.
+const optionsLoadTimeout = 2500 * time.Millisecond

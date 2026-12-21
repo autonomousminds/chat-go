@@ -297,6 +297,11 @@ func (c *Chat) Shutdown(ctx context.Context) error {
 // State implements Host.
 func (c *Chat) State() StateStore { return c.state }
 
+// Go implements Host. It runs task like the Chat's own background work.
+func (c *Chat) Go(ctx context.Context, task func(ctx context.Context) error) {
+	c.background(ctx, task)
+}
+
 // Logger implements Host.
 func (c *Chat) Logger() *slog.Logger { return c.log }
 

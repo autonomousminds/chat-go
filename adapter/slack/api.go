@@ -60,6 +60,13 @@ func (c *Client) Call(ctx context.Context, method string, args Args, out any) er
 	if err != nil {
 		return err
 	}
+	return c.call(ctx, method, args, out, token)
+}
+
+// call is Call with an explicit token; an empty token sends no
+// Authorization header, for methods such as oauth.v2.access that
+// authenticate with the app's client secret.
+func (c *Client) call(ctx context.Context, method string, args Args, out any, token string) error {
 	form, err := encodeArgs(args)
 	if err != nil {
 		return &chat.PlatformError{Adapter: "slack", Op: method, Err: err}
@@ -68,7 +75,9 @@ func (c *Client) Call(ctx context.Context, method string, args Args, out any) er
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

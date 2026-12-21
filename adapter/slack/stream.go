@@ -1,0 +1,777 @@
+package slack
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"iter"
+	"log/slog"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// DefaultStreamSegmentMaxAge is how long one message of a natively streamed
+// reply is appended to before the reply continues in a new message.
+const DefaultStreamSegmentMaxAge = 4 * time.Minute
+
+// StreamResult is the Raw value of the message Stream returns.
+type StreamResult struct {
+	// MessageIDs lists every message of the reply, in order. A reply that
+	// streams for longer than Config.StreamSegmentMaxAge spans several
+	// messages; the returned message is the last of them.
+	MessageIDs []string
+	// Raw is Slack's response to the call that finished the last message.
+	Raw any
+}
+
+// Stream streams a reply with Slack's streaming API (chat.startStream,
+// chat.appendStream and chat.stopStream), which renders text as it arrives
+// and draws task updates and plan titles as native task cards.
+//
+// Slack streams only into a thread, and outside direct messages only to a
+// recipient: opts.RecipientUserID, and opts.RecipientTeamID or else the
+// workspace of the event being handled. Without them, or with
+// Config.DisableNativeStreaming, Stream returns a nil message and leaves
+// streaming to the Chat. If the workspace rejects the first streaming call,
+// the rest of the reply is posted and edited instead.
+//
+// Slack ends a stream ten minutes after it starts, so a reply that streams
+// for longer than Config.StreamSegmentMaxAge continues in a new message,
+// preferably at a paragraph break. Reasoning chunks are not shown.
+func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
+	id, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	if opts.RecipientTeamID == "" {
+		if w, ok := workspaceFrom(ctx); ok {
+			opts.RecipientTeamID = w.teamID
+		}
+	}
+	addressed := strings.HasPrefix(id.Channel, "D") || opts.RecipientUserID != "" && opts.RecipientTeamID != ""
+	if id.ThreadTS == "" || !addressed || a.cfg.DisableNativeStreaming || a.nativeStreamingBroken.Load() {
+		return nil, nil
+	}
+	host, err := a.hostOf()
+	if err != nil {
+		return nil, err
+	}
+	s := &nativeStream{
+		a:          a,
+		log:        host.Logger(),
+		threadID:   threadID,
+		thread:     id,
+		opts:       opts,
+		maxAge:     a.cfg.StreamSegmentMaxAge,
+		interval:   opts.UpdateInterval,
+		structured: true,
+		tasks:      map[string]map[string]any{},
+	}
+	if s.maxAge <= 0 {
+		s.maxAge = DefaultStreamSegmentMaxAge
+	}
+	if s.interval <= 0 {
+		s.interval = time.Second
+	}
+	return s.run(ctx, chunks)
+}
+
+// Stream tuning and the Slack errors it handles.
+const (
+	// segmentRotationGrace is how long a segment past its max age waits for
+	// a paragraph break before it is cut anyway.
+	segmentRotationGrace = 30 * time.Second
+	// streamBufferSize is how many characters of text are buffered before
+	// they are sent, as in Slack's own SDK.
+	streamBufferSize = 256
+
+	errStreamExpired = "message_not_in_streaming_state"
+	errStreamStopped = "stopped_by_user"
+)
+
+var (
+	// streamingUnavailable are the errors of a workspace that will reject
+	// every streaming call.
+	streamingUnavailable = []string{"feature_not_enabled", "method_deprecated", "unknown_method"}
+	// maybeApplied are errors that don't prove a call was rejected, so
+	// retrying it could deliver its content twice.
+	maybeApplied = []string{"fatal_error", "internal_error", "request_timeout", "service_unavailable"}
+)
+
+// nativeStream is one reply streamed with Slack's streaming API.
+//
+// Text goes through a markdown.StreamRenderer, which commits only text that
+// stays valid as more arrives. Committed text has its @name mentions
+// resolved, line by line outside code fences, into resolved; appended and
+// flushed are offsets into resolved: what was handed to the current segment,
+// and what Slack has confirmed.
+type nativeStream struct {
+	a        *Adapter
+	log      *slog.Logger
+	threadID string
+	thread   ThreadID
+	opts     chat.StreamOptions
+	maxAge   time.Duration
+	interval time.Duration
+
+	renderer   markdown.StreamRenderer
+	resolved   string
+	sourceDone int // bytes of committed renderer text resolved so far
+	fences     fenceTracker
+	appended   int
+	flushed    int
+
+	seg       segment
+	finalized []string // message IDs of the segments finished so far
+
+	// rendered is set once Slack accepted a streaming call. Until then a
+	// failure switches the reply to posting and editing.
+	rendered    bool
+	fallback    bool
+	fallbackMsg *chat.SentMessage
+	fallbackOut string
+	lastEdit    time.Time
+
+	// structured is cleared when Slack rejects task or plan chunks. The open
+	// tasks and the plan title are replayed into every new segment.
+	structured bool
+	plan       map[string]any
+	tasks      map[string]map[string]any
+	taskOrder  []string
+}
+
+// segment is one Slack message of a streamed reply.
+type segment struct {
+	ts        string
+	buf       string    // text not yet sent
+	startedAt time.Time // when Slack first accepted a call; zero before
+	// flushNext sends the next text at once, so a segment opened by
+	// rotation shows its first text without waiting for the buffer.
+	flushNext bool
+	// reopenFence and tableHeader precede the segment's first text when the
+	// previous segment was cut inside a code fence or a table.
+	reopenFence *openFence
+	tableHeader string
+}
+
+// streamResponse is the response of chat.startStream and chat.stopStream.
+type streamResponse struct {
+	Response
+	Channel string          `json:"channel"`
+	TS      string          `json:"ts"`
+	Message json.RawMessage `json:"message"`
+}
+
+func (s *nativeStream) run(ctx context.Context, chunks iter.Seq2[chat.StreamChunk, error]) (*chat.SentMessage, error) {
+	for c, err := range chunks {
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case c.Markdown != "":
+			s.renderer.Push(c.Markdown)
+			err = s.flushCommitted(ctx, false)
+		case c.Task != nil:
+			err = s.sendStructured(ctx, taskChunk(*c.Task, c.Task.Status))
+		case c.PlanTitle != "":
+			err = s.sendStructured(ctx, map[string]any{"type": "plan_update", "title": c.PlanTitle})
+		}
+		// Reasoning has no Slack chunk type, and a rejected append would
+		// disable task cards too, so it is dropped.
+		if err != nil {
+			return nil, err
+		}
+	}
+	s.renderer.Finish()
+	if err := s.flushCommitted(ctx, true); err != nil {
+		return nil, err
+	}
+	if s.fallback {
+		return s.fallbackResult(ctx)
+	}
+	return s.finish(ctx)
+}
+
+// finish stops the last segment, with the feedback buttons if asked for.
+func (s *nativeStream) finish(ctx context.Context) (*chat.SentMessage, error) {
+	var blocks []Block
+	if s.opts.FeedbackButtons {
+		blocks = []Block{feedbackButtons()}
+	}
+	res, err := s.stop(ctx, "", nil, blocks)
+	if err != nil {
+		switch {
+		case !s.rendered:
+			// A short stream sits in the buffer until stop, so the first
+			// real call, and the workspace's rejection, can come here.
+			s.switchToFallback(ctx, err)
+			if err := s.flushFallback(ctx, true); err != nil {
+				return nil, err
+			}
+			return s.fallbackResult(ctx)
+		case platformCode(err) != errStreamExpired:
+			return nil, err
+		}
+		// Slack expired the last segment during an idle gap and finished
+		// that message itself.
+		unconfirmed := s.resolved[s.flushed:s.appended]
+		if unconfirmed == "" {
+			if s.seg.ts == "" {
+				return nil, err
+			}
+			s.log.WarnContext(ctx, "slack: stream expired before stop; stream-end blocks skipped", "channel", s.thread.Channel)
+			return s.result(s.seg.ts, nil), nil
+		}
+		s.log.WarnContext(ctx, "slack: stream expired before stop; delivering the rest in a new message", "channel", s.thread.Channel)
+		s.startNextSegment(ctx, s.resolved[:s.flushed])
+		if res, err = s.stop(ctx, s.withSegmentPrefix(unconfirmed), nil, blocks); err != nil {
+			return nil, err
+		}
+	}
+	return s.result(firstNonEmpty(res.TS, s.seg.ts), res), nil
+}
+
+// flushCommitted sends newly committed text: as a delta on the native
+// stream, or as a throttled edit once the reply has fallen back. A failure
+// before Slack accepted any call switches to the fallback.
+func (s *nativeStream) flushCommitted(ctx context.Context, force bool) error {
+	if s.fallback {
+		return s.flushFallback(ctx, force)
+	}
+	if err := s.resolveCommitted(ctx, s.renderer.Committable()); err != nil {
+		return err
+	}
+	delta := s.resolved[s.appended:]
+	if delta == "" {
+		return nil
+	}
+	if err := s.sendDelta(ctx, delta, false); err != nil {
+		if s.rendered {
+			return err
+		}
+		s.switchToFallback(ctx, err)
+		return s.flushFallback(ctx, force)
+	}
+	return nil
+}
+
+// sendStructured sends a task or plan chunk, after the text before it. A
+// rejected chunk turns task cards off for the rest of the reply.
+func (s *nativeStream) sendStructured(ctx context.Context, chunk map[string]any) error {
+	if err := s.flushCommitted(ctx, false); err != nil {
+		return err
+	}
+	if s.fallback || !s.structured {
+		return nil
+	}
+	// A task card is a block boundary, so a segment past its max age is
+	// rotated here rather than waiting for a paragraph break.
+	if err := s.sendDelta(ctx, "", true); err != nil {
+		return err
+	}
+	if _, err := s.append(ctx, "", []map[string]any{chunk}, true); err != nil {
+		if platformCode(err) == errStreamStopped {
+			return err
+		}
+		s.disableStructured(ctx, chunk["type"], err)
+		return nil
+	}
+	s.markStarted()
+	s.flushed = s.appended
+	s.remember(chunk)
+	return nil
+}
+
+// sendDelta appends resolved text to the current segment, rotating it first
+// when it is too old. Rotation sends the leading part of delta with the old
+// segment, so only the rest goes to the new one.
+func (s *nativeStream) sendDelta(ctx context.Context, delta string, atBoundary bool) error {
+	text := delta
+	if s.rotationDue(atBoundary || strings.Contains(delta, "\n\n")) {
+		var err error
+		if text, err = s.rotate(ctx, delta); err != nil {
+			return err
+		}
+	}
+	if text != "" {
+		sent, err := s.append(ctx, s.withSegmentPrefix(text), nil, s.seg.flushNext)
+		if err != nil {
+			return err
+		}
+		if sent {
+			s.markStarted()
+			s.flushed = len(s.resolved)
+		}
+	}
+	s.appended = len(s.resolved)
+	return nil
+}
+
+// rotate finishes the current segment and opens the next. The part of
+// delta up to its last paragraph break, or else its last line break, goes
+// with the old segment, and a code fence still open there is closed and
+// reopened in the new one. It returns the text for the new segment.
+func (s *nativeStream) rotate(ctx context.Context, delta string) (string, error) {
+	cut := segmentCutIndex(delta)
+	head, tail := delta[:cut], delta[cut:]
+	sent := s.resolved[:s.appended] + head
+	fence := openFenceIn(sent)
+	if fence != nil && strings.HasSuffix(sent, "\n") && closesFence(fence, tail) {
+		// The pending line closes the fence: finish the block here.
+		head, sent, tail, fence = head+tail, sent+tail, "", nil
+	}
+	final := ""
+	if head != "" {
+		final = s.withSegmentPrefix(head)
+	}
+	if fence != nil {
+		if !strings.HasSuffix(sent, "\n") {
+			final += "\n"
+		}
+		final += fence.marker
+	}
+	var closing []map[string]any
+	if s.structured {
+		for _, id := range s.taskOrder {
+			closing = append(closing, withStatus(s.tasks[id], chat.TaskComplete))
+		}
+	}
+	age := s.segmentAge()
+	_, err := s.stop(ctx, final, closing, nil)
+	if code := platformCode(err); err != nil && closing != nil && code != "" && code != errStreamExpired && !slices.Contains(maybeApplied, code) {
+		// Slack rejected the task cards; the text is still buffered.
+		s.disableStructured(ctx, "task_update", err)
+		_, err = s.stop(ctx, "", nil, nil)
+	}
+	switch {
+	case err == nil:
+		s.flushed = len(sent)
+		s.log.DebugContext(ctx, "slack: rotated stream segment", "channel", s.thread.Channel, "age", age)
+	case platformCode(err) == errStreamExpired:
+		// Slack expired the segment during an idle gap. What it never
+		// confirmed moves to the new segment.
+		s.log.WarnContext(ctx, "slack: stream segment expired before rotation; continuing in a new message", "channel", s.thread.Channel, "age", age)
+		tail = s.resolved[s.flushed:s.appended] + delta
+		sent = s.resolved[:s.flushed]
+	default:
+		return "", err
+	}
+	s.startNextSegment(ctx, sent)
+	return tail, nil
+}
+
+// startNextSegment opens a new segment that continues sent, the text Slack
+// holds so far, and replays the plan title and open tasks into it.
+func (s *nativeStream) startNextSegment(ctx context.Context, sent string) {
+	if s.seg.ts != "" {
+		s.finalized = append(s.finalized, s.seg.ts)
+	}
+	s.seg = segment{flushNext: true}
+	if f := openFenceIn(sent); f != nil {
+		s.seg.reopenFence = f
+	} else {
+		s.seg.tableHeader = tableContinuation(sent)
+	}
+	var replay []map[string]any
+	if s.plan != nil {
+		replay = append(replay, s.plan)
+	}
+	for _, id := range s.taskOrder {
+		replay = append(replay, s.tasks[id])
+	}
+	if len(replay) == 0 || !s.structured {
+		return
+	}
+	if _, err := s.append(ctx, "", replay, true); err != nil {
+		s.disableStructured(ctx, "replay", err)
+		return
+	}
+	s.markStarted()
+}
+
+// withSegmentPrefix puts before text what a rotation queued for the
+// segment's first text: a reopened code fence, and a table's header when
+// text continues the table.
+//
+// A whole first line that closes the reopened fence would leave an empty code
+// block, so then the fence is neither reopened nor closed.
+func (s *nativeStream) withSegmentPrefix(text string) string {
+	fence, header := s.seg.reopenFence, s.seg.tableHeader
+	s.seg.reopenFence, s.seg.tableHeader = nil, ""
+	first, rest, complete := strings.Cut(text, "\n")
+	switch {
+	case fence != nil && complete && closesFence(fence, first):
+		return strings.TrimLeft(rest, "\n")
+	case fence != nil:
+		return fence.opening + "\n" + text
+	case tableRowPattern.MatchString(strings.TrimSpace(first)):
+		return header + text
+	}
+	return text
+}
+
+// rotationDue reports whether the segment must be rotated before more is
+// sent: past its max age at a block boundary, or past the grace period
+// regardless. A segment Slack has not started has no age.
+func (s *nativeStream) rotationDue(atBoundary bool) bool {
+	if s.seg.startedAt.IsZero() {
+		return false
+	}
+	age := s.segmentAge()
+	return age >= s.maxAge && (atBoundary || age >= s.maxAge+segmentRotationGrace)
+}
+
+func (s *nativeStream) segmentAge() time.Duration {
+	if s.seg.startedAt.IsZero() {
+		return 0
+	}
+	return s.a.now().Sub(s.seg.startedAt)
+}
+
+// markStarted records that Slack accepted a call on the current segment.
+func (s *nativeStream) markStarted() {
+	if s.seg.startedAt.IsZero() {
+		s.seg.startedAt = s.a.now()
+	}
+	s.seg.flushNext = false
+	s.rendered = true
+}
+
+// resolveCommitted extends resolved with newly committed text, resolving
+// @name mentions a line at a time. Fence lines and fenced code stay literal.
+// The renderer commits a partial line only inside a fence or at the end of
+// the stream, so every mention reaches the resolver whole.
+func (s *nativeStream) resolveCommitted(ctx context.Context, committed string) error {
+	for s.sourceDone < len(committed) {
+		lineStart := strings.LastIndexByte(committed[:s.sourceDone], '\n') + 1
+		lineEnd, complete := len(committed), false
+		if i := strings.IndexByte(committed[s.sourceDone:], '\n'); i >= 0 {
+			lineEnd, complete = s.sourceDone+i+1, true
+		}
+		piece := committed[s.sourceDone:lineEnd]
+		line := strings.TrimSuffix(committed[lineStart:lineEnd], "\n")
+		if s.fences.open != nil || fenceLinePattern.MatchString(line) {
+			s.resolved += piece
+		} else {
+			m, err := s.a.resolveMentions(ctx, s.threadID, chat.PostableMessage{Markdown: piece})
+			if err != nil {
+				return err
+			}
+			s.resolved += m.Markdown
+		}
+		if complete {
+			s.fences.feed(line)
+		}
+		s.sourceDone = lineEnd
+	}
+	return nil
+}
+
+// append adds text to the segment's buffer and sends the buffer once it is
+// full, when chunks are given, or when force is set. It reports whether it
+// called Slack.
+func (s *nativeStream) append(ctx context.Context, text string, chunks []map[string]any, force bool) (bool, error) {
+	s.seg.buf += text
+	if !force && len(chunks) == 0 && utf8.RuneCountInString(s.seg.buf) < streamBufferSize {
+		return false, nil
+	}
+	args := s.content(chunks)
+	if s.seg.ts == "" {
+		if err := s.start(ctx, args); err != nil {
+			return false, err
+		}
+	} else {
+		args["channel"], args["ts"] = s.thread.Channel, s.seg.ts
+		if err := s.a.client.Call(ctx, "chat.appendStream", args, nil); err != nil {
+			return false, err
+		}
+	}
+	s.seg.buf = ""
+	return true, nil
+}
+
+// stop finishes the segment with the buffer, text, chunks and blocks. On
+// failure the text stays buffered, so a retry sends it.
+func (s *nativeStream) stop(ctx context.Context, text string, chunks []map[string]any, blocks []Block) (*streamResponse, error) {
+	s.seg.buf += text
+	if s.seg.ts == "" {
+		if err := s.start(ctx, Args{}); err != nil {
+			return nil, err
+		}
+	}
+	args := s.content(chunks)
+	args["channel"], args["ts"] = s.thread.Channel, s.seg.ts
+	if len(blocks) > 0 {
+		args["blocks"] = blocks
+	}
+	var res streamResponse
+	if err := s.a.client.Call(ctx, "chat.stopStream", args, &res); err != nil {
+		return nil, err
+	}
+	s.seg.buf = ""
+	return &res, nil
+}
+
+// start opens the segment's message with chat.startStream.
+func (s *nativeStream) start(ctx context.Context, args Args) error {
+	args["channel"], args["thread_ts"] = s.thread.Channel, s.thread.ThreadTS
+	if s.opts.RecipientUserID != "" {
+		args["recipient_user_id"] = s.opts.RecipientUserID
+	}
+	if s.opts.RecipientTeamID != "" {
+		args["recipient_team_id"] = s.opts.RecipientTeamID
+	}
+	if s.opts.TaskDisplay != "" {
+		args["task_display_mode"] = string(s.opts.TaskDisplay)
+	}
+	var res streamResponse
+	if err := s.a.client.Call(ctx, "chat.startStream", args, &res); err != nil {
+		return err
+	}
+	s.seg.ts = res.TS
+	return nil
+}
+
+// content returns the buffered text and chunks as call arguments: the text
+// as markdown_text, or as the first chunk when there are chunks.
+func (s *nativeStream) content(chunks []map[string]any) Args {
+	if len(chunks) == 0 {
+		if s.seg.buf == "" {
+			return Args{}
+		}
+		return Args{"markdown_text": s.seg.buf}
+	}
+	all := make([]map[string]any, 0, len(chunks)+1)
+	if s.seg.buf != "" {
+		all = append(all, map[string]any{"type": "markdown_text", "text": s.seg.buf})
+	}
+	return Args{"chunks": append(all, chunks...)}
+}
+
+// flushFallback posts or edits the reply with the committed text, at most
+// once per update interval unless force is set.
+func (s *nativeStream) flushFallback(ctx context.Context, force bool) error {
+	text := s.renderer.Committable()
+	if text == "" || text == s.fallbackOut {
+		return nil
+	}
+	now := s.a.now()
+	if !force && now.Sub(s.lastEdit) < s.interval {
+		return nil
+	}
+	m := chat.PostableMessage{Markdown: text}
+	var err error
+	if s.fallbackMsg != nil {
+		_, err = s.a.EditMessage(ctx, s.threadID, s.fallbackMsg.ID, m)
+	} else {
+		s.fallbackMsg, err = s.a.PostMessage(ctx, s.threadID, m)
+	}
+	if err != nil {
+		return err
+	}
+	s.fallbackOut, s.lastEdit = text, now
+	return nil
+}
+
+// fallbackResult returns the posted-and-edited reply. A reply with no text
+// returns nil, so the Chat posts its own fallback.
+func (s *nativeStream) fallbackResult(ctx context.Context) (*chat.SentMessage, error) {
+	if s.fallbackMsg == nil {
+		return nil, nil
+	}
+	if s.opts.FeedbackButtons {
+		s.log.WarnContext(ctx, "slack: feedback buttons skipped; the stream fell back to post-and-edit", "channel", s.thread.Channel)
+	}
+	return &chat.SentMessage{
+		ID:       s.fallbackMsg.ID,
+		ThreadID: s.threadID,
+		Raw:      &StreamResult{MessageIDs: []string{s.fallbackMsg.ID}, Raw: s.fallbackMsg.Raw},
+	}, nil
+}
+
+func (s *nativeStream) switchToFallback(ctx context.Context, err error) {
+	s.fallback = true
+	if slices.Contains(streamingUnavailable, platformCode(err)) {
+		s.a.nativeStreamingBroken.Store(true)
+	}
+	s.log.WarnContext(ctx, "slack: native streaming unavailable; falling back to post-and-edit", "channel", s.thread.Channel, "error", err)
+}
+
+func (s *nativeStream) disableStructured(ctx context.Context, chunkType any, err error) {
+	s.structured = false
+	s.log.WarnContext(ctx, "slack: task and plan chunks failed; streaming text only. "+
+		"The app needs the agent or assistant feature and the assistant:write scope",
+		"chunk", chunkType, "error", err)
+}
+
+// remember keeps the plan title and the open tasks for replay.
+func (s *nativeStream) remember(chunk map[string]any) {
+	switch chunk["type"] {
+	case "plan_update":
+		s.plan = chunk
+	case "task_update":
+		id, _ := chunk["id"].(string)
+		switch chunk["status"] {
+		case string(chat.TaskComplete), string(chat.TaskError):
+			delete(s.tasks, id)
+			s.taskOrder = slices.DeleteFunc(s.taskOrder, func(t string) bool { return t == id })
+		default:
+			if _, ok := s.tasks[id]; !ok {
+				s.taskOrder = append(s.taskOrder, id)
+			}
+			s.tasks[id] = chunk
+		}
+	}
+}
+
+func (s *nativeStream) result(ts string, raw any) *chat.SentMessage {
+	return &chat.SentMessage{
+		ID:       ts,
+		ThreadID: s.threadID,
+		Raw:      &StreamResult{MessageIDs: append(slices.Clone(s.finalized), ts), Raw: raw},
+	}
+}
+
+// taskChunk returns a task_update chunk for t with the given status.
+func taskChunk(t chat.TaskUpdate, status chat.TaskStatus) map[string]any {
+	c := map[string]any{"type": "task_update", "id": t.ID, "title": t.Title, "status": string(status)}
+	if t.Details != "" {
+		c["details"] = t.Details
+	}
+	if t.Output != "" {
+		c["output"] = t.Output
+	}
+	return c
+}
+
+// withStatus returns a copy of a task_update chunk with another status.
+func withStatus(chunk map[string]any, status chat.TaskStatus) map[string]any {
+	c := make(map[string]any, len(chunk))
+	for k, v := range chunk {
+		c[k] = v
+	}
+	c["status"] = string(status)
+	return c
+}
+
+// feedbackButtons is the block of thumbs-up and thumbs-down buttons that
+// ends a reply.
+func feedbackButtons() Block {
+	button := func(text, value string) Block {
+		return Block{"text": plainText(text, false), "value": value}
+	}
+	return Block{
+		"type": "context_actions",
+		"elements": []Block{{
+			"type":            "feedback_buttons",
+			"action_id":       "message_feedback",
+			"positive_button": button("Good response", "positive"),
+			"negative_button": button("Bad response", "negative"),
+		}},
+	}
+}
+
+// platformCode returns the Slack error code of err, or "".
+func platformCode(err error) string {
+	if pe, ok := errors.AsType[*chat.PlatformError](err); ok {
+		return pe.Code
+	}
+	return ""
+}
+
+// Fence and table tracking, for cutting a streamed reply between messages.
+
+var (
+	fenceLinePattern      = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+	tableRowPattern       = regexp.MustCompile(`^\|.*\|$`)
+	tableSeparatorPattern = regexp.MustCompile(`^\|[\s:]*-+[\s:]*(\|[\s:]*-+[\s:]*)*\|$`)
+)
+
+// openFence is a fenced code block that has not been closed.
+type openFence struct {
+	marker  string // the fence run that opened it, such as "```"
+	opening string // the whole opening line, to reopen it
+}
+
+// fenceTracker follows fenced code blocks line by line, as CommonMark does:
+// a fence closes only on a run of its character at least as long as its
+// opener, with nothing but space after it.
+type fenceTracker struct {
+	open *openFence
+}
+
+// feed takes one complete line, without its newline, and reports whether it
+// opened or closed a fence.
+func (t *fenceTracker) feed(line string) bool {
+	m := fenceLinePattern.FindStringSubmatch(line)
+	if m == nil {
+		return false
+	}
+	marker, info := m[1], m[2]
+	if t.open != nil {
+		if marker[0] == t.open.marker[0] && len(marker) >= len(t.open.marker) && strings.TrimSpace(info) == "" {
+			t.open = nil
+			return true
+		}
+		return false
+	}
+	if marker[0] == '`' && strings.Contains(info, "`") {
+		return false // a backtick fence's info string has no backticks
+	}
+	t.open = &openFence{marker: marker, opening: strings.TrimRight(line, " \t")}
+	return true
+}
+
+// openFenceIn returns the code fence left open at the end of text, or nil.
+func openFenceIn(text string) *openFence {
+	var t fenceTracker
+	for line := range strings.SplitSeq(text, "\n") {
+		t.feed(line)
+	}
+	return t.open
+}
+
+// closesFence reports whether line, after a line break, closes f.
+func closesFence(f *openFence, line string) bool {
+	t := fenceTracker{open: f}
+	return t.feed(line)
+}
+
+// segmentCutIndex returns where to cut text between two messages: after
+// its last paragraph break, or else after its last line break, or 0.
+func segmentCutIndex(text string) int {
+	if i := strings.LastIndex(text, "\n\n"); i >= 0 {
+		return i + 2
+	}
+	return strings.LastIndexByte(text, '\n') + 1
+}
+
+// tableContinuation returns the header and separator rows of the table
+// text ends in, so rows in the next message still render as a table, or ""
+// when text does not end in a table.
+func tableContinuation(text string) string {
+	if !strings.HasSuffix(text, "\n") {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	start := len(lines)
+	for start > 0 && tableRowPattern.MatchString(strings.TrimSpace(lines[start-1])) {
+		start--
+	}
+	rows := lines[start:]
+	for i, row := range rows {
+		if tableSeparatorPattern.MatchString(strings.TrimSpace(row)) {
+			if i == 0 {
+				return ""
+			}
+			return rows[i-1] + "\n" + row + "\n"
+		}
+	}
+	return ""
+}

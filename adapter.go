@@ -100,6 +100,12 @@ type Host interface {
 	// thread starting or the app being installed.
 	ProcessEvent(ctx context.Context, e Event)
 
+	// Go runs task in the background, tied to the Chat's lifetime: Shutdown
+	// waits for it, and its error goes to Config.OnError. ctx's values carry
+	// over but its cancellation does not, so the task outlives the webhook
+	// request that started it.
+	Go(ctx context.Context, task func(ctx context.Context) error)
+
 	// State is the Chat's state store, for adapters that keep their own
 	// records such as installation tokens.
 	State() StateStore
@@ -289,7 +295,8 @@ type TraitsReporter interface {
 
 // Streamer is implemented by adapters that stream text into a message as it
 // is generated. Without it, the Chat posts a message and edits it as text
-// arrives.
+// arrives. Stream returns a nil message and a nil error, without reading
+// chunks, to leave a stream it cannot handle to the Chat in the same way.
 type Streamer interface {
 	Stream(ctx context.Context, threadID string, chunks iter.Seq2[StreamChunk, error], opts StreamOptions) (*SentMessage, error)
 }

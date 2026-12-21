@@ -1,0 +1,308 @@
+package slack
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+
+	chat "github.com/autonomousminds/chat-go"
+)
+
+// FetchMessages implements chat.Adapter. Messages come oldest first. Going
+// backward (the default), the cursor is the oldest message's timestamp and
+// the page holds the newest messages before it; going forward, the cursor is
+// Slack's own.
+func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	if t.ThreadTS == "" {
+		// A whole DM conversation: its history is the channel's.
+		return a.FetchChannelMessages(ctx, "slack:"+t.Channel, opts)
+	}
+	host, err := a.hostOf()
+	if err != nil {
+		return nil, err
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	if opts.Direction == chat.Forward {
+		var resp historyResponse
+		if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": t.ThreadTS, "limit": limit, "cursor": nilIfEmptyString(opts.Cursor)}, &resp); err != nil {
+			return nil, err
+		}
+		return a.page(ctx, host, resp.Messages, func(*event) string { return threadID }, resp.ResponseMetadata.NextCursor)
+	}
+	// Slack pages replies oldest first, so collect them all, keeping the
+	// newest limit+1 before the cursor.
+	var kept []*event
+	parentSeen := false
+	for cursor := ""; ; {
+		args := Args{"channel": t.Channel, "ts": t.ThreadTS, "limit": 1000, "inclusive": false}
+		if opts.Cursor != "" {
+			args["latest"] = opts.Cursor
+		}
+		if cursor != "" {
+			args["cursor"] = cursor
+		}
+		var resp historyResponse
+		if err := a.client.Call(ctx, "conversations.replies", args, &resp); err != nil {
+			return nil, err
+		}
+		for _, m := range resp.Messages {
+			if m.TS == t.ThreadTS {
+				// Slack repeats the parent at the top of every page.
+				if parentSeen {
+					continue
+				}
+				parentSeen = true
+			}
+			if opts.Cursor == "" || m.TS < opts.Cursor {
+				kept = append(kept, m)
+			}
+		}
+		if len(kept) > limit+1 {
+			kept = kept[len(kept)-limit-1:]
+		}
+		if cursor = resp.ResponseMetadata.NextCursor; cursor == "" {
+			break
+		}
+	}
+	next := ""
+	if len(kept) > limit {
+		kept = kept[len(kept)-limit:]
+		next = kept[0].TS
+	}
+	return a.page(ctx, host, kept, func(*event) string { return threadID }, next)
+}
+
+// FetchMessage implements chat.MessageFetcher. It returns nil when the
+// message is not in the thread.
+func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) (*chat.Message, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	host, err := a.hostOf()
+	if err != nil {
+		return nil, err
+	}
+	var resp historyResponse
+	ts := firstNonEmpty(t.ThreadTS, messageID)
+	if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": ts, "oldest": messageID, "inclusive": true, "limit": 1}, &resp); err != nil {
+		return nil, err
+	}
+	for _, m := range resp.Messages {
+		if m.TS == messageID {
+			m.Channel = t.Channel
+			return a.parseMessage(ctx, host, m, threadID)
+		}
+	}
+	return nil, nil
+}
+
+// FetchThread implements chat.Adapter.
+func (a *Adapter) FetchThread(ctx context.Context, threadID string) (*chat.ThreadInfo, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	info, raw, err := a.conversationInfo(ctx, t.Channel)
+	if err != nil {
+		return nil, err
+	}
+	return &chat.ThreadInfo{
+		ID: threadID, ChannelID: "slack:" + t.Channel, ChannelName: info.Name,
+		Visibility: info.visibility(t.Channel), IsDM: info.IsIM || strings.HasPrefix(t.Channel, "D"),
+		Metadata: map[string]any{"threadTs": t.ThreadTS, "channel": raw},
+	}, nil
+}
+
+// FetchChannelInfo implements chat.ChannelFetcher.
+func (a *Adapter) FetchChannelInfo(ctx context.Context, channelID string) (*chat.ChannelInfo, error) {
+	channel, err := channelOf(channelID)
+	if err != nil {
+		return nil, err
+	}
+	info, raw, err := a.conversationInfo(ctx, channel)
+	if err != nil {
+		return nil, err
+	}
+	return &chat.ChannelInfo{
+		ID: channelID, Name: info.Name, Visibility: info.visibility(channel),
+		IsDM: info.IsIM || info.IsMPIM, MemberCount: info.NumMembers,
+		Metadata: map[string]any{"purpose": info.Purpose.Value, "topic": info.Topic.Value, "channel": raw},
+	}, nil
+}
+
+// FetchChannelMessages implements chat.ChannelFetcher with the channel's
+// top-level messages, oldest first. The cursor is a message timestamp.
+func (a *Adapter) FetchChannelMessages(ctx context.Context, channelID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
+	channel, err := channelOf(channelID)
+	if err != nil {
+		return nil, err
+	}
+	host, err := a.hostOf()
+	if err != nil {
+		return nil, err
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	args := Args{"channel": channel, "limit": limit}
+	if opts.Cursor != "" {
+		args["inclusive"] = false
+		if opts.Direction == chat.Forward {
+			args["oldest"] = opts.Cursor
+		} else {
+			args["latest"] = opts.Cursor
+		}
+	}
+	var resp historyResponse
+	if err := a.client.Call(ctx, "conversations.history", args, &resp); err != nil {
+		return nil, err
+	}
+	msgs := slices.Clone(resp.Messages)
+	slices.Reverse(msgs) // Slack sends newest first
+	next := ""
+	if resp.HasMore && len(msgs) > 0 {
+		if opts.Direction == chat.Forward {
+			next = msgs[len(msgs)-1].TS
+		} else {
+			next = msgs[0].TS
+		}
+	}
+	isDM := strings.HasPrefix(channel, "D")
+	return a.page(ctx, host, msgs, func(m *event) string {
+		if isDM {
+			return ThreadID{Channel: channel}.String()
+		}
+		return ThreadID{Channel: channel, ThreadTS: firstNonEmpty(m.ThreadTS, m.TS)}.String()
+	}, next)
+}
+
+// ListThreads implements chat.ThreadLister with the channel's messages
+// that have replies, newest first.
+func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, limit int) (*chat.ThreadPage, error) {
+	channel, err := channelOf(channelID)
+	if err != nil {
+		return nil, err
+	}
+	host, err := a.hostOf()
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	var resp historyResponse
+	// Not every message has replies, so ask for more than needed.
+	if err := a.client.Call(ctx, "conversations.history", Args{"channel": channel, "limit": min(limit*3, 200), "cursor": nilIfEmptyString(cursor)}, &resp); err != nil {
+		return nil, err
+	}
+	page := &chat.ThreadPage{NextCursor: resp.ResponseMetadata.NextCursor}
+	for _, m := range resp.Messages {
+		if m.ReplyCount == 0 {
+			continue
+		}
+		if len(page.Threads) == limit {
+			break
+		}
+		m.Channel = channel
+		threadID := ThreadID{Channel: channel, ThreadTS: m.TS}.String()
+		root, err := a.parseMessage(ctx, host, m, threadID)
+		if err != nil {
+			return nil, err
+		}
+		page.Threads = append(page.Threads, chat.ThreadSummary{
+			ID: threadID, RootMessage: root, ReplyCount: m.ReplyCount, LastReplyAt: parseTS(m.LatestReply),
+		})
+	}
+	return page, nil
+}
+
+// page parses fetched messages into a page.
+func (a *Adapter) page(ctx context.Context, host chat.Host, msgs []*event, threadIDOf func(*event) string, next string) (*chat.MessagePage, error) {
+	page := &chat.MessagePage{NextCursor: next, Messages: make([]*chat.Message, 0, len(msgs))}
+	for _, m := range msgs {
+		m.raw, _ = json.Marshal(m)
+		parsed, err := a.parseMessage(ctx, host, m, threadIDOf(m))
+		if err != nil {
+			return nil, err
+		}
+		page.Messages = append(page.Messages, parsed)
+	}
+	return page, nil
+}
+
+type historyResponse struct {
+	Response
+	Messages []*event `json:"messages"`
+	HasMore  bool     `json:"has_more"`
+}
+
+type conversation struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	IsIM        bool   `json:"is_im"`
+	IsMPIM      bool   `json:"is_mpim"`
+	IsPrivate   bool   `json:"is_private"`
+	IsExtShared bool   `json:"is_ext_shared"`
+	NumMembers  int    `json:"num_members"`
+	Purpose     struct {
+		Value string `json:"value"`
+	} `json:"purpose"`
+	Topic struct {
+		Value string `json:"value"`
+	} `json:"topic"`
+}
+
+func (c *conversation) visibility(channel string) chat.ChannelVisibility {
+	switch {
+	case c.IsExtShared:
+		return chat.VisibilityExternal
+	case c.IsPrivate, c.IsIM, c.IsMPIM, strings.HasPrefix(channel, "D"), strings.HasPrefix(channel, "G"):
+		return chat.VisibilityPrivate
+	case strings.HasPrefix(channel, "C"):
+		return chat.VisibilityWorkspace
+	}
+	return chat.VisibilityUnknown
+}
+
+func (a *Adapter) conversationInfo(ctx context.Context, channel string) (*conversation, json.RawMessage, error) {
+	var resp struct {
+		Response
+		Channel json.RawMessage `json:"channel"`
+	}
+	if err := a.client.Call(ctx, "conversations.info", Args{"channel": channel}, &resp); err != nil {
+		return nil, nil, err
+	}
+	var c conversation
+	if err := json.Unmarshal(resp.Channel, &c); err != nil {
+		return nil, nil, fmt.Errorf("slack: decoding channel %s: %w", channel, err)
+	}
+	return &c, resp.Channel, nil
+}
+
+// channelOf returns the Slack channel of a chat channel ID, "slack:C123".
+func channelOf(channelID string) (string, error) {
+	parts := strings.Split(channelID, ":")
+	if len(parts) < 2 || parts[0] != "slack" || parts[1] == "" {
+		return "", fmt.Errorf("slack: channel %q: %w", channelID, chat.ErrInvalidThreadID)
+	}
+	return parts[1], nil
+}
+
+// nilIfEmptyString turns "" into nil, which Args leaves out.
+func nilIfEmptyString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
