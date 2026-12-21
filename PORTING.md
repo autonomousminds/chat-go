@@ -23,7 +23,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-twilio` (3k) | `adapter/twilio` | ✅ SMS, MMS, RCS and WhatsApp over Programmable Messaging: signed webhooks, media both ways, rich cards through the Content API (cached by hash, plain-text fallback), templates, button taps, typing on WhatsApp/RCS, two-way history. Voice (TwiML) not yet ported |
 | `adapter-gchat` (≈5k) | `adapter/gchat` | ✅ HTTP endpoint (add-on event format) and Pub/Sub pushes of Workspace Events, each verified by its own token check (endpoint ID token, project-number token, push ID token); mentions, card clicks with form inputs, reactions, cards v2, posting in threads, ephemeral messages, edits, DMs (find or set up), history and thread listing, Workspace Events subscriptions kept alive per space, user name cache |
 | `adapter-discord` (≈4.4k) | `adapter/discord` | ✅ Ed25519-signed interactions (buttons, selects, slash commands answered through the interaction), a native Gateway client (`RunGateway`: identify, heartbeats, resume, per-channel ordering), forwarded Gateway events from a TypeScript listener, mentions that start threads, reactions, embeds and Components v2 cards, files, edits, DMs, history and thread listing |
-| `adapter-telegram` | `adapter/telegram` | planned |
+| `adapter-telegram` (≈7.3k) | `adapter/telegram` | ✅ Webhook with secret token and update dedupe, long polling (`RunPolling`), mentions and bot commands, inline-keyboard cards and callback queries, reactions, albums collected into one message, Telegram Business accounts, rich messages with MarkdownV2 and plain-text fallbacks, long messages truncated or split, streaming by edits or native drafts, files and albums, forum topics, history from a message cache |
 | `adapter-github`, `adapter-gitlab`, `adapter-linear`, `adapter-notion` | `adapter/...` | planned |
 | `adapter-gmail`, `adapter-messenger`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
@@ -123,6 +123,22 @@ Discord, not yet ported or different on purpose:
   postables only; the parsed tree does not keep it, so suppression is by URL.
 - `ListThreads` pages by offset; `PostableMessage.Native` takes a
   `discord.MessagePayload`; attachments by URL return `ErrNotSupported`.
+
+Telegram, not yet ported or different on purpose:
+
+- Polling is a blocking `RunPolling(ctx, cfg)` in place of start/stop and
+  the automatic webhook-or-polling mode; there is no serverless detection.
+  Telegram keeps the update offset, so there is no local checkpoint or
+  retry state for handler failures (the Chat runs handlers on its own).
+- The message cache holds 100 messages a thread and 20,000 in all, counted
+  by message instead of the TypeScript weight budget.
+- A webhook request before the Chat is initialized gets 503 (Telegram
+  retries it) instead of 200.
+- `FetchUser` returns errors instead of null; `Initialize` only warns when
+  getMe fails, and the identity is fetched again before the first update.
+- Splitting has no reference or footnote definitions to carry, as the Go
+  Markdown tree has none.
+- `PostableMessage.Native` is not supported.
 
 Go additions beyond the TypeScript SDK, made for genbi-backend's move to
 chat-go:
