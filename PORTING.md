@@ -1,0 +1,38 @@
+# Porting plan
+
+Source: https://github.com/vercel/chat (TypeScript). Sizes are lines of
+non-test TypeScript at the time the port started (December 2026).
+
+## Layout
+
+| TypeScript | Go | Status |
+|---|---|---|
+| `chat/src/markdown.ts` (mdast, remark) | `markdown` | ✅ tree, GFM parser, writer, plain text, JSON |
+| `chat/src/types.ts`, `message.ts`, `errors.ts`, `emoji.ts` | `chat` (root) | next |
+| `chat/src/cards.ts`, `modals.ts`, `jsx-runtime.ts` | `card` | planned |
+| `chat/src/chat.ts`, `thread.ts`, `channel.ts` (≈6.5k) | `chat` (root) | planned |
+| `chat/src/streaming-markdown.ts`, `plan.ts`, `streaming-plan.ts` | `chat` (root) | planned |
+| `chat/src/history`, `transcripts.ts`, `thread-history.ts` | `history` | planned |
+| `chat/src/ai` | `ai` | planned |
+| `chat/src/otel` | `otel` | planned |
+| `adapter-shared` | `adapter/internal/shared` | planned |
+| `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | planned |
+| `adapter-slack` (16.5k) | `adapter/slack` | planned, first adapter |
+| `adapter-teams` (9k) | `adapter/teams` | planned |
+| `adapter-whatsapp` (4k), `adapter-twilio` (3k) | `adapter/whatsapp`, `adapter/twilio` | planned |
+| `adapter-gchat`, `adapter-discord`, `adapter-telegram` | `adapter/...` | planned |
+| `adapter-github`, `adapter-gitlab`, `adapter-linear`, `adapter-notion` | `adapter/...` | planned |
+| `adapter-gmail`, `adapter-messenger`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
+| `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
+
+## Translation rules
+
+- `Promise<T>` → `(T, error)` with `context.Context` first.
+- Optional adapter methods (`stream?`, `openModal?`, …) → separate interfaces
+  (`Streamer`, `ModalOpener`, …) discovered with a type assertion.
+- `AsyncIterable<string | StreamChunk>` → `iter.Seq2[StreamChunk, error]`.
+- `handleWebhook(Request): Response` → `http.Handler`; background work runs on
+  a goroutine tied to the Chat's lifetime unless the caller supplies its own
+  `WaitUntil`.
+- JSX cards → typed builder functions in `card`.
+- `null | undefined` → zero values, or pointers where "unset" differs from zero.
