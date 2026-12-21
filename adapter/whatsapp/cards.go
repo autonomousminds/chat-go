@@ -5,6 +5,7 @@ import (
 
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/callback"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 )
 
 // WhatsApp's limits on interactive messages.
@@ -112,7 +113,7 @@ func RenderCard(c *card.Card, opts CardOptions) (*Interactive, string) {
 			var rb ReplyButton
 			rb.Type = "reply"
 			rb.Reply.ID = callback.Encode(b.ID, b.Value)
-			rb.Reply.Title = truncate(conv(b.Label), maxButtonTitle)
+			rb.Reply.Title = utf16.Truncate(conv(b.Label), maxButtonTitle)
 			in.Action.Buttons = append(in.Action.Buttons, rb)
 		}
 		return in, ""
@@ -125,7 +126,7 @@ func RenderCard(c *card.Card, opts CardOptions) (*Interactive, string) {
 			}
 			in := envelope(c, "cta_url", conv(body), conv)
 			in.Action.Name = "cta_url"
-			in.Action.Parameters = &CTAURL{DisplayText: truncate(conv(link.Label), maxButtonTitle), URL: link.URL}
+			in.Action.Parameters = &CTAURL{DisplayText: utf16.Truncate(conv(link.Label), maxButtonTitle), URL: link.URL}
 			return in, ""
 		}
 	}
@@ -266,9 +267,9 @@ func bodyText(c *card.Card) string {
 }
 
 func envelope(c *card.Card, kind, body string, conv func(string) string) *Interactive {
-	in := &Interactive{Type: kind, Body: InteractiveText{Text: truncate(body, maxInteractiveBody)}}
+	in := &Interactive{Type: kind, Body: InteractiveText{Text: utf16.Truncate(body, maxInteractiveBody)}}
 	if c.Title != "" {
-		in.Header = &InteractiveHeader{Type: "text", Text: truncate(conv(c.Title), maxHeaderText)}
+		in.Header = &InteractiveHeader{Type: "text", Text: utf16.Truncate(conv(c.Title), maxHeaderText)}
 	}
 	return in
 }
@@ -376,40 +377,6 @@ func isWebURL(u string) bool {
 
 // escape escapes the WhatsApp formatting characters of text.
 var escape = strings.NewReplacer(`\`, `\\`, "*", `\*`, "_", `\_`, "~", `\~`, "`", "\\`").Replace
-
-// truncate cuts s to at most max UTF-16 code units, as WhatsApp counts,
-// ending it with "…" when it was cut.
-func truncate(s string, max int) string {
-	if utf16Len(s) <= max {
-		return s
-	}
-	if max < 1 {
-		return ""
-	}
-	n := 0
-	for i, r := range s {
-		w := 1
-		if r > 0xFFFF {
-			w = 2
-		}
-		if n+w > max-1 {
-			return s[:i] + "…"
-		}
-		n += w
-	}
-	return s
-}
-
-func utf16Len(s string) int {
-	n := 0
-	for _, r := range s {
-		n++
-		if r > 0xFFFF {
-			n++
-		}
-	}
-	return n
-}
 
 func joinNonEmpty(sep string, parts ...string) string {
 	kept := parts[:0:0]

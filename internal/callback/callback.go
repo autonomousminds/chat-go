@@ -24,6 +24,9 @@ func Encode(actionID, value string) string {
 	return prefix + string(data)
 }
 
+// IsChat reports whether data was made by Encode.
+func IsChat(data string) bool { return strings.HasPrefix(data, prefix) }
+
 // Decode returns the action ID and value encoded in data.
 //
 // Empty data decodes to fallbackActionID and no value. Data that Encode did

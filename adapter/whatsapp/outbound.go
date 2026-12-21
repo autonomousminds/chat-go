@@ -12,6 +12,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -222,7 +223,7 @@ func (a *Adapter) sendWithMedia(ctx context.Context, thread ThreadID, to recipie
 	if err != nil {
 		return nil, err
 	}
-	separate := text != "" && (utf16Len(text) > maxCaptionLength || !media[0].captionable())
+	separate := text != "" && (utf16.Len(text) > maxCaptionLength || !media[0].captionable())
 	var sent *chat.SentMessage
 	if separate {
 		if sent, err = a.sendText(ctx, thread, to, replyTo, text); err != nil {
@@ -323,10 +324,10 @@ func (a *Adapter) sendMessage(ctx context.Context, thread ThreadID, to recipient
 // there is one, else at a line break, else at the limit.
 func SplitText(text string) []string {
 	var chunks []string
-	for utf16Len(text) > maxTextLength {
-		head := prefixUTF16(text, maxTextLength)
+	for utf16.Len(text) > maxTextLength {
+		head := utf16.Prefix(text, maxTextLength)
 		// A break in the first half would make too short a piece.
-		tooEarly := func(i int) bool { return i == -1 || utf16Len(head[:i]) < maxTextLength/2 }
+		tooEarly := func(i int) bool { return i == -1 || utf16.Len(head[:i]) < maxTextLength/2 }
 		cut := strings.LastIndex(head, "\n\n")
 		if tooEarly(cut) {
 			cut = strings.LastIndex(head, "\n")
@@ -508,21 +509,4 @@ var extensionTypes = map[string]string{
 	".pdf":  "application/pdf",
 	".png":  "image/png",
 	".webp": "image/webp",
-}
-
-// prefixUTF16 returns the longest prefix of s of at most n UTF-16 code
-// units.
-func prefixUTF16(s string, n int) string {
-	units := 0
-	for i, r := range s {
-		w := 1
-		if r > 0xFFFF {
-			w = 2
-		}
-		if units+w > n {
-			return s[:i]
-		}
-		units += w
-	}
-	return s
 }

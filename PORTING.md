@@ -15,12 +15,12 @@ non-test TypeScript at the time the port started (December 2026).
 | `chat/src/history`, `transcripts.ts`, `thread-history.ts` | `history` | planned |
 | `chat/src/ai` | `ai` | planned |
 | `chat/src/otel` | `otel` | planned |
-| `adapter-shared` | `internal/...` | 🟡 per helper, as adapters need them: `callback` (button data), `codefence`, `meta` (Meta webhooks), `secret` |
+| `adapter-shared` | `internal/...` | 🟡 per helper, as adapters need them: `callback` (button data), `codefence`, `meta` (Meta webhooks), `secret`, `utf16` (platform length limits) |
 | `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | ✅ all pass the `statetest` conformance suite; redis uses go-redis (any `UniversalClient`), pg uses `database/sql` with any driver. ioredis needs no port. |
 | `adapter-slack` (16.5k) | `adapter/slack` | 🟡 core ported: webhooks, events, interactivity, slash commands, posting, cards, modals, fetching, multi-workspace installs, native streaming |
 | `adapter-teams` (9k) | `adapter/teams` | 🟡 core ported: Bot Framework token checks, messages, edits, reactions, card actions, dialogs, typeahead, feedback, installs, posting, DMs, native streaming in 1:1 chats |
 | `adapter-whatsapp` (4k) | `adapter/whatsapp` | ✅ webhooks with signature checks, messages, media both ways, reply buttons and call-to-action cards, templates, reactions, typing and read receipts, delivery statuses, user-ID (BSUID) identity linking |
-| `adapter-twilio` (3k) | `adapter/twilio` | planned |
+| `adapter-twilio` (3k) | `adapter/twilio` | ✅ SMS, MMS, RCS and WhatsApp over Programmable Messaging: signed webhooks, media both ways, rich cards through the Content API (cached by hash, plain-text fallback), templates, button taps, typing on WhatsApp/RCS, two-way history. Voice (TwiML) not yet ported |
 | `adapter-gchat`, `adapter-discord`, `adapter-telegram` | `adapter/...` | planned |
 | `adapter-github`, `adapter-gitlab`, `adapter-linear`, `adapter-notion` | `adapter/...` | planned |
 | `adapter-gmail`, `adapter-messenger`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
@@ -77,3 +77,11 @@ Teams, not yet ported:
 - Targeted (ephemeral) messages and the post-ephemeral fallback.
 - Raw Adaptive Card messages (`adaptiveCard` postables) and the
   dependency-free `cards-primitives` subpath.
+
+Twilio, not yet ported or different on purpose:
+
+- The `voice` subpath (TwiML call helpers).
+- Credentials as functions (rotating tokens); the Go config takes strings.
+- A typing indicator that fails returns its error instead of being
+  swallowed, and `FetchMessage` returns an error for an unknown message
+  instead of null.
