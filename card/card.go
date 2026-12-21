@@ -181,7 +181,9 @@ type Table struct {
 	PageSize      int
 	Widths        []int
 	VerticalAlign VerticalAlignment
-	GridLines     bool
+	// HideGridLines draws the table without grid lines, on platforms that
+	// draw them (Teams).
+	HideGridLines bool
 	GridStyle     GridStyle
 }
 

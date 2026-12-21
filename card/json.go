@@ -152,7 +152,7 @@ type (
 		PageSize      int               `json:"pageSize,omitempty"`
 		Widths        []int             `json:"widths,omitempty"`
 		VerticalAlign VerticalAlignment `json:"verticalAlign,omitempty"`
-		GridLines     bool              `json:"gridLines,omitempty"`
+		GridLines     *bool             `json:"gridLines,omitempty"`
 		GridStyle     GridStyle         `json:"gridStyle,omitempty"`
 	}
 	wireChart struct {
@@ -277,7 +277,7 @@ func marshalElement(e element) (json.RawMessage, error) {
 	case LinkButton:
 		w = wireLinkButton{t, e.ID, e.Label, e.URL, e.Style, e.Tooltip, e.VisibleTo}
 	case Table:
-		w = wireTable{t, e.Headers, e.Rows, e.Align, e.Caption, e.PageSize, e.Widths, e.VerticalAlign, e.GridLines, e.GridStyle}
+		w = wireTable{t, e.Headers, e.Rows, e.Align, e.Caption, e.PageSize, e.Widths, e.VerticalAlign, gridLines(e.HideGridLines), e.GridStyle}
 	case Chart:
 		w = wireChart{t, e.Title, chartShape(e)}
 	case TextInput:
@@ -382,7 +382,7 @@ func decodeElement(raw json.RawMessage) (element, error) {
 	case "table":
 		var w wireTable
 		err := json.Unmarshal(raw, &w)
-		return Table{w.Headers, w.Rows, w.Align, w.Caption, w.PageSize, w.Widths, w.VerticalAlign, w.GridLines, w.GridStyle}, err
+		return Table{w.Headers, w.Rows, w.Align, w.Caption, w.PageSize, w.Widths, w.VerticalAlign, w.GridLines != nil && !*w.GridLines, w.GridStyle}, err
 	case "chart":
 		var w wireChart
 		if err := json.Unmarshal(raw, &w); err != nil {
@@ -468,6 +468,14 @@ func chartFromShape(title string, s wireChartShape) Chart {
 }
 
 // omitEmpty turns "" into nil so that omitempty drops it from an any field.
+// gridLines is a table's gridLines field, which is true when absent.
+func gridLines(hide bool) *bool {
+	if !hide {
+		return nil
+	}
+	return new(false)
+}
+
 func omitEmpty(s string) any {
 	if s == "" {
 		return nil
