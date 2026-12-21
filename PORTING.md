@@ -26,7 +26,8 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-telegram` (≈7.3k) | `adapter/telegram` | ✅ Webhook with secret token and update dedupe, long polling (`RunPolling`), mentions and bot commands, inline-keyboard cards and callback queries, reactions, albums collected into one message, Telegram Business accounts, rich messages with MarkdownV2 and plain-text fallbacks, long messages truncated or split, streaming by edits or native drafts, files and albums, forum topics, history from a message cache |
 | `adapter-github` (≈2.4k) | `adapter/github` | ✅ Signed webhooks; new issues, issue and pull request comments, review comment threads; personal access token, GitHub App (one installation or learnt per repository) or installation tokens from a function; cards as Markdown, reactions, edits, history with page cursors, open pull requests as threads |
 | `adapter-gitlab` (≈1.9k) | `adapter/gitlab` | ✅ Webhooks verified by signing token (Standard Webhooks), secret token or a function; comments routed to their discussion, reactions (award emoji) both ways, internal and confidential notes kept out, file uploads, cards as Markdown, history, open merge requests as threads, `Request` for other API calls |
-| `adapter-linear`, `adapter-notion` | `adapter/...` | planned |
+| `adapter-linear` (≈2.7k) | `adapter/linear` | ✅ Signed webhooks with timestamp check, or a verifier function; comment threads (new, edited and deleted comments, reactions both ways) or agent sessions (prompts as mentions, response activities, thoughts as typing, streamed actions, errors and plans); API key, OAuth token, token function, client credentials (renewed, also after a 401), or OAuth installs per organization with encrypted, refreshed tokens; comment ownership checks, history, `GraphQL` for other calls. Every query is checked against Linear's published schema |
+| `adapter-notion` | `adapter/notion` | planned |
 | `adapter-gmail`, `adapter-messenger`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
 
@@ -145,6 +146,26 @@ GitLab, not yet ported or different on purpose:
   of `fetchChannelInfo`, as for GitHub.
 - `Request(ctx, method, path, body, out)` takes the query in the path.
 - Attachments by URL return `ErrNotSupported`; files are uploaded.
+
+Linear, not yet ported or different on purpose:
+
+- No `@linear/sdk`: the adapter sends its own GraphQL queries, and `GraphQL`
+  replaces the `linearClient` getter. Configuration is explicit: no
+  `LINEAR_*` environment variables. `TokenSource` is the function form of
+  `accessToken` (Vercel Connect).
+- Multi-tenant calls outside a webhook take a context from
+  `ForOrganization` in place of `withInstallation(fn)`. An installation
+  without an expiry is not refreshed on every use.
+- Reactions from webhooks are delivered (the comment is looked up for its
+  thread); TypeScript only logs them. `RemoveReaction` removes the bot's
+  reaction, where TypeScript only warns.
+- Streaming into a comment thread is left to the Chat's post-and-edit
+  stream; the adapter remembers the comments it posted, so editing them
+  needs no ownership lookup.
+- Issue thread IDs cannot contain a colon. `fetchSubject` and
+  `fetchChannelInfo` are not ported; `FetchThread` has the issue.
+- Messages with files return `ErrNotSupported`. `Message.Text` is plain
+  text, as everywhere in Go; the Markdown is in `Formatted` and `Raw`.
 
 Telegram, not yet ported or different on purpose:
 

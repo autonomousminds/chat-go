@@ -1,0 +1,349 @@
+package linear
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+)
+
+const (
+	// maxWebhookSize caps the body of a webhook request.
+	maxWebhookSize = 5 << 20
+	// timestampTolerance is how far a signed webhook's timestamp may be
+	// from now.
+	timestampTolerance = time.Minute
+)
+
+// ServeHTTP implements http.Handler for the webhook. It verifies the
+// request's Linear-Signature and timestamp, or calls Config.VerifyWebhook,
+// then delivers:
+//
+//   - in ModeComments, new comments on issues, their edits and deletions;
+//   - in ModeAgentSessions, the first prompt of a new agent session and
+//     each later prompt;
+//   - reactions to comments;
+//   - in multi-tenant mode, the app's revocation, which deletes the
+//     organization's installation.
+//
+// Other events are acknowledged and ignored.
+//
+// See https://linear.app/developers/webhooks.
+func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize))
+	if err != nil {
+		http.Error(w, "reading body", http.StatusBadRequest)
+		return
+	}
+	if a.cfg.VerifyWebhook != nil {
+		if err := a.cfg.VerifyWebhook(r, body); err != nil {
+			http.Error(w, "Invalid webhook", http.StatusUnauthorized)
+			return
+		}
+	} else if sig := r.Header.Get("Linear-Signature"); sig == "" {
+		http.Error(w, "Missing webhook signature", http.StatusBadRequest)
+		return
+	} else if !a.validSignature(sig, body) {
+		http.Error(w, "Invalid webhook", http.StatusBadRequest)
+		return
+	}
+	var env webhookEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		http.Error(w, "Invalid webhook", http.StatusBadRequest)
+		return
+	}
+	if a.cfg.VerifyWebhook == nil && env.WebhookTimestamp != nil {
+		if age := a.now().Sub(time.UnixMilli(*env.WebhookTimestamp)).Abs(); age > timestampTolerance {
+			http.Error(w, "Invalid webhook", http.StatusBadRequest)
+			return
+		}
+	}
+	host, err := a.hostOrErr()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	if err := a.dispatch(r.Context(), host, env, body); err != nil {
+		host.Logger().ErrorContext(r.Context(), "linear: handling webhook", "type", env.Type, "error", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// validSignature checks sig, the hex HMAC-SHA256 of body with the webhook
+// secret.
+func (a *Adapter) validSignature(sig string, body []byte) bool {
+	got, err := hex.DecodeString(sig)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(a.cfg.WebhookSecret))
+	mac.Write(body)
+	return hmac.Equal(got, mac.Sum(nil))
+}
+
+// dispatch delivers a verified webhook.
+func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvelope, body []byte) error {
+	if env.Type == "OAuthApp" {
+		if env.Action == "revoked" && a.multiTenant() {
+			return a.DeleteInstallation(ctx, env.OrganizationID)
+		}
+		return nil
+	}
+	if env.Type != "Comment" && env.Type != "AgentSessionEvent" && env.Type != "Reaction" {
+		return nil
+	}
+	ctx, ok, err := a.webhookTenant(ctx, host, env.OrganizationID)
+	if err != nil || !ok {
+		return err
+	}
+	switch env.Type {
+	case "Comment":
+		if a.mode != ModeComments {
+			return nil
+		}
+		var e commentEvent
+		if err := json.Unmarshal(body, &e); err != nil {
+			return fmt.Errorf("decoding comment event: %w", err)
+		}
+		a.onComment(ctx, host, &e)
+	case "AgentSessionEvent":
+		if a.mode != ModeAgentSessions {
+			host.Logger().WarnContext(ctx, "linear: ignoring an agent session event; set Mode to ModeAgentSessions to take part in agent sessions")
+			return nil
+		}
+		var e sessionEvent
+		if err := json.Unmarshal(body, &e); err != nil {
+			return fmt.Errorf("decoding agent session event: %w", err)
+		}
+		a.onSession(ctx, host, &e)
+	case "Reaction":
+		var e reactionEvent
+		if err := json.Unmarshal(body, &e); err != nil {
+			return fmt.Errorf("decoding reaction event: %w", err)
+		}
+		a.onReaction(ctx, host, &e, json.RawMessage(body))
+	}
+	return nil
+}
+
+// webhookTenant returns a context that acts for the organization a webhook
+// came from. It reports false, to acknowledge and drop the webhook, when a
+// multi-tenant app has no installation there.
+func (a *Adapter) webhookTenant(ctx context.Context, host chat.Host, orgID string) (context.Context, bool, error) {
+	if !a.multiTenant() {
+		if a.cfg.TokenSource != nil && a.BotUserID() == "" {
+			// Learning the bot failed at Initialize. Without it the bot
+			// would answer its own comments, so the webhook fails and
+			// Linear retries it.
+			if err := a.learnIdentity(ctx); err != nil {
+				return ctx, false, fmt.Errorf("learning the bot user: %w", err)
+			}
+		}
+		ctx, err := a.ForOrganization(ctx, orgID)
+		return ctx, true, err
+	}
+	ctx, err := a.ForOrganization(ctx, orgID)
+	if err == nil {
+		return ctx, true, nil
+	}
+	if !errors.Is(err, ErrNoInstallation) {
+		return ctx, false, err
+	}
+	host.Logger().WarnContext(ctx, "linear: no installation for the organization; ignoring its webhook", "organization", orgID)
+	return ctx, false, nil
+}
+
+// onComment delivers a comment's creation, edit or deletion.
+func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent) {
+	switch e.Action {
+	case "create":
+		if e.Data.User == nil {
+			return
+		}
+		if m := a.commentEventMessage(ctx, e); m != nil {
+			host.ProcessMessage(ctx, a, m.ThreadID, m)
+		}
+	case "update":
+		var before string
+		if json.Unmarshal(e.UpdatedFrom["body"], &before) != nil || e.Data.Body == nil || before == *e.Data.Body {
+			// Resolving or reacting to a comment also updates it.
+			return
+		}
+		m := a.commentEventMessage(ctx, e)
+		if m == nil {
+			return
+		}
+		raw := *m.Raw.(*RawMessage)
+		raw.Comment.Body = before
+		raw.Comment.UpdatedAt = previousEdit(e)
+		host.ProcessMessageUpdated(ctx, a, m.ThreadID, m, a.message(ctx, &raw))
+	case "remove":
+		if e.Data.IssueID == "" || e.Data.ID == "" {
+			return
+		}
+		t := ThreadID{IssueID: e.Data.IssueID, CommentID: firstNonEmpty(e.Data.ParentID, e.Data.ID)}
+		host.ProcessMessageDeleted(ctx, chat.MessageDeletedEvent{
+			Adapter:         a,
+			ThreadID:        t.String(),
+			ChannelID:       ThreadID{IssueID: t.IssueID}.String(),
+			MessageID:       e.Data.ID,
+			DeletedAt:       e.CreatedAt,
+			PreviousMessage: a.commentEventMessage(ctx, e),
+			Raw:             e,
+		})
+	}
+}
+
+// previousEdit is when the text an update replaced was last edited.
+func previousEdit(e *commentEvent) time.Time {
+	raw, ok := e.UpdatedFrom["editedAt"]
+	if ok && string(raw) == "null" {
+		// It had never been edited.
+		return e.Data.CreatedAt
+	}
+	for _, field := range []string{"editedAt", "updatedAt"} {
+		var t time.Time
+		if json.Unmarshal(e.UpdatedFrom[field], &t) == nil && !t.IsZero() {
+			return t
+		}
+	}
+	return e.Data.CreatedAt
+}
+
+// commentEventMessage is the message of a comment webhook, or nil when it
+// is not an issue comment with an author and a body.
+func (a *Adapter) commentEventMessage(ctx context.Context, e *commentEvent) *chat.Message {
+	d := &e.Data
+	userID := d.UserID
+	if d.User != nil {
+		userID = d.User.ID
+	}
+	if d.IssueID == "" || userID == "" || d.Body == nil {
+		return nil
+	}
+	actor := Actor{Type: "user", ID: userID, DisplayName: userID, FullName: userID}
+	if d.User != nil {
+		actor = webhookActor(*d.User)
+	}
+	updated := d.UpdatedAt
+	if d.EditedAt != nil {
+		updated = *d.EditedAt
+	}
+	return a.message(ctx, &RawMessage{
+		Kind:           kindComment,
+		OrganizationID: e.OrganizationID,
+		Comment: CommentData{
+			ID: d.ID, Body: *d.Body, IssueID: d.IssueID, ParentID: d.ParentID,
+			User: actor, CreatedAt: d.CreatedAt, UpdatedAt: updated, URL: e.URL,
+		},
+	})
+}
+
+// onSession delivers the prompt that opened an agent session, or a later
+// one.
+func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent) {
+	s := &e.AgentSession
+	issueID := firstNonEmpty(s.IssueID, s.Issue.id())
+	if issueID == "" {
+		return
+	}
+	raw := &RawMessage{
+		Kind:                      kindSessionEntry,
+		OrganizationID:            e.OrganizationID,
+		AgentSessionID:            s.ID,
+		AgentSessionPromptContext: e.PromptContext,
+	}
+	switch e.Action {
+	case "created":
+		if bot := a.identityOf(ctx).botUserID; s.AppUserID != bot {
+			host.Logger().WarnContext(ctx, "linear: ignoring an agent session of another app", "session", s.ID, "app_user", s.AppUserID)
+			return
+		}
+		c := CommentData{ID: "agent-session-" + s.ID, Body: e.PromptContext}
+		if s.Comment != nil {
+			c.ID, c.Body = s.Comment.ID, s.Comment.Body
+		}
+		c.User = Actor{Type: "bot", ID: "linear-automation", DisplayName: "Linear automation", FullName: "Linear automation"}
+		if s.Creator != nil {
+			c.User = webhookActor(*s.Creator)
+		}
+		c.IssueID, c.CreatedAt, c.UpdatedAt, c.URL = issueID, e.CreatedAt, e.CreatedAt, s.URL
+		raw.Comment = c
+	case "prompted":
+		act := e.AgentActivity
+		if act == nil {
+			host.Logger().WarnContext(ctx, "linear: prompted agent session event has no activity", "session", s.ID)
+			return
+		}
+		raw.Comment = CommentData{
+			ID: firstNonEmpty(act.SourceCommentID, act.ID), Body: act.Content.Body, IssueID: issueID,
+			User: webhookActor(act.User), CreatedAt: act.CreatedAt, UpdatedAt: act.CreatedAt, URL: s.URL,
+		}
+		if s.Comment != nil {
+			raw.Comment.ParentID = s.Comment.ID
+		}
+	default:
+		return
+	}
+	m := a.message(ctx, raw)
+	host.ProcessMessage(ctx, a, m.ThreadID, m)
+}
+
+// onReaction delivers a reaction to a comment. The webhook does not say
+// which issue the comment is on, so it is looked up in the background.
+func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEvent, raw json.RawMessage) {
+	d := &e.Data
+	if d.CommentID == "" || (e.Action != "create" && e.Action != "remove") {
+		return
+	}
+	user := chat.Author{UserID: d.UserID, UserName: d.UserID, FullName: d.UserID, IsBot: chat.BotUnknown}
+	if d.User != nil {
+		actor := webhookActor(*d.User)
+		user = chat.Author{UserID: actor.ID, UserName: actor.DisplayName, FullName: actor.FullName, Email: actor.Email, IsBot: chat.NotBot}
+	}
+	user.IsMe = user.UserID != "" && user.UserID == a.identityOf(ctx).botUserID
+	host.Go(ctx, func(ctx context.Context) error {
+		c, err := a.comment(ctx, d.CommentID)
+		if err != nil {
+			return fmt.Errorf("linear: looking up the comment of a reaction: %w", err)
+		}
+		if c.issueID() == "" {
+			return nil
+		}
+		t := ThreadID{IssueID: c.issueID(), CommentID: firstNonEmpty(c.parentID(), c.ID)}
+		host.ProcessReaction(ctx, chat.ReactionEvent{
+			Adapter:   a,
+			ThreadID:  t.String(),
+			MessageID: c.ID,
+			Emoji:     a.fromReaction(d.Emoji),
+			RawEmoji:  d.Emoji,
+			Added:     e.Action == "create",
+			User:      user,
+			Raw:       raw,
+		})
+		return nil
+	})
+}
+
+// webhookActor is the author of a comment from its webhook user.
+func webhookActor(u webhookUser) Actor {
+	name := userNameFromProfile(u.URL)
+	if name == "" {
+		name = u.ID
+	}
+	return Actor{Type: "user", ID: u.ID, DisplayName: name, FullName: firstNonEmpty(u.Name, u.ID), Email: u.Email, AvatarURL: u.AvatarURL}
+}
