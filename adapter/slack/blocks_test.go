@@ -143,7 +143,7 @@ func TestCardToBlocksFallsBackToText(t *testing.T) {
 
 func TestQuestionCardHasInputs(t *testing.T) {
 	c := &card.Card{Title: "Which regions?", Children: []card.Child{
-		card.Actions{card.Checkboxes{ID: "regions", Label: "Regions", Options: []card.Option{{Label: "EU", Value: "eu"}, {Label: "US", Value: "us"}}, InitialOptions: []string{"eu"}}},
+		card.Actions{card.Checkboxes{ID: "regions", Label: "Regions", Options: []card.Option{{Label: "EU", Value: "eu", Description: "European Union"}, {Label: "US", Value: "us"}}, InitialOptions: []string{"eu"}}},
 		card.TextInput{ID: "notes", Label: "Anything else?", Optional: true},
 		card.Actions{card.Button{ID: "submit", Label: "Submit", Style: card.Primary}},
 	}}
@@ -154,6 +154,7 @@ func TestQuestionCardHasInputs(t *testing.T) {
 	got := mustJSONString(t, blocks)
 	for _, want := range []string{
 		`"type":"checkboxes"`, `"action_id":"regions"`, `"initial_options":[{`,
+		`"description":{"text":"European Union","type":"plain_text"}`,
 		`"type":"input"`, `"type":"plain_text_input"`, `"action_id":"notes"`, `"optional":true`,
 		`"action_id":"submit"`,
 	} {

@@ -266,6 +266,12 @@ func (c *Client) awaitShare(ctx context.Context, fileID, channelID string) (stri
 			File sharedFile `json:"file"`
 		}
 		if err := c.Call(ctx, "files.info", Args{"file": fileID}, &info); err != nil {
+			// files.info needs files:read, which a bot that only uploads
+			// may lack. The file is shared already, so its ts is just
+			// unknown.
+			if perr, ok := errors.AsType[*chat.PlatformError](err); ok && perr.Code == "missing_scope" {
+				return "", nil
+			}
 			return "", err
 		}
 		if ts := info.File.shareTS(channelID); ts != "" {

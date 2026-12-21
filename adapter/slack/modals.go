@@ -209,7 +209,9 @@ func multiChoice(kind, id string, opts []card.Option, initial []string, limit in
 func modalOption(o card.Option, textType string) Block {
 	opt := Block{"text": map[string]any{"type": textType, "text": o.Label}, "value": o.Value}
 	if o.Description != "" {
-		opt["description"] = map[string]any{"type": textType, "text": o.Description}
+		// Slack takes Markdown in a checkbox label but only plain text in
+		// a description.
+		opt["description"] = map[string]any{"type": "plain_text", "text": o.Description}
 	}
 	return opt
 }

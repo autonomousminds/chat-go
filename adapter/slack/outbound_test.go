@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +76,26 @@ func TestFileShareIsAwaited(t *testing.T) {
 	}
 }
 
+func TestFileShareWithoutFilesReadScope(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.adapter.client.shareWaits = []time.Duration{0}
+	b.api.respond("files.getUploadURLExternal", func(url.Values) any {
+		return map[string]any{"ok": true, "upload_url": b.api.srv.URL + "/upload/F1", "file_id": "F1"}
+	})
+	b.api.respond("files.info", func(url.Values) any {
+		return map[string]any{"ok": false, "error": "missing_scope"}
+	})
+	sent, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.PostableMessage{
+		Files: []chat.FileUpload{{Filename: "a.csv", Data: []byte("a,b")}},
+	})
+	if err != nil {
+		t.Fatalf("a shared file was reported as failed: %v", err)
+	}
+	if sent.ID != "file-F1" {
+		t.Errorf("ID = %q, want the file-ID fallback", sent.ID)
+	}
+}
+
 func TestLongMarkdownIsSplit(t *testing.T) {
 	b := newTestBot(t, Config{})
 	para := strings.Repeat("word ", 1000) // 5,000 characters
@@ -101,6 +122,53 @@ func TestLongMarkdownIsSplit(t *testing.T) {
 	}
 	if _, err := b.adapter.EditMessage(t.Context(), "slack:C1:1700000000.000100", "1700000000.000500", chat.PostableMessage{Markdown: md}); !errors.Is(err, ErrTooLong) {
 		t.Errorf("editing to %d characters: err = %v, want ErrTooLong", len(md), err)
+	}
+}
+
+func TestSplitMarkdownKeepsCodeBlocksWhole(t *testing.T) {
+	tests := []struct {
+		name string
+		md   string
+	}{
+		{"language-tagged block over three messages", "```python\n" + strings.Repeat("x = 1\n", 6500) + "```"},
+		{"indented code", "Intro\n\n```python\n" + strings.Repeat("if ok:\n    run()\n", 1500) + "```\nAfter"},
+		{"one line longer than a message", strings.Repeat("ab ", 9000)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pieces := splitMarkdown(tt.md, maxMarkdownText)
+			if len(pieces) < 2 {
+				t.Fatalf("got %d pieces, want the text split", len(pieces))
+			}
+			var code []string
+			for i, p := range pieces {
+				if n := utf16.Len(p); n > maxMarkdownText {
+					t.Errorf("piece %d has %d characters", i, n)
+				}
+				if strings.Count(p, "```")%2 != 0 {
+					t.Errorf("piece %d leaves a code block open", i)
+				}
+				for line := range strings.Lines(p) {
+					if !strings.HasPrefix(line, "```") {
+						code = append(code, line)
+					}
+				}
+			}
+			if strings.Contains(tt.md, "```") {
+				var want []string
+				for line := range strings.Lines(tt.md) {
+					if !strings.HasPrefix(line, "```") {
+						want = append(want, line)
+					}
+				}
+				if !slices.Equal(code, want) {
+					t.Error("the lines of the pieces differ from the original lines")
+				}
+				if !strings.HasPrefix(pieces[1], "```python\n") {
+					t.Errorf("piece 1 starts %q, want the block reopened with its language", pieces[1][:12])
+				}
+			}
+		})
 	}
 }
 

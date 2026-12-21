@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
@@ -460,35 +461,110 @@ var userIDPattern = regexp.MustCompile(`^[UW][A-Z0-9]+$`)
 // maxMarkdownText is the most markdown_text Slack takes in one message.
 const maxMarkdownText = 12000
 
-// splitMarkdown splits Markdown into pieces of at most limit characters at
-// paragraph or line breaks. A code block cut in two is closed at the end of
-// one piece and opened again at the start of the next.
+// splitMarkdown splits Markdown into pieces of at most limit characters,
+// counted in UTF-16 code units, at line breaks. A code block cut in two is
+// closed at the end of one piece and opened again, with its language tag,
+// at the start of the next; the lines inside it keep their indentation. A
+// single line too long for a piece is cut at the limit.
 func splitMarkdown(md string, limit int) []string {
-	// Leave room for the fences added to a cut code block.
-	pieces := utf16.Split(md, limit-8)
-	open := ""
-	for i, piece := range pieces {
-		if open != "" {
-			piece = open + "\n" + piece
-		}
-		open = ""
-		for line := range strings.Lines(piece) {
-			trimmed := strings.TrimSpace(line)
-			if !strings.HasPrefix(trimmed, "```") {
-				continue
-			}
-			if open == "" {
-				open = trimmed
-			} else if trimmed == "```" {
-				open = ""
-			}
-		}
-		if open != "" {
-			piece += "\n```"
-		}
-		pieces[i] = piece
+	if utf16.Len(md) <= limit {
+		return []string{md}
 	}
-	return pieces
+	s := &mdSplitter{limit: limit}
+	for line := range strings.Lines(md) {
+		s.add(line)
+	}
+	s.cut()
+	return s.pieces
+}
+
+// fenceCloser closes a code block cut at the end of a piece.
+const fenceCloser = "\n```"
+
+// mdSplitter builds the pieces of splitMarkdown, one line at a time.
+type mdSplitter struct {
+	limit  int
+	pieces []string
+	cur    strings.Builder
+	n      int    // length of cur in UTF-16 code units
+	fence  string // opening line of the code block open at the end of cur
+}
+
+// add appends line, starting a new piece first if it does not fit.
+func (s *mdSplitter) add(line string) {
+	next := fenceAfter(s.fence, line)
+	if s.n > 0 && !s.fits(line, next) {
+		s.cut()
+	}
+	if s.n == 0 && s.fence == "" && strings.TrimSpace(line) == "" {
+		return // no piece starts with a blank line
+	}
+	for !s.fits(line, next) {
+		// Too long even for an empty piece: cut the line itself.
+		room := s.limit - s.n
+		if next != "" {
+			room -= len(fenceCloser)
+		}
+		head := utf16.Prefix(line, room)
+		if head == "" {
+			_, size := utf8.DecodeRuneInString(line)
+			head = line[:size] // never loop forever
+		}
+		s.write(head)
+		line = line[len(head):]
+		s.cut()
+	}
+	s.write(line)
+	s.fence = next
+}
+
+// fits reports whether line fits in the current piece, leaving room to
+// close the code block that is open after it.
+func (s *mdSplitter) fits(line, next string) bool {
+	n := s.n + utf16.Len(line)
+	if next != "" {
+		n += len(fenceCloser)
+	}
+	return n <= s.limit
+}
+
+// cut ends the current piece and starts the next, reopening the code block
+// that is open.
+func (s *mdSplitter) cut() {
+	piece := s.cur.String()
+	if s.fence != "" {
+		piece = strings.TrimSuffix(piece, "\n") + fenceCloser
+	} else {
+		piece = strings.TrimRight(piece, " \t\r\n")
+	}
+	if piece != "" {
+		s.pieces = append(s.pieces, piece)
+	}
+	s.cur.Reset()
+	s.n = 0
+	if s.fence != "" {
+		s.write(s.fence + "\n")
+	}
+}
+
+func (s *mdSplitter) write(text string) {
+	s.cur.WriteString(text)
+	s.n += utf16.Len(text)
+}
+
+// fenceAfter returns the opening line of the code block open after line,
+// given the one open before it, or "".
+func fenceAfter(fence, line string) string {
+	trimmed := strings.TrimSpace(line)
+	switch {
+	case !strings.HasPrefix(trimmed, "```"):
+		return fence
+	case fence == "":
+		return trimmed
+	case trimmed == "```":
+		return ""
+	}
+	return fence
 }
 
 // postResponse is the response of chat.postMessage and chat.update.
