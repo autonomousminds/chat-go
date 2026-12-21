@@ -23,3 +23,12 @@ func TestTruncate(t *testing.T) {
 		t.Errorf("Len = %d", Len("a👍"))
 	}
 }
+
+func TestByteOffset(t *testing.T) {
+	s := "a🙂b" // a: 1 unit, 🙂: 2 units (4 bytes), b: 1 unit
+	for n, want := range map[int]int{0: 0, 1: 1, 2: 5, 3: 5, 4: 6, 9: 6} {
+		if got := ByteOffset(s, n); got != want {
+			t.Errorf("ByteOffset(%q, %d) = %d, want %d", s, n, got, want)
+		}
+	}
+}

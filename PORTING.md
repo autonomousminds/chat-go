@@ -21,7 +21,8 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-teams` (9k) | `adapter/teams` | 🟡 core ported: Bot Framework token checks, messages, edits, reactions, card actions, dialogs, typeahead, feedback, installs, posting, DMs, native streaming in 1:1 chats |
 | `adapter-whatsapp` (4k) | `adapter/whatsapp` | ✅ webhooks with signature checks, messages, media both ways, reply buttons and call-to-action cards, templates, reactions, typing and read receipts, delivery statuses, user-ID (BSUID) identity linking |
 | `adapter-twilio` (3k) | `adapter/twilio` | ✅ SMS, MMS, RCS and WhatsApp over Programmable Messaging: signed webhooks, media both ways, rich cards through the Content API (cached by hash, plain-text fallback), templates, button taps, typing on WhatsApp/RCS, two-way history. Voice (TwiML) not yet ported |
-| `adapter-gchat`, `adapter-discord`, `adapter-telegram` | `adapter/...` | planned |
+| `adapter-gchat` (≈5k) | `adapter/gchat` | ✅ HTTP endpoint (add-on event format) and Pub/Sub pushes of Workspace Events, each verified by its own token check (endpoint ID token, project-number token, push ID token); mentions, card clicks with form inputs, reactions, cards v2, posting in threads, ephemeral messages, edits, DMs (find or set up), history and thread listing, Workspace Events subscriptions kept alive per space, user name cache |
+| `adapter-discord`, `adapter-telegram` | `adapter/...` | planned |
 | `adapter-github`, `adapter-gitlab`, `adapter-linear`, `adapter-notion` | `adapter/...` | planned |
 | `adapter-gmail`, `adapter-messenger`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
@@ -85,6 +86,22 @@ Twilio, not yet ported or different on purpose:
 - A typing indicator that fails returns its error instead of being
   swallowed, and `FetchMessage` returns an error for an unknown message
   instead of null.
+
+Google Chat, not yet ported or different on purpose:
+
+- Application Default Credentials and Vercel OIDC: the Go config takes a
+  service account key, or a `Token` function for any other source.
+- Files and attachments in outgoing messages return `ErrNotSupported`
+  instead of being dropped.
+- A failed Workspace Events subscription returns its error (to the
+  `Host.Go` task) instead of being logged and swallowed.
+- `BotUserID` must be a `users/{id}` name; without it the adapter warns.
+- Links and table text in cards are HTML-escaped, since card text is HTML.
+- Card clicks fill `Values` and `MultiValues` from the card's form inputs.
+- Channel message pages use a `pageToken|skip` cursor, so a page never
+  skips the thread roots that a filtered page left out; forward channel
+  fetches read one page. Channel info has no member count.
+- `PostableMessage.Native` takes `[]gchat.CardV2`.
 
 Go additions beyond the TypeScript SDK, made for genbi-backend's move to
 chat-go:

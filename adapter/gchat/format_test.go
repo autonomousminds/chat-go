@@ -1,0 +1,75 @@
+package gchat
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+func TestRenderMarkdown(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"**bold text**", "*bold text*"},
+		{"_italic text_", "_italic text_"},
+		{"~~strikethrough~~", "~strikethrough~"},
+		{"[https://example.com](https://example.com)", "https://example.com"},
+		{"https://example.com", "https://example.com"},
+		{"[click here](https://example.com)", "<https://example.com|click here>"},
+		{"hello@example.com", "hello@example.com"},
+		{"[contact](mailto:hello@example.com)", "<mailto:hello@example.com|contact>"},
+		{"+1555123456", "+1555123456"},
+		{"[+1555123456](tel:+1555123456)", "+1555123456"},
+		{"line1  \nline2", "line1\nline2"},
+		{"`code`", "`code`"},
+	}
+	for _, tt := range tests {
+		if got := RenderMarkdown(markdown.Parse(tt.in)); got != tt.want {
+			t.Errorf("RenderMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestRenderMarkdownTableIsAFence(t *testing.T) {
+	got := RenderMarkdown(markdown.Parse("| Name | Age |\n|------|-----|\n| Alice | 30 |"))
+	if !strings.HasPrefix(got, "```") || !strings.Contains(got, "Name") || !strings.Contains(got, "Alice") {
+		t.Errorf("table rendered as %q", got)
+	}
+}
+
+func TestToMarkdown(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"*bold* _italic_ ~struck~", "**bold** _italic_ ~~struck~~"},
+		{"```\ncode\n```", "```\ncode\n```"},
+		{"2 * 3 and 4 * 5, ~10 to ~20", "2 * 3 and 4 * 5, ~10 to ~20"},
+		{"*total*: 2 * 3", "**total**: 2 * 3"},
+		{"`rm -rf *` and `a*b*c`", "`rm -rf *` and `a*b*c`"},
+		{"```\nx = *a*\n```", "```\nx = *a*\n```"},
+		{"*bold with `*` inside*", "**bold with `*` inside**"},
+		{"run `npm i` then *restart*", "run `npm i` then **restart**"},
+		{"```\na *1*\n```\n*bold*\n```\nb *2*\n```", "```\na *1*\n```\n**bold**\n```\nb *2*\n```"},
+	}
+	for _, tt := range tests {
+		if got := ToMarkdown(tt.in); got != tt.want {
+			t.Errorf("ToMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestParseMessage(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"*bold* _italic_ ~struck~", "bold italic struck"},
+		{"", ""},
+		{"Hello world", "Hello world"},
+		{"`const x = 1`", "const x = 1"},
+	}
+	for _, tt := range tests {
+		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {
+			t.Errorf("plain text of %q = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	long := strings.Repeat("*a* ", maxParseLength/4+1)
+	root := ParseMessage(long)
+	if got := markdown.PlainText(root); got != long {
+		t.Errorf("text over the parse budget was changed")
+	}
+}

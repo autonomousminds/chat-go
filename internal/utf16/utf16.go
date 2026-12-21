@@ -79,3 +79,17 @@ func Split(text string, limit int) []string {
 	}
 	return pieces
 }
+
+// ByteOffset returns the byte offset in s of the character that starts n
+// code units in, or len(s) when s is shorter. An offset inside a surrogate
+// pair rounds up to the next character.
+func ByteOffset(s string, n int) int {
+	units := 0
+	for i, r := range s {
+		if units >= n {
+			return i
+		}
+		units += width(r)
+	}
+	return len(s)
+}
