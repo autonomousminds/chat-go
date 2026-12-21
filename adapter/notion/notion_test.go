@@ -1,0 +1,1100 @@
+package notion
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/state/memory"
+)
+
+func TestThreadIDMatchesTypeScript(t *testing.T) {
+	tests := []struct {
+		id   ThreadID
+		want string
+	}{
+		{ThreadID{PageID: pageID}, "notion:" + pageID},
+		{ThreadID{PageID: pageID, DiscussionID: discussionID}, "notion:" + pageID + ":" + discussionID},
+		{ThreadID{PageID: pageID, BlockID: blockID}, "notion:" + pageID + ":block:" + blockID},
+	}
+	for _, tt := range tests {
+		if got := tt.id.String(); got != tt.want {
+			t.Errorf("%+v encodes as %q, want %q", tt.id, got, tt.want)
+		}
+		if back, err := DecodeThreadID(tt.want); err != nil || back != tt.id {
+			t.Errorf("DecodeThreadID(%q) = %+v, %v", tt.want, back, err)
+		}
+	}
+	compact := strings.ToUpper(strings.ReplaceAll(pageID, "-", ""))
+	if got, err := DecodeThreadID("notion:" + compact); err != nil || got.PageID != pageID {
+		t.Errorf("compact page ID decoded as %+v, %v", got, err)
+	}
+	if got := (ThreadID{PageID: compact, DiscussionID: discussionID, BlockID: blockID}).String(); got != "notion:"+pageID+":"+discussionID {
+		t.Errorf("discussion and block encode as %q", got)
+	}
+	for _, bad := range []string{"notion:", "notion:abc", "slack:" + pageID, "notion:" + pageID + ":x:" + blockID, "notion:" + pageID + ":" + discussionID + ":" + blockID + ":x"} {
+		if _, err := DecodeThreadID(bad); !errors.Is(err, chat.ErrInvalidThreadID) {
+			t.Errorf("DecodeThreadID(%q) error %v", bad, err)
+		}
+	}
+	a := New(Config{})
+	if ch, err := a.ChannelID("notion:" + pageID + ":" + discussionID); err != nil || ch != "notion:"+pageID {
+		t.Errorf("ChannelID = %q, %v", ch, err)
+	}
+	if u, _ := PageURL("notion:" + pageID + ":" + discussionID); u != "https://www.notion.so/"+strings.ReplaceAll(pageID, "-", "")+"?d="+discussionID {
+		t.Errorf("PageURL = %q", u)
+	}
+}
+
+func TestConfiguration(t *testing.T) {
+	tests := map[string]Config{
+		"no token":     {},
+		"two tokens":   {Token: "t", TokenSource: func(context.Context) (string, error) { return "t", nil }},
+		"unknown mode": {Token: "t", MentionMode: "everything"},
+	}
+	for name, cfg := range tests {
+		if err := New(cfg).Initialize(t.Context(), nil); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	api := newFakeNotion(t)
+	api.status["GET /users/me"] = http.StatusUnauthorized
+	a := New(Config{Token: "secret", APIURL: api.srv.URL})
+	if err := a.Initialize(t.Context(), newHost(t)); err == nil {
+		t.Error("Initialize succeeded without the bot user")
+	}
+}
+
+func TestIdentityAndHeaders(t *testing.T) {
+	var calls int
+	b := newTestBot(t, Config{Token: "-", TokenSource: func(context.Context) (string, error) {
+		calls++
+		return fmt.Sprintf("tok-%d", calls), nil
+	}})
+	if b.adapter.BotUserID() != botID || b.adapter.WorkspaceID() != "ws-1" {
+		t.Errorf("identity %q %q", b.adapter.BotUserID(), b.adapter.WorkspaceID())
+	}
+	if _, err := b.adapter.FetchMessages(t.Context(), "notion:"+pageID, chat.FetchOptions{Direction: chat.Forward}); err != nil {
+		t.Fatal(err)
+	}
+	reqs := b.api.requests()
+	// Initialize used tok-1; every request asks the TokenSource again.
+	if len(reqs) != 1 || reqs[0].auth != "Bearer tok-2" || reqs[0].version != Version {
+		t.Errorf("headers %+v", reqs)
+	}
+
+	empty := New(Config{TokenSource: func(context.Context) (string, error) { return "", nil }, APIURL: b.api.srv.URL})
+	if err := empty.Initialize(t.Context(), newHost(t)); err == nil || len(b.api.requests()) != 1 {
+		t.Errorf("empty token: %v", err)
+	}
+}
+
+func TestWebhookVerification(t *testing.T) {
+	var token string
+	b := newTestBot(t, Config{OnVerificationToken: func(_ context.Context, tok string) { token = tok }})
+	if w := b.serve([]byte(`{"verification_token":"secret_abc"}`), ""); w.Code != 200 || token != "secret_abc" {
+		t.Errorf("handshake: %d, token %q", w.Code, token)
+	}
+	body := mustJSON(t, commentEvent("evt-1", nil))
+	for name, tt := range map[string]struct {
+		body []byte
+		sig  string
+		code int
+	}{
+		"no signature":      {body, "", 401},
+		"wrong signature":   {body, sign(body, "other"), 401},
+		"not sha256":        {body, "md5=" + strings.TrimPrefix(sign(body, verification), "sha256="), 401},
+		"invalid JSON":      {[]byte("{"), "", 400},
+		"valid, page event": {mustJSON(t, map[string]any{"id": "evt-p", "type": "page.content_updated", "entity": map[string]any{"id": pageID, "type": "page"}}), "sign", 200},
+	} {
+		sig := tt.sig
+		if sig == "sign" {
+			sig = sign(tt.body, verification)
+		}
+		if w := b.serve(tt.body, sig); w.Code != tt.code {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+
+	unset := newTestBot(t, Config{VerificationToken: "-"})
+	if w := unset.serve(body, sign(body, verification)); w.Code != http.StatusUnauthorized {
+		t.Errorf("without a verification token: %d", w.Code)
+	}
+}
+
+func TestCommentCreated(t *testing.T) {
+	b := newTestBot(t, Config{})
+	got := b.onMessages()
+	b.api.setComment(fixtureComment(map[string]any{"rich_text": richText("@test-bot please ", "help", true)}))
+	b.deliver(commentEvent("evt-1", nil))
+	if len(*got) != 1 {
+		t.Fatalf("delivered %d", len(*got))
+	}
+	m := (*got)[0]
+	if m.ThreadID != "notion:"+pageID+":"+discussionID || m.ID != commentID || m.Text != "@test-bot please help" || !m.IsMention {
+		t.Errorf("message %+v", m)
+	}
+	if m.Author.UserID != personID || m.Author.UserName != "Pat" || m.Author.IsBot != chat.NotBot || m.Author.IsMe {
+		t.Errorf("author %+v", m.Author)
+	}
+	if m.Raw.(*RawMessage).PageID != pageID || m.Raw.(*RawMessage).Event.ID != "evt-1" {
+		t.Errorf("raw %+v", m.Raw)
+	}
+	if n := len(b.api.calls("GET /blocks/")); n != 0 {
+		t.Errorf("page comment walked %d blocks", n)
+	}
+
+	// A retry of the same event is dropped.
+	b.deliver(commentEvent("evt-1", nil))
+	if len(*got) != 1 {
+		t.Errorf("duplicate delivered")
+	}
+
+	// A failed fetch is answered 500 and handled again when retried. Each
+	// case below uses a new comment, since the Chat drops a message ID it
+	// has already seen.
+	const (
+		retried = "c2000000-0000-0000-0000-000000000000"
+		gone    = "c3000000-0000-0000-0000-000000000000"
+		own     = "c4000000-0000-0000-0000-000000000000"
+		first   = "c5000000-0000-0000-0000-000000000000"
+		second  = "c6000000-0000-0000-0000-000000000000"
+	)
+	b.api.setComment(fixtureComment(map[string]any{"id": retried, "rich_text": richText("@test-bot again", "", false)}))
+	b.api.failNext("GET /comments/"+retried, http.StatusBadGateway)
+	body := mustJSON(t, commentEventFor("evt-2", retried))
+	if w := b.serve(body, sign(body, verification)); w.Code != http.StatusInternalServerError {
+		t.Errorf("transient failure answered %d", w.Code)
+	}
+	b.deliver(commentEventFor("evt-2", retried))
+	if len(*got) != 2 {
+		t.Errorf("retried event not delivered")
+	}
+
+	// A comment deleted before it is read is dropped for good.
+	b.deliver(commentEventFor("evt-3", gone))
+	b.api.setComment(fixtureComment(map[string]any{"id": gone, "rich_text": richText("@test-bot late", "", false)}))
+	b.deliver(commentEventFor("evt-3", gone))
+	if len(*got) != 2 {
+		t.Errorf("gone comment delivered")
+	}
+
+	// The bot's own comments are its own.
+	b.api.setComment(fixtureComment(map[string]any{"id": own, "created_by": map[string]any{"object": "user", "id": botID, "type": "bot"}, "rich_text": richText("@test-bot echo", "", false)}))
+	b.deliver(commentEventFor("evt-4", own))
+	if len(*got) != 2 {
+		t.Errorf("bot comment delivered")
+	}
+
+	// A batch of events is handled one by one.
+	for _, id := range []string{first, second} {
+		b.api.setComment(fixtureComment(map[string]any{"id": id, "rich_text": richText("@test-bot batch", "", false)}))
+	}
+	b.deliver(map[string]any{"events": []any{commentEventFor("evt-5", first), commentEventFor("evt-6", second)}})
+	if len(*got) != 4 {
+		t.Errorf("batch delivered %d", len(*got)-2)
+	}
+}
+
+func TestCommentOnBlock(t *testing.T) {
+	b := newTestBot(t, Config{MentionMode: MentionAll})
+	got := b.onMessages()
+	b.api.setComment(fixtureComment(map[string]any{"parent": map[string]any{"type": "block_id", "block_id": blockID}}))
+	b.api.blocks[blockID] = map[string]any{"id": blockID, "type": "paragraph", "parent": map[string]any{"type": "block_id", "block_id": parentBlockID}}
+	b.api.blocks[parentBlockID] = map[string]any{"id": parentBlockID, "type": "toggle", "parent": map[string]any{"type": "page_id", "page_id": pageID}}
+	b.deliver(commentEvent("evt-1", func(e map[string]any) { delete(e, "data") }))
+	if len(*got) != 1 || (*got)[0].ThreadID != "notion:"+pageID+":"+discussionID {
+		t.Fatalf("delivered %+v", *got)
+	}
+	if n := len(b.api.calls("GET /blocks/")); n != 2 {
+		t.Errorf("walked %d blocks", n)
+	}
+	for _, key := range []string{"notion:block-page:" + blockID, "notion:block-page:" + parentBlockID, "notion:discussion-page:" + discussionID} {
+		if v, _ := b.chat.State().Get(t.Context(), key); string(v) != `"`+pageID+`"` {
+			t.Errorf("state %s = %s", key, v)
+		}
+	}
+	// The event's page needs no walk.
+	b.deliver(commentEvent("evt-2", nil))
+	if n := len(b.api.calls("GET /blocks/")); n != 2 {
+		t.Errorf("event with a page walked blocks")
+	}
+}
+
+func TestMentionModes(t *testing.T) {
+	tests := []struct {
+		cfg     Config
+		text    string
+		mention bool
+		checked bool
+	}{
+		{Config{}, "hey @test-bot", true, true},
+		{Config{}, "hey @" + botID + " there", true, true},
+		{Config{}, "hey test-bot", false, true},
+		{Config{}, "email@test-botany.com", false, true},
+		{Config{MentionMode: MentionAll}, "anything", true, true},
+		{Config{MentionMode: MentionKeyword, Keywords: []string{"deploy", "c++"}}, "Please DEPLOY now", true, true},
+		{Config{MentionMode: MentionKeyword, Keywords: []string{"deploy"}}, "redeployment", false, false},
+	}
+	for _, tt := range tests {
+		b := newTestBot(t, tt.cfg)
+		m := b.adapter.message(&Comment{ID: commentID, DiscussionID: discussionID, CreatedBy: CommentAuthor{ID: personID}, RichText: []RichText{{Type: "text", PlainText: tt.text}}}, "notion:"+pageID, nil)
+		if m.IsMention != tt.mention || m.MentionChecked != tt.checked {
+			t.Errorf("%+v %q: mention %v checked %v", tt.cfg.MentionMode, tt.text, m.IsMention, m.MentionChecked)
+		}
+	}
+}
+
+func TestParseRichText(t *testing.T) {
+	ann := func(f string) map[string]any {
+		a := map[string]any{"bold": false, "italic": false, "strikethrough": false, "underline": false, "code": false, "color": "default"}
+		if f != "" {
+			a[f] = true
+		}
+		return a
+	}
+	spans := []any{
+		map[string]any{"type": "text", "plain_text": "bold", "annotations": ann("bold")},
+		map[string]any{"type": "text", "plain_text": " and ", "annotations": ann("")},
+		map[string]any{"type": "text", "plain_text": "code", "annotations": ann("code")},
+		map[string]any{"type": "text", "plain_text": " ", "annotations": ann("")},
+		map[string]any{"type": "text", "plain_text": "link", "annotations": ann("italic"), "text": map[string]any{"content": "link", "link": map[string]any{"url": "https://example.com"}}},
+		map[string]any{"type": "mention", "plain_text": "@Pat", "annotations": ann("bold"), "mention": map[string]any{"type": "user", "user": map[string]any{"id": personID}}},
+		map[string]any{"type": "equation", "plain_text": "x", "annotations": ann(""), "equation": map[string]any{"expression": "x^2"}},
+	}
+	var rt []RichText
+	if err := json.Unmarshal(mustJSON(t, spans), &rt); err != nil {
+		t.Fatal(err)
+	}
+	if got := richTextMarkdown(rt); got != "**bold** and `code` [*link*](https://example.com)@Pat$x^2$" {
+		t.Errorf("markdown %q", got)
+	}
+	b := newTestBot(t, Config{})
+	c := &Comment{ID: commentID, DiscussionID: discussionID, RichText: rt, CreatedBy: CommentAuthor{ID: personID},
+		CreatedTime: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), LastEditedTime: time.Date(2026, 1, 1, 0, 5, 0, 0, time.UTC),
+		Attachments: []CommentAttachment{{Category: "image"}, {Category: "productivity"}}}
+	c.Attachments[0].File.URL = "https://files/x.png"
+	m := b.adapter.message(c, "notion:"+pageID+":"+discussionID, nil)
+	if m.Text != "bold and code link@Patx" || !m.Metadata.Edited || m.Formatted == nil {
+		t.Errorf("message %+v", m)
+	}
+	if len(m.Attachments) != 2 || m.Attachments[0].Type != chat.AttachmentImage || m.Attachments[1].Type != chat.AttachmentFile || m.Attachments[0].URL != "https://files/x.png" {
+		t.Errorf("attachments %+v", m.Attachments)
+	}
+	if m.Author.UserName != personID {
+		t.Errorf("author without a name %+v", m.Author)
+	}
+}
+
+func TestCommentOwnership(t *testing.T) {
+	for _, op := range []string{"edit", "delete"} {
+		mutate := func(b *testBot, threadID, msgID string) error {
+			if op == "edit" {
+				_, err := b.adapter.EditMessage(t.Context(), threadID, msgID, chat.Text("Updated"))
+				return err
+			}
+			return b.adapter.DeleteMessage(t.Context(), threadID, msgID)
+		}
+		mutation := "PATCH /comments/" + commentID
+		if op == "delete" {
+			mutation = "DELETE /comments/" + commentID
+		}
+		page, disc, blk := "notion:"+pageID, "notion:"+pageID+":"+discussionID, "notion:"+pageID+":block:"+blockID
+		tests := []struct {
+			name    string
+			comment map[string]any
+			blocks  map[string]any
+			thread  string
+			want    error // nil means the mutation is sent
+		}{
+			{"in the page", nil, nil, page, nil},
+			{"in the discussion", nil, nil, disc, nil},
+			{"compact and upper-case IDs", map[string]any{"parent": map[string]any{"type": "page_id", "page_id": strings.ToUpper(strings.ReplaceAll(pageID, "-", ""))}, "discussion_id": strings.ReplaceAll(discussionID, "-", "")}, nil, disc, nil},
+			{"on another page", map[string]any{"parent": map[string]any{"type": "page_id", "page_id": otherPageID}}, nil, page, ErrNotInThread},
+			{"in another discussion", map[string]any{"discussion_id": otherPageID}, nil, disc, ErrNotInThread},
+			{"on a nested block of the page", map[string]any{"parent": map[string]any{"type": "block_id", "block_id": blockID}},
+				map[string]any{blockID: blockOn("block_id", parentBlockID), parentBlockID: blockOn("page_id", pageID)}, blk, nil},
+			{"on another block", map[string]any{"parent": map[string]any{"type": "block_id", "block_id": parentBlockID}},
+				map[string]any{parentBlockID: blockOn("page_id", pageID)}, blk, ErrNotInThread},
+			{"on a block of another page", map[string]any{"parent": map[string]any{"type": "block_id", "block_id": blockID}},
+				map[string]any{blockID: blockOn("page_id", otherPageID)}, disc, ErrNotInThread},
+			{"on a block that is gone", map[string]any{"parent": map[string]any{"type": "block_id", "block_id": blockID}}, nil, page, ErrNotInThread},
+		}
+		for _, tt := range tests {
+			b := newTestBot(t, Config{})
+			c := fixtureComment(tt.comment)
+			b.api.setComment(c)
+			maps.Copy(b.api.blocks, tt.blocks)
+			err := mutate(b, tt.thread, commentID)
+			sent := len(b.api.calls(mutation)) == 1
+			if !errors.Is(err, tt.want) || (tt.want == nil) != sent {
+				t.Errorf("%s %s: %v, mutation sent %v", op, tt.name, err, sent)
+			}
+		}
+
+		b := newTestBot(t, Config{})
+		if err := mutate(b, "notion:"+pageID, "missing0000000000000000000000000"); !errors.Is(err, ErrInvalidID) {
+			t.Errorf("%s with an invalid ID: %v", op, err)
+		}
+		if err := mutate(b, "notion:"+pageID, "../pages/other"); !errors.Is(err, ErrInvalidID) || len(b.api.requests()) != 0 {
+			t.Errorf("%s with a path as ID: %v, %d requests", op, err, len(b.api.requests()))
+		}
+		if err := mutate(b, "notion:"+pageID, otherPageID); !errors.Is(err, ErrNotInThread) {
+			t.Errorf("%s of a missing comment: %v", op, err)
+		}
+
+		// A block that cannot be read stops the mutation with its error.
+		b.api.setComment(fixtureComment(map[string]any{"parent": map[string]any{"type": "block_id", "block_id": blockID}}))
+		b.api.blocks[blockID] = blockOn("page_id", pageID)
+		b.api.failNext("GET /blocks/"+blockID, http.StatusForbidden)
+		var api *APIError
+		if err := mutate(b, "notion:"+pageID, commentID); !errors.As(err, &api) || api.StatusCode != 403 || len(b.api.calls(mutation)) != 0 {
+			t.Errorf("%s with an unreadable block: %v", op, err)
+		}
+
+		// The page is checked afresh, whatever is cached.
+		b.adapter.blockPages.Store(blockID, otherPageID)
+		if err := mutate(b, "notion:"+pageID, commentID); err != nil {
+			t.Errorf("%s with a stale cache: %v", op, err)
+		}
+		if v, _ := b.adapter.blockPages.Load(blockID); v != pageID {
+			t.Errorf("cache not refreshed: %v", v)
+		}
+	}
+}
+
+func TestPostMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	sent, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.Markdown("# Title\n\n- one\n- **two** {{emoji:wave}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := b.api.calls("POST /comments")[0]
+	if got := mustString(t, post.body); got != `{"markdown":"**Title**\n\none\ntwo 👋","parent":{"page_id":"`+pageID+`"}}` &&
+		got != `{"markdown":"**Title**\n\none\n**two** 👋","parent":{"page_id":"`+pageID+`"}}` {
+		t.Errorf("post body %s", got)
+	}
+	if sent.ThreadID != "notion:"+pageID+":"+newDiscussionID || sent.ID != "posted-1" {
+		t.Errorf("sent %+v", sent)
+	}
+	if v, _ := b.chat.State().Get(t.Context(), "notion:discussion-page:"+newDiscussionID); string(v) != `"`+pageID+`"` {
+		t.Errorf("new discussion not recorded: %s", v)
+	}
+
+	// Replying to the discussion it started needs no listing.
+	if _, err := b.adapter.PostMessage(t.Context(), sent.ThreadID, chat.Text("again")); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.api.calls("GET /comments?")); n != 0 {
+		t.Errorf("listed comments %d times", n)
+	}
+	if got := mustString(t, b.api.calls("POST /comments")[1].body); got != `{"discussion_id":"`+newDiscussionID+`","markdown":"again"}` {
+		t.Errorf("reply %s", got)
+	}
+
+	// A card is its fallback text.
+	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.CardMessage(&card.Card{Title: "Status", Children: []card.Child{card.Text{Content: "All good"}}})); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.api.calls("POST /comments")[2].body["markdown"]; got != "**Status**\nAll good" {
+		t.Errorf("card %q", got)
+	}
+
+	// A long message is split, the rest replying in its discussion.
+	long := strings.Repeat("a", 1500) + "\n\n" + strings.Repeat("b", 1500)
+	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.Text(long)); err != nil {
+		t.Fatal(err)
+	}
+	posts := b.api.calls("POST /comments")
+	if len(posts) != 5 || posts[3].body["markdown"] != strings.Repeat("a", 1500) || posts[4].body["discussion_id"] != newDiscussionID {
+		t.Errorf("split posts %d: %v", len(posts), posts[4].body)
+	}
+}
+
+func TestPostTargets(t *testing.T) {
+	disc := "notion:" + pageID + ":" + discussionID
+
+	unknown := newTestBot(t, Config{})
+	if _, err := unknown.adapter.PostMessage(t.Context(), disc, chat.Text("x")); !errors.Is(err, ErrUnknownDiscussion) {
+		t.Errorf("unknown discussion: %v", err)
+	}
+	if _, err := unknown.adapter.PostMessage(t.Context(), disc, chat.Text("x")); !errors.Is(err, ErrUnknownDiscussion) || len(unknown.api.calls("GET /comments?")) != 1 {
+		t.Errorf("a miss is listed again: %v", err)
+	}
+
+	listed := newTestBot(t, Config{})
+	listed.api.listing = [][]any{{fixtureComment(map[string]any{"discussion_id": otherDiscussionID})}, {fixtureComment(map[string]any{"discussion_id": strings.ToUpper(discussionID)})}}
+	if _, err := listed.adapter.PostMessage(t.Context(), disc, chat.Text("x")); err != nil {
+		t.Errorf("discussion on a later page: %v", err)
+	}
+	if v, _ := listed.chat.State().Get(t.Context(), "notion:discussion-page:"+otherDiscussionID); v != nil {
+		t.Errorf("other listed discussion written to state: %s", v)
+	}
+
+	// A discussion recorded on another page is refused without listing.
+	foreign := newTestBot(t, Config{})
+	_ = foreign.chat.State().Set(t.Context(), "notion:discussion-page:"+discussionID, json.RawMessage(`"`+otherPageID+`"`), 0)
+	if _, err := foreign.adapter.PostMessage(t.Context(), disc, chat.PostableMessage{Text: "x", Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}); !errors.Is(err, ErrNotInThread) {
+		t.Errorf("foreign discussion: %v", err)
+	}
+	if n := len(foreign.api.calls("POST /file_uploads")) + len(foreign.api.calls("GET /comments?")); n != 0 {
+		t.Errorf("foreign discussion made %d calls", n)
+	}
+
+	// Block discussions start on blocks of the page only.
+	blocks := newTestBot(t, Config{})
+	blocks.api.blocks[blockID] = map[string]any{"id": blockID, "type": "paragraph", "parent": map[string]any{"type": "block_id", "block_id": parentBlockID}}
+	blocks.api.blocks[parentBlockID] = blockOn("page_id", pageID)
+	blocks.api.blocks[otherBlockID] = map[string]any{"id": otherBlockID, "type": "child_page", "parent": map[string]any{"type": "page_id", "page_id": pageID}}
+	sent, err := blocks.adapter.PostMessage(t.Context(), "notion:"+pageID+":block:"+blockID, chat.Text("on the block"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := blocks.api.calls("POST /comments")[0].body["parent"]; mustString(t, got) != `{"block_id":"`+blockID+`"}` {
+		t.Errorf("block parent %v", got)
+	}
+	if sent.ThreadID != "notion:"+pageID+":"+newDiscussionID {
+		t.Errorf("thread %q", sent.ThreadID)
+	}
+	for _, target := range []string{"notion:" + otherPageID + ":block:" + blockID, "notion:" + pageID + ":block:" + otherBlockID, "notion:" + pageID + ":block:" + missingID} {
+		if _, err := blocks.adapter.PostMessage(t.Context(), target, chat.Text("x")); !errors.Is(err, ErrNotInThread) {
+			t.Errorf("%s: %v", target, err)
+		}
+	}
+}
+
+func TestFiles(t *testing.T) {
+	b := newTestBot(t, Config{ExternalURLPollDelays: []time.Duration{0, 5 * time.Second, 10 * time.Second}})
+	_, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{
+		Text:        "report",
+		Files:       []chat.FileUpload{{Filename: "r.csv", MIMEType: "text/csv", Data: []byte("a,b")}},
+		Attachments: []chat.Attachment{{URL: "https://example.com/ok.png", Name: "ok.png"}, {URL: "https://example.com/slow.png"}, {URL: "https://example.com/bad.png"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := b.api.sentFiles; len(got) != 1 || got[0] != "r.csv:text/csv:a,b" {
+		t.Errorf("sent files %v", got)
+	}
+	post := b.api.calls("POST /comments")[0].body
+	if got := mustString(t, post["attachments"]); got != `[{"file_upload_id":"upload-1","type":"file_upload"},{"file_upload_id":"upload-2","type":"file_upload"}]` {
+		t.Errorf("attachments %s", got)
+	}
+	if post["markdown"] != "report\n\nhttps://example.com/slow.png\nhttps://example.com/bad.png" {
+		t.Errorf("markdown %q", post["markdown"])
+	}
+	if got := b.clock.slept; !slices.Equal(got, []time.Duration{5 * time.Second, 10 * time.Second}) {
+		t.Errorf("polled with waits %v", got)
+	}
+
+	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Files: make([]chat.FileUpload, 4)}); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("four files: %v", err)
+	}
+	b.api.setComment(fixtureComment(nil))
+	if _, err := b.adapter.EditMessage(t.Context(), "notion:"+pageID, commentID, chat.PostableMessage{Text: "x", Files: []chat.FileUpload{{Filename: "f"}}}); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("files in an edit: %v", err)
+	}
+
+	noWait := newTestBot(t, Config{ExternalURLPollDelays: []time.Duration{}})
+	if _, err := noWait.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{{URL: "https://example.com/slow.png"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(noWait.api.calls("GET /file_uploads/")) != 0 || noWait.api.calls("POST /comments")[0].body["markdown"] != "x\n\nhttps://example.com/slow.png" {
+		t.Error("an empty poll list waited")
+	}
+}
+
+func TestRateLimits(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.setComment(fixtureComment(nil))
+	b.api.failNext("PATCH /comments/"+commentID, http.StatusTooManyRequests, "2")
+	b.api.failNext("PATCH /comments/"+commentID, 529, b.clock.Now().Add(-time.Minute).Format(http.TimeFormat))
+	if _, err := b.adapter.EditMessage(t.Context(), "notion:"+pageID, commentID, chat.Text("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(b.clock.slept, []time.Duration{2 * time.Second, time.Second}) {
+		t.Errorf("waits %v", b.clock.slept)
+	}
+	for range 4 {
+		b.api.failNext("GET /comments/"+commentID, http.StatusTooManyRequests, "1")
+	}
+	var rl *chat.RateLimitError
+	if err := b.adapter.DeleteMessage(t.Context(), "notion:"+pageID, commentID); !errors.As(err, &rl) || rl.RetryAfter != time.Second {
+		t.Errorf("exhausted retries: %v", err)
+	}
+
+	b.api.failNext("PATCH /comments/"+commentID, http.StatusNotFound)
+	if _, err := b.adapter.EditMessage(t.Context(), "notion:"+pageID, commentID, chat.Text("x")); err == nil || !strings.Contains(err.Error(), "only lets a connection change the comments it wrote") {
+		t.Errorf("edit of another's comment: %v", err)
+	}
+
+	// The budget spaces out calls.
+	slow := newTestBot(t, Config{RequestsPerSecond: 3})
+	slow.clock.slept = nil
+	for range 4 {
+		if _, err := slow.adapter.FetchMessages(t.Context(), "notion:"+pageID, chat.FetchOptions{Direction: chat.Forward}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(slow.clock.slept) == 0 {
+		t.Error("four calls a second were not spaced out")
+	}
+}
+
+func TestStream(t *testing.T) {
+	b := newTestBot(t, Config{})
+	th := "notion:" + pageID + ":" + discussionID
+	_ = b.chat.State().Set(t.Context(), "notion:discussion-page:"+discussionID, json.RawMessage(`"`+pageID+`"`), 0)
+	sent, err := b.adapter.Stream(t.Context(), th, func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk("Hello"), nil) &&
+			yield(chat.TextChunk(" world"), nil) &&
+			b.clock.advance(1600*time.Millisecond) &&
+			yield(chat.StreamChunk{PlanTitle: "ignored"}, nil) &&
+			yield(chat.TextChunk("!"), nil)
+	}, chat.StreamOptions{UpdateInterval: 500 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	posts, patches := b.api.calls("POST /comments"), b.api.calls("PATCH /comments/")
+	if len(posts) != 1 || posts[0].body["markdown"] != "Hello" {
+		t.Errorf("posts %+v", posts)
+	}
+	var bodies []any
+	for _, p := range patches {
+		bodies = append(bodies, p.body["markdown"])
+	}
+	if !slices.Equal(bodies, []any{"Hello world", "Hello world!"}) {
+		t.Errorf("edits %v", bodies)
+	}
+	if sent.ID != "posted-1" || len(b.api.calls("GET /blocks/"))+len(b.api.calls("GET /comments/")) != 0 {
+		t.Errorf("sent %+v", sent)
+	}
+}
+
+func TestFetchMessages(t *testing.T) {
+	b := newTestBot(t, Config{})
+	c := func(id, disc string) any {
+		return fixtureComment(map[string]any{"id": id, "discussion_id": disc})
+	}
+	other := otherDiscussionID
+	b.api.listing = [][]any{{c(id(1), discussionID), c(id(2), other), c(id(3), discussionID)}, {c(id(4), discussionID), c(id(5), other)}}
+	page, err := b.adapter.FetchMessages(t.Context(), "notion:"+pageID+":"+discussionID, chat.FetchOptions{Direction: chat.Forward, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := msgIDs(page.Messages); !slices.Equal(got, []string{id(1)}) || page.NextCursor != "cursor-1" {
+		t.Errorf("forward %v %q", got, page.NextCursor)
+	}
+	if q := b.api.calls("GET /comments?")[0].query; q != "block_id="+pageID+"&page_size=1" {
+		t.Errorf("query %q", q)
+	}
+	page, err = b.adapter.FetchMessages(t.Context(), "notion:"+pageID+":"+discussionID, chat.FetchOptions{Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := msgIDs(page.Messages); !slices.Equal(got, []string{id(3), id(4)}) || page.NextCursor != "" {
+		t.Errorf("backward %v %q", got, page.NextCursor)
+	}
+	if page.Messages[0].ThreadID != "notion:"+pageID+":"+discussionID {
+		t.Errorf("thread %q", page.Messages[0].ThreadID)
+	}
+	page, _ = b.adapter.FetchMessages(t.Context(), "notion:"+pageID, chat.FetchOptions{})
+	if got := msgIDs(page.Messages); len(got) != 5 || page.Messages[1].ThreadID != "notion:"+pageID+":"+other {
+		t.Errorf("page %v", got)
+	}
+
+	b.api.setComment(fixtureComment(nil))
+	if m, err := b.adapter.FetchMessage(t.Context(), "notion:"+pageID+":"+discussionID, commentID); err != nil || m == nil || m.ID != commentID {
+		t.Errorf("FetchMessage %+v, %v", m, err)
+	}
+	if m, err := b.adapter.FetchMessage(t.Context(), "notion:"+pageID+":"+other, commentID); m != nil || err != nil {
+		t.Errorf("FetchMessage in another discussion %+v, %v", m, err)
+	}
+	info, _ := b.adapter.FetchThread(t.Context(), "notion:"+pageID+":"+discussionID)
+	if info.ChannelID != "notion:"+pageID || info.Metadata["discussionId"] != discussionID {
+		t.Errorf("thread %+v", info)
+	}
+}
+
+func TestFlattenMarkdown(t *testing.T) {
+	tests := map[string]string{
+		"# Title\n\nBody":                  "**Title**\n\nBody",
+		"```\nconst x = 1\n```":            "`const x = 1`",
+		"```go\na\nb\n```":                 "a\nb",
+		"- one\n- two\n1. three":           "one\ntwo\nthree",
+		"> quoted":                         "quoted",
+		"| A | B |\n|---|---|\n| 1 | 2 |":  "A — B\n\n1 — 2",
+		"plain **bold** and _it_ [l](u)  ": "plain **bold** and _it_ [l](u)",
+	}
+	for in, want := range tests {
+		if got := flattenMarkdown(in); got != want {
+			t.Errorf("flattenMarkdown(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSplitComment(t *testing.T) {
+	if got := splitComment("hello world", 1900); !slices.Equal(got, []string{"hello world"}) {
+		t.Errorf("short %q", got)
+	}
+	if got := splitComment("", 1900); got != nil {
+		t.Errorf("empty %q", got)
+	}
+	para := strings.Repeat("a", 80)
+	text := strings.Join([]string{para, para, para, para, para}, "\n\n")
+	chunks := splitComment(text, 200)
+	if len(chunks) < 2 || strings.ReplaceAll(strings.Join(chunks, ""), "\n", "") != strings.ReplaceAll(text, "\n", "") {
+		t.Errorf("paragraphs %q", chunks)
+	}
+	for _, c := range chunks {
+		if len(c) > 200 {
+			t.Errorf("chunk of %d", len(c))
+		}
+	}
+	if got := splitComment(strings.Repeat("z", 500), 200); len(got) != 3 || strings.Join(got, "") != strings.Repeat("z", 500) {
+		t.Errorf("long line %d", len(got))
+	}
+	if got := splitComment(strings.Repeat("😀", 150), 200); len(got) != 2 || got[0] != strings.Repeat("😀", 100) {
+		t.Errorf("emoji split %d", len(got))
+	}
+}
+
+// Fixtures, the fake API and helpers.
+
+const (
+	pageID            = "11111111-1111-4111-8111-111111111111"
+	discussionID      = "22222222-2222-4222-8222-222222222222"
+	commentID         = "33333333-3333-4333-8333-333333333333"
+	botID             = "44444444-4444-4444-8444-444444444444"
+	personID          = "55555555-5555-4555-8555-555555555555"
+	blockID           = "66666666-6666-4666-8666-666666666666"
+	parentBlockID     = "77777777-7777-4777-8777-777777777777"
+	otherPageID       = "88888888-8888-4888-8888-888888888888"
+	otherDiscussionID = "99999999-9999-4999-8999-999999999999"
+	newDiscussionID   = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	otherBlockID      = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	missingID         = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	verification      = "secret_verification"
+)
+
+func id(n int) string { return fmt.Sprintf("dddddddd-dddd-4ddd-8ddd-%012d", n) }
+
+func fixtureComment(override map[string]any) map[string]any {
+	c := map[string]any{
+		"object": "comment", "id": commentID,
+		"parent":        map[string]any{"type": "page_id", "page_id": pageID},
+		"discussion_id": discussionID,
+		"created_time":  "2026-01-01T00:00:00.000Z", "last_edited_time": "2026-01-01T00:00:00.000Z",
+		"created_by": map[string]any{"object": "user", "id": personID, "name": "Pat", "type": "person"},
+		"rich_text":  richText("Hello", "", false),
+	}
+	maps.Copy(c, override)
+	return c
+}
+
+func richText(plain, bold string, withBold bool) []any {
+	ann := map[string]any{"bold": false, "italic": false, "strikethrough": false, "underline": false, "code": false, "color": "default"}
+	spans := []any{map[string]any{"type": "text", "plain_text": plain, "annotations": ann, "text": map[string]any{"content": plain}}}
+	if withBold {
+		b := maps.Clone(ann)
+		b["bold"] = true
+		spans = append(spans, map[string]any{"type": "text", "plain_text": bold, "annotations": b, "text": map[string]any{"content": bold}})
+	}
+	return spans
+}
+
+func blockOn(kind, parent string) map[string]any {
+	key := "page_id"
+	if kind == "block_id" {
+		key = "block_id"
+	}
+	return map[string]any{"type": "paragraph", "parent": map[string]any{"type": kind, key: parent}}
+}
+
+func commentEvent(eventID string, change func(map[string]any)) map[string]any {
+	e := map[string]any{
+		"id": eventID, "type": "comment.created", "timestamp": "2026-01-01T00:00:00.000Z",
+		"workspace_id": "ws-1", "subscription_id": "sub-1", "integration_id": "int-1",
+		"entity":  map[string]any{"id": commentID, "type": "comment"},
+		"authors": []any{map[string]any{"id": personID, "type": "person"}},
+		"data":    map[string]any{"page_id": pageID, "parent": map[string]any{"id": pageID, "type": "page"}},
+	}
+	if change != nil {
+		change(e)
+	}
+	return e
+}
+
+// commentEventFor returns a comment.created event for comment id.
+func commentEventFor(eventID, id string) map[string]any {
+	return commentEvent(eventID, func(e map[string]any) { e["entity"] = map[string]any{"id": id, "type": "comment"} })
+}
+
+type testBot struct {
+	t       *testing.T
+	chat    *chat.Chat
+	adapter *Adapter
+	api     *fakeNotion
+	clock   *fakeClock
+}
+
+// newTestBot returns a Chat with a Notion adapter on a fake API and a fake
+// clock. Token and VerificationToken "-" are cleared.
+func newTestBot(t *testing.T, cfg Config) *testBot {
+	t.Helper()
+	api := newFakeNotion(t)
+	switch cfg.Token {
+	case "-":
+		cfg.Token = ""
+	case "":
+		cfg.Token = "secret_token"
+	}
+	switch cfg.VerificationToken {
+	case "-":
+		cfg.VerificationToken = ""
+	case "":
+		cfg.VerificationToken = verification
+	}
+	if cfg.RequestsPerSecond == 0 {
+		cfg.RequestsPerSecond = 1e6
+	}
+	cfg.UserName = "test-bot"
+	cfg.APIURL = api.srv.URL + "/v1"
+	a := New(cfg)
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	a.now, a.sleep = clock.Now, clock.Sleep
+	c, err := chat.New(t.Context(), chat.Config{
+		UserName: "test-bot",
+		Adapters: []chat.Adapter{a},
+		State:    memory.New(),
+		Go:       func(task func()) { task() },
+		Logger:   slog.New(slog.DiscardHandler),
+		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Shutdown(context.Background()) })
+	api.reset()
+	return &testBot{t: t, chat: c, adapter: a, api: api, clock: clock}
+}
+
+// newHost returns a Host for calling Initialize outside a Chat. Only the
+// methods Initialize uses are implemented.
+func newHost(*testing.T) chat.Host {
+	return stubHost{state: memory.New()}
+}
+
+type stubHost struct {
+	chat.Host
+	state chat.StateStore
+}
+
+func (h stubHost) State() chat.StateStore { return h.state }
+func (stubHost) Logger() *slog.Logger     { return slog.New(slog.DiscardHandler) }
+
+func (b *testBot) onMessages() *[]*chat.Message {
+	var got []*chat.Message
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		got = append(got, m)
+		return nil
+	})
+	return &got
+}
+
+func (b *testBot) deliver(payload any) {
+	b.t.Helper()
+	body := mustJSON(b.t, payload)
+	if w := b.serve(body, sign(body, verification)); w.Code != http.StatusOK {
+		b.t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func (b *testBot) serve(body []byte, sig string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, "/notion", strings.NewReader(string(body)))
+	if sig != "" {
+		r.Header.Set("X-Notion-Signature", sig)
+	}
+	w := httptest.NewRecorder()
+	b.chat.Webhook("notion").ServeHTTP(w, r)
+	return w
+}
+
+func sign(body []byte, key string) string {
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func msgIDs(ms []*chat.Message) []string {
+	out := make([]string, len(ms))
+	for i, m := range ms {
+		out[i] = m.ID
+	}
+	return out
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func mustString(t *testing.T, v any) string { return string(mustJSON(t, v)) }
+
+// fakeClock is a clock that sleeping advances.
+type fakeClock struct {
+	mu    sync.Mutex
+	now   time.Time
+	slept []time.Duration
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Sleep(_ context.Context, d time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.slept = append(c.slept, d)
+	c.now = c.now.Add(d)
+	return nil
+}
+
+// advance moves the clock on, and returns true to chain in a stream.
+func (c *fakeClock) advance(d time.Duration) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	return true
+}
+
+// fakeNotion is a fake Notion REST API.
+type fakeNotion struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu        sync.Mutex
+	log       []apiCall
+	status    map[string]int // "METHOD /path" -> status for every call
+	failures  map[string][]failure
+	comments  map[string]map[string]any
+	blocks    map[string]any
+	listing   [][]any // pages of GET /comments
+	uploads   map[string]int
+	sentFiles []string
+	postN     int
+	uploadN   int
+}
+
+type apiCall struct {
+	route   string // "METHOD /path" without /v1 or query
+	query   string
+	body    map[string]any
+	auth    string
+	version string
+}
+
+type failure struct {
+	status     int
+	retryAfter string
+}
+
+func newFakeNotion(t *testing.T) *fakeNotion {
+	f := &fakeNotion{t: t, status: map[string]int{}, failures: map[string][]failure{}, comments: map[string]map[string]any{}, blocks: map[string]any{}, uploads: map[string]int{}}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+// reset forgets the calls made so far, such as Initialize's.
+func (f *fakeNotion) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.log = nil
+}
+
+func (f *fakeNotion) setComment(c map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.comments[c["id"].(string)] = c
+}
+
+func (f *fakeNotion) failNext(route string, status int, retryAfter ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fl := failure{status: status}
+	if len(retryAfter) > 0 {
+		fl.retryAfter = retryAfter[0]
+	}
+	f.failures[route] = append(f.failures[route], fl)
+}
+
+func (f *fakeNotion) requests() []apiCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.log)
+}
+
+// calls returns the calls whose route starts with prefix; "GET /comments?"
+// matches listings.
+// calls returns the requests whose route matches prefix. A route with a query
+// string matches as route+"?". A prefix ending in "/" or "?" matches every
+// route that starts with it; any other prefix must match the route exactly.
+func (f *fakeNotion) calls(prefix string) []apiCall {
+	var out []apiCall
+	for _, c := range f.requests() {
+		route := c.route
+		if c.query != "" {
+			route += "?"
+		}
+		open := strings.HasSuffix(prefix, "/") || strings.HasSuffix(prefix, "?")
+		if route == prefix || open && strings.HasPrefix(route, prefix) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	path := strings.TrimPrefix(r.URL.Path, "/v1")
+	route := r.Method + " " + path
+	call := apiCall{route: route, query: r.URL.RawQuery, auth: r.Header.Get("Authorization"), version: r.Header.Get("Notion-Version")}
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		data, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(data, &call.body)
+	}
+	f.log = append(f.log, call)
+	if fl := f.failures[route]; len(fl) > 0 {
+		f.failures[route] = fl[1:]
+		if fl[0].retryAfter != "" {
+			w.Header().Set("Retry-After", fl[0].retryAfter)
+		}
+		http.Error(w, `{"object":"error","code":"failure","message":"injected"}`, fl[0].status)
+		return
+	}
+	if s, ok := f.status[route]; ok {
+		http.Error(w, `{"object":"error","code":"unauthorized","message":"no"}`, s)
+		return
+	}
+	reply := func(v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	notFound := func() {
+		http.Error(w, `{"object":"error","status":404,"code":"object_not_found","message":"Could not find"}`, http.StatusNotFound)
+	}
+	rest := func(prefix string) (string, bool) { return strings.CutPrefix(path, prefix) }
+	switch {
+	case route == "GET /users/me":
+		reply(map[string]any{"object": "user", "id": botID, "type": "bot", "name": "Test Bot", "bot": map[string]any{"workspace_id": "ws-1"}})
+	case route == "GET /comments":
+		cursor := r.URL.Query().Get("start_cursor")
+		n := 0
+		if cursor != "" {
+			fmt.Sscanf(cursor, "cursor-%d", &n)
+		}
+		resp := map[string]any{"object": "list", "results": []any{}, "has_more": false, "next_cursor": nil}
+		if n < len(f.listing) {
+			resp["results"] = f.listing[n]
+			if size := r.URL.Query().Get("page_size"); size == "1" {
+				resp["results"] = f.listing[n][:1]
+			}
+			if n+1 < len(f.listing) || r.URL.Query().Get("page_size") == "1" {
+				resp["has_more"], resp["next_cursor"] = true, fmt.Sprintf("cursor-%d", n+1)
+			}
+		}
+		reply(resp)
+	case route == "POST /comments":
+		f.postN++
+		disc := newDiscussionID
+		if d, ok := call.body["discussion_id"].(string); ok {
+			disc = d
+		}
+		parent := map[string]any{"type": "page_id", "page_id": pageID}
+		if p, ok := call.body["parent"].(map[string]any); ok && p["block_id"] != nil {
+			parent = map[string]any{"type": "block_id", "block_id": p["block_id"]}
+		}
+		reply(fixtureComment(map[string]any{"id": fmt.Sprintf("posted-%d", f.postN), "discussion_id": disc, "parent": parent,
+			"created_by": map[string]any{"object": "user", "id": botID}, "rich_text": richText(fmt.Sprint(call.body["markdown"]), "", false)}))
+	case r.Method == "GET" && strings.HasPrefix(path, "/comments/"):
+		c, ok := f.comments[strings.TrimPrefix(path, "/comments/")]
+		if !ok {
+			notFound()
+			return
+		}
+		reply(c)
+	case r.Method == "PATCH" && strings.HasPrefix(path, "/comments/"):
+		reply(fixtureComment(map[string]any{"id": strings.TrimPrefix(path, "/comments/"), "rich_text": richText(fmt.Sprint(call.body["markdown"]), "", false)}))
+	case r.Method == "DELETE" && strings.HasPrefix(path, "/comments/"):
+		reply(map[string]any{"object": "comment"})
+	case r.Method == "GET" && strings.HasPrefix(path, "/blocks/"):
+		id, _ := rest("/blocks/")
+		b, ok := f.blocks[id]
+		if !ok {
+			notFound()
+			return
+		}
+		reply(b)
+	case route == "POST /file_uploads":
+		f.uploadN++
+		upID := fmt.Sprintf("upload-%d", f.uploadN)
+		status := "pending"
+		switch call.body["external_url"] {
+		case "https://example.com/ok.png":
+			f.uploads[upID] = 1 // uploaded on the first poll
+		case "https://example.com/slow.png":
+			f.uploads[upID] = 99
+		case "https://example.com/bad.png":
+			status = "failed"
+		}
+		reply(map[string]any{"object": "file_upload", "id": upID, "status": status})
+	case r.Method == "POST" && strings.HasSuffix(path, "/send"):
+		_, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		mr := multipart.NewReader(r.Body, params["boundary"])
+		part, err := mr.NextPart()
+		if err != nil {
+			f.t.Errorf("multipart: %v", err)
+			return
+		}
+		data, _ := io.ReadAll(part)
+		f.sentFiles = append(f.sentFiles, part.FileName()+":"+part.Header.Get("Content-Type")+":"+string(data))
+		reply(map[string]any{"object": "file_upload", "status": "uploaded"})
+	case r.Method == "GET" && strings.HasPrefix(path, "/file_uploads/"):
+		upID, _ := rest("/file_uploads/")
+		f.uploads[upID]--
+		status := "pending"
+		if f.uploads[upID] <= 0 {
+			status = "uploaded"
+		}
+		reply(map[string]any{"object": "file_upload", "id": upID, "status": status})
+	default:
+		f.t.Errorf("unexpected request %s", route)
+		notFound()
+	}
+}

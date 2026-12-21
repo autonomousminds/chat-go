@@ -1,0 +1,182 @@
+package notion
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+)
+
+const (
+	// maxWebhookSize caps the body of a webhook request.
+	maxWebhookSize = 5 << 20
+	// dedupeTTL is how long an event ID is remembered, to drop Notion's
+	// retries of an event already handled.
+	dedupeTTL = 24 * time.Hour
+)
+
+// ServeHTTP implements http.Handler for the webhook. It answers the
+// subscription's one-time verification request, checks every other
+// request's X-Notion-Signature, and delivers new comments
+// (comment.created). Other events are acknowledged and ignored. An event
+// is handled once, even when Notion retries it; when handling fails, the
+// response is 500 and Notion's retry is handled again.
+//
+// See https://developers.notion.com/reference/webhooks.
+func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize))
+	if err != nil {
+		http.Error(w, "reading body", http.StatusBadRequest)
+		return
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+	host, err := a.hostOrErr()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	ctx := r.Context()
+	if token, ok := verificationToken(envelope); ok {
+		if a.cfg.OnVerificationToken != nil {
+			a.cfg.OnVerificationToken(ctx, token)
+		} else {
+			host.Logger().WarnContext(ctx, "notion: webhook verification token received; paste it into the connection's Webhooks settings and set Config.VerificationToken", "verification_token", token)
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if a.cfg.VerificationToken == "" {
+		http.Error(w, "VerificationToken not configured", http.StatusUnauthorized)
+		return
+	}
+	if !a.validSignature(r.Header.Get("X-Notion-Signature"), body) {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	var failed error
+	for _, ev := range events(envelope, body) {
+		if err := a.handleEvent(ctx, host, ev); err != nil {
+			failed = errors.Join(failed, err)
+		}
+	}
+	if failed != nil {
+		host.Logger().ErrorContext(ctx, "notion: handling webhook", "error", failed)
+		http.Error(w, "Webhook event handling failed", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// verificationToken returns the token of the subscription's verification
+// request, which has no event type.
+func verificationToken(envelope map[string]json.RawMessage) (string, bool) {
+	raw, ok := envelope["verification_token"]
+	if _, typed := envelope["type"]; !ok || typed {
+		return "", false
+	}
+	var token string
+	return token, json.Unmarshal(raw, &token) == nil
+}
+
+// validSignature checks sig, "sha256=" and the hex HMAC-SHA256 of body
+// with the verification token.
+func (a *Adapter) validSignature(sig string, body []byte) bool {
+	hexSig, ok := strings.CutPrefix(sig, "sha256=")
+	if !ok {
+		return false
+	}
+	got, err := hex.DecodeString(hexSig)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(a.cfg.VerificationToken))
+	mac.Write(body)
+	return hmac.Equal(got, mac.Sum(nil))
+}
+
+// events returns the events of a request: one event, or a batch under
+// "events".
+func events(envelope map[string]json.RawMessage, body []byte) []*WebhookEvent {
+	var raws []json.RawMessage
+	if batch, ok := envelope["events"]; ok {
+		_ = json.Unmarshal(batch, &raws)
+	} else {
+		raws = []json.RawMessage{body}
+	}
+	var out []*WebhookEvent
+	for _, raw := range raws {
+		var ev WebhookEvent
+		if json.Unmarshal(raw, &ev) == nil && ev.ID != "" && ev.Type != "" {
+			out = append(out, &ev)
+		}
+	}
+	return out
+}
+
+// handleEvent handles one event unless it was handled before.
+func (a *Adapter) handleEvent(ctx context.Context, host chat.Host, ev *WebhookEvent) error {
+	key := "notion:event:" + ev.ID
+	claimed, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), dedupeTTL)
+	if err != nil {
+		return fmt.Errorf("notion: claiming event %s: %w", ev.ID, err)
+	}
+	if !claimed {
+		return nil
+	}
+	if ev.Type != "comment.created" {
+		return nil
+	}
+	err = a.onCommentCreated(ctx, host, ev)
+	if errors.Is(err, ErrNotInThread) {
+		// The comment was deleted or resolved before it could be read.
+		return nil
+	}
+	if err != nil {
+		// Let Notion's retry handle it again.
+		if derr := host.State().Delete(ctx, key); derr != nil {
+			err = errors.Join(err, derr)
+		}
+		return fmt.Errorf("notion: event %s: %w", ev.ID, err)
+	}
+	return nil
+}
+
+// onCommentCreated delivers a new comment. The event names it only, so it
+// is fetched, with its discussion.
+func (a *Adapter) onCommentCreated(ctx context.Context, host chat.Host, ev *WebhookEvent) error {
+	id, err := NormalizeID(ev.Entity.ID)
+	if err != nil {
+		return ErrNotInThread
+	}
+	c, err := a.comment(ctx, id)
+	if err != nil {
+		return err
+	}
+	page, err := a.commentPage(ctx, c, ev, false)
+	if err != nil {
+		return err
+	}
+	if err := a.rememberDiscussion(ctx, c.DiscussionID, page); err != nil {
+		return err
+	}
+	thread := ThreadID{PageID: page, DiscussionID: c.DiscussionID}.String()
+	host.ProcessMessage(ctx, a, thread, a.message(c, thread, ev))
+	return nil
+}

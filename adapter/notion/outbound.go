@@ -1,0 +1,240 @@
+package notion
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// maxAttachments is the most files Notion attaches to one comment.
+const maxAttachments = 3
+
+// PostMessage implements chat.Adapter. On a page it starts a page
+// discussion, on a block a block discussion, and in a discussion it
+// replies; the returned thread ID is always the discussion's. A message
+// over 1,900 characters is split over several comments in the discussion,
+// and its files, at most three, are attached to the last. Attachments by
+// URL are imported by Notion when there is room and time, and linked
+// otherwise.
+//
+// The thread's discussion or block is first checked to be on its page.
+func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	// Before rendering, which uploads the files.
+	if err := a.checkTarget(ctx, t); err != nil {
+		return nil, err
+	}
+	body, uploads, err := a.render(ctx, m, true)
+	if err != nil {
+		return nil, err
+	}
+	chunks := splitComment(body, maxCommentLength)
+	if len(chunks) == 0 {
+		chunks = []string{body}
+	}
+	var head *Comment
+	discussion := t.DiscussionID
+	for i, chunk := range chunks {
+		req := map[string]any{"markdown": chunk}
+		switch {
+		case discussion != "":
+			req["discussion_id"] = discussion
+		case t.BlockID != "":
+			req["parent"] = map[string]string{"block_id": t.BlockID}
+		default:
+			req["parent"] = map[string]string{"page_id": t.PageID}
+		}
+		if i == len(chunks)-1 && len(uploads) > 0 {
+			var atts []map[string]string
+			for _, id := range uploads {
+				atts = append(atts, map[string]string{"type": "file_upload", "file_upload_id": id})
+			}
+			req["attachments"] = atts
+		}
+		var c Comment
+		if err := a.request(ctx, http.MethodPost, "/comments", req, &c); err != nil {
+			return nil, err
+		}
+		a.recent.add(c.ID, a.now(), recentTTL)
+		if head == nil {
+			head = &c
+		}
+		discussion = c.DiscussionID
+	}
+	if t.DiscussionID == "" {
+		// The comment is posted; failing now would only make the caller
+		// post it again, so a failure to record its page is logged.
+		if err := a.rememberDiscussion(ctx, head.DiscussionID, t.PageID); err != nil {
+			if host, herr := a.hostOrErr(); herr == nil {
+				host.Logger().WarnContext(ctx, "notion: recording the page of a new discussion", "discussion", head.DiscussionID, "error", err)
+			}
+		}
+	}
+	thread := ThreadID{PageID: t.PageID, DiscussionID: head.DiscussionID}.String()
+	return &chat.SentMessage{ID: head.ID, ThreadID: thread, Raw: &RawMessage{Comment: *head, PageID: t.PageID}}, nil
+}
+
+// EditMessage implements chat.Adapter. Notion lets a connection edit only
+// the comments it wrote. Files cannot be added in an edit; attachments by
+// URL are linked.
+func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	c, err := a.commentInThread(ctx, t, messageID)
+	if err != nil {
+		return nil, err
+	}
+	body, _, err := a.render(ctx, m, false)
+	if err != nil {
+		return nil, err
+	}
+	return a.updateComment(ctx, t, threadID, c.ID, body)
+}
+
+// DeleteMessage implements chat.Adapter. Notion lets a connection delete
+// only the comments it wrote.
+func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string) error {
+	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return err
+	}
+	c, err := a.commentInThread(ctx, t, messageID)
+	if err != nil {
+		return err
+	}
+	return a.request(ctx, http.MethodDelete, "/comments/"+c.ID, nil, nil)
+}
+
+// updateComment replaces a comment's text.
+func (a *Adapter) updateComment(ctx context.Context, t ThreadID, threadID, commentID, body string) (*chat.SentMessage, error) {
+	var c Comment
+	if err := a.request(ctx, http.MethodPatch, "/comments/"+commentID, map[string]string{"markdown": body}, &c); err != nil {
+		return nil, err
+	}
+	return &chat.SentMessage{ID: c.ID, ThreadID: threadID, Raw: &RawMessage{Comment: c, PageID: t.PageID}}, nil
+}
+
+// render is a message's comment Markdown and, when attach is set, the
+// file uploads to attach to it.
+func (a *Adapter) render(ctx context.Context, m chat.PostableMessage, attach bool) (string, []string, error) {
+	var body string
+	switch {
+	case m.Native != nil:
+		return "", nil, chat.NotSupported("notion", "native messages")
+	case m.Card != nil:
+		// Buttons cannot be pressed in a comment; they are left out.
+		body = flattenMarkdown(card.FallbackText(m.Card))
+	case m.Text != "":
+		body = flattenMarkdown(m.Text)
+	case m.Markdown != "":
+		body = a.RenderMarkdown(markdown.Parse(m.Markdown))
+	case m.AST != nil:
+		body = a.RenderMarkdown(m.AST)
+	}
+	body = chat.ReplaceEmojiPlaceholders(body, a.emoji.Unicode)
+
+	if len(m.Files) > 0 && !attach {
+		return "", nil, chat.NotSupported("notion", "files in an edit")
+	}
+	if len(m.Files) > maxAttachments {
+		return "", nil, fmt.Errorf("notion: a comment takes at most %d files, not %d: %w", maxAttachments, len(m.Files), chat.ErrNotSupported)
+	}
+	var uploads, links []string
+	for _, f := range m.Files {
+		id, err := a.uploadFile(ctx, f)
+		if err != nil {
+			return "", nil, err
+		}
+		uploads = append(uploads, id)
+	}
+	for _, att := range m.Attachments {
+		if att.URL == "" {
+			continue
+		}
+		if attach && len(uploads) < maxAttachments {
+			id, err := a.importURL(ctx, att.URL, att.Name)
+			if err != nil {
+				return "", nil, err
+			}
+			if id != "" {
+				uploads = append(uploads, id)
+				continue
+			}
+		}
+		links = append(links, att.URL)
+	}
+	if len(links) > 0 {
+		body = strings.TrimSpace(body + "\n\n" + strings.Join(links, "\n"))
+	}
+	return body, uploads, nil
+}
+
+// uploadFile uploads a file with Notion's File Uploads API and returns its
+// ID.
+//
+// See https://developers.notion.com/docs/uploading-small-files.
+func (a *Adapter) uploadFile(ctx context.Context, f chat.FileUpload) (string, error) {
+	req := map[string]string{"filename": f.Filename}
+	if f.MIMEType != "" {
+		req["content_type"] = f.MIMEType
+	}
+	var created fileUpload
+	if err := a.request(ctx, http.MethodPost, "/file_uploads", req, &created); err != nil {
+		return "", err
+	}
+	if created.ID == "" {
+		return "", fmt.Errorf("notion: file upload of %s returned no ID", f.Filename)
+	}
+	var sent fileUpload
+	if err := a.sendFile(ctx, created.ID, f, &sent); err != nil {
+		return "", err
+	}
+	if sent.Status != "" && sent.Status != "uploaded" {
+		return "", fmt.Errorf("notion: file upload of %s is %s", f.Filename, sent.Status)
+	}
+	return created.ID, nil
+}
+
+// importURL has Notion import a file from a URL and waits for it, as
+// Config.ExternalURLPollDelays says. It returns "" when the import fails
+// or is not done in time, so that the URL is linked instead.
+//
+// See https://developers.notion.com/docs/importing-external-files.
+func (a *Adapter) importURL(ctx context.Context, url, name string) (string, error) {
+	req := map[string]string{"mode": "external_url", "external_url": url}
+	if name != "" {
+		req["filename"] = name
+	}
+	var up fileUpload
+	if err := a.request(ctx, http.MethodPost, "/file_uploads", req, &up); err != nil || up.ID == "" {
+		// Notion cannot import every URL; it is linked instead.
+		return "", ctx.Err()
+	}
+	for _, d := range a.pollDelays {
+		if up.Status == "uploaded" || up.Status == "failed" || up.Status == "expired" {
+			break
+		}
+		if d > 0 {
+			if err := a.sleep(ctx, d); err != nil {
+				return "", err
+			}
+		}
+		if err := a.request(ctx, http.MethodGet, "/file_uploads/"+up.ID, nil, &up); err != nil {
+			return "", ctx.Err()
+		}
+	}
+	if up.Status != "uploaded" {
+		return "", nil
+	}
+	return up.ID, nil
+}

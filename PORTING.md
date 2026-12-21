@@ -27,7 +27,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-github` (≈2.4k) | `adapter/github` | ✅ Signed webhooks; new issues, issue and pull request comments, review comment threads; personal access token, GitHub App (one installation or learnt per repository) or installation tokens from a function; cards as Markdown, reactions, edits, history with page cursors, open pull requests as threads |
 | `adapter-gitlab` (≈1.9k) | `adapter/gitlab` | ✅ Webhooks verified by signing token (Standard Webhooks), secret token or a function; comments routed to their discussion, reactions (award emoji) both ways, internal and confidential notes kept out, file uploads, cards as Markdown, history, open merge requests as threads, `Request` for other API calls |
 | `adapter-linear` (≈2.7k) | `adapter/linear` | ✅ Signed webhooks with timestamp check, or a verifier function; comment threads (new, edited and deleted comments, reactions both ways) or agent sessions (prompts as mentions, response activities, thoughts as typing, streamed actions, errors and plans); API key, OAuth token, token function, client credentials (renewed, also after a 401), or OAuth installs per organization with encrypted, refreshed tokens; comment ownership checks, history, `GraphQL` for other calls. Every query is checked against Linear's published schema |
-| `adapter-notion` | `adapter/notion` | planned |
+| `adapter-notion` (≈2k) | `adapter/notion` | ✅ Signed webhooks with event dedupe and the verification handshake; comments on pages and on blocks, followed to their page; mention by name, every comment, or keywords; posting new discussions or replies (split at 1,900 characters), files and imported URLs as attachments, edits and deletes after an ownership check, streaming by timed edits, history both ways, a rate limiter and 429/529 retries, `Request` for other API calls |
 | `adapter-gmail`, `adapter-messenger`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
 
@@ -166,6 +166,20 @@ Linear, not yet ported or different on purpose:
   `fetchChannelInfo` are not ported; `FetchThread` has the issue.
 - Messages with files return `ErrNotSupported`. `Message.Text` is plain
   text, as everywhere in Go; the Markdown is in `Formatted` and `Raw`.
+
+Notion, not yet ported or different on purpose:
+
+- Configuration is explicit: no `NOTION_*` environment variables. The
+  verification token Notion sends when a webhook is set up goes to
+  `OnVerificationToken`, or is logged.
+- More than three files is an error, not a list of "📎 name" links, and a
+  file that fails to upload returns its error. URL attachments that Notion
+  cannot import are still linked.
+- The stream edits as chunks arrive once the interval has passed, with no
+  timer. Reactions return `ErrNotSupported`. `fetchSubject` and the
+  single-page mode are not ported.
+- Webhook events are deduplicated through the state store only.
+  `RequestsPerSecond` sets the rate limiter (3 by default).
 
 Telegram, not yet ported or different on purpose:
 
