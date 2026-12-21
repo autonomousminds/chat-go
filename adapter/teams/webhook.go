@@ -41,7 +41,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if err := a.verify(ctx, r, body, act.ServiceURL); err != nil {
+	if err := a.verify(ctx, r, body, &act); err != nil {
 		host.Logger().WarnContext(ctx, "teams: rejected webhook", "error", err)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -61,14 +61,14 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(res) // the status is sent; a failed write has no one to tell
 }
 
-func (a *Adapter) verify(ctx context.Context, r *http.Request, body []byte, serviceURL string) error {
+func (a *Adapter) verify(ctx context.Context, r *http.Request, body []byte, act *Activity) error {
 	if a.cfg.VerifyRequest != nil {
 		if err := a.cfg.VerifyRequest(r, body); err != nil {
 			return errors.Join(chat.ErrUnauthorized, err)
 		}
 		return nil
 	}
-	return a.verifier.verify(ctx, r.Header.Get("Authorization"), serviceURL)
+	return a.verifier.verify(ctx, r.Header.Get("Authorization"), act.ServiceURL, act.ChannelID)
 }
 
 // dispatch hands an activity to the Chat and returns the invoke response,

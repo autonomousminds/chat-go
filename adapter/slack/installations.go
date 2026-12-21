@@ -181,7 +181,7 @@ func (a *Adapter) installations() InstallationStore {
 // workspace is the Slack workspace a request came from, kept in its
 // context so that every call in its handlers uses the right token.
 type workspace struct {
-	installationID string // team or enterprise ID the token was found under
+	installationID string // team or enterprise ID the token was found under; "" with a BotToken
 	teamID         string
 	enterpriseID   string
 	botUserID      string
@@ -191,6 +191,23 @@ type workspaceKey struct{}
 
 func withWorkspace(ctx context.Context, w workspace, token string) context.Context {
 	return WithToken(context.WithValue(ctx, workspaceKey{}, w), token)
+}
+
+// TeamFrom returns the team ID of the Slack workspace that the context's
+// event came from, or that ForWorkspace acts for. It is the workspace of the
+// app's installation, so for a message from a user of another workspace in a
+// shared channel it is still the app's own. An event under an org-wide
+// installation may name no team; EnterpriseFrom gives its organisation.
+func TeamFrom(ctx context.Context) (string, bool) {
+	w, ok := workspaceFrom(ctx)
+	return w.teamID, ok && w.teamID != ""
+}
+
+// EnterpriseFrom returns the Enterprise Grid organisation ID of the
+// context's event, or of ForEnterprise.
+func EnterpriseFrom(ctx context.Context) (string, bool) {
+	w, ok := workspaceFrom(ctx)
+	return w.enterpriseID, ok && w.enterpriseID != ""
 }
 
 func workspaceFrom(ctx context.Context) (workspace, bool) {
@@ -203,7 +220,7 @@ func workspaceFrom(ctx context.Context) (workspace, bool) {
 // adapter caches, such as user names, is kept apart from other workspaces'.
 // Use it to act outside an event, such as posting a scheduled message. It
 // returns ErrNoInstallation when the app is not installed there. In an app
-// with a single BotToken it returns ctx unchanged.
+// with a single BotToken the token stays that one and only TeamFrom changes.
 func (a *Adapter) ForWorkspace(ctx context.Context, teamID string) (context.Context, error) {
 	return a.forInstallation(ctx, teamID, "", false)
 }
@@ -226,12 +243,13 @@ func (a *Adapter) forInstallation(ctx context.Context, teamID, enterpriseID stri
 }
 
 // resolveWorkspace finds the token for a request from teamID or, for an
-// org-wide install, enterpriseID, and returns a context that carries it. In
-// a single-workspace app it returns ctx unchanged. It reports false when the
-// app has no installation for the workspace.
+// org-wide install, enterpriseID, and returns a context that carries it and
+// the workspace's IDs. A single-workspace app keeps its BotToken, and the
+// context carries the IDs alone. It reports false when the app has no
+// installation for the workspace.
 func (a *Adapter) resolveWorkspace(ctx context.Context, teamID, enterpriseID string, enterpriseInstall bool) (context.Context, bool, error) {
 	if a.cfg.BotToken != "" {
-		return ctx, true, nil
+		return context.WithValue(ctx, workspaceKey{}, workspace{teamID: teamID, enterpriseID: enterpriseID}), true, nil
 	}
 	id := teamID
 	if enterpriseInstall && enterpriseID != "" {

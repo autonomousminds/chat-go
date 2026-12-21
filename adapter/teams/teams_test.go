@@ -62,19 +62,25 @@ func TestWebhookRejectsBadTokens(t *testing.T) {
 	b := newTestBot(t, Config{})
 	other, _ := rsa.GenerateKey(rand.Reader, 2048)
 	tests := []struct {
-		name  string
-		token string
+		name    string
+		token   string
+		channel string
 	}{
-		{"no token", ""},
-		{"wrong audience", b.token(claims{"aud": "someone-else"})},
-		{"wrong issuer", b.token(claims{"iss": "https://evil.example"})},
-		{"expired", b.token(claims{"exp": time.Now().Add(-time.Hour).Unix()})},
-		{"other service URL", b.token(claims{"serviceurl": "https://elsewhere.example"})},
-		{"unknown signer", signToken(other, "other-key", b.claims(nil))},
+		{"no token", "", ""},
+		{"wrong audience", b.token(claims{"aud": "someone-else"}), ""},
+		{"wrong issuer", b.token(claims{"iss": "https://evil.example"}), ""},
+		{"expired", b.token(claims{"exp": time.Now().Add(-time.Hour).Unix()}), ""},
+		{"other service URL", b.token(claims{"serviceurl": "https://elsewhere.example"}), ""},
+		{"unknown signer", signToken(other, "other-key", b.claims(nil)), ""},
+		{"key not endorsed for the channel", b.token(nil), "skype"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := b.serve(b.activity(messageActivity("hi")), tt.token)
+			act := b.activity(messageActivity("hi"))
+			if tt.channel != "" {
+				act["channelId"] = tt.channel
+			}
+			w := b.serve(act, tt.token)
 			if w.Code != http.StatusUnauthorized {
 				t.Errorf("status = %d, want 401", w.Code)
 			}
@@ -484,7 +490,7 @@ type connectorCall struct {
 func newFakeTeams(t *testing.T, pub *rsa.PublicKey) *fakeTeams {
 	f := &fakeTeams{}
 	jwks, _ := json.Marshal(map[string]any{"keys": []any{map[string]any{
-		"kty": "RSA", "kid": "test-key", "use": "sig",
+		"kty": "RSA", "kid": "test-key", "use": "sig", "endorsements": []string{"msteams"},
 		"n": base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
 		"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
 	}}})

@@ -34,39 +34,40 @@ import (
 const ClockSkew = 5 * time.Minute
 
 // Verify checks raw's RS256 signature against the key its header names and
-// decodes its claims into claims. Token errors wrap chat.ErrUnauthorized;
-// an error fetching keys is returned as it is.
-func Verify(ctx context.Context, raw string, keys KeySource, claims any) error {
+// decodes its claims into claims. It returns the key that signed the token.
+// Token errors wrap chat.ErrUnauthorized; an error fetching keys is returned
+// as it is.
+func Verify(ctx context.Context, raw string, keys KeySource, claims any) (*Key, error) {
 	parts := strings.Split(raw, ".")
 	if len(parts) != 3 {
-		return fmt.Errorf("%w: malformed token", chat.ErrUnauthorized)
+		return nil, fmt.Errorf("%w: malformed token", chat.ErrUnauthorized)
 	}
 	var header struct {
 		Alg string `json:"alg"`
 		Kid string `json:"kid"`
 	}
 	if err := decodeSegment(parts[0], &header); err != nil {
-		return fmt.Errorf("%w: token header: %v", chat.ErrUnauthorized, err)
+		return nil, fmt.Errorf("%w: token header: %v", chat.ErrUnauthorized, err)
 	}
 	if header.Alg != "RS256" {
-		return fmt.Errorf("%w: token algorithm %q", chat.ErrUnauthorized, header.Alg)
+		return nil, fmt.Errorf("%w: token algorithm %q", chat.ErrUnauthorized, header.Alg)
 	}
 	key, err := keys.Key(ctx, header.Kid)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return fmt.Errorf("%w: token signature: %v", chat.ErrUnauthorized, err)
+		return nil, fmt.Errorf("%w: token signature: %v", chat.ErrUnauthorized, err)
 	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], sig); err != nil {
-		return fmt.Errorf("%w: token signature: %v", chat.ErrUnauthorized, err)
+	if err := rsa.VerifyPKCS1v15(key.Public, crypto.SHA256, digest[:], sig); err != nil {
+		return nil, fmt.Errorf("%w: token signature: %v", chat.ErrUnauthorized, err)
 	}
 	if err := decodeSegment(parts[1], claims); err != nil {
-		return fmt.Errorf("%w: token claims: %v", chat.ErrUnauthorized, err)
+		return nil, fmt.Errorf("%w: token claims: %v", chat.ErrUnauthorized, err)
 	}
-	return nil
+	return key, nil
 }
 
 // CheckLifetime reports an error wrapping chat.ErrUnauthorized when now is
@@ -146,7 +147,16 @@ func (a *Audience) UnmarshalJSON(b []byte) error {
 // A KeySource finds the public key that signed a token by the token's key
 // ID.
 type KeySource interface {
-	Key(ctx context.Context, kid string) (*rsa.PublicKey, error)
+	Key(ctx context.Context, kid string) (*Key, error)
+}
+
+// Key is a published signing key.
+type Key struct {
+	Public *rsa.PublicKey
+	// Endorsements are what the publisher vouches the key for, from a JWKS
+	// key's "endorsements" member, such as the Bot Framework channels
+	// ("msteams") whose tokens it may sign.
+	Endorsements []string
 }
 
 // Format is how a KeySet's URL publishes its keys.
@@ -183,13 +193,13 @@ type KeySet struct {
 	Now func() time.Time
 
 	mu      sync.Mutex
-	keys    map[string]*rsa.PublicKey
+	keys    map[string]*Key
 	fetched time.Time
 }
 
 // Key returns the key with ID kid. An unknown key wraps
 // chat.ErrUnauthorized.
-func (s *KeySet) Key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+func (s *KeySet) Key(ctx context.Context, kid string) (*Key, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -223,7 +233,7 @@ func (s *KeySet) now() time.Time {
 	return time.Now()
 }
 
-func (s *KeySet) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+func (s *KeySet) fetch(ctx context.Context) (map[string]*Key, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
 	if err != nil {
 		return nil, err
@@ -244,7 +254,7 @@ func (s *KeySet) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {
 	if err != nil {
 		return nil, &chat.PlatformError{Adapter: s.Adapter, Op: "signing keys", Err: err}
 	}
-	var keys map[string]*rsa.PublicKey
+	var keys map[string]*Key
 	if s.Format == X509 {
 		keys, err = parseCertificates(body)
 	} else {
@@ -256,19 +266,20 @@ func (s *KeySet) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {
 	return keys, nil
 }
 
-func parseJWKS(body []byte) (map[string]*rsa.PublicKey, error) {
+func parseJWKS(body []byte) (map[string]*Key, error) {
 	var set struct {
 		Keys []struct {
-			Kty string `json:"kty"`
-			Kid string `json:"kid"`
-			N   string `json:"n"`
-			E   string `json:"e"`
+			Kty          string   `json:"kty"`
+			Kid          string   `json:"kid"`
+			N            string   `json:"n"`
+			E            string   `json:"e"`
+			Endorsements []string `json:"endorsements"`
 		} `json:"keys"`
 	}
 	if err := json.Unmarshal(body, &set); err != nil {
 		return nil, err
 	}
-	keys := map[string]*rsa.PublicKey{}
+	keys := map[string]*Key{}
 	for _, k := range set.Keys {
 		if k.Kty != "RSA" {
 			continue
@@ -278,17 +289,18 @@ func parseJWKS(body []byte) (map[string]*rsa.PublicKey, error) {
 		if err1 != nil || err2 != nil || len(e) > 4 {
 			continue
 		}
-		keys[k.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(new(big.Int).SetBytes(e).Int64())}
+		public := &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(new(big.Int).SetBytes(e).Int64())}
+		keys[k.Kid] = &Key{Public: public, Endorsements: k.Endorsements}
 	}
 	return keys, nil
 }
 
-func parseCertificates(body []byte) (map[string]*rsa.PublicKey, error) {
+func parseCertificates(body []byte) (map[string]*Key, error) {
 	var certs map[string]string
 	if err := json.Unmarshal(body, &certs); err != nil {
 		return nil, err
 	}
-	keys := map[string]*rsa.PublicKey{}
+	keys := map[string]*Key{}
 	for kid, certPEM := range certs {
 		block, _ := pem.Decode([]byte(certPEM))
 		if block == nil {
@@ -298,8 +310,8 @@ func parseCertificates(body []byte) (map[string]*rsa.PublicKey, error) {
 		if err != nil {
 			continue
 		}
-		if key, ok := cert.PublicKey.(*rsa.PublicKey); ok {
-			keys[kid] = key
+		if public, ok := cert.PublicKey.(*rsa.PublicKey); ok {
+			keys[kid] = &Key{Public: public}
 		}
 	}
 	return keys, nil

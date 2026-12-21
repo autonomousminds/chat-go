@@ -113,10 +113,13 @@ func newTokenVerifier(appID string, cloud Cloud, httpClient *http.Client, now fu
 }
 
 // verify checks the bearer token of an inbound activity: its RS256
-// signature against Bot Framework's keys, its issuer, its audience (the
-// app), its lifetime, and that it was issued for the activity's service
-// URL. Failures wrap chat.ErrUnauthorized.
-func (v *tokenVerifier) verify(ctx context.Context, authorization, serviceURL string) error {
+// signature against Bot Framework's keys, that the key is endorsed for the
+// activity's channel, its issuer, its audience (the app), its lifetime, and
+// that it was issued for the activity's service URL. Failures wrap
+// chat.ErrUnauthorized.
+//
+// See https://learn.microsoft.com/azure/bot-service/rest-api/bot-framework-rest-connector-authentication#connector-to-bot
+func (v *tokenVerifier) verify(ctx context.Context, authorization, serviceURL, channelID string) error {
 	raw, ok := strings.CutPrefix(authorization, "Bearer ")
 	if !ok || raw == "" {
 		return fmt.Errorf("%w: no bearer token", chat.ErrUnauthorized)
@@ -128,10 +131,13 @@ func (v *tokenVerifier) verify(ctx context.Context, authorization, serviceURL st
 		Nbf        int64        `json:"nbf"`
 		ServiceURL string       `json:"serviceurl"`
 	}
-	if err := jwt.Verify(ctx, raw, v.keys, &claims); err != nil {
+	key, err := jwt.Verify(ctx, raw, v.keys, &claims)
+	if err != nil {
 		return err
 	}
 	switch {
+	case channelID != "" && !slices.Contains(key.Endorsements, channelID):
+		return fmt.Errorf("%w: signing key is not endorsed for channel %q", chat.ErrUnauthorized, channelID)
 	case claims.Iss != v.cloud.TokenIssuer:
 		return fmt.Errorf("%w: token issuer %q", chat.ErrUnauthorized, claims.Iss)
 	case !slices.ContainsFunc(claims.Aud, v.isAudience):

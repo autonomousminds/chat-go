@@ -57,8 +57,10 @@ func TestWebhookAnswersURLVerification(t *testing.T) {
 func TestMentionRepliesInThread(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var got *chat.Message
+	var team string
 	b.chat.OnMention(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
 		got = m
+		team, _ = TeamFrom(ctx)
 		_, err := th.Post(ctx, chat.PostableMessage{Markdown: "Hi **there**"})
 		return err
 	})
@@ -71,6 +73,9 @@ func TestMentionRepliesInThread(t *testing.T) {
 
 	if got == nil {
 		t.Fatal("mention handler did not run")
+	}
+	if team != "T0" {
+		t.Errorf("TeamFrom = %q, want T0", team)
 	}
 	if got.Text != "@alice hello" {
 		t.Errorf("message text = %q", got.Text)

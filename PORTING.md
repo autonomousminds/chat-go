@@ -115,7 +115,10 @@ chat-go:
 - Slack: files and their text go out as one message whose ts is returned;
   Markdown over 12,000 characters is split over several messages (an edit
   that long returns `ErrTooLong`); `Adapter.ForWorkspace` acts for a team
-  ID outside an event, and cached user names are kept per workspace.
+  ID outside an event, and cached user names are kept per workspace;
+  `TeamFrom` and `EnterpriseFrom` give a handler the workspace of its event.
+- Teams: inbound tokens must be signed by a key endorsed for the
+  activity's channel, as Microsoft's connector authentication asks.
 - Teams: `Adapter.OpenDMWith` opens a DM by tenant and service URL, for
   users who have not written to the bot; file attachments carry a MIME type.
 - Twilio splits text over 1,600 characters instead of cutting it.

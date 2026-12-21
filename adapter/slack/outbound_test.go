@@ -132,6 +132,12 @@ func TestForWorkspaceScopesCallsAndCaches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if team, ok := TeamFrom(ctx2); !ok || team != "T2" {
+		t.Errorf("TeamFrom = %q, %v, want T2", team, ok)
+	}
+	if _, ok := TeamFrom(t.Context()); ok {
+		t.Error("TeamFrom found a team in a bare context")
+	}
 	if cacheScope(ctx1) == cacheScope(ctx2) || cacheScope(ctx1) == "" {
 		t.Errorf("scopes %q and %q, want distinct", cacheScope(ctx1), cacheScope(ctx2))
 	}

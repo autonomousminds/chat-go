@@ -205,7 +205,7 @@ func (a *Adapter) verifyWebhook(ctx context.Context, r *http.Request) error {
 	}
 	if a.cfg.ProjectNumber != "" {
 		var claims idTokenClaims
-		err := jwt.Verify(ctx, raw, a.chatKeys, &claims)
+		_, err := jwt.Verify(ctx, raw, a.chatKeys, &claims)
 		if err == nil {
 			switch {
 			case claims.Iss != chatServiceAccount:
@@ -249,7 +249,7 @@ func (a *Adapter) verifyPush(ctx context.Context, r *http.Request) error {
 // verifyIDToken verifies a Google ID token for audience.
 func (a *Adapter) verifyIDToken(ctx context.Context, raw, audience string) (*idTokenClaims, error) {
 	var claims idTokenClaims
-	if err := jwt.Verify(ctx, raw, a.oidcKeys, &claims); err != nil {
+	if _, err := jwt.Verify(ctx, raw, a.oidcKeys, &claims); err != nil {
 		return nil, err
 	}
 	switch {
