@@ -2,6 +2,7 @@ package whatsapp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -127,12 +128,24 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.Ty
 	if err != nil {
 		return err
 	}
-	if opts.MessageID != "" && opts.InitiatorUserID != a.cfg.PhoneNumberID {
-		return a.markRead(ctx, thread.PhoneNumberID, opts.MessageID, true)
-	}
 	host, err := a.hostOf()
 	if err != nil {
 		return err
+	}
+	if opts.MessageID != "" && opts.InitiatorUserID != a.cfg.PhoneNumberID {
+		// After a button press the message is the bot's card; typing is
+		// shown on the press instead.
+		target := opts.MessageID
+		raw, err := host.State().Get(ctx, pressKey(target))
+		if err != nil {
+			return err
+		}
+		if raw != nil {
+			if err := json.Unmarshal(raw, &target); err != nil {
+				return fmt.Errorf("whatsapp: decoding the press of %s: %w", opts.MessageID, err)
+			}
+		}
+		return a.markRead(ctx, thread.PhoneNumberID, target, true)
 	}
 	msgs, err := chat.ThreadHistory(ctx, host.State(), threadID, 0)
 	if err != nil {

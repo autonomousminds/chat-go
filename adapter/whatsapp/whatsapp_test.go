@@ -157,9 +157,9 @@ func TestSplitText(t *testing.T) {
 func TestCardSendsReplyButtonsAndPressRoutesBack(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var got *chat.ActionEvent
-	b.chat.OnAction("approve", func(_ context.Context, e *chat.ActionEvent) error {
+	b.chat.OnAction("approve", func(ctx context.Context, e *chat.ActionEvent) error {
 		got = e
-		return nil
+		return e.Thread.StartTyping(ctx, "")
 	})
 	_, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.CardMessage(&card.Card{
 		Title:    "Deploy?",
@@ -186,6 +186,11 @@ func TestCardSendsReplyButtonsAndPressRoutesBack(t *testing.T) {
 	}
 	if got.Value != "v2" || got.MessageID != "wamid.card" || got.User.UserID != "15551234567" {
 		t.Errorf("action = %+v", got)
+	}
+	// Typing is shown on the press, a message from the user, not on the card.
+	calls := b.api.callsTo("/v25.0/1234567890/messages")
+	if last := calls[len(calls)-1].Body; last["message_id"] != "wamid.2" || last["typing_indicator"] == nil {
+		t.Errorf("typing request %v, want one on the press", last)
 	}
 }
 

@@ -148,12 +148,14 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 		if !ok {
 			value = title
 		}
+		a.rememberPress(ctx, host, in)
 		host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: repliedTo(in),
 			ActionID: actionID, Value: value, User: author, Raw: in,
 		})
 		return
 	case in.Type == "button" && in.Button != nil:
+		a.rememberPress(ctx, host, in)
 		host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: repliedTo(in),
 			ActionID: in.Button.Payload, Value: in.Button.Text, User: author, Raw: in,
@@ -471,6 +473,28 @@ func (a *Adapter) recipientOf(ctx context.Context, t ThreadID) recipient {
 
 // identityKey is the state key of an alias or route, as the TypeScript SDK
 // names it.
+// rememberPress records the ID of a button press under the ID of the card
+// it answers, which the action carries: typing can only be shown on a
+// message from the user. A failure is logged, as typing is optional and
+// the press is still delivered.
+func (a *Adapter) rememberPress(ctx context.Context, host chat.Host, in *InboundMessage) {
+	card := repliedTo(in)
+	if card == "" || card == in.ID {
+		return
+	}
+	id, _ := json.Marshal(in.ID) // a string always marshals
+	if err := host.State().Set(ctx, pressKey(card), id, pressTTL); err != nil {
+		host.Logger().WarnContext(ctx, "whatsapp: recording a button press", "messageId", in.ID, "error", err)
+	}
+}
+
+// pressKey keys the latest press of a card's buttons.
+func pressKey(cardID string) string { return "whatsapp:press:" + cardID }
+
+// pressTTL is how long a press is remembered: the 24 hours in which the
+// business may answer it.
+const pressTTL = 24 * time.Hour
+
 func identityKey(kind, phoneNumberID, id string) string {
 	return "whatsapp:identity:" + kind + ":" + phoneNumberID + ":" + id
 }
