@@ -1,4 +1,7 @@
-# Porting plan
+# Porting notes
+
+How the TypeScript packages map to Go, what is not ported yet, and where chat-go
+differs on purpose.
 
 Source: https://github.com/vercel/chat (TypeScript). Sizes are lines of
 non-test TypeScript at the time the port started (December 2026).
@@ -325,8 +328,7 @@ Telegram, not yet ported or different on purpose:
   Markdown tree has none.
 - `PostableMessage.Native` is not supported.
 
-Go additions beyond the TypeScript SDK, made for genbi-backend's move to
-chat-go:
+Go additions beyond the TypeScript SDK:
 
 - Cards take `Checkboxes` and `MultiSelect` in `Actions`, and Slack draws a
   card's `TextInput` as an input block (TypeScript shows only its label).

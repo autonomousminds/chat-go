@@ -5,7 +5,7 @@
 // app in one workspace, with a bot token, or for an app installed in many,
 // with the token of each workspace found per request (see Installations).
 //
-//	bot, err := chat.New(chat.Config{
+//	bot, err := chat.New(ctx, chat.Config{
 //		UserName: "mybot",
 //		Adapters: []chat.Adapter{slack.New(slack.Config{
 //			BotToken:      os.Getenv("SLACK_BOT_TOKEN"),

@@ -1,0 +1,9 @@
+# Binaries, test output and local settings
+*.test
+*.out
+/bin/
+.env
+.env.*
+.DS_Store
+.idea/
+.vscode/
