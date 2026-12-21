@@ -3,6 +3,7 @@ package teams
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -120,6 +121,38 @@ func TestCardButtonPlacement(t *testing.T) {
 			actions, _ := ac["actions"].([]Object)
 			if len(actions) != tt.wantActions {
 				t.Errorf("actions = %v, want %d", actions, tt.wantActions)
+			}
+		})
+	}
+}
+
+// A card with selects gets a Submit button only if none of its own submits them.
+func TestCardAutoSubmit(t *testing.T) {
+	choice := card.Actions{card.RadioSelect{ID: "choice", Options: []card.Option{{Label: "A", Value: "a"}}}}
+	for _, tc := range []struct {
+		name     string
+		children []card.Child
+		want     []string // the action IDs of the action bar
+	}{
+		{"no button", []card.Child{choice}, []string{AutoSubmitActionID}},
+		{"only a link", []card.Child{choice, card.Actions{card.LinkButton{Label: "Docs", URL: "https://example.com"}}}, []string{AutoSubmitActionID, ""}},
+		{"a button in another row", []card.Child{choice, card.TextInput{ID: "other"}, card.Actions{card.Button{ID: "send", Label: "Send"}}}, []string{"send"}},
+		{"only a dialog", []card.Child{choice, card.Actions{card.Button{ID: "open", Label: "Open", OpensModal: true}}}, []string{AutoSubmitActionID, "open"}},
+		{"a button in a section", []card.Child{choice, card.Section{card.Actions{card.Button{ID: "send", Label: "Send"}}}}, []string{"send"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ac, err := CardToAdaptiveCard(&card.Card{Children: tc.children}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, action := range ac["actions"].([]Object) {
+				data, _ := action["data"].(Object)
+				id, _ := data["actionId"].(string)
+				got = append(got, id)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("actions = %q, want %q", got, tc.want)
 			}
 		})
 	}
