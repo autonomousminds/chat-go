@@ -163,7 +163,7 @@ func (ch *Channel) Messages(ctx context.Context) iter.Seq2[*Message, error] {
 		if any || !ch.chat.traits(ch.adapter).PersistThreadHistory {
 			return
 		}
-		cached, err := history(ctx, ch.chat.state, ch.id, 0)
+		cached, err := ch.chat.storedHistory(ctx, ch.adapter, ch.id, 0)
 		if err != nil {
 			yield(nil, err)
 			return

@@ -347,7 +347,7 @@ func (t *Thread) Refresh(ctx context.Context) error {
 	}
 	msgs := page.Messages
 	if len(msgs) == 0 && t.chat.traits(t.adapter).PersistThreadHistory {
-		if msgs, err = history(ctx, t.chat.state, t.id, 50); err != nil {
+		if msgs, err = t.chat.storedHistory(ctx, t.adapter, t.id, 50); err != nil {
 			return err
 		}
 	}
@@ -509,7 +509,7 @@ func (t *Thread) iterate(ctx context.Context, dir FetchDirection, limit int) ite
 		if any || !t.chat.traits(t.adapter).PersistThreadHistory {
 			return
 		}
-		cached, err := history(ctx, t.chat.state, t.id, 0)
+		cached, err := t.chat.storedHistory(ctx, t.adapter, t.id, 0)
 		if err != nil {
 			yield(nil, err)
 			return

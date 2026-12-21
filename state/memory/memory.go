@@ -28,6 +28,10 @@ type Store struct {
 	values map[string]entry
 	lists  map[string]listEntry
 	queues map[string][]chat.QueueEntry
+
+	// writes counts the writes since the last sweep of expired keys, and
+	// kept is the number of keys that sweep kept.
+	writes, kept int
 }
 
 type entry struct {
@@ -191,6 +195,7 @@ func (s *Store) AppendToList(_ context.Context, key string, value json.RawMessag
 		l.expires = s.now().Add(ttl)
 	}
 	s.lists[key] = l
+	s.maybeSweep()
 	return nil
 }
 
@@ -276,7 +281,35 @@ func (s *Store) put(key string, value json.RawMessage, ttl time.Duration) {
 		e.expires = s.now().Add(ttl)
 	}
 	s.values[key] = e
+	s.maybeSweep()
 }
+
+// maybeSweep drops every expired value and list once the writes since the
+// last sweep reach the number of keys that sweep kept, so a key that is
+// never read again does not stay in memory, at an amortised constant cost
+// per write. s.mu must be held.
+func (s *Store) maybeSweep() {
+	s.writes++
+	if s.writes < max(sweepMin, s.kept) {
+		return
+	}
+	s.writes = 0
+	now := s.now()
+	for k, e := range s.values {
+		if !e.expires.IsZero() && !e.expires.After(now) {
+			delete(s.values, k)
+		}
+	}
+	for k, l := range s.lists {
+		if !l.expires.IsZero() && !l.expires.After(now) {
+			delete(s.lists, k)
+		}
+	}
+	s.kept = len(s.values) + len(s.lists)
+}
+
+// sweepMin is the fewest writes between two sweeps.
+const sweepMin = 64
 
 func (s *Store) now() time.Time {
 	if s.Now != nil {

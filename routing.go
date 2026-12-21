@@ -133,8 +133,21 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 				return nil
 			}
 		}
-		_, err := c.enqueue(ctx, a, s, lockKey, m)
-		return err
+		if _, err := c.enqueue(ctx, a, s, lockKey, m); err != nil {
+			return err
+		}
+		// The holder may have found the queue empty and let go between our
+		// failed attempt and the enqueue. Take the lock again so the queue
+		// never sits unlocked with nobody to drain it.
+		if lock, err = c.acquireLock(ctx, a, lockKey); err != nil || lock == nil {
+			return err
+		}
+		return c.withLock(ctx, lock, func(hb *heartbeat) error {
+			if s == Debounce {
+				return c.debounceLoop(ctx, hb, a, lockKey)
+			}
+			return c.drainQueue(ctx, hb, a, lockKey)
+		})
 	}
 	return c.withLock(ctx, lock, func(hb *heartbeat) error {
 		switch s {
@@ -339,7 +352,7 @@ func (c *Chat) runRoutes(ctx context.Context, kind string, routes []*messageRout
 	matched := false
 	for _, r := range routes {
 		ok := r.pattern == nil || r.pattern.MatchString(m.Text)
-		if r.filter != nil {
+		if ok && r.filter != nil {
 			var err error
 			if ok, err = r.filter(ctx, t, m); err != nil {
 				return matched, err

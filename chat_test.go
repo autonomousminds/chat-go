@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +62,26 @@ func TestRouting(t *testing.T) {
 				t.Errorf("handlers run: %v, want [%s]", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestFilterNarrowsAPattern(t *testing.T) {
+	ctx := context.Background()
+	a := chattest.New("test")
+	bot, _ := newBot(t, a, chat.Concurrency{})
+	var mu sync.Mutex
+	var got []string
+	bot.OnMessage(regexp.MustCompile(`^deploy`), func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, m.Text)
+		return nil
+	}, chat.WithFilter(func(context.Context, *chat.Thread, *chat.Message) (bool, error) { return true, nil }))
+	a.Receive(ctx, "test:C1:T1", "hello")
+	a.Receive(ctx, "test:C1:T2", "deploy now")
+	shutdown(t, bot)
+	if !slices.Equal(got, []string{"deploy now"}) {
+		t.Errorf("handled %q, want only the message that matches the pattern", got)
 	}
 }
 
@@ -173,6 +194,28 @@ func TestQueueStrategyHandlesLatestWithSkipped(t *testing.T) {
 	want := [][]string{{"one"}, {"two", "three", "four"}}
 	if !slices.EqualFunc(turns, want, slices.Equal) {
 		t.Errorf("turns = %v, want %v", turns, want)
+	}
+}
+
+func TestQueuedMessageIsHandledWhenTheHolderLetsGoBeforeTheEnqueue(t *testing.T) {
+	ctx := context.Background()
+	a := chattest.New("test")
+	// The first lock attempt fails as if a holder had the lock, and the
+	// holder lets go before the message reaches the queue.
+	state := &missFirstLock{StateStore: memory.New()}
+	bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+	var mu sync.Mutex
+	var handled []string
+	bot.OnMessage(nil, func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		mu.Lock()
+		defer mu.Unlock()
+		handled = append(handled, m.Text)
+		return nil
+	})
+	a.Receive(ctx, "test:C1:T1", "reply")
+	shutdown(t, bot)
+	if !slices.Equal(handled, []string{"reply"}) {
+		t.Errorf("handled %q, want the queued reply", handled)
 	}
 }
 
@@ -353,6 +396,20 @@ func shutdown(t *testing.T, bot *chat.Chat) {
 	if err := bot.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// missFirstLock is a state store whose first AcquireLock reports the lock
+// as taken.
+type missFirstLock struct {
+	chat.StateStore
+	missed atomic.Bool
+}
+
+func (s *missFirstLock) AcquireLock(ctx context.Context, id string, ttl time.Duration) (*chat.Lock, error) {
+	if s.missed.CompareAndSwap(false, true) {
+		return nil, nil
+	}
+	return s.StateStore.AcquireLock(ctx, id, ttl)
 }
 
 func waitFor(t *testing.T, cond func() bool) {

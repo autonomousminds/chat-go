@@ -32,7 +32,7 @@ func (c *Chat) historyPage(ctx context.Context, a Adapter, id string, page *Mess
 	if len(page.Messages) > 0 || opts.Cursor != "" || !c.traits(a).PersistThreadHistory {
 		return page, nil
 	}
-	cached, err := history(ctx, c.state, id, 0)
+	cached, err := c.storedHistory(ctx, a, id, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -44,6 +44,19 @@ func (c *Chat) historyPage(ctx context.Context, a Adapter, id string, page *Mess
 		}
 	}
 	return &MessagePage{Messages: cached}, nil
+}
+
+// storedHistory returns the recorded history of id, like history, with
+// each message's attachments rehydrated by a so they can be downloaded.
+func (c *Chat) storedHistory(ctx context.Context, a Adapter, id string, limit int) ([]*Message, error) {
+	msgs, err := history(ctx, c.state, id, limit)
+	if err != nil {
+		return nil, err
+	}
+	for i, m := range msgs {
+		msgs[i] = c.rehydrate(a, m)
+	}
+	return msgs, nil
 }
 
 // appendHistory records m in the history of id, without its raw payload.
