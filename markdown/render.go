@@ -3,6 +3,7 @@ package markdown
 import (
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // The helpers in this file are for adapters that render a tree to a
@@ -64,7 +65,7 @@ func listLines(l *List, indent string, convert func(Node) string, style ListStyl
 		marker := indent + prefix + " "
 		// Content after the marker starts at this column, so "1. " needs
 		// three spaces for a nested list to stay inside the item.
-		contentIndent := strings.Repeat(" ", len(marker))
+		contentIndent := strings.Repeat(" ", utf8.RuneCountInString(marker))
 		var previous Node
 		for _, child := range Children(item) {
 			if nested, ok := child.(*List); ok {

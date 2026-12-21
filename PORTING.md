@@ -31,7 +31,8 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-messenger` (≈1.4k) | `adapter/messenger` | ✅ Signed Page webhooks and the subscription handshake; messages, postbacks (chat callback data or legacy payloads) and reactions; text cut at 2,000 characters; cards as generic or button templates, or text; streaming sent once complete; typing and mark-seen; profiles for thread names; history recorded by the Chat |
 | `adapter-instagram` (≈1.5k) | `adapter/instagram` | ✅ Signed webhooks and the subscription handshake; messages with attachments and story replies, quick replies and postbacks as actions, reactions; plain text with links written out, cut at 1,000 bytes without breaking a URL; cards as quick replies, generic or button templates, or text; files uploaded and sent first; `PostHumanAgentMessage`; `ErrWindowClosed` for the 24-hour window; profiles; history recorded by the Chat |
 | `adapter-gmail` (≈2.1k) | `adapter/gmail` | ✅ Label-based handoff: Pub/Sub pushes verified by ID token (or a custom verifier), `Watch` and `Sync` with the saved cursor, coalescing to the newest email of a conversation, durable delivered and failed receipts under the TypeScript state keys, a renewed sync lock, rescan of an expired cursor; replies with In-Reply-To and References, reply-all, recipient routes, `PostPrivate`, `Reply`, history paging, attachments restored from Gmail; the API client, MIME parsing and composing, and `Continuation` work without a Chat |
-| `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
+| `adapter-x` (≈1.7k, without XChat) | `adapter/x` | ✅ Activity API webhooks with the CRC check and signature verification; mentions and DMs (batched DM deliveries, the bot's own echoes recognised without memory); replies chained under the latest mention and the bot's own replies, top-level posts on `x:public`, DMs by participant; plain text with links written out, cards as text; chunked image uploads for posts and DMs; edits, deletes and likes; streaming posted once complete; DM history from X, post history from a bounded cache; static token, token function or managed OAuth refresh with rotated tokens saved (optionally encrypted) in the state store |
+| `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
 
 ## Translation rules
@@ -235,6 +236,24 @@ Gmail, not yet ported or different on purpose:
   charsets; HTML-only email is read with `golang.org/x/net/html`'s tokenizer
   instead of html-to-text. A sent message's `Raw` is its `*Reference`, not
   the composed email parsed back.
+
+X, not yet ported or different on purpose:
+
+- XChat (`adapter-x/src/chat`), the end-to-end encrypted chat: it needs
+  X's chat-xdk and Juicebox key recovery, which have no Go SDKs.
+- Configuration is explicit: no `X_*` environment variables. A token
+  provider is `Config.Token`.
+- Managed refresh shares the token between instances through the state
+  store, under a state lock, and reads the saved token whenever the one in
+  memory is about to expire. The TypeScript adapter reads it once, so two
+  instances could each rotate the refresh token and break the other. A
+  rotated token that could not be saved fails the call and is saved again
+  on the next one, instead of being logged.
+- Media files are checked (type, count, 5 MB images) before any is
+  uploaded; a URL-only attachment returns `ErrNoMediaSource`.
+- A post that X reports missing with HTTP 200 and a resource-not-found
+  problem counts as not found, as does a 404.
+- The cache's size budget is estimated from Go's byte sizes.
 
 Notion, not yet ported or different on purpose:
 
