@@ -29,7 +29,8 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-linear` (≈2.7k) | `adapter/linear` | ✅ Signed webhooks with timestamp check, or a verifier function; comment threads (new, edited and deleted comments, reactions both ways) or agent sessions (prompts as mentions, response activities, thoughts as typing, streamed actions, errors and plans); API key, OAuth token, token function, client credentials (renewed, also after a 401), or OAuth installs per organization with encrypted, refreshed tokens; comment ownership checks, history, `GraphQL` for other calls. Every query is checked against Linear's published schema |
 | `adapter-notion` (≈2k) | `adapter/notion` | ✅ Signed webhooks with event dedupe and the verification handshake; comments on pages and on blocks, followed to their page; mention by name, every comment, or keywords; posting new discussions or replies (split at 1,900 characters), files and imported URLs as attachments, edits and deletes after an ownership check, streaming by timed edits, history both ways, a rate limiter and 429/529 retries, `Request` for other API calls |
 | `adapter-messenger` (≈1.4k) | `adapter/messenger` | ✅ Signed Page webhooks and the subscription handshake; messages, postbacks (chat callback data or legacy payloads) and reactions; text cut at 2,000 characters; cards as generic or button templates, or text; streaming sent once complete; typing and mark-seen; profiles for thread names; history recorded by the Chat |
-| `adapter-gmail`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
+| `adapter-instagram` (≈1.5k) | `adapter/instagram` | ✅ Signed webhooks and the subscription handshake; messages with attachments and story replies, quick replies and postbacks as actions, reactions; plain text with links written out, cut at 1,000 bytes without breaking a URL; cards as quick replies, generic or button templates, or text; files uploaded and sent first; `PostHumanAgentMessage`; `ErrWindowClosed` for the 24-hour window; profiles; history recorded by the Chat |
+| `adapter-gmail`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
 
 ## Translation rules
@@ -201,6 +202,20 @@ Messenger, not yet ported or different on purpose:
   A raw PSID is not accepted as a thread ID.
 - `fetchChannelInfo` is `FetchThread`; a profile the Page may not read
   names the thread by ID, as in TypeScript, but other errors are returned.
+
+Instagram, not yet ported or different on purpose:
+
+- Configuration is explicit: no `INSTAGRAM_*` environment variables.
+  `Initialize` fails when it cannot learn the account's username, unless
+  `UserName` is given.
+- History is recorded by the Chat (`Traits.PersistThreadHistory`) instead of
+  an in-memory cache, so echoes of messages a person sent from the Instagram
+  app are not in it. `fetchMessage` and `parseMessage` are not ported.
+- `sendHumanAgentMessage` is `PostHumanAgentMessage`. The closed window is
+  `ErrWindowClosed`, wrapping Meta's error, instead of a `ValidationError`.
+- `toPlainTextWithLinks`, `formatPlainTextLink` and the URL-safe truncation
+  of `@chat-adapter/shared` are `markdown.PlainTextWithLinks`,
+  `markdown.LinkText` and `internal/linktext`.
 
 Notion, not yet ported or different on purpose:
 

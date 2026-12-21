@@ -2,7 +2,6 @@ package messenger
 
 import (
 	"context"
-	"errors"
 	"iter"
 	"strings"
 
@@ -10,9 +9,6 @@ import (
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
-
-// ErrEmptyMessage means a message has no text to send.
-var ErrEmptyMessage = errors.New("messenger: message text is empty")
 
 // PostMessage sends m. A card becomes a template when one can show it, and
 // text otherwise; text over MessageLimit is cut. Files and attachments are

@@ -275,7 +275,7 @@ func (a *Adapter) Profile(ctx context.Context, psid string) (*Profile, error) {
 	}
 	p := &Profile{}
 	err := a.graph.Do(ctx, "get profile", http.MethodGet, "/"+psid+"?fields=first_name,last_name,profile_pic", nil, "", p)
-	if gerr, ok := errors.AsType[*graph.Error](err); ok && !gerr.AuthFailed() {
+	if unreadable(err) {
 		return &Profile{ID: psid}, nil
 	}
 	if err != nil {
@@ -310,6 +310,13 @@ func DecodeThreadID(id string) (ThreadID, error) {
 		return ThreadID{}, fmt.Errorf("messenger: thread ID %q: %w", id, chat.ErrInvalidThreadID)
 	}
 	return t, nil
+}
+
+// unreadable reports whether err means the profile may not be read or
+// does not exist, rather than that the request failed.
+func unreadable(err error) bool {
+	gerr, ok := errors.AsType[*graph.Error](err)
+	return ok && !gerr.RateLimited() && (gerr.PermissionDenied() || gerr.StatusCode == http.StatusNotFound || gerr.Code == 100)
 }
 
 func (a *Adapter) hostOf() (chat.Host, error) {

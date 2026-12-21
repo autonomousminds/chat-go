@@ -1,0 +1,563 @@
+package instagram
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/graph"
+	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/state/memory"
+)
+
+func TestThreadIDRoundTrip(t *testing.T) {
+	id := ThreadID{AccountID: "17841", UserID: "9001"}.String()
+	if id != "instagram:17841:9001" {
+		t.Fatalf("String = %q", id)
+	}
+	if got, err := DecodeThreadID(id); err != nil || got.AccountID != "17841" || got.UserID != "9001" {
+		t.Errorf("DecodeThreadID = %+v, %v", got, err)
+	}
+	for _, bad := range []string{"", "instagram:", "instagram:1", "instagram:1:", "instagram::2", "messenger:1:2", "instagram:1:2:3", "instagram:1:../me"} {
+		if _, err := DecodeThreadID(bad); !errors.Is(err, chat.ErrInvalidThreadID) {
+			t.Errorf("DecodeThreadID(%q) = %v", bad, err)
+		}
+	}
+}
+
+func TestInitializeLearnsTheUsername(t *testing.T) {
+	b := newTestBot(t, Config{})
+	if b.adapter.BotUserID() != "ACCT" || b.adapter.UserName() != "acme" {
+		t.Errorf("account %q named %q", b.adapter.BotUserID(), b.adapter.UserName())
+	}
+	named := newTestBot(t, Config{UserName: "helper"})
+	if named.adapter.UserName() != "helper" || len(named.api.callsTo("/v26.0/ACCT")) != 0 {
+		t.Errorf("configured name %q", named.adapter.UserName())
+	}
+}
+
+func TestWebhookVerification(t *testing.T) {
+	b := newTestBot(t, Config{})
+	for query, want := range map[string]int{
+		"hub.mode=subscribe&hub.verify_token=verify&hub.challenge=42": http.StatusOK,
+		"hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=42":  http.StatusForbidden,
+	} {
+		w := httptest.NewRecorder()
+		b.chat.Webhook("instagram").ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/webhook?"+query, nil))
+		if w.Code != want || (want == http.StatusOK && w.Body.String() != "42") {
+			t.Errorf("%s: %d %q", query, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestWebhooksAreChecked(t *testing.T) {
+	b := newTestBot(t, Config{})
+	body := igWebhook(textEvent("m1", "hi"))
+	page := `{"object":"page","entry":[]}`
+	tests := []struct {
+		name, body, signature string
+		want                  int
+	}{
+		{"no signature", body, "", http.StatusUnauthorized},
+		{"wrong signature", body, meta.Sign([]byte(body), "other"), http.StatusUnauthorized},
+		{"not JSON", "{", meta.Sign([]byte("{"), "app-secret"), http.StatusBadRequest},
+		{"not Instagram", page, meta.Sign([]byte(page), "app-secret"), http.StatusNotFound},
+	}
+	for _, tt := range tests {
+		if w := b.serve(tt.body, tt.signature); w.Code != tt.want {
+			t.Errorf("%s: status %d, want %d", tt.name, w.Code, tt.want)
+		}
+	}
+}
+
+func TestMessageGetsAReply(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got *chat.Message
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		got = m
+		_, err := th.Post(ctx, chat.Markdown("**Hi** {{emoji:wave}}, see [the docs](https://x.dev/guide)"))
+		return err
+	})
+	echo := textEvent("m0", "earlier")
+	echo["sender"], echo["recipient"] = map[string]any{"id": "ACCT"}, map[string]any{"id": "USER1"}
+	echo["message"].(map[string]any)["is_echo"] = true
+	b.mustServe(igWebhook(textEvent("m1", "hello"), echo))
+	if got == nil {
+		t.Fatal("handler did not run")
+	}
+	if got.ID != "m1" || got.ThreadID != "instagram:ACCT:USER1" || got.Text != "hello" || !got.IsMention {
+		t.Errorf("message %+v", got)
+	}
+	if !got.Metadata.DateSent.Equal(time.UnixMilli(1766300000000)) {
+		t.Errorf("sent %v", got.Metadata.DateSent)
+	}
+	sends := b.api.callsTo("/v26.0/ACCT/messages")
+	if len(sends) != 1 {
+		t.Fatalf("%d sends", len(sends))
+	}
+	want := `{"message":{"text":"Hi 👋, see the docs (https://x.dev/guide)"},"messaging_type":"RESPONSE","recipient":{"id":"USER1"}}`
+	if got := mustJSON(sends[0].Body); got != want || sends[0].Auth != "Bearer ig-token" {
+		t.Errorf("sent %s with %q, want %s", got, sends[0].Auth, want)
+	}
+}
+
+func TestQuickRepliesAndPostbacksBecomeActions(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got []chat.ActionEvent
+	var messages int
+	b.chat.OnAction("", func(_ context.Context, e *chat.ActionEvent) error {
+		got = append(got, *e)
+		return nil
+	})
+	b.chat.OnDirectMessage(func(context.Context, *chat.Thread, *chat.Message) error { messages++; return nil })
+	quick := textEvent("mid.q", "Approve")
+	quick["message"].(map[string]any)["quick_reply"] = map[string]any{"payload": `chat:{"a":"approve","v":"v2"}`}
+	postback := map[string]any{"sender": map[string]any{"id": "USER1"}, "recipient": map[string]any{"id": "ACCT"}, "timestamp": 1766300000000,
+		"postback": map[string]any{"title": "Start", "payload": "GET_STARTED"}}
+	b.mustServe(igWebhook(quick, postback))
+	if messages != 0 {
+		t.Errorf("a quick reply was also a message")
+	}
+	if len(got) != 2 {
+		t.Fatalf("%d actions", len(got))
+	}
+	if got[0].ActionID != "approve" || got[0].Value != "v2" || got[0].MessageID != "mid.q" || got[0].ThreadID != "instagram:ACCT:USER1" {
+		t.Errorf("quick reply %+v", got[0])
+	}
+	if got[1].ActionID != "GET_STARTED" || got[1].MessageID != "action:1766300000000" {
+		t.Errorf("postback %+v", got[1])
+	}
+}
+
+func TestReactions(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got []chat.ReactionEvent
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
+		got = append(got, *e)
+		return nil
+	})
+	reaction := func(action string, fields map[string]any) map[string]any {
+		r := map[string]any{"mid": "m0", "action": action}
+		for k, v := range fields {
+			r[k] = v
+		}
+		return map[string]any{"sender": map[string]any{"id": "USER1"}, "recipient": map[string]any{"id": "ACCT"}, "timestamp": 1766300000000, "reaction": r}
+	}
+	b.mustServe(igWebhook(reaction("react", map[string]any{"emoji": "👍", "reaction": "like"}), reaction("unreact", map[string]any{"reaction": "❤️"})))
+	if len(got) != 2 || !got[0].Added || got[1].Added || got[0].Emoji != chat.EmojiThumbsUp || got[1].RawEmoji != "❤️" || got[0].MessageID != "m0" {
+		t.Errorf("reactions %+v", got)
+	}
+}
+
+func TestCards(t *testing.T) {
+	approve := card.Button{ID: "approve", Label: "Approve", Value: "v2"}
+	reject := card.Button{ID: "reject", Label: "Reject"}
+	docs := card.LinkButton{Label: "Docs", URL: "https://example.com/docs"}
+	tests := []struct {
+		name string
+		card *card.Card
+		want string
+	}{
+		{
+			"quick replies",
+			&card.Card{Title: "Deploy?", Children: []card.Child{card.Text{Content: "Ship **v2**"}, card.Actions{approve, reject}}},
+			`{"quick_replies":[{"content_type":"text","payload":"chat:{\"a\":\"approve\",\"v\":\"v2\"}","title":"Approve"},{"content_type":"text","payload":"chat:{\"a\":\"reject\"}","title":"Reject"}],"text":"Deploy?\nShip v2"}`,
+		},
+		{
+			"generic template for a link button",
+			&card.Card{Title: "Deploy?", Subtitle: "v2", ImageURL: "https://example.com/i.png", Children: []card.Child{card.Actions{approve, docs}}},
+			`{"attachment":{"payload":{"elements":[{"buttons":[{"payload":"chat:{\"a\":\"approve\",\"v\":\"v2\"}","title":"Approve","type":"postback"},{"title":"Docs","type":"web_url","url":"https://example.com/docs"}],"image_url":"https://example.com/i.png","subtitle":"v2","title":"Deploy?"}],"template_type":"generic"},"type":"template"}}`,
+		},
+		{
+			"button template without a title",
+			&card.Card{Children: []card.Child{card.Text{Content: "Read [this](https://x.dev)"}, card.Actions{docs}}},
+			`{"attachment":{"payload":{"buttons":[{"title":"Docs","type":"web_url","url":"https://example.com/docs"}],"template_type":"button","text":"Read this (https://x.dev)"},"type":"template"}}`,
+		},
+		{
+			"text without buttons",
+			&card.Card{Title: "Report", Children: []card.Child{card.Fields{{Label: "Status", Value: "green"}}, card.Link{Label: "More", URL: "https://x.dev/more"}}},
+			`{"text":"Report\nStatus: green\nMore (https://x.dev/more)"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{UserName: "bot"})
+			if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{Card: tt.card}); err != nil {
+				t.Fatal(err)
+			}
+			sends := b.api.callsTo("/v26.0/ACCT/messages")
+			if got := mustJSON(sends[0].Body["message"]); got != tt.want {
+				t.Errorf("message\n%s\nwant\n%s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestQuickReplyLimits(t *testing.T) {
+	var many card.Actions
+	for range 14 {
+		many = append(many, card.Button{ID: "x", Label: strings.Repeat("y", 30)})
+	}
+	cm := CardToMessage(&card.Card{Title: "Pick", Children: []card.Child{many}})
+	if cm.Template == nil || len(cm.Template.Elements[0].Buttons) != 3 {
+		t.Errorf("14 buttons: %+v", cm)
+	}
+	if cm := CardToMessage(&card.Card{Children: []card.Child{many}}); cm.Template != nil || cm.Text != "" {
+		t.Errorf("14 buttons and no text: %+v", cm)
+	}
+	cm = CardToMessage(&card.Card{Children: []card.Child{many[:2]}})
+	if len(cm.QuickReplies) != 2 || cm.Text != "Choose an option" || len([]rune(cm.QuickReplies[0].Title)) != 20 {
+		t.Errorf("2 buttons: %+v", cm)
+	}
+}
+
+func TestLongTextIsCutWithoutBreakingAURL(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	text := strings.Repeat("a ", 490) + "see https://x.dev/a/very/long/path/that/would/be/cut"
+	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text(text)); err != nil {
+		t.Fatal(err)
+	}
+	sent := b.api.callsTo("/v26.0/ACCT/messages")[0].Body["message"].(map[string]any)["text"].(string)
+	if len(sent) > MessageLimit || !strings.HasSuffix(sent, "see...") {
+		t.Errorf("sent %d bytes ending %q", len(sent), sent[len(sent)-20:])
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text(" ")); !errors.Is(err, ErrEmptyMessage) {
+		t.Errorf("empty message: %v", err)
+	}
+}
+
+func TestFilesAreUploadedFirst(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	sent, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{
+		Text:        "Here you go",
+		Files:       []chat.FileUpload{{Filename: "chart.png", Data: []byte("png")}},
+		Attachments: []chat.Attachment{{Type: chat.AttachmentVideo, URL: "https://cdn.example/v.mp4"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploads := b.api.callsTo("/v26.0/ACCT/message_attachments")
+	if len(uploads) != 1 || uploads[0].Form["message"] != `{"attachment":{"payload":{"is_reusable":true},"type":"image"}}` ||
+		uploads[0].Form["filedata"] != "png" || uploads[0].FileType != "image/png" {
+		t.Errorf("uploads %+v", uploads)
+	}
+	sends := b.api.callsTo("/v26.0/ACCT/messages")
+	var got []string
+	for _, s := range sends {
+		got = append(got, mustJSON(s.Body["message"]))
+	}
+	want := []string{
+		`{"attachment":{"payload":{"attachment_id":"att-1"},"type":"image"}}`,
+		`{"attachment":{"payload":{"url":"https://cdn.example/v.mp4"},"type":"video"}}`,
+		`{"text":"Here you go"}`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("sends\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if sent.ID != "mid.sent" {
+		t.Errorf("sent %+v", sent)
+	}
+}
+
+func TestMediaChecks(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	th := "instagram:ACCT:USER1"
+	_, big := b.adapter.PostMessage(t.Context(), th, chat.PostableMessage{Files: []chat.FileUpload{{Filename: "a.jpg", Data: make([]byte, maxImageSize+1)}}})
+	_, insecure := b.adapter.PostMessage(t.Context(), th, chat.PostableMessage{Attachments: []chat.Attachment{{Type: chat.AttachmentImage, URL: "http://x.dev/a.png"}}})
+	if !errors.Is(big, ErrMediaTooLarge) || !errors.Is(insecure, ErrNoMediaSource) {
+		t.Errorf("big image: %v; plain HTTP: %v", big, insecure)
+	}
+	if n := len(b.api.callsTo("/v26.0/ACCT/messages")); n != 0 {
+		t.Errorf("%d sends", n)
+	}
+}
+
+func TestHumanAgentTag(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	if _, err := b.adapter.PostHumanAgentMessage(t.Context(), "instagram:ACCT:USER1", chat.Text("Sorry for the wait")); err != nil {
+		t.Fatal(err)
+	}
+	body := b.api.callsTo("/v26.0/ACCT/messages")[0].Body
+	if body["messaging_type"] != "MESSAGE_TAG" || body["tag"] != "HUMAN_AGENT" {
+		t.Errorf("body %s", mustJSON(body))
+	}
+}
+
+func TestClosedWindow(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	b.api.fail = func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"This message is sent outside of allowed window.","code":10,"error_subcode":2534022}}`)
+	}
+	_, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text("x"))
+	if gerr, ok := errors.AsType[*graph.Error](err); !errors.Is(err, ErrWindowClosed) || !ok || gerr.Subcode != 2534022 {
+		t.Errorf("error %v", err)
+	}
+}
+
+func TestRateLimit(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	b.api.fail = func(w http.ResponseWriter) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"message":"Too many calls","code":4}}`)
+	}
+	_, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text("x"))
+	var rl *chat.RateLimitError
+	if !errors.As(err, &rl) || rl.RetryAfter != 7*time.Second {
+		t.Errorf("error %v", err)
+	}
+}
+
+func TestStreamSendsOnce(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	th, err := b.chat.Thread("instagram:ACCT:USER1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		for _, s := range []string{"Your order ", "has *shipped*."} {
+			if !yield(chat.TextChunk(s), nil) {
+				return
+			}
+		}
+	}
+	if _, err := th.Stream(t.Context(), chunks, chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	sends := b.api.callsTo("/v26.0/ACCT/messages")
+	if len(sends) != 1 || mustJSON(sends[0].Body["message"]) != `{"text":"Your order has shipped."}` {
+		t.Errorf("sends %+v", sends)
+	}
+}
+
+func TestTypingAndUnsupported(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	th := "instagram:ACCT:USER1"
+	if err := b.adapter.StartTyping(t.Context(), th, chat.TypingOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if s := b.api.callsTo("/v26.0/ACCT/messages"); len(s) != 1 || s[0].Body["sender_action"] != "typing_on" {
+		t.Errorf("sends %+v", s)
+	}
+	_, editErr := b.adapter.EditMessage(t.Context(), th, "m1", chat.Text("x"))
+	for name, err := range map[string]error{
+		"edit":     editErr,
+		"delete":   b.adapter.DeleteMessage(t.Context(), th, "m1"),
+		"reaction": b.adapter.AddReaction(t.Context(), th, "m1", chat.EmojiThumbsUp),
+	} {
+		if !errors.Is(err, chat.ErrNotSupported) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestFetchThreadUsesTheProfile(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	info, err := b.adapter.FetchThread(t.Context(), "instagram:ACCT:USER1")
+	if err != nil || info.ChannelName != "alice" || !info.IsDM {
+		t.Fatalf("info %+v, %v", info, err)
+	}
+	if _, err := b.adapter.FetchThread(t.Context(), "instagram:ACCT:USER1"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.api.callsTo("/v26.0/USER1")); n != 1 {
+		t.Errorf("profile fetched %d times, want once", n)
+	}
+	info, err = b.adapter.FetchThread(t.Context(), "instagram:ACCT:HIDDEN")
+	if err != nil || info.ChannelName != "HIDDEN" {
+		t.Errorf("hidden profile: %+v, %v", info, err)
+	}
+}
+
+func TestAttachmentsAndStories(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	var got *chat.Message
+	b.chat.OnDirectMessage(func(_ context.Context, _ *chat.Thread, m *chat.Message) error { got = m; return nil })
+	event := textEvent("m1", "")
+	msg := event["message"].(map[string]any)
+	msg["attachments"] = []any{
+		map[string]any{"type": "ig_reel", "payload": map[string]any{"url": "https://lookaside.fbsbx.com/r.mp4", "id": "R1"}},
+		map[string]any{"type": "share", "payload": map[string]any{}},
+		map[string]any{"type": "file", "payload": map[string]any{"url": "https://evil.example/x"}},
+	}
+	msg["reply_to"] = map[string]any{"story": map[string]any{"id": "S1", "url": "https://scontent.cdninstagram.com/s.jpg"}}
+	b.mustServe(igWebhook(event))
+	if got == nil || len(got.Attachments) != 3 {
+		t.Fatalf("attachments %+v", got)
+	}
+	reel, file, story := got.Attachments[0], got.Attachments[1], got.Attachments[2]
+	if reel.Type != chat.AttachmentVideo || reel.FetchMetadata["instagramMediaId"] != "R1" || story.Type != chat.AttachmentImage || story.FetchMetadata["instagramType"] != "story_mention" {
+		t.Errorf("attachments %+v", got.Attachments)
+	}
+	if _, err := file.Fetch(t.Context()); !errors.Is(err, graph.ErrUntrustedURL) {
+		t.Errorf("download from another host: %v", err)
+	}
+	rehydrated := b.adapter.RehydrateAttachment(chat.Attachment{URL: "https://evil.example/x"})
+	if _, err := rehydrated.Fetch(t.Context()); !errors.Is(err, graph.ErrUntrustedURL) {
+		t.Errorf("rehydrated download from another host: %v", err)
+	}
+}
+
+type testBot struct {
+	t       *testing.T
+	chat    *chat.Chat
+	adapter *Adapter
+	api     *fakeGraph
+}
+
+func newTestBot(t *testing.T, cfg Config) *testBot {
+	t.Helper()
+	api := newFakeGraph(t)
+	cfg.AccessToken = "ig-token"
+	cfg.AccountID = "ACCT"
+	cfg.AppSecret = "app-secret"
+	cfg.VerifyToken = "verify"
+	cfg.APIURL = api.srv.URL
+	a := New(cfg)
+	c, err := chat.New(t.Context(), chat.Config{
+		UserName: "Bot",
+		Adapters: []chat.Adapter{a},
+		State:    memory.New(),
+		Go:       func(task func()) { task() },
+		Logger:   slog.New(slog.DiscardHandler),
+		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Shutdown(context.Background()) })
+	return &testBot{t: t, chat: c, adapter: a, api: api}
+}
+
+// serve posts a webhook body with the given signature.
+func (b *testBot) serve(body, signature string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(body))
+	if signature != "" {
+		r.Header.Set("X-Hub-Signature-256", signature)
+	}
+	w := httptest.NewRecorder()
+	b.chat.Webhook("instagram").ServeHTTP(w, r)
+	return w
+}
+
+// mustServe posts a signed webhook body.
+func (b *testBot) mustServe(body string) {
+	b.t.Helper()
+	if w := b.serve(body, meta.Sign([]byte(body), "app-secret")); w.Code != http.StatusOK {
+		b.t.Fatalf("webhook status %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// igWebhook wraps messaging events in a webhook body for the account ACCT.
+func igWebhook(events ...map[string]any) string {
+	return mustJSON(map[string]any{
+		"object": "instagram",
+		"entry":  []any{map[string]any{"id": "ACCT", "time": 1766300000000, "messaging": events}},
+	})
+}
+
+// textEvent is a message from USER1 to the account.
+func textEvent(mid, text string) map[string]any {
+	return map[string]any{
+		"sender": map[string]any{"id": "USER1"}, "recipient": map[string]any{"id": "ACCT"}, "timestamp": 1766300000000,
+		"message": map[string]any{"mid": mid, "text": text},
+	}
+}
+
+// fakeGraph is the Instagram Graph API, recording the calls it gets.
+type fakeGraph struct {
+	srv  *httptest.Server
+	fail func(w http.ResponseWriter) // when set, answers every send
+
+	mu    sync.Mutex
+	calls []graphCall
+}
+
+type graphCall struct {
+	Path, Auth string
+	Body       map[string]any
+	// Form and FileType are the fields and file type of a multipart upload.
+	Form     map[string]string
+	FileType string
+}
+
+func newFakeGraph(t *testing.T) *fakeGraph {
+	f := &fakeGraph{}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		call := graphCall{Path: r.URL.Path, Auth: r.Header.Get("Authorization")}
+		if mt, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt == "multipart/form-data" {
+			call.Form = map[string]string{}
+			mr := multipart.NewReader(r.Body, params["boundary"])
+			for p, err := mr.NextPart(); err == nil; p, err = mr.NextPart() {
+				data, _ := io.ReadAll(p)
+				call.Form[p.FormName()] = string(data)
+				if p.FileName() != "" {
+					call.FileType = p.Header.Get("Content-Type")
+				}
+			}
+		} else {
+			_ = json.NewDecoder(r.Body).Decode(&call.Body)
+		}
+		f.calls = append(f.calls, call)
+		switch r.URL.Path {
+		case "/v26.0/ACCT":
+			_, _ = io.WriteString(w, `{"id":"ACCT","name":"Acme","username":"acme"}`)
+		case "/v26.0/USER1":
+			_, _ = io.WriteString(w, `{"id":"USER1","name":"Alice","username":"alice"}`)
+		case "/v26.0/HIDDEN":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"(#230) Requires pages_messaging permission","code":230}}`)
+		case "/v26.0/ACCT/message_attachments":
+			_, _ = io.WriteString(w, `{"attachment_id":"att-1"}`)
+		case "/v26.0/ACCT/messages":
+			if f.fail != nil {
+				f.fail(w)
+				return
+			}
+			if call.Body["sender_action"] != nil {
+				_, _ = io.WriteString(w, `{"recipient_id":"USER1"}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"recipient_id":"USER1","message_id":"mid.sent"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeGraph) callsTo(path string) []graphCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []graphCall
+	for _, c := range f.calls {
+		if c.Path == path {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func mustJSON(v any) string {
+	data, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}

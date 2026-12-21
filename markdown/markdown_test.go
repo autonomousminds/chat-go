@@ -211,3 +211,25 @@ func TestStrikethroughRunsCloseRunsOfTheirLength(t *testing.T) {
 		}
 	}
 }
+
+func TestPlainTextWithLinks(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"See [the docs](https://x.dev/guide).", "See the docs (https://x.dev/guide)."},
+		{"Visit https://x.dev today", "Visit https://x.dev today"},
+		{"Visit www.x.dev today", "Visit www.x.dev today"},
+		{"Mail a@x.dev", "Mail a@x.dev"},
+		{"![A chart](https://x.dev/c.png)", "A chart (https://x.dev/c.png)"},
+		{"[](https://x.dev)", "https://x.dev"},
+		{"[Top](#top) and [rel](/docs) and [img](data:image/png;base64,AA)", "Top and rel and img"},
+		{"[Write](mailto:a@x.dev) or [**call**](tel:+1555)", "Write (mailto:a@x.dev) or call (tel:+1555)"},
+		{"[ref][r]\n\n[r]: https://x.dev/ref", "ref (https://x.dev/ref)"},
+	}
+	for _, tt := range tests {
+		if got := markdown.PlainTextWithLinks(markdown.Parse(tt.in)); got != tt.want {
+			t.Errorf("PlainTextWithLinks(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	if got := markdown.PlainText(markdown.Parse("See [the docs](https://x.dev).")); got != "See the docs." {
+		t.Errorf("PlainText = %q", got)
+	}
+}
