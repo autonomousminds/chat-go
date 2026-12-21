@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -94,16 +95,41 @@ func (a *Adapter) sendMessage(ctx context.Context, form url.Values) (*Message, e
 }
 
 // listMessages returns the newest messages from one address to another.
+// A Messaging Service SID is not an address: the messages are listed by the
+// other side's address alone and kept when the service sent or received
+// them.
 func (a *Adapter) listMessages(ctx context.Context, from, to string, limit int) ([]Message, error) {
-	q := url.Values{"From": {from}, "To": {to}, "PageSize": {strconv.Itoa(min(max(limit, 1), 1000))}}
+	q := url.Values{"From": {from}, "To": {to}}
+	service := ""
+	switch {
+	case isMessagingService(from):
+		service = from
+		q.Del("From")
+	case isMessagingService(to):
+		service = to
+		q.Del("To")
+	}
+	size := max(limit, 1)
+	if service != "" {
+		size *= serviceOverfetch // the customer's messages with other senders are dropped
+	}
+	q.Set("PageSize", strconv.Itoa(min(size, 1000)))
 	var page struct {
 		Messages []Message `json:"messages"`
 	}
 	if err := a.do(ctx, "list messages", http.MethodGet, a.accountURL("/Messages.json")+"?"+q.Encode(), nil, "", &page); err != nil {
 		return nil, err
 	}
-	return page.Messages[:min(len(page.Messages), limit)], nil
+	msgs := page.Messages
+	if service != "" {
+		msgs = slices.DeleteFunc(msgs, func(m Message) bool { return m.MessagingServiceSID != service })
+	}
+	return msgs[:min(len(msgs), limit)], nil
 }
+
+// serviceOverfetch is how many messages per wanted one listMessages asks
+// for when it must filter them by Messaging Service.
+const serviceOverfetch = 4
 
 // mediaURLs returns the download URLs of a message's media. A media
 // resource's URI ends in ".json", which returns its metadata; without the

@@ -28,6 +28,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"strings"
 	"sync"
@@ -224,6 +225,23 @@ func (a *Adapter) FetchThread(_ context.Context, threadID string) (*chat.ThreadI
 // FetchUser describes a user by their address; Twilio knows nothing more.
 func (a *Adapter) FetchUser(_ context.Context, userID string) (*chat.UserInfo, error) {
 	return &chat.UserInfo{UserID: userID, UserName: userID, FullName: userID}, nil
+}
+
+// Stream implements chat.Streamer. It sends a streamed reply once it is
+// complete, as one or more messages: sent messages cannot be edited as text
+// arrives.
+func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
+	var text strings.Builder
+	for c, err := range chunks {
+		if err != nil {
+			return nil, err
+		}
+		text.WriteString(c.Markdown)
+	}
+	if strings.TrimSpace(text.String()) == "" {
+		return &chat.SentMessage{ThreadID: threadID}, nil
+	}
+	return a.PostMessage(ctx, threadID, chat.Markdown(text.String()))
 }
 
 // EditMessage returns an error wrapping chat.ErrNotSupported: sent

@@ -114,10 +114,15 @@ func (a *Adapter) verify(r *http.Request, body []byte) (url.Values, error) {
 }
 
 // webhookURL is the URL Twilio signed: Config.WebhookURL, or the request's
-// own URL.
+// own URL. A GET carries its parameters in the query, which Twilio signs
+// too, so the request's query, as sent, replaces the configured one.
 func (a *Adapter) webhookURL(r *http.Request) string {
 	if a.cfg.WebhookURL != "" {
-		return a.cfg.WebhookURL
+		if r.Method != http.MethodGet || r.URL.RawQuery == "" {
+			return a.cfg.WebhookURL
+		}
+		base, _, _ := strings.Cut(a.cfg.WebhookURL, "?")
+		return base + "?" + r.URL.RawQuery
 	}
 	scheme := "http"
 	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {

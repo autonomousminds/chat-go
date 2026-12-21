@@ -396,6 +396,61 @@ func TestFetchMessagesMergesBothDirections(t *testing.T) {
 	}
 }
 
+func TestFetchMessagesOfAMessagingServiceThread(t *testing.T) {
+	b := newTestBot(t, Config{})
+	page, err := b.adapter.FetchMessages(t.Context(), "twilio:MG1:%2B15550000002", chat.FetchOptions{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, m := range page.Messages {
+		ids = append(ids, m.ID)
+	}
+	if got := strings.Join(ids, ","); got != "SM_svc_in,SM_svc_out" {
+		t.Errorf("messages = %s, want only the service's, oldest first", got)
+	}
+	for _, c := range b.api.callsTo("/2010-04-01/Accounts/AC123/Messages.json") {
+		if q := c.Req.URL.Query(); q.Get("From") == "MG1" || q.Get("To") == "MG1" {
+			t.Errorf("queried with the service SID as an address: %v", q)
+		}
+	}
+}
+
+func TestStreamSendsTheWholeReplyOnce(t *testing.T) {
+	b := newTestBot(t, Config{PhoneNumber: "+15550000001"})
+	th, err := b.chat.Thread("twilio:%2B15550000001:%2B15550000002")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		for _, s := range []string{"Your order ", "has ", "shipped."} {
+			if !yield(chat.TextChunk(s), nil) {
+				return
+			}
+		}
+	}
+	if _, err := th.Stream(t.Context(), chunks, chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	sends := b.api.callsTo("/2010-04-01/Accounts/AC123/Messages.json")
+	if len(sends) != 1 || sends[0].Form.Get("Body") != "Your order has shipped." {
+		t.Errorf("sends %+v, want one with the whole reply", sends)
+	}
+}
+
+func TestSignedGETWithAConfiguredURL(t *testing.T) {
+	b := newTestBot(t, Config{})
+	form := smsForm("SM1", "hello")
+	signedURL := testWebhookURL + "?" + form.Encode()
+	r := httptest.NewRequest(http.MethodGet, "/webhooks/twilio?"+form.Encode(), nil)
+	r.Header.Set("X-Twilio-Signature", Signature("auth-token", signedURL, nil))
+	w := httptest.NewRecorder()
+	b.chat.Webhook("twilio").ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Errorf("status %d, want 200", w.Code)
+	}
+}
+
 func TestAPIErrors(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.failStatus = http.StatusTooManyRequests
@@ -521,6 +576,16 @@ func newFakeTwilio(t *testing.T) *fakeTwilio {
 			_, _ = io.WriteString(w, "JPEG")
 		case strings.HasSuffix(r.URL.Path, "/Media.json"):
 			_, _ = io.WriteString(w, `{"media_list":[{"uri":"/2010-04-01/Accounts/AC123/Messages/SM_in3/Media/ME1.json","content_type":"image/jpeg"}]}`)
+		case r.URL.Path == "/2010-04-01/Accounts/AC123/Messages.json" && r.Method == http.MethodGet && !(r.URL.Query().Has("From") && r.URL.Query().Has("To")):
+			// A Messaging Service thread: listed by the customer's address.
+			if r.URL.Query().Get("To") == "+15550000002" {
+				_, _ = io.WriteString(w, `{"messages":[
+					{"sid":"SM_other","direction":"outbound-api","from":"+15550000009","to":"+15550000002","messaging_service_sid":"MGother","date_sent":"Mon, 01 Jan 2024 00:00:04 +0000"},
+					{"sid":"SM_svc_out","direction":"outbound-api","from":"+15550000001","to":"+15550000002","messaging_service_sid":"MG1","date_sent":"Mon, 01 Jan 2024 00:00:02 +0000"}]}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"messages":[
+				{"sid":"SM_svc_in","direction":"inbound","from":"+15550000002","to":"+15550000001","messaging_service_sid":"MG1","date_sent":"Mon, 01 Jan 2024 00:00:01 +0000"}]}`)
 		case r.URL.Path == "/2010-04-01/Accounts/AC123/Messages.json" && r.Method == http.MethodGet:
 			from := r.URL.Query().Get("From")
 			if from == "+15550000001" {
