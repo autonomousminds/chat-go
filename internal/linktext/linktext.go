@@ -227,6 +227,6 @@ func isURLChar(c byte) bool {
 	return '!' <= c && c <= '~' && c != '"' && c != '<' && c != '>'
 }
 
-func isSchemeChar(c byte) bool { return isASCIIAlnum(c) || c == '+' || c == '.' || c == '-' }
+func isSchemeChar(c byte) bool  { return isASCIIAlnum(c) || c == '+' || c == '.' || c == '-' }
 func isASCIIAlnum(c byte) bool  { return isASCIILetter(c) || '0' <= c && c <= '9' }
 func isASCIILetter(c byte) bool { return 'a' <= c|0x20 && c|0x20 <= 'z' }
