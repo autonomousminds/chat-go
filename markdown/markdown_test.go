@@ -154,3 +154,40 @@ func TestAllAndTransform(t *testing.T) {
 		t.Errorf("Transform left %q", got)
 	}
 }
+
+func TestHeal(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"Hello **wor", "Hello **wor**"},
+		{"Hello *wor", "Hello *wor*"},
+		{"run `go te", "run `go te`"},
+		{"~~gone", "~~gone~~"},
+		{"**bold *both", "**bold *both***"},
+		{"see [the docs](https://exa", "see the docs"},
+		{"see [the do", "see the do"},
+		{"```go\nfmt.", "```go\nfmt.\n```"},
+		{"snake_case is fine", "snake_case is fine"},
+		{"* a list item", "* a list item"},
+		{"complete **bold** text", "complete **bold** text"},
+	}
+	for _, tt := range tests {
+		if got := markdown.Heal(tt.in); got != tt.want {
+			t.Errorf("Heal(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestStreamRendererHoldsBackTables(t *testing.T) {
+	var r markdown.StreamRenderer
+	r.Push("Intro\n\n| a | b |\n")
+	if got := r.Render(); got != "Intro\n\n" {
+		t.Errorf("table header shown before its separator: %q", got)
+	}
+	r.Push("|---|---|\n| 1 | 2 |\n")
+	if got := r.Render(); got != "Intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n" {
+		t.Errorf("table not shown after its separator: %q", got)
+	}
+	r.Push("Partial **li")
+	if got := r.Finish(); got != "Intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\nPartial **li**" {
+		t.Errorf("Finish = %q", got)
+	}
+}

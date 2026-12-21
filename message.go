@@ -40,6 +40,10 @@ type Message struct {
 	ReplyTo *Message
 	// IsMention reports whether the message @-mentions the bot.
 	IsMention bool
+	// MentionChecked is set by adapters that decided IsMention from the
+	// platform's own data. When false, the Chat also looks for "@name" in
+	// Text.
+	MentionChecked bool
 	// Links are the URLs in the message.
 	Links []LinkPreview
 	// UserKey is the author's cross-platform identity, set when the Chat has

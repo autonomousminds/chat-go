@@ -1,0 +1,354 @@
+package chat
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+// ProcessMessage implements Host. It deduplicates the message, applies the
+// concurrency strategy and runs the matching handlers in the background.
+func (c *Chat) ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message) {
+	c.background(ctx, func(ctx context.Context) error {
+		return c.route(ctx, a, threadID, m)
+	})
+}
+
+// route handles one incoming message synchronously.
+func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message) error {
+	if m.Author.IsMe {
+		return nil
+	}
+	first, err := c.state.SetIfNotExists(ctx, "dedupe:"+a.Name()+":"+m.ID, json.RawMessage("true"), c.cfg.DedupeTTL)
+	if err != nil {
+		return fmt.Errorf("chat: deduplicating message %s: %w", m.ID, err)
+	}
+	if !first {
+		c.log.DebugContext(ctx, "chat: skipping duplicate message", "adapter", a.Name(), "message", m.ID)
+		return nil
+	}
+	traits := c.traits(a)
+	if traits.PersistThreadHistory {
+		if err := c.recordHistory(ctx, a, threadID, m); err != nil {
+			return err
+		}
+	}
+	lockKey, err := c.lockKey(ctx, a, threadID, traits)
+	if err != nil {
+		return err
+	}
+	switch s := c.strategy(a); {
+	case s == Concurrent:
+		return c.handleConcurrent(ctx, a, threadID, m)
+	case s.queued():
+		return c.handleQueued(ctx, a, threadID, lockKey, m, s)
+	default:
+		return c.handleDrop(ctx, a, threadID, lockKey, m)
+	}
+}
+
+func (c *Chat) lockKey(ctx context.Context, a Adapter, threadID string, traits Traits) (string, error) {
+	channelID, err := a.ChannelID(threadID)
+	if err != nil {
+		return "", err
+	}
+	scope := traits.LockScope
+	if c.cfg.LockScope != nil {
+		if scope, err = c.cfg.LockScope(ctx, a, threadID, channelID, c.isDM(a, threadID)); err != nil {
+			return "", err
+		}
+	}
+	if scope == LockChannel {
+		return channelID, nil
+	}
+	return threadID, nil
+}
+
+func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey string, m *Message) error {
+	lock, err := c.state.AcquireLock(ctx, lockKey, lockTTL)
+	if err != nil {
+		return fmt.Errorf("chat: locking %s: %w", lockKey, err)
+	}
+	if lock == nil && c.cfg.OnLockConflict != nil && c.cfg.OnLockConflict(ctx, threadID, m) == ForceLock {
+		if err := c.state.ForceReleaseLock(ctx, lockKey); err != nil {
+			return err
+		}
+		if lock, err = c.state.AcquireLock(ctx, lockKey, lockTTL); err != nil {
+			return err
+		}
+	}
+	if lock == nil {
+		return fmt.Errorf("%w: %s", ErrLocked, threadID)
+	}
+	return c.withLock(ctx, lock, func(hb *heartbeat) error {
+		return c.dispatch(ctx, a, threadID, m, nil)
+	})
+}
+
+func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey string, m *Message, s Strategy) error {
+	cc := c.cfg.Concurrency
+	lock, err := c.state.AcquireLock(ctx, lockKey, lockTTL)
+	if err != nil {
+		return fmt.Errorf("chat: locking %s: %w", lockKey, err)
+	}
+	if lock == nil {
+		if s != Debounce && cc.DropNewestWhenFull {
+			depth, err := c.state.QueueDepth(ctx, lockKey)
+			if err != nil {
+				return err
+			}
+			if depth >= cc.MaxQueueSize {
+				c.log.DebugContext(ctx, "chat: queue full, dropping message", "thread", threadID, "message", m.ID)
+				return nil
+			}
+		}
+		_, err := c.enqueue(ctx, lockKey, m)
+		return err
+	}
+	return c.withLock(ctx, lock, func(hb *heartbeat) error {
+		switch s {
+		case Debounce:
+			if _, err := c.enqueue(ctx, lockKey, m); err != nil {
+				return err
+			}
+			return c.debounceLoop(ctx, hb, a, lockKey)
+		case Burst:
+			if _, err := c.enqueue(ctx, lockKey, m); err != nil {
+				return err
+			}
+			if err := sleep(ctx, cc.Debounce); err != nil {
+				return err
+			}
+			return c.drainQueue(ctx, hb, a, lockKey)
+		default:
+			if err := c.dispatch(ctx, a, threadID, m, nil); err != nil {
+				c.reportError(ctx, err)
+			}
+			return c.drainQueue(ctx, hb, a, lockKey)
+		}
+	})
+}
+
+func (c *Chat) enqueue(ctx context.Context, lockKey string, m *Message) (int, error) {
+	now := time.Now()
+	return c.state.Enqueue(ctx, lockKey, QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(c.cfg.Concurrency.QueueEntryTTL)}, c.cfg.Concurrency.MaxQueueSize)
+}
+
+// drainQueue handles queued messages until the queue is empty: each round
+// handles the newest message, with the others of its thread as Skipped.
+func (c *Chat) drainQueue(ctx context.Context, hb *heartbeat, a Adapter, lockKey string) error {
+	for !hb.lost() {
+		pending, err := c.dequeueAll(ctx, a, lockKey)
+		if err != nil || len(pending) == 0 {
+			return err
+		}
+		latest := pending[len(pending)-1]
+		skipped := sameThread(pending[:len(pending)-1], latest.ThreadID)
+		if err := c.dispatch(ctx, a, latest.ThreadID, latest, skipped); err != nil {
+			c.reportError(ctx, err)
+		}
+	}
+	c.log.WarnContext(ctx, "chat: stopped draining the queue after losing the lock", "lock", lockKey)
+	return nil
+}
+
+// debounceLoop waits until no message arrives for the debounce period, then
+// handles the newest one.
+func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockKey string) error {
+	var skipped []*Message
+	for {
+		if err := sleep(ctx, c.cfg.Concurrency.Debounce); err != nil {
+			return err
+		}
+		if hb.lost() {
+			c.log.WarnContext(ctx, "chat: stopped debouncing after losing the lock", "lock", lockKey)
+			return nil
+		}
+		pending, err := c.dequeueAll(ctx, a, lockKey)
+		if err != nil || len(pending) == 0 {
+			return err
+		}
+		latest := pending[len(pending)-1]
+		skipped = append(skipped, pending[:len(pending)-1]...)
+		depth, err := c.state.QueueDepth(ctx, lockKey)
+		if err != nil {
+			return err
+		}
+		if depth > 0 {
+			// More arrived while dequeueing: keep waiting.
+			skipped = append(skipped, latest)
+			continue
+		}
+		if err := c.dispatch(ctx, a, latest.ThreadID, latest, sameThread(skipped, latest.ThreadID)); err != nil {
+			c.reportError(ctx, err)
+		}
+		skipped = nil
+	}
+}
+
+// dequeueAll empties the queue and returns its unexpired messages, oldest
+// first.
+func (c *Chat) dequeueAll(ctx context.Context, a Adapter, lockKey string) ([]*Message, error) {
+	var out []*Message
+	for {
+		e, err := c.state.Dequeue(ctx, lockKey)
+		if err != nil {
+			return nil, fmt.Errorf("chat: dequeueing %s: %w", lockKey, err)
+		}
+		if e == nil {
+			return out, nil
+		}
+		if time.Now().After(e.ExpiresAt) || e.Message == nil {
+			continue
+		}
+		out = append(out, c.rehydrate(a, e.Message))
+	}
+}
+
+func (c *Chat) handleConcurrent(ctx context.Context, a Adapter, threadID string, m *Message) error {
+	limit := c.cfg.Concurrency.MaxConcurrent
+	if limit == 0 {
+		return c.dispatch(ctx, a, threadID, m, nil)
+	}
+	release, err := c.acquireSlot(ctx, threadID, limit)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.dispatch(ctx, a, threadID, m, nil)
+}
+
+// dispatch runs the message handlers for one turn, with a context that
+// AbortTurn can cancel.
+func (c *Chat) dispatch(ctx context.Context, a Adapter, threadID string, m *Message, skipped []*Message) error {
+	t := c.startTurn(ctx, threadID)
+	defer c.endTurn(t)
+	ctx = t.ctx
+
+	cancellable := c.traits(a).TurnCancellation
+	if cancellable {
+		if err := c.state.Set(ctx, activeTurnKey(threadID), mustJSON(t.id), activeTurnTTL); err != nil {
+			c.log.WarnContext(ctx, "chat: could not publish the active turn", "thread", threadID, "error", err)
+		}
+		go c.watchAbort(ctx, t)
+		defer c.clearTurnMarkers(t)
+	}
+
+	hasMention := c.flagMention(a, m)
+	for _, s := range skipped {
+		hasMention = c.flagMention(a, s) || hasMention
+	}
+	subscribed, err := c.state.IsSubscribed(ctx, threadID)
+	if err != nil {
+		return fmt.Errorf("chat: checking subscription of %s: %w", threadID, err)
+	}
+	if c.cfg.Identity != nil && m.UserKey == "" {
+		if key, err := c.cfg.Identity(ctx, a.Name(), m); err != nil {
+			c.log.WarnContext(ctx, "chat: identity resolver failed", "error", err)
+		} else {
+			m.UserKey = key
+		}
+	}
+	th := c.newThread(ctx, a, threadID, m)
+	th.subscribedContext = subscribed
+	th.skipped = skipped
+
+	c.mu.RLock()
+	h := c.handlers
+	c.mu.RUnlock()
+
+	isDM := th.isDM
+	switch {
+	case isDM && len(h.direct) > 0:
+		_, err = c.runRoutes(ctx, h.direct, th, m)
+	case subscribed:
+		if isDM {
+			m.IsMention = true
+		}
+		_, err = c.runRoutes(ctx, h.subscribed, th, m)
+	case isDM || m.IsMention || (hasMention && len(h.mention) > 0):
+		m.IsMention = true
+		_, err = c.runRoutes(ctx, h.mention, th, m)
+	default:
+		_, err = c.runRoutes(ctx, h.pattern, th, m)
+	}
+	return err
+}
+
+func (c *Chat) runRoutes(ctx context.Context, routes []*messageRoute, t *Thread, m *Message) (bool, error) {
+	matched := false
+	for _, r := range routes {
+		ok := r.pattern == nil || r.pattern.MatchString(m.Text)
+		if r.filter != nil {
+			var err error
+			if ok, err = r.filter(ctx, t, m); err != nil {
+				return matched, err
+			}
+		}
+		if !ok {
+			continue
+		}
+		matched = true
+		if err := r.handler(ctx, t, m); err != nil {
+			return matched, err
+		}
+	}
+	return matched, nil
+}
+
+// flagMention sets m.IsMention from its text unless the adapter decided it.
+func (c *Chat) flagMention(a Adapter, m *Message) bool {
+	if !m.MentionChecked && !m.IsMention {
+		name := a.UserName()
+		if name == "" {
+			name = c.cfg.UserName
+		}
+		m.IsMention = mentions(m.Text, name, a.BotUserID())
+	}
+	return m.IsMention
+}
+
+func (c *Chat) isDM(a Adapter, threadID string) bool {
+	if d, ok := a.(DMChecker); ok {
+		return d.IsDM(threadID)
+	}
+	return false
+}
+
+// rehydrate restores the parts of a queued message that JSON does not
+// carry.
+func (c *Chat) rehydrate(a Adapter, m *Message) *Message {
+	if r, ok := a.(AttachmentRehydrater); ok {
+		for i, att := range m.Attachments {
+			if att.Fetch == nil {
+				m.Attachments[i] = r.RehydrateAttachment(att)
+			}
+		}
+	}
+	if m.ReplyTo != nil {
+		m.ReplyTo = c.rehydrate(a, m.ReplyTo)
+	}
+	return m
+}
+
+func sameThread(ms []*Message, threadID string) []*Message {
+	var out []*Message
+	for _, m := range ms {
+		if m.ThreadID == threadID {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}

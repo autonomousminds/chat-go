@@ -8,15 +8,15 @@ non-test TypeScript at the time the port started (December 2026).
 | TypeScript | Go | Status |
 |---|---|---|
 | `chat/src/markdown.ts` (mdast, remark) | `markdown` | ✅ tree, GFM parser, writer, plain text, JSON |
-| `chat/src/types.ts`, `message.ts`, `errors.ts`, `emoji.ts` | `chat` (root) | next |
-| `chat/src/cards.ts`, `modals.ts`, `jsx-runtime.ts` | `card` | planned |
-| `chat/src/chat.ts`, `thread.ts`, `channel.ts` (≈6.5k) | `chat` (root) | planned |
-| `chat/src/streaming-markdown.ts`, `plan.ts`, `streaming-plan.ts` | `chat` (root) | planned |
+| `chat/src/types.ts`, `message.ts`, `errors.ts`, `emoji.ts` | `chat` (root) | ✅ |
+| `chat/src/cards.ts`, `modals.ts`, `jsx-runtime.ts` | `card` | ✅ builders, JSON, fallback text |
+| `chat/src/chat.ts`, `thread.ts`, `channel.ts` (≈6.5k) | `chat` (root), `chattest` | ✅ routing, dedupe, locks, drop/queue/debounce/burst/concurrent, turns and abort, modals, state |
+| `chat/src/streaming-markdown.ts`, `plan.ts`, `streaming-plan.ts` | `chat` (root), `markdown` | 🟡 streaming renderer and post-and-edit fallback done; plans not yet |
 | `chat/src/history`, `transcripts.ts`, `thread-history.ts` | `history` | planned |
 | `chat/src/ai` | `ai` | planned |
 | `chat/src/otel` | `otel` | planned |
 | `adapter-shared` | `adapter/internal/shared` | planned |
-| `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | planned |
+| `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | 🟡 memory ✅ with the `statetest` conformance suite; redis, pg next |
 | `adapter-slack` (16.5k) | `adapter/slack` | planned, first adapter |
 | `adapter-teams` (9k) | `adapter/teams` | planned |
 | `adapter-whatsapp` (4k), `adapter-twilio` (3k) | `adapter/whatsapp`, `adapter/twilio` | planned |
@@ -36,3 +36,14 @@ non-test TypeScript at the time the port started (December 2026).
   `WaitUntil`.
 - JSX cards → typed builder functions in `card`.
 - `null | undefined` → zero values, or pointers where "unset" differs from zero.
+
+## Deferred
+
+Known gaps, to close before calling the core complete:
+
+- A full port of `remend` (vercel/streamdown) for healing partial Markdown.
+  `markdown.Heal` covers the common cases only.
+- Callback-URL receipts for buttons and modals.
+- Cancellation scopes beyond a single turn.
+- `PostableObject`, `Plan` and `StreamingPlan`.
+- The `history`/transcripts API, `ai` and `otel` packages.
