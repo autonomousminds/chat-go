@@ -12,7 +12,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `chat/src/cards.ts`, `modals.ts`, `jsx-runtime.ts` | `card` | ✅ builders, JSON, fallback text |
 | `chat/src/chat.ts`, `thread.ts`, `channel.ts` (≈6.5k) | `chat` (root), `chattest` | ✅ routing, dedupe, locks, drop/queue/debounce/burst/concurrent, turns and abort, modals, state |
 | `chat/src/streaming-markdown.ts`, `plan.ts`, `streaming-plan.ts` | `chat` (root), `markdown` | ✅ streaming renderer, post-and-edit fallback, `Plan` (native on Slack, edited text elsewhere); `StreamingPlan` is `StreamOptions` |
-| `chat/src/history`, `transcripts.ts`, `thread-history.ts` | `history` | planned |
+| `chat/src/history`, `transcripts.ts`, `thread-history.ts` | `history`, `chat` (root) | ✅ per-user history across platforms (`history.Store`: append, list with filters, count, delete, prompt entries) in the TypeScript storage format; thread history in the root package. Thread and channel listing is `Thread.Messages`, `Channel.Messages` and `Channel.Threads` |
 | `chat/src/ai` | `ai` | planned |
 | `chat/src/otel` | `otel` | planned |
 | `adapter-shared` | `internal/...` | 🟡 per helper, as adapters need them: `callback` (button data), `codefence`, `meta` (Meta webhooks), `secret`, `utf16` (platform length limits) |
@@ -60,7 +60,8 @@ Known gaps, to close before calling the core complete:
   `markdown.Heal` covers the common cases only.
 - Callback-URL receipts for buttons and modals.
 - Cancellation scopes beyond a single turn.
-- The `history`/transcripts API, `ai` and `otel` packages.
+- The `ai` and `otel` packages. `history.channel.listThreadsWithMessages`
+  is not ported (`Channel.Threads` then `Thread.Messages` does the same).
 - `state/pg` does not yet check table grants at start-up, as the TypeScript
   adapter's `verifySchema` does.
 
