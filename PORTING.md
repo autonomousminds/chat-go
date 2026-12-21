@@ -33,7 +33,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-gmail` (≈2.1k) | `adapter/gmail` | ✅ Label-based handoff: Pub/Sub pushes verified by ID token (or a custom verifier), `Watch` and `Sync` with the saved cursor, coalescing to the newest email of a conversation, durable delivered and failed receipts under the TypeScript state keys, a renewed sync lock, rescan of an expired cursor; replies with In-Reply-To and References, reply-all, recipient routes, `PostPrivate`, `Reply`, history paging, attachments restored from Gmail; the API client, MIME parsing and composing, and `Continuation` work without a Chat |
 | `adapter-x` (≈1.7k, without XChat) | `adapter/x` | ✅ Activity API webhooks with the CRC check and signature verification; mentions and DMs (batched DM deliveries, the bot's own echoes recognised without memory); replies chained under the latest mention and the bot's own replies, top-level posts on `x:public`, DMs by participant; plain text with links written out, cards as text; chunked image uploads for posts and DMs; edits, deletes and likes; streaming posted once complete; DM history from X, post history from a bounded cache; static token, token function or managed OAuth refresh with rotated tokens saved (optionally encrypted) in the state store |
 | `adapter-twitch` (≈1.8k) | `adapter/twitch` | ✅ EventSub webhooks with signature and age checks, the subscription challenge and revocations; chat messages (structured mentions and replies to the bot, reply parents, shared-chat copies and the bot's own messages dropped) and whispers; one-line plain text cut at a word, tables as "Header: value" pairs, cards joined by " · "; replies, Twitch's drop reasons as `DroppedError`, moderator deletes, longer whispers to people who whispered first; app tokens minted and shared through the state store, user tokens static, from a function or refreshed and shared; renewal and one retry on a 401; `SubscribeToChat` and `SubscribeToWhispers` |
-| `adapter-web` | `adapter/web` | planned |
+| `adapter-web` (≈1.5k server side) | `adapter/web` | ✅ The browser's request runs the handlers (`Host.HandleMessage`/`HandleAction`) and their replies stream back as server-sent events in the AI SDK UI message stream or AG-UI protocol; only the newest user message is read, with tool parts dropped; text, reasoning, task and plan parts; cards as data-card parts, with buttons hidden from other users and callback URLs removed; card edits in the same or an action request; action requests checked against the controls each user was sent; history recorded by the Chat. The client helpers (`/react`, `/vue`, `/svelte`, `sendWebAction`) are browser code and stay TypeScript |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
 
 ## Translation rules
@@ -268,6 +268,19 @@ Twitch, not yet ported or different on purpose:
   again, instead of logging and going on. Reading that record when sending
   returns its error too.
 - Accepted notifications are answered with 204, not 200 "OK".
+
+Web, not yet ported or different on purpose:
+
+- A handler's error reaches the client as a generic message, not the
+  error's own text, which can hold internal details; `Config.ErrorMessage`
+  chooses the text. The error is logged.
+- Requests are identified before their body is read, only POST is served,
+  and bodies are capped by `Config.MaxBodyBytes` (10 MiB).
+- Files and attachments in a posted message return an error wrapping
+  `chat.ErrNotSupported` instead of being dropped.
+- A stream cut short by the client leaving returns the context's error.
+- Checkboxes and multi-selects in a card's actions are not controls an
+  action request can name, as in TypeScript, which has none.
 
 Notion, not yet ported or different on purpose:
 

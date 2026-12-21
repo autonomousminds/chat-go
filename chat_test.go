@@ -106,6 +106,40 @@ func TestDuplicateDeliveriesAreDropped(t *testing.T) {
 	}
 }
 
+func TestHandleMessageRunsInTheRequest(t *testing.T) {
+	a := chattest.New("test")
+	bot, _ := newBot(t, a, chat.Concurrency{})
+	type key struct{}
+	failure := errors.New("handler failed")
+	var values []any
+	bot.OnMention(func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+		values = append(values, ctx.Value(key{}))
+		return failure
+	})
+	ctx := context.WithValue(t.Context(), key{}, "request")
+	m := &chat.Message{ID: "m1", ThreadID: "test:C1:T1", Text: "@bot hi", Author: chat.Author{UserID: "U1"}}
+	for range 2 {
+		// The same message twice: HandleMessage does not deduplicate.
+		dup := *m
+		if err := a.Host().HandleMessage(ctx, a, m.ThreadID, &dup); !errors.Is(err, failure) {
+			t.Errorf("HandleMessage = %v", err)
+		}
+	}
+	if len(values) != 2 || values[0] != "request" {
+		t.Errorf("handler saw %v", values)
+	}
+	bot.OnAction("ok", func(ctx context.Context, e *chat.ActionEvent) error {
+		if e.Thread == nil || ctx.Value(key{}) != "request" {
+			t.Errorf("action %+v", e)
+		}
+		return failure
+	})
+	if err := a.Host().HandleAction(ctx, chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok"}); !errors.Is(err, failure) {
+		t.Errorf("HandleAction = %v", err)
+	}
+	shutdown(t, bot)
+}
+
 func TestSubscribeRoutesLaterMessages(t *testing.T) {
 	ctx := context.Background()
 	a := chattest.New("test")

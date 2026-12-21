@@ -86,6 +86,13 @@ type Host interface {
 	ProcessReaction(ctx context.Context, e ReactionEvent)
 	// ProcessAction delivers a button press or select change.
 	ProcessAction(ctx context.Context, e ActionEvent)
+	// HandleMessage and HandleAction are ProcessMessage and ProcessAction
+	// for platforms whose reply is the response to the request that
+	// delivered the message, such as a browser chat. They run the handlers
+	// before returning, under ctx with its values and cancellation, and
+	// return the handlers' error. HandleMessage does not deduplicate.
+	HandleMessage(ctx context.Context, a Adapter, threadID string, m *Message) error
+	HandleAction(ctx context.Context, e ActionEvent) error
 	// ProcessSlashCommand delivers a slash command.
 	ProcessSlashCommand(ctx context.Context, e SlashCommandEvent)
 	// ProcessModalSubmit delivers a modal submission and waits for the

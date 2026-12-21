@@ -1,0 +1,286 @@
+package web
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"iter"
+	"slices"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// PostMessage streams a message into the response of the request being
+// served: text as a text part, a card as a data-card part. A message with
+// no text sends nothing, so the client shows no empty bubble.
+func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	t, err := turnFor(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case m.Native != nil:
+		return nil, chat.NotSupported("web", "native messages")
+	case len(m.Files) > 0 || len(m.Attachments) > 0:
+		return nil, chat.NotSupported("web", "files")
+	}
+	id := newID()
+	if m.Card != nil {
+		return a.writeCard(ctx, t, id, m.Card)
+	}
+	text := m.Text
+	switch {
+	case m.Markdown != "":
+		text = m.Markdown
+	case m.AST != nil:
+		text = markdown.String(m.AST)
+	}
+	sent := &chat.SentMessage{ID: id, ThreadID: threadID, Raw: assistantText(id, text)}
+	if text == "" {
+		return sent, nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.endOpenPart()
+	if err := t.emit(event{Type: "text-start", ID: id}, event{Type: "text-delta", ID: id, Delta: text}, event{Type: "text-end", ID: id}); err != nil {
+		return nil, err
+	}
+	return sent, nil
+}
+
+// EditMessage replaces a card the bot sent, in the response of the request
+// being served: an edit in the request that sent it, or in an action
+// request on it. Other edits return an error wrapping chat.ErrNotSupported.
+func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	if m.Card == nil {
+		return nil, chat.NotSupported("web", "editing messages other than cards")
+	}
+	t, err := turnFor(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	return a.writeCard(ctx, t, messageID, m.Card)
+}
+
+// Stream streams text, reasoning, task and plan updates into the response
+// of the request being served. It stops early when the client leaves.
+func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
+	t, err := turnFor(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	s := &stream{turn: t, id: newID()}
+	for c, err := range chunks {
+		if err != nil {
+			return nil, s.finish(err)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, s.finish(context.Cause(ctx))
+		}
+		if err := s.add(c); err != nil {
+			return nil, s.finish(err)
+		}
+	}
+	if err := s.finish(nil); err != nil {
+		return nil, err
+	}
+	return &chat.SentMessage{ID: s.id, ThreadID: threadID, Raw: &Message{ID: s.id, Role: "assistant", Parts: s.result()}}, nil
+}
+
+// stream is one call of Stream: the parts it has written, as the client
+// assembles them.
+type stream struct {
+	*turn
+	id    string
+	parts []*Part
+	// open is the text or reasoning part being written, or nil. Only one
+	// part is open across a response: a post ends it, and the next delta
+	// starts a new part after the post.
+	open    *Part
+	openID  string
+	started map[string]int
+}
+
+// add writes one chunk.
+func (s *stream) add(c chat.StreamChunk) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case c.Markdown != "":
+		return s.delta("text", c.Markdown)
+	case c.Reasoning != "":
+		return s.delta("reasoning", c.Reasoning)
+	case c.Task != nil:
+		// A client refuses a data part without an ID.
+		if c.Task.ID == "" {
+			return nil
+		}
+		return s.data("data-task", c.Task.ID, taskData{c.Task.ID, c.Task.Title, string(c.Task.Status), c.Task.Details, c.Task.Output})
+	case c.PlanTitle != "":
+		// A response has one plan, keyed by the assistant message.
+		return s.data("data-plan", s.run.messageID, planData{c.PlanTitle})
+	}
+	return nil
+}
+
+// taskData and planData are task_update and plan_update chunks without
+// their type, as the TypeScript SDK sends them.
+type taskData struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	Status  string `json:"status"`
+	Details string `json:"details,omitempty"`
+	Output  string `json:"output,omitempty"`
+}
+
+type planData struct {
+	Title string `json:"title"`
+}
+
+func (s *stream) delta(kind, text string) error {
+	if s.open == nil || s.open.Type != kind {
+		if err := s.start(kind); err != nil {
+			return err
+		}
+	}
+	s.open.Text += text
+	return s.emit(event{Type: kind + "-delta", ID: s.openID, Delta: text})
+}
+
+// start opens a text or reasoning part. The first text part has the
+// message's ID.
+func (s *stream) start(kind string) error {
+	s.endOpenPart()
+	if s.started == nil {
+		s.started = map[string]int{}
+	}
+	n := s.started[kind]
+	s.started[kind]++
+	id := fmt.Sprintf("%s-reasoning-%d", s.id, n)
+	if kind == "text" {
+		id = s.id
+		if n > 0 {
+			id = fmt.Sprintf("%s-%d", s.id, n)
+		}
+	}
+	if err := s.emit(event{Type: kind + "-start", ID: id}); err != nil {
+		return err
+	}
+	s.open, s.openID = &Part{Type: kind}, id
+	s.parts = append(s.parts, s.open)
+	s.closeOpen = s.end
+	return nil
+}
+
+// end closes the open part.
+func (s *stream) end() {
+	if s.open == nil {
+		return
+	}
+	_ = s.emit(event{Type: s.open.Type + "-end", ID: s.openID}) // the turn is open while its stream is
+	s.open, s.closeOpen = nil, nil
+}
+
+// data writes a data part. A part the client already holds is replaced in
+// place, so only a new one ends the open text.
+func (s *stream) data(kind, id string, v any) error {
+	payload, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if key := kind + ":" + id; !s.dataParts[key] {
+		s.dataParts[key] = true
+		s.endOpenPart()
+	}
+	if err := s.emit(event{Type: kind, ID: id, Data: payload}); err != nil {
+		return err
+	}
+	p := &Part{Type: kind, ID: id, Data: payload}
+	if i := slices.IndexFunc(s.parts, func(q *Part) bool { return q.Type == kind && q.ID == id }); i >= 0 {
+		s.parts[i] = p
+	} else {
+		s.parts = append(s.parts, p)
+	}
+	return nil
+}
+
+// finish closes the open part, after sending one empty text part for a
+// stream that wrote nothing, and returns err.
+func (s *stream) finish(err error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.parts) == 0 && !s.closed {
+		if startErr := s.start("text"); err == nil {
+			err = startErr
+		}
+	}
+	if s.closeOpen != nil && s.open != nil {
+		s.end()
+	}
+	return err
+}
+
+func (s *stream) result() []Part {
+	out := make([]Part, len(s.parts))
+	for i, p := range s.parts {
+		out[i] = *p
+	}
+	return out
+}
+
+// endOpenPart ends the text or reasoning part being streamed, if any; t.mu
+// must be held.
+func (t *turn) endOpenPart() {
+	if t.closeOpen != nil {
+		t.closeOpen()
+	}
+}
+
+// writeCard sends c as a data-card part with the given ID, after removing
+// what the user may not see, and records its controls so that an action
+// on it can be checked.
+func (a *Adapter) writeCard(ctx context.Context, t *turn, id string, c *card.Card) (*chat.SentMessage, error) {
+	c = cardFor(c, t.userID)
+	if err := a.saveControls(ctx, t.threadID, t.userID, id, c); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(c)
+	if err != nil {
+		return nil, fmt.Errorf("web: encoding a card: %w", err)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return nil, ErrNoRequest
+	}
+	t.endOpenPart()
+	e := event{Type: "data-card", ID: id, Data: data}
+	if err := t.emit(e); err != nil {
+		return nil, err
+	}
+	return &chat.SentMessage{ID: id, ThreadID: t.threadID, Raw: &Message{ID: id, Role: "assistant", Parts: []Part{{Type: e.Type, ID: id, Data: data}}}}, nil
+}
+
+// newID returns a random UUID.
+func newID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:]) // never fails
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func orNewID(id string) string {
+	if id == "" {
+		return newID()
+	}
+	return id
+}
+
+// cardActionsTTL is how long a card's controls are kept for checking
+// actions on it.
+const cardActionsTTL = 7 * 24 * time.Hour

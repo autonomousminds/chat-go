@@ -67,23 +67,41 @@ func (c *Chat) ProcessAction(ctx context.Context, e ActionEvent) {
 		return
 	}
 	c.background(ctx, c.traceEvent("chat.processAction", "action", e.Adapter, func(ctx context.Context) error {
-		if e.ThreadID != "" {
-			var m *Message
-			if e.MessageID != "" {
-				m = &Message{ID: e.MessageID, ThreadID: e.ThreadID, Author: e.User, Raw: e.Raw}
-			}
-			e.Thread = c.newThread(ctx, e.Adapter, e.ThreadID, m)
-		}
-		e.openModal = func(modal *card.Modal) (string, error) {
-			return c.openModal(ctx, e.Adapter, e.TriggerID, modal, e.Thread, e.MessageID, nil)
-		}
-		for _, h := range matching(c, c.handlers.action, equals(e.ActionID)) {
-			if err := h(ctx, &e); err != nil {
-				return err
-			}
-		}
-		return nil
+		return c.processAction(ctx, e)
 	}))
+}
+
+// HandleAction implements Host. Like HandleMessage, it runs the handlers
+// in the caller's goroutine, under ctx, and returns their error.
+func (c *Chat) HandleAction(ctx context.Context, e ActionEvent) error {
+	if e.User.IsMe {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(c.ctx, cancel)()
+	return c.traceEvent("chat.processAction", "action", e.Adapter, func(ctx context.Context) error {
+		return c.processAction(ctx, e)
+	})(ctx)
+}
+
+func (c *Chat) processAction(ctx context.Context, e ActionEvent) error {
+	if e.ThreadID != "" {
+		var m *Message
+		if e.MessageID != "" {
+			m = &Message{ID: e.MessageID, ThreadID: e.ThreadID, Author: e.User, Raw: e.Raw}
+		}
+		e.Thread = c.newThread(ctx, e.Adapter, e.ThreadID, m)
+	}
+	e.openModal = func(modal *card.Modal) (string, error) {
+		return c.openModal(ctx, e.Adapter, e.TriggerID, modal, e.Thread, e.MessageID, nil)
+	}
+	for _, h := range matching(c, c.handlers.action, equals(e.ActionID)) {
+		if err := h(ctx, &e); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // OpenModal opens a modal in response to the action. It returns an error

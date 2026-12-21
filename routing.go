@@ -13,17 +13,32 @@ import (
 // concurrency strategy and runs the matching handlers in the background.
 func (c *Chat) ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message) {
 	c.background(ctx, func(ctx context.Context) error {
-		var d delivery
-		attrs := append(platformAttrs(a), slog.String(AttrEvent, "message"), slog.String(AttrConcurrency, string(c.strategy(a))))
-		return c.trace(ctx, "chat.processMessage", attrs,
-			func(ctx context.Context) error { return c.route(ctx, a, threadID, m, &d) },
-			func(err error) []slog.Attr {
-				if d.dropped || errors.Is(err, ErrLocked) {
-					return []slog.Attr{slog.String(AttrOutcome, "dropped")}
-				}
-				return nil
-			})
+		return c.processMessage(ctx, a, threadID, m, true)
 	})
+}
+
+// HandleMessage implements Host. Unlike ProcessMessage it runs the handlers
+// in the caller's goroutine, under ctx, and returns their error. It does
+// not deduplicate: a request-response platform never redelivers, so a
+// message sent again is the user asking again.
+func (c *Chat) HandleMessage(ctx context.Context, a Adapter, threadID string, m *Message) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(c.ctx, cancel)()
+	return c.processMessage(ctx, a, threadID, m, false)
+}
+
+func (c *Chat) processMessage(ctx context.Context, a Adapter, threadID string, m *Message, dedupe bool) error {
+	var d delivery
+	attrs := append(platformAttrs(a), slog.String(AttrEvent, "message"), slog.String(AttrConcurrency, string(c.strategy(a))))
+	return c.trace(ctx, "chat.processMessage", attrs,
+		func(ctx context.Context) error { return c.route(ctx, a, threadID, m, dedupe, &d) },
+		func(err error) []slog.Attr {
+			if d.dropped || errors.Is(err, ErrLocked) {
+				return []slog.Attr{slog.String(AttrOutcome, "dropped")}
+			}
+			return nil
+		})
 }
 
 // delivery is what became of one incoming message.
@@ -33,27 +48,14 @@ type delivery struct {
 }
 
 // route handles one incoming message synchronously.
-func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message, d *delivery) error {
+func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message, dedupe bool, d *delivery) error {
 	if m.Author.IsMe {
 		return nil
 	}
-	var first bool
-	err := c.trace(ctx, "chat.deduplicate", platformAttrs(a), func(ctx context.Context) error {
-		var err error
-		first, err = c.state.SetIfNotExists(ctx, "dedupe:"+a.Name()+":"+m.ID, json.RawMessage("true"), c.cfg.DedupeTTL)
-		return err
-	}, func(err error) []slog.Attr {
-		if err != nil {
-			return nil
+	if dedupe {
+		if seen, err := c.seen(ctx, a, m); err != nil || seen {
+			return err
 		}
-		return []slog.Attr{slog.Bool(AttrDuplicate, !first)}
-	})
-	if err != nil {
-		return fmt.Errorf("chat: deduplicating message %s: %w", m.ID, err)
-	}
-	if !first {
-		c.log.DebugContext(ctx, "chat: skipping duplicate message", "adapter", a.Name(), "message", m.ID)
-		return nil
 	}
 	traits := c.traits(a)
 	if traits.PersistThreadHistory {
@@ -73,6 +75,28 @@ func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message
 	default:
 		return c.handleDrop(ctx, a, threadID, lockKey, m)
 	}
+}
+
+// seen records m as delivered and reports whether it had been already.
+func (c *Chat) seen(ctx context.Context, a Adapter, m *Message) (bool, error) {
+	var first bool
+	err := c.trace(ctx, "chat.deduplicate", platformAttrs(a), func(ctx context.Context) error {
+		var err error
+		first, err = c.state.SetIfNotExists(ctx, "dedupe:"+a.Name()+":"+m.ID, json.RawMessage("true"), c.cfg.DedupeTTL)
+		return err
+	}, func(err error) []slog.Attr {
+		if err != nil {
+			return nil
+		}
+		return []slog.Attr{slog.Bool(AttrDuplicate, !first)}
+	})
+	if err != nil {
+		return false, fmt.Errorf("chat: deduplicating message %s: %w", m.ID, err)
+	}
+	if !first {
+		c.log.DebugContext(ctx, "chat: skipping duplicate message", "adapter", a.Name(), "message", m.ID)
+	}
+	return !first, nil
 }
 
 func (c *Chat) lockKey(ctx context.Context, a Adapter, threadID string, traits Traits) (string, error) {
