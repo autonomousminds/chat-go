@@ -125,8 +125,14 @@ type PostableMessage struct {
 	AST *markdown.Root
 	// Card is rendered as the platform's rich message.
 	Card *card.Card
-	// FallbackText is the plain text shown with a Card in notifications and
-	// on platforms without cards. When empty, it is generated from the card.
+	// Native is a message in a platform's own format, sent as it is: Block
+	// Kit blocks ([]slack.Block) for Slack or an Adaptive Card
+	// (teams.Object) for Teams. Adapters that do not take it return an error
+	// wrapping ErrNotSupported. Set FallbackText with it for notifications.
+	Native any
+	// FallbackText is the plain text shown with a Card or Native message in
+	// notifications and on platforms without cards. When empty, it is
+	// generated from the card.
 	FallbackText string
 
 	// Files are uploaded with the message.
@@ -265,6 +271,9 @@ type UserInfo struct {
 	Email     string
 	AvatarURL string
 	IsBot     bool
+	// TimeZone is the user's IANA time zone, such as "Europe/Berlin", where
+	// the platform shares it.
+	TimeZone string
 }
 
 // LockScope is what a handler lock covers.

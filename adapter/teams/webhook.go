@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -149,12 +151,14 @@ func (a *Adapter) cardAction(ctx context.Context, host chat.Host, act *Activity,
 		e.ActionID = actionID
 		e.Value, _ = submitValue(data["value"])
 		e.Values = cardInputValues(data, buttonSubmitKeys)
+		e.MultiValues = cardMultiValues(data)
 		host.ProcessAction(ctx, e)
 		return
 	}
 	e.Values = cardInputValues(data, autoSubmitKeys)
+	e.MultiValues = cardMultiValues(data)
 	for key, v := range data {
-		if key == "actionId" || key == "msteams" {
+		if slices.Contains(autoSubmitKeys, key) {
 			continue
 		}
 		each := e
@@ -217,15 +221,16 @@ func (a *Adapter) dialogOpen(ctx context.Context, host chat.Host, act *Activity,
 	actionID, _ := data["actionId"].(string)
 	value, _ := submitValue(data["value"])
 	host.ProcessAction(ctx, chat.ActionEvent{
-		Adapter:   a,
-		ThreadID:  act.threadID(),
-		MessageID: firstNonEmpty(act.ReplyToID, act.ID),
-		ActionID:  firstNonEmpty(actionID, "dialog.open"),
-		Value:     value,
-		Values:    cardInputValues(data, buttonSubmitKeys),
-		TriggerID: triggerID,
-		User:      a.author(act),
-		Raw:       act,
+		Adapter:     a,
+		ThreadID:    act.threadID(),
+		MessageID:   firstNonEmpty(act.ReplyToID, act.ID),
+		ActionID:    firstNonEmpty(actionID, "dialog.open"),
+		Value:       value,
+		Values:      cardInputValues(data, buttonSubmitKeys),
+		MultiValues: cardMultiValues(data),
+		TriggerID:   triggerID,
+		User:        a.author(act),
+		Raw:         act,
 	})
 	timeout := a.cfg.DialogOpenTimeout
 	if timeout <= 0 {
@@ -443,7 +448,10 @@ func (a *Adapter) attachment(att ActivityAttachment) chat.Attachment {
 			FileType    string `json:"fileType"`
 		}
 		if json.Unmarshal(att.Content, &info) == nil && info.DownloadURL != "" {
-			c.URL, c.Type, c.MIMEType = info.DownloadURL, chat.AttachmentFile, ""
+			c.URL, c.Type, c.MIMEType = info.DownloadURL, chat.AttachmentFile, fileTypeMIME(info.FileType)
+			if strings.HasPrefix(c.MIMEType, "image/") {
+				c.Type = chat.AttachmentImage
+			}
 		}
 	}
 	if c.URL != "" {
@@ -451,6 +459,17 @@ func (a *Adapter) attachment(att ActivityAttachment) chat.Attachment {
 		c.Fetch = func(ctx context.Context) (io.ReadCloser, error) { return a.download(ctx, url) }
 	}
 	return c
+}
+
+// fileTypeMIME returns the MIME type of a Teams file type, which is a file
+// name extension such as "pdf", or "" when it is not known.
+func fileTypeMIME(fileType string) string {
+	if fileType == "" {
+		return ""
+	}
+	t := mime.TypeByExtension("." + strings.ToLower(fileType))
+	t, _, _ = strings.Cut(t, ";")
+	return t
 }
 
 // rememberContext stores what later calls need to know about the sender:

@@ -13,6 +13,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/mention"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -28,29 +29,62 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	if err != nil {
 		return nil, err
 	}
-	var fileIDs []string
 	if len(m.Files) > 0 {
-		if fileIDs, err = a.client.uploadFiles(ctx, uploads(m.Files), t.Channel, t.ThreadTS, nil); err != nil {
-			return nil, err
-		}
-		if !hasContent(m) {
-			return &chat.SentMessage{ID: "file-" + strings.Join(fileIDs, ","), ThreadID: threadID, Raw: fileIDs}, nil
-		}
+		return a.postWithFiles(ctx, t, threadID, m)
 	}
 	args, err := a.messageArgs(m)
 	if err != nil {
 		return nil, err
 	}
-	args["channel"] = t.Channel
-	if t.ThreadTS != "" {
-		args["thread_ts"] = t.ThreadTS
+	// Slack takes at most 12,000 characters of markdown_text in a message;
+	// longer text goes out as several messages.
+	pieces := []Args{args}
+	if md, ok := args["markdown_text"].(string); ok && utf16.Len(md) > maxMarkdownText {
+		pieces = nil
+		for _, piece := range splitMarkdown(md, maxMarkdownText) {
+			pieces = append(pieces, Args{"markdown_text": piece})
+		}
 	}
-	args["unfurl_links"], args["unfurl_media"] = false, false
-	var resp postResponse
-	if err := a.client.Call(ctx, "chat.postMessage", args, &resp); err != nil {
+	var sent *chat.SentMessage
+	for _, args := range pieces {
+		args["channel"] = t.Channel
+		if t.ThreadTS != "" {
+			args["thread_ts"] = t.ThreadTS
+		}
+		args["unfurl_links"], args["unfurl_media"] = false, false
+		var resp postResponse
+		if err := a.client.Call(ctx, "chat.postMessage", args, &resp); err != nil {
+			return nil, err
+		}
+		sent = &chat.SentMessage{ID: resp.TS, ThreadID: threadID, Raw: resp.raw()}
+	}
+	return sent, nil
+}
+
+// postWithFiles uploads m's files and shares them in one message with m's
+// text or card. When Slack has not reported the message's ts a few seconds
+// after the upload, the returned ID is "file-" and the file IDs.
+func (a *Adapter) postWithFiles(ctx context.Context, t ThreadID, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	var message Args
+	if hasContent(m) {
+		payload, err := a.responseURLPayload(m)
+		if err != nil {
+			return nil, err
+		}
+		if blocks, ok := payload["blocks"]; ok {
+			message = Args{"blocks": blocks}
+		} else {
+			message = Args{"initial_comment": payload["text"]}
+		}
+	}
+	fileIDs, ts, err := a.client.uploadFiles(ctx, uploads(m.Files), t.Channel, t.ThreadTS, message)
+	if err != nil {
 		return nil, err
 	}
-	return &chat.SentMessage{ID: resp.TS, ThreadID: threadID, Raw: resp.raw()}, nil
+	if ts == "" {
+		ts = "file-" + strings.Join(fileIDs, ",")
+	}
+	return &chat.SentMessage{ID: ts, ThreadID: threadID, Raw: map[string]any{"channel": t.Channel, "ts": ts, "files": fileIDs}}, nil
 }
 
 // PostChannelMessage implements chat.ChannelPoster: it posts at the top
@@ -97,6 +131,9 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	args, err := a.messageArgs(m)
 	if err != nil {
 		return nil, err
+	}
+	if md, ok := args["markdown_text"].(string); ok && utf16.Len(md) > maxMarkdownText {
+		return nil, fmt.Errorf("slack: editing %s: %w", messageID, ErrTooLong)
 	}
 	args["channel"], args["ts"] = t.Channel, messageID
 	var resp postResponse
@@ -310,6 +347,13 @@ func (a *Adapter) PublishHomeView(ctx context.Context, userID string, blocks []B
 
 // messageArgs renders a message's content as chat.postMessage arguments.
 func (a *Adapter) messageArgs(m chat.PostableMessage) (Args, error) {
+	if m.Native != nil {
+		blocks, ok := m.Native.([]Block)
+		if !ok {
+			return nil, fmt.Errorf("slack: a Native message is %T, not []slack.Block: %w", m.Native, chat.ErrNotSupported)
+		}
+		return Args{"blocks": blocks, "text": finalize(m.FallbackText, a.emoji)}, nil
+	}
 	if m.Card != nil {
 		blocks, err := CardToBlocks(m.Card, a.emoji)
 		if err != nil {
@@ -333,7 +377,7 @@ func (a *Adapter) messageArgs(m chat.PostableMessage) (Args, error) {
 // responseURLPayload renders a message for a response_url, which takes
 // mrkdwn text but not markdown_text.
 func (a *Adapter) responseURLPayload(m chat.PostableMessage) (map[string]any, error) {
-	if m.Card != nil {
+	if m.Card != nil || m.Native != nil {
 		args, err := a.messageArgs(m)
 		if err != nil {
 			return nil, err
@@ -355,7 +399,7 @@ func (a *Adapter) responseURLPayload(m chat.PostableMessage) (map[string]any, er
 func (a *Adapter) resolveMentions(ctx context.Context, threadID string, m chat.PostableMessage) (chat.PostableMessage, error) {
 	var text *string
 	switch {
-	case m.Card != nil || m.AST != nil:
+	case m.Card != nil || m.AST != nil || m.Native != nil:
 		return m, nil
 	case m.Markdown != "":
 		text = &m.Markdown
@@ -413,6 +457,40 @@ func (a *Adapter) resolveMentions(ctx context.Context, threadID string, m chat.P
 // userIDPattern matches a Slack user ID, which needs no resolving.
 var userIDPattern = regexp.MustCompile(`^[UW][A-Z0-9]+$`)
 
+// maxMarkdownText is the most markdown_text Slack takes in one message.
+const maxMarkdownText = 12000
+
+// splitMarkdown splits Markdown into pieces of at most limit characters at
+// paragraph or line breaks. A code block cut in two is closed at the end of
+// one piece and opened again at the start of the next.
+func splitMarkdown(md string, limit int) []string {
+	// Leave room for the fences added to a cut code block.
+	pieces := utf16.Split(md, limit-8)
+	open := ""
+	for i, piece := range pieces {
+		if open != "" {
+			piece = open + "\n" + piece
+		}
+		open = ""
+		for line := range strings.Lines(piece) {
+			trimmed := strings.TrimSpace(line)
+			if !strings.HasPrefix(trimmed, "```") {
+				continue
+			}
+			if open == "" {
+				open = trimmed
+			} else if trimmed == "```" {
+				open = ""
+			}
+		}
+		if open != "" {
+			piece += "\n```"
+		}
+		pieces[i] = piece
+	}
+	return pieces
+}
+
 // postResponse is the response of chat.postMessage and chat.update.
 type postResponse struct {
 	Response
@@ -426,7 +504,7 @@ func (r *postResponse) raw() map[string]any {
 }
 
 func hasContent(m chat.PostableMessage) bool {
-	return m.Text != "" || m.Markdown != "" || m.AST != nil || m.Card != nil
+	return m.Text != "" || m.Markdown != "" || m.AST != nil || m.Card != nil || m.Native != nil
 }
 
 func uploads(files []chat.FileUpload) []uploadFile {

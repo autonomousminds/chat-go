@@ -85,3 +85,21 @@ Twilio, not yet ported or different on purpose:
 - A typing indicator that fails returns its error instead of being
   swallowed, and `FetchMessage` returns an error for an unknown message
   instead of null.
+
+Go additions beyond the TypeScript SDK, made for genbi-backend's move to
+chat-go:
+
+- Cards take `Checkboxes` and `MultiSelect` in `Actions`, and Slack draws a
+  card's `TextInput` as an input block (TypeScript shows only its label).
+  A button pressed on the card gets every input's choice in `Values` and
+  `MultiValues`, on Slack and Teams.
+- `PostableMessage.Native` sends Block Kit blocks (Slack) or an Adaptive
+  Card (Teams) as they are.
+- Slack: files and their text go out as one message whose ts is returned;
+  Markdown over 12,000 characters is split over several messages (an edit
+  that long returns `ErrTooLong`); `Adapter.ForWorkspace` acts for a team
+  ID outside an event, and cached user names are kept per workspace.
+- Teams: `Adapter.OpenDMWith` opens a DM by tenant and service URL, for
+  users who have not written to the bot; file attachments carry a MIME type.
+- Twilio splits text over 1,600 characters instead of cutting it.
+- `UserInfo.TimeZone`, filled by Slack.

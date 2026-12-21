@@ -3,6 +3,11 @@
 // Twilio's, count message lengths.
 package utf16
 
+import (
+	"strings"
+	"unicode/utf8"
+)
+
 // Len returns the length of s in UTF-16 code units.
 func Len(s string) int {
 	n := 0
@@ -42,4 +47,35 @@ func width(r rune) int {
 		return 2
 	}
 	return 1
+}
+
+// Split splits text into pieces of at most limit code units, cutting at a
+// paragraph break in the second half of a piece if there is one, else at a
+// line break, else at the limit. Whitespace around each cut is dropped.
+// Text within the limit is one piece, even when empty.
+func Split(text string, limit int) []string {
+	var pieces []string
+	for Len(text) > limit {
+		head := Prefix(text, limit)
+		// A break in the first half would make too short a piece.
+		tooEarly := func(i int) bool { return i <= 0 || Len(head[:i]) < limit/2 }
+		cut := strings.LastIndex(head, "\n\n")
+		if tooEarly(cut) {
+			cut = strings.LastIndex(head, "\n")
+		}
+		if tooEarly(cut) {
+			cut = len(head)
+		}
+		if cut == 0 {
+			// limit is below one character's width; never loop forever.
+			_, size := utf8.DecodeRuneInString(text)
+			cut = size
+		}
+		pieces = append(pieces, strings.TrimRight(text[:cut], " \t\n\r"))
+		text = strings.TrimLeft(text[cut:], " \t\n\r")
+	}
+	if text != "" || len(pieces) == 0 {
+		pieces = append(pieces, text)
+	}
+	return pieces
 }

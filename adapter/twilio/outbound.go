@@ -17,11 +17,16 @@ import (
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
-// PostMessage sends m. Text is cut to 1600 characters. A card from a sender
+// PostMessage sends m. Text longer than 1600 characters is sent as several
+// messages, split at paragraph or line breaks where possible, with any
+// media on the first; the last message is returned. A card from a sender
 // that can send RCS becomes a rich card, and text otherwise. Attachments
 // are sent as MMS media by their public URLs; Twilio cannot upload files.
 // The SentMessage's Raw is the *Message resource.
 func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	if m.Native != nil {
+		return nil, chat.NotSupported("twilio", "Native messages")
+	}
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return nil, err
@@ -50,14 +55,23 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 		}
 		form.Add("MediaUrl", att.URL)
 	}
-	body := utf16.Prefix(a.renderText(m), MaxTextLength)
-	switch {
-	case body != "":
-		form.Set("Body", body)
-	case len(m.Attachments) == 0:
+	text := a.renderText(m)
+	if text == "" && len(m.Attachments) == 0 {
 		return nil, errEmptyMessage
 	}
-	return a.send(ctx, t, form)
+	var sent *chat.SentMessage
+	for i, piece := range utf16.Split(text, MaxTextLength) {
+		if i > 0 {
+			form = a.senderForm(t)
+		}
+		if piece != "" {
+			form.Set("Body", piece)
+		}
+		if sent, err = a.send(ctx, t, form); err != nil {
+			return nil, err
+		}
+	}
+	return sent, nil
 }
 
 // Template is a Twilio Content API template to send by its SID, such as an

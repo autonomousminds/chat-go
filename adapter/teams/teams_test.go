@@ -113,6 +113,28 @@ func TestMessageRepliesInConversation(t *testing.T) {
 	}
 }
 
+func TestOpenDMWithAnUnknownUser(t *testing.T) {
+	b := newTestBot(t, Config{})
+	if _, err := b.adapter.OpenDM(t.Context(), "29:new-user"); err == nil {
+		t.Fatal("OpenDM of a user the bot has not met in a multi-tenant app: want an error")
+	}
+	threadID, err := b.adapter.OpenDMWith(t.Context(), "aad-object-id", DMOptions{TenantID: "tenant-1", ServiceURL: b.api.srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	creates := b.api.callsTo("POST", "/v3/conversations")
+	if len(creates) != 1 {
+		t.Fatalf("created %d conversations, want 1", len(creates))
+	}
+	if c := creates[0].Body; c["tenantId"] != "tenant-1" || !strings.Contains(mustJSON(t, c["members"]), "aad-object-id") {
+		t.Errorf("conversation = %v", c)
+	}
+	th, err := DecodeThreadID(threadID)
+	if err != nil || th.ConversationID != "act-1" || th.ServiceURL != b.api.srv.URL {
+		t.Errorf("thread = %+v, %v", th, err)
+	}
+}
+
 func TestCardActionInvoke(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var got []chat.ActionEvent
@@ -143,6 +165,53 @@ func TestCardActionInvoke(t *testing.T) {
 	b.mustServe(b.activity(act))
 	if len(got) != 2 {
 		t.Fatalf("auto-submit delivered %d actions, want one per input", len(got))
+	}
+}
+
+func TestQuestionCardWithCheckboxes(t *testing.T) {
+	c := &card.Card{Title: "Which regions?", Children: []card.Child{
+		card.Actions{card.Checkboxes{ID: "regions", Label: "Regions", Options: []card.Option{{Label: "EU", Value: "eu"}, {Label: "US", Value: "us"}}, InitialOptions: []string{"eu"}}},
+		card.TextInput{ID: "notes", Label: "Anything else?", Optional: true},
+		card.Actions{card.Button{ID: "submit", Label: "Submit"}},
+	}}
+	ac, err := CardToAdaptiveCard(c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := mustJSON(t, ac)
+	for _, want := range []string{`"isMultiSelect":true`, `"value":"eu"`, `"type":"Input.Text"`, `"chatMultiInputs":["regions"]`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("card lacks %s: %s", want, got)
+		}
+	}
+
+	b := newTestBot(t, Config{})
+	var e *chat.ActionEvent
+	b.chat.OnAction("submit", func(_ context.Context, got *chat.ActionEvent) error { e = got; return nil })
+	act := invokeActivity("adaptiveCard/action", map[string]any{"action": map[string]any{"type": "Action.Submit",
+		"data": map[string]any{"actionId": "submit", "regions": "eu,us", "notes": "soon", multiInputsKey: []any{"regions"}}}})
+	b.mustServe(b.activity(act))
+	if e == nil {
+		t.Fatal("submit handler did not run")
+	}
+	if e.Values["notes"] != "soon" || strings.Join(e.MultiValues["regions"], "|") != "eu|us" {
+		t.Errorf("values = %v, multi = %v", e.Values, e.MultiValues)
+	}
+	if _, ok := e.Values[multiInputsKey]; ok {
+		t.Errorf("values carry the reserved key: %v", e.Values)
+	}
+}
+
+func TestNativeAdaptiveCard(t *testing.T) {
+	b := newTestBot(t, Config{})
+	ac := Object{"type": "AdaptiveCard", "version": "1.5", "body": []Object{{"type": "TextBlock", "text": "raw card"}}}
+	if _, err := b.adapter.PostMessage(t.Context(), ThreadID{ConversationID: "a:1xyz", ServiceURL: b.api.srv.URL, ConversationType: Personal}.String(), chat.PostableMessage{Native: ac, FallbackText: "raw"}); err != nil {
+		t.Fatal(err)
+	}
+	all := b.api.all()
+	last := all[len(all)-1]
+	if got := mustJSON(t, last.Body["attachments"]); !strings.Contains(got, "raw card") || !strings.Contains(got, adaptiveCardType) {
+		t.Errorf("attachments = %s", got)
 	}
 }
 

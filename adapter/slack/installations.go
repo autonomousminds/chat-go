@@ -198,6 +198,33 @@ func workspaceFrom(ctx context.Context) (workspace, bool) {
 	return w, ok
 }
 
+// ForWorkspace returns a context whose Slack calls act for the workspace
+// with team ID teamID: they use its installation's token, and data the
+// adapter caches, such as user names, is kept apart from other workspaces'.
+// Use it to act outside an event, such as posting a scheduled message. It
+// returns ErrNoInstallation when the app is not installed there. In an app
+// with a single BotToken it returns ctx unchanged.
+func (a *Adapter) ForWorkspace(ctx context.Context, teamID string) (context.Context, error) {
+	return a.forInstallation(ctx, teamID, "", false)
+}
+
+// ForEnterprise is ForWorkspace for an org-wide installation in an
+// Enterprise Grid organisation, by its enterprise ID.
+func (a *Adapter) ForEnterprise(ctx context.Context, enterpriseID string) (context.Context, error) {
+	return a.forInstallation(ctx, "", enterpriseID, true)
+}
+
+func (a *Adapter) forInstallation(ctx context.Context, teamID, enterpriseID string, enterprise bool) (context.Context, error) {
+	wctx, ok, err := a.resolveWorkspace(ctx, teamID, enterpriseID, enterprise)
+	if err != nil {
+		return ctx, err
+	}
+	if !ok {
+		return ctx, fmt.Errorf("slack: %s%s: %w", teamID, enterpriseID, ErrNoInstallation)
+	}
+	return wctx, nil
+}
+
 // resolveWorkspace finds the token for a request from teamID or, for an
 // org-wide install, enterpriseID, and returns a context that carries it. In
 // a single-workspace app it returns ctx unchanged. It reports false when the

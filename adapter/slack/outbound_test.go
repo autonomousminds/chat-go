@@ -1,0 +1,185 @@
+package slack
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/state/memory"
+)
+
+func TestFilesAndTextGoOutAsOneMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("files.getUploadURLExternal", func(url.Values) any {
+		return map[string]any{"ok": true, "upload_url": b.api.srv.URL + "/upload/F1", "file_id": "F1"}
+	})
+	b.api.respond("files.completeUploadExternal", func(url.Values) any {
+		return map[string]any{"ok": true, "files": []any{map[string]any{
+			"id": "F1", "shares": map[string]any{"public": map[string]any{"C1": []any{map[string]any{"ts": "1700000000.000700"}}}},
+		}}}
+	})
+	sent, err := b.adapter.PostMessage(t.Context(), "slack:C1:1700000000.000100", chat.PostableMessage{
+		Markdown: "Here is the **report**",
+		Files:    []chat.FileUpload{{Filename: "report.csv", Data: []byte("a,b\n1,2\n")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent.ID != "1700000000.000700" {
+		t.Errorf("ID = %q, want the sharing message's ts", sent.ID)
+	}
+	if posts := b.api.callsTo("chat.postMessage"); len(posts) != 0 {
+		t.Errorf("posted %d separate messages, want the text with the file", len(posts))
+	}
+	done := b.api.callsTo("files.completeUploadExternal")
+	if len(done) != 1 {
+		t.Fatalf("completed %d uploads, want 1", len(done))
+	}
+	args := done[0].Args
+	if args.Get("initial_comment") != "Here is the *report*" || args.Get("channel_id") != "C1" || args.Get("thread_ts") != "1700000000.000100" {
+		t.Errorf("completeUploadExternal args = %v", args)
+	}
+}
+
+func TestFileShareIsAwaited(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.adapter.client.shareWaits = []time.Duration{0, 0}
+	b.api.respond("files.getUploadURLExternal", func(url.Values) any {
+		return map[string]any{"ok": true, "upload_url": b.api.srv.URL + "/upload/F1", "file_id": "F1"}
+	})
+	infos := 0
+	b.api.respond("files.info", func(url.Values) any {
+		infos++
+		if infos < 2 {
+			return map[string]any{"ok": true, "file": map[string]any{"id": "F1"}}
+		}
+		return map[string]any{"ok": true, "file": map[string]any{
+			"id": "F1", "shares": map[string]any{"private": map[string]any{"G1": []any{map[string]any{"ts": "1700000000.000800"}}}},
+		}}
+	})
+	sent, err := b.adapter.PostMessage(t.Context(), "slack:G1:", chat.PostableMessage{
+		Files: []chat.FileUpload{{Filename: "a.png", Data: []byte("png")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent.ID != "1700000000.000800" {
+		t.Errorf("ID = %q after %d files.info calls", sent.ID, infos)
+	}
+}
+
+func TestLongMarkdownIsSplit(t *testing.T) {
+	b := newTestBot(t, Config{})
+	para := strings.Repeat("word ", 1000) // 5,000 characters
+	code := "```go\n" + strings.Repeat("x := 1\n", 800) + "```"
+	md := para + "\n\n" + para + "\n\n" + code
+	if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:1700000000.000100", chat.PostableMessage{Markdown: md}); err != nil {
+		t.Fatal(err)
+	}
+	posts := b.api.callsTo("chat.postMessage")
+	if len(posts) < 2 {
+		t.Fatalf("posted %d messages, want the text split", len(posts))
+	}
+	for i, p := range posts {
+		text := p.Args.Get("markdown_text")
+		if n := utf16.Len(text); n > maxMarkdownText {
+			t.Errorf("piece %d has %d characters", i, n)
+		}
+		if strings.Count(text, "```")%2 != 0 {
+			t.Errorf("piece %d leaves a code block open", i)
+		}
+		if p.Args.Get("thread_ts") != "1700000000.000100" {
+			t.Errorf("piece %d is not in the thread", i)
+		}
+	}
+	if _, err := b.adapter.EditMessage(t.Context(), "slack:C1:1700000000.000100", "1700000000.000500", chat.PostableMessage{Markdown: md}); !errors.Is(err, ErrTooLong) {
+		t.Errorf("editing to %d characters: err = %v, want ErrTooLong", len(md), err)
+	}
+}
+
+func TestForWorkspaceScopesCallsAndCaches(t *testing.T) {
+	api := newFakeSlack(t)
+	a := New(Config{
+		SigningSecret: testSigningSecret,
+		APIURL:        api.srv.URL + "/api/",
+		Installations: installations{"T1": {BotToken: "xoxb-t1"}, "T2": {BotToken: "xoxb-t2"}},
+	})
+	c, err := chat.New(t.Context(), chat.Config{
+		UserName: "bot",
+		Adapters: []chat.Adapter{a},
+		State:    memory.New(),
+		Logger:   slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Shutdown(context.Background()) })
+
+	if _, err := a.ForWorkspace(t.Context(), "T9"); !errors.Is(err, ErrNoInstallation) {
+		t.Errorf("ForWorkspace(T9): err = %v, want ErrNoInstallation", err)
+	}
+	ctx1, err := a.ForWorkspace(t.Context(), "T1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx2, err := a.ForWorkspace(t.Context(), "T2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cacheScope(ctx1) == cacheScope(ctx2) || cacheScope(ctx1) == "" {
+		t.Errorf("scopes %q and %q, want distinct", cacheScope(ctx1), cacheScope(ctx2))
+	}
+	if _, err := a.PostMessage(ctx2, "slack:C1:", chat.Text("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if posts := api.callsTo("chat.postMessage"); len(posts) != 1 || posts[0].Auth != "Bearer xoxb-t2" {
+		t.Errorf("posts = %+v, want one with T2's token", posts)
+	}
+	bare1, bare2 := WithToken(t.Context(), "xoxb-t1"), WithToken(t.Context(), "xoxb-t2")
+	if cacheScope(bare1) == cacheScope(bare2) || cacheScope(bare1) == "" {
+		t.Errorf("bare token scopes %q and %q, want distinct", cacheScope(bare1), cacheScope(bare2))
+	}
+}
+
+// installations is an InstallationStore over a map of team IDs.
+type installations map[string]Installation
+
+func (m installations) Installation(_ context.Context, id string, _ bool) (*Installation, error) {
+	inst, ok := m[id]
+	if !ok {
+		return nil, nil
+	}
+	return &inst, nil
+}
+
+func TestNativeBlocksAreSentAsTheyAre(t *testing.T) {
+	b := newTestBot(t, Config{})
+	blocks := []Block{{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": "raw *blocks*"}}}
+	if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.PostableMessage{Native: blocks, FallbackText: "raw blocks"}); err != nil {
+		t.Fatal(err)
+	}
+	posts := b.api.callsTo("chat.postMessage")
+	if len(posts) != 1 || !strings.Contains(posts[0].Args.Get("blocks"), "raw *blocks*") || posts[0].Args.Get("text") != "raw blocks" {
+		t.Errorf("posts = %+v", posts)
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.PostableMessage{Native: "nope"}); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("a Native string: err = %v, want ErrNotSupported", err)
+	}
+}
+
+func TestFetchUserHasTimeZone(t *testing.T) {
+	b := newTestBot(t, Config{})
+	u, err := b.adapter.FetchUser(t.Context(), "U1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.TimeZone != "Europe/Berlin" || u.FullName != "Alice A" {
+		t.Errorf("user = %+v", u)
+	}
+}

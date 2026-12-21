@@ -159,7 +159,12 @@ func New(cfg Config) *Adapter {
 	if cfg.EncryptionKey != "" {
 		a.key, a.keyErr = secret.DecodeKey(cfg.EncryptionKey)
 	}
-	a.client = &Client{httpClient: httpClient, apiURL: apiURL, token: a.defaultToken}
+	a.client = &Client{
+		httpClient: httpClient,
+		apiURL:     apiURL,
+		token:      a.defaultToken,
+		shareWaits: []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second},
+	}
 	return a
 }
 

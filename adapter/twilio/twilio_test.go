@@ -216,6 +216,35 @@ func TestStatusCallbacksAreNotMessages(t *testing.T) {
 	b.mustServe(form)
 }
 
+func TestLongTextIsSplitAtLineBreaks(t *testing.T) {
+	b := newTestBot(t, Config{})
+	first := strings.Repeat("a", 1000)
+	second := strings.Repeat("b", 1000)
+	sent, err := b.adapter.PostMessage(t.Context(), "twilio:%2B15550000001:%2B15550000002", chat.PostableMessage{
+		Text:        first + "\n" + second,
+		Attachments: []chat.Attachment{{Type: chat.AttachmentImage, URL: "https://example.com/a.png"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sends := b.api.callsTo("/2010-04-01/Accounts/AC123/Messages.json")
+	if len(sends) != 2 {
+		t.Fatalf("sent %d messages, want 2", len(sends))
+	}
+	if got := sends[0].Form.Get("Body"); got != first {
+		t.Errorf("first body has %d characters, want %d", len(got), len(first))
+	}
+	if got := sends[1].Form.Get("Body"); got != second {
+		t.Errorf("second body has %d characters, want %d", len(got), len(second))
+	}
+	if sends[0].Form.Get("MediaUrl") == "" || sends[1].Form.Get("MediaUrl") != "" {
+		t.Errorf("media should go with the first message only: %v, %v", sends[0].Form, sends[1].Form)
+	}
+	if sent == nil || sent.ID == "" {
+		t.Errorf("sent = %+v", sent)
+	}
+}
+
 func TestCardsBecomeRCSOrText(t *testing.T) {
 	b := newTestBot(t, Config{})
 	c := &card.Card{Title: "Deploy?", Children: []card.Child{

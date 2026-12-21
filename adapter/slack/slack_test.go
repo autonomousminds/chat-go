@@ -387,7 +387,7 @@ func newFakeSlack(t *testing.T) *fakeSlack {
 		},
 		"users.info": func(v url.Values) any {
 			return map[string]any{"ok": true, "user": map[string]any{
-				"id": v.Get("user"), "name": "alice", "real_name": "Alice A",
+				"id": v.Get("user"), "name": "alice", "real_name": "Alice A", "tz": "Europe/Berlin",
 				"profile": map[string]any{"display_name": "alice", "real_name": "Alice A"},
 			}}
 		},

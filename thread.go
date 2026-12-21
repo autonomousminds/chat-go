@@ -505,13 +505,13 @@ func (t *Thread) iterate(ctx context.Context, dir FetchDirection, limit int) ite
 // validate checks that exactly one body field is set.
 func (m PostableMessage) validate() error {
 	n := 0
-	for _, set := range []bool{m.Text != "", m.Markdown != "", m.AST != nil, m.Card != nil} {
+	for _, set := range []bool{m.Text != "", m.Markdown != "", m.AST != nil, m.Card != nil, m.Native != nil} {
 		if set {
 			n++
 		}
 	}
 	if n != 1 && !(n == 0 && len(m.Files) > 0) {
-		return fmt.Errorf("chat: a PostableMessage needs exactly one of Text, Markdown, AST or Card; %d are set", n)
+		return fmt.Errorf("chat: a PostableMessage needs exactly one of Text, Markdown, AST, Card or Native; %d are set", n)
 	}
 	return nil
 }
@@ -530,6 +530,8 @@ func (m PostableMessage) content() (string, *markdown.Root) {
 			text = card.FallbackText(m.Card)
 		}
 		return text, markdown.Doc(markdown.P(markdown.T(text)))
+	case m.Native != nil:
+		return m.FallbackText, markdown.Doc(markdown.P(markdown.T(m.FallbackText)))
 	}
 	return m.Text, markdown.Doc(markdown.P(markdown.T(m.Text)))
 }

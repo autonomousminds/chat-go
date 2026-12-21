@@ -108,24 +108,48 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, _ chat.Typin
 }
 
 // OpenDM opens a one-to-one chat with a user. Teams needs the user's
-// tenant, so the user must have written to the bot before, unless the app
-// is single-tenant.
+// tenant, which the adapter learns when the user writes to the bot; for a
+// user who has not, a single-tenant app uses its own tenant, and other apps
+// call OpenDMWith.
 func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
+	return a.OpenDMWith(ctx, userID, DMOptions{})
+}
+
+// DMOptions says where to open a one-to-one chat with a user the bot may
+// not have met.
+type DMOptions struct {
+	// TenantID is the user's Microsoft Entra tenant. Empty means the tenant
+	// learnt from the user's messages, else the app's own.
+	TenantID string
+	// ServiceURL is the Bot Connector service of the user's region. Empty
+	// means the one learnt from the user's messages, else
+	// https://smba.trafficmanager.net/teams.
+	ServiceURL string
+}
+
+// OpenDMWith opens a one-to-one chat with a user, by the user's Teams ID
+// ("29:…") or Microsoft Entra object ID, in the tenant and region opts
+// names. It needs no earlier message from the user, provided the app is
+// installed for them.
+func (a *Adapter) OpenDMWith(ctx context.Context, userID string, opts DMOptions) (string, error) {
 	host, err := a.hostOf()
 	if err != nil {
 		return "", err
 	}
-	serviceURL, err := stateString(ctx, host.State(), serviceURLKey(userID))
-	if err != nil {
-		return "", err
+	serviceURL, tenantID := opts.ServiceURL, opts.TenantID
+	if serviceURL == "" {
+		if serviceURL, err = stateString(ctx, host.State(), serviceURLKey(userID)); err != nil {
+			return "", err
+		}
 	}
-	tenantID, err := stateString(ctx, host.State(), tenantKey(userID))
-	if err != nil {
-		return "", err
+	if tenantID == "" {
+		if tenantID, err = stateString(ctx, host.State(), tenantKey(userID)); err != nil {
+			return "", err
+		}
 	}
 	tenantID = firstNonEmpty(tenantID, a.cfg.AppTenantID)
 	if tenantID == "" {
-		return "", fmt.Errorf("teams: opening a DM with %s: the user's tenant is unknown until they write to the bot", userID)
+		return "", fmt.Errorf("teams: opening a DM with %s: the user's tenant is unknown; pass it in DMOptions", userID)
 	}
 	serviceURL = firstNonEmpty(serviceURL, defaultServiceURL)
 	id, err := a.createConversation(ctx, serviceURL, userID, tenantID)
@@ -164,7 +188,16 @@ func (a *Adapter) FetchThread(_ context.Context, threadID string) (*chat.ThreadI
 func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage, withFiles bool) (Object, error) {
 	activity := Object{"type": "message"}
 	var attachments []Object
-	if m.Card != nil {
+	if m.Native != nil {
+		ac, ok := m.Native.(Object)
+		if !ok {
+			return nil, fmt.Errorf("teams: a Native message is %T, not a teams.Object Adaptive Card: %w", m.Native, chat.ErrNotSupported)
+		}
+		attachments = append(attachments, Object{"contentType": adaptiveCardType, "content": ac})
+		if m.FallbackText != "" {
+			activity["summary"] = m.FallbackText
+		}
+	} else if m.Card != nil {
 		ac, err := CardToAdaptiveCard(m.Card, a.emoji)
 		if err != nil {
 			return nil, err

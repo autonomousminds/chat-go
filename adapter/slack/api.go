@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -27,6 +28,11 @@ type Client struct {
 	httpClient *http.Client
 	apiURL     string
 	token      func(context.Context) (string, error)
+
+	// shareWaits are the pauses before each files.info call while Slack
+	// finishes sharing an upload, which it may do after
+	// files.completeUploadExternal returns.
+	shareWaits []time.Duration
 }
 
 // Args are the arguments of a Web API call. Strings, numbers and booleans
@@ -119,9 +125,10 @@ func (c *Client) call(ctx context.Context, method string, args Args, out any, to
 }
 
 // WithToken returns a context whose Slack calls use token. The adapter sets
-// it for each event from a workspace that installed the app (see
-// Installation); call it yourself to act for a given workspace outside an
-// event.
+// the token for each event from a workspace that installed the app (see
+// Installation). To act for a workspace outside an event, prefer
+// Adapter.ForWorkspace, which finds the token by team ID; data cached under
+// a bare token is kept apart by the token alone.
 func WithToken(ctx context.Context, token string) context.Context {
 	return context.WithValue(ctx, tokenKey{}, token)
 }
@@ -141,14 +148,17 @@ type uploadFile struct {
 }
 
 // uploadFiles shares files in channelID (and thread threadTS, if set)
-// using Slack's external upload flow, and returns their file IDs.
-func (c *Client) uploadFiles(ctx context.Context, files []uploadFile, channelID, threadTS string, blocks any) ([]string, error) {
+// using Slack's external upload flow, with message (initial_comment or
+// blocks, if any) as the text of the same message. It returns the file IDs
+// and the ts of the message that shares them, or "" when Slack has not
+// reported the share within a few seconds.
+func (c *Client) uploadFiles(ctx context.Context, files []uploadFile, channelID, threadTS string, message Args) ([]string, string, error) {
 	if len(files) == 0 {
-		return nil, nil
+		return nil, "", nil
 	}
 	token, err := c.tokenFor(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	type uploaded struct {
 		ID    string `json:"id"`
@@ -166,25 +176,25 @@ func (c *Client) uploadFiles(ctx context.Context, files []uploadFile, channelID,
 			args["alt_txt"] = f.altText
 		}
 		if err := c.Call(ctx, "files.getUploadURLExternal", args, &up); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if up.UploadURL == "" || up.FileID == "" {
-			return nil, &chat.PlatformError{Adapter: "slack", Op: "files.getUploadURLExternal", Err: errors.New("no upload URL in response")}
+			return nil, "", &chat.PlatformError{Adapter: "slack", Op: "files.getUploadURLExternal", Err: errors.New("no upload URL in response")}
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, up.UploadURL, bytes.NewReader(f.data))
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/octet-stream")
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return nil, &chat.PlatformError{Adapter: "slack", Op: "files.upload", Err: err}
+			return nil, "", &chat.PlatformError{Adapter: "slack", Op: "files.upload", Err: err}
 		}
 		io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseSize))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return nil, &chat.PlatformError{Adapter: "slack", Op: "files.upload", StatusCode: resp.StatusCode}
+			return nil, "", &chat.PlatformError{Adapter: "slack", Op: "files.upload", StatusCode: resp.StatusCode}
 		}
 		title := f.title
 		if title == "" {
@@ -196,17 +206,73 @@ func (c *Client) uploadFiles(ctx context.Context, files []uploadFile, channelID,
 	if threadTS != "" {
 		args["thread_ts"] = threadTS
 	}
-	if blocks != nil {
-		args["blocks"] = blocks
+	maps.Copy(args, message)
+	var done struct {
+		Response
+		Files []sharedFile `json:"files"`
 	}
-	if err := c.Call(ctx, "files.completeUploadExternal", args, nil); err != nil {
-		return nil, err
+	if err := c.Call(ctx, "files.completeUploadExternal", args, &done); err != nil {
+		return nil, "", err
 	}
 	ids := make([]string, len(shared))
 	for i, s := range shared {
 		ids[i] = s.ID
 	}
-	return ids, nil
+	if len(done.Files) > 0 {
+		if ts := done.Files[0].shareTS(channelID); ts != "" {
+			return ids, ts, nil
+		}
+	}
+	ts, err := c.awaitShare(ctx, ids[0], channelID)
+	return ids, ts, err
+}
+
+// sharedFile is a file as files.completeUploadExternal and files.info
+// describe it, with the messages that share it.
+type sharedFile struct {
+	ID     string `json:"id"`
+	Shares struct {
+		Public  map[string][]fileShare `json:"public"`
+		Private map[string][]fileShare `json:"private"`
+	} `json:"shares"`
+}
+
+type fileShare struct {
+	TS string `json:"ts"`
+}
+
+// shareTS returns the ts of the newest message sharing the file in
+// channelID, or "".
+func (f *sharedFile) shareTS(channelID string) string {
+	for _, shares := range []map[string][]fileShare{f.Shares.Public, f.Shares.Private} {
+		if list := shares[channelID]; len(list) > 0 {
+			return list[0].TS
+		}
+	}
+	return ""
+}
+
+// awaitShare polls files.info until fileID is shared in channelID and
+// returns the sharing message's ts, or "" if that takes too long.
+func (c *Client) awaitShare(ctx context.Context, fileID, channelID string) (string, error) {
+	for _, wait := range c.shareWaits {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(wait):
+		}
+		var info struct {
+			Response
+			File sharedFile `json:"file"`
+		}
+		if err := c.Call(ctx, "files.info", Args{"file": fileID}, &info); err != nil {
+			return "", err
+		}
+		if ts := info.File.shareTS(channelID); ts != "" {
+			return ts, nil
+		}
+	}
+	return "", nil
 }
 
 // fetchFile downloads a file Slack hosts. It sends the token only to

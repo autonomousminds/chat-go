@@ -2,6 +2,8 @@ package slack
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -18,6 +20,7 @@ type cachedUser struct {
 	Email       string `json:"email,omitempty"`
 	IsBot       bool   `json:"isBot,omitempty"`
 	RealName    string `json:"realName"`
+	TimeZone    string `json:"timeZone,omitempty"`
 }
 
 // FetchUser implements chat.UserFetcher.
@@ -32,7 +35,7 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 	}
 	return &chat.UserInfo{
 		UserID: userID, UserName: u.DisplayName, FullName: u.RealName,
-		Email: u.Email, AvatarURL: u.AvatarURL, IsBot: u.IsBot,
+		Email: u.Email, AvatarURL: u.AvatarURL, IsBot: u.IsBot, TimeZone: u.TimeZone,
 	}, nil
 }
 
@@ -67,6 +70,7 @@ func (a *Adapter) loadUser(ctx context.Context, host chat.Host, userID string) (
 			IsBot    bool   `json:"is_bot"`
 			Name     string `json:"name"`
 			RealName string `json:"real_name"`
+			TZ       string `json:"tz"`
 			Profile  struct {
 				DisplayName string `json:"display_name"`
 				RealName    string `json:"real_name"`
@@ -86,6 +90,7 @@ func (a *Adapter) loadUser(ctx context.Context, host chat.Host, userID string) (
 		Email:       p.Profile.Email,
 		IsBot:       p.IsBot,
 		RealName:    firstNonEmpty(p.RealName, p.Profile.RealName, display),
+		TimeZone:    p.TZ,
 	}
 	raw, _ := json.Marshal(u) // strings and a bool always encode
 	if err := host.State().Set(ctx, key, raw, userCacheTTL); err != nil {
@@ -134,10 +139,16 @@ func (a *Adapter) nameUserMentions(ctx context.Context, host chat.Host, text str
 // bareUserMention matches a user mention without a label, such as <@U123>.
 var bareUserMention = regexp.MustCompile(`<@[UW][A-Z0-9]+>`)
 
-// cacheScope separates cached data of different workspaces of one app.
+// cacheScope separates cached data of different workspaces of one app:
+// by installation for events and ForWorkspace, by a hash of the token for a
+// bare WithToken, and not at all for an app with one BotToken.
 func cacheScope(ctx context.Context) string {
 	if w, ok := workspaceFrom(ctx); ok && w.installationID != "" {
 		return w.installationID + ":"
+	}
+	if token, ok := TokenFrom(ctx); ok {
+		sum := sha256.Sum256([]byte(token))
+		return "token-" + hex.EncodeToString(sum[:8]) + ":"
 	}
 	return ""
 }

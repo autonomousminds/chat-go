@@ -214,3 +214,11 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(b)
 }
+
+func TestFileTypeMIME(t *testing.T) {
+	for in, want := range map[string]string{"pdf": "application/pdf", "PNG": "image/png", "": "", "nosuchtype": ""} {
+		if got := fileTypeMIME(in); got != want {
+			t.Errorf("fileTypeMIME(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -100,7 +100,13 @@ func (r *blockRenderer) child(child card.Child) ([]Block, error) {
 	case card.Chart:
 		return []Block{r.chart(c)}, nil
 	case card.TextInput:
-		return []Block{section(truncateMrkdwn(Escape(r.convertEmoji(c.Label)), sectionTextMax))}, nil
+		// An input block: its text reaches the handler of a button pressed
+		// on the message, in the action's Values.
+		b, err := r.modalChild(c)
+		if err != nil {
+			return nil, err
+		}
+		return []Block{b}, nil
 	}
 	if text := card.ChildFallbackText(child); text != "" {
 		return []Block{section(truncateMrkdwn(text, sectionTextMax))}, nil
@@ -134,6 +140,16 @@ func (r *blockRenderer) actions(a card.Actions) (Block, error) {
 			el = r.staticSelect(c)
 		case card.RadioSelect:
 			el = r.radioButtons(c)
+		case card.Checkboxes:
+			el, err = multiChoice("checkboxes", c.ID, c.Options, c.InitialOptions, checkboxOptionsMax, "mrkdwn")
+		case card.MultiSelect:
+			el, err = multiChoice("multi_static_select", c.ID, c.Options, c.InitialOptions, menuOptionsMax, "plain_text")
+			if err == nil {
+				setPlaceholder(el, c.Placeholder)
+				if c.MaxSelectedItems > 0 {
+					el["max_selected_items"] = c.MaxSelectedItems
+				}
+			}
 		default:
 			continue
 		}

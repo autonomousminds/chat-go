@@ -179,6 +179,9 @@ func (a *Adapter) markRead(ctx context.Context, phoneNumberID, messageID string,
 
 // send sends a message, as a reply to replyTo when it is set.
 func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMessage, replyTo string) (*chat.SentMessage, error) {
+	if m.Native != nil {
+		return nil, chat.NotSupported("whatsapp", "Native messages")
+	}
 	thread, err := outboundThread(threadID)
 	if err != nil {
 		return nil, err
@@ -322,27 +325,7 @@ func (a *Adapter) sendMessage(ctx context.Context, thread ThreadID, to recipient
 // SplitText splits text into pieces of at most 4096 characters, WhatsApp's
 // limit, cutting at a paragraph break in the second half of a piece if
 // there is one, else at a line break, else at the limit.
-func SplitText(text string) []string {
-	var chunks []string
-	for utf16.Len(text) > maxTextLength {
-		head := utf16.Prefix(text, maxTextLength)
-		// A break in the first half would make too short a piece.
-		tooEarly := func(i int) bool { return i == -1 || utf16.Len(head[:i]) < maxTextLength/2 }
-		cut := strings.LastIndex(head, "\n\n")
-		if tooEarly(cut) {
-			cut = strings.LastIndex(head, "\n")
-		}
-		if tooEarly(cut) {
-			cut = len(head)
-		}
-		chunks = append(chunks, strings.TrimRight(text[:cut], " \t\n\r"))
-		text = strings.TrimLeft(text[cut:], " \t\n\r")
-	}
-	if text != "" || len(chunks) == 0 {
-		chunks = append(chunks, text)
-	}
-	return chunks
-}
+func SplitText(text string) []string { return utf16.Split(text, maxTextLength) }
 
 // renderText renders the text of m in WhatsApp markup.
 func (a *Adapter) renderText(m chat.PostableMessage) string {

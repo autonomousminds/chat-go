@@ -28,11 +28,16 @@ const AutoSubmitActionID = "__auto_submit"
 // buttonSubmitKeys are the keys a button puts on its Action.Submit data.
 // Teams merges the card's inputs into the same object, so they are skipped
 // when reading the inputs of a button click.
-var buttonSubmitKeys = []string{"actionId", "msteams", "value"}
+var buttonSubmitKeys = []string{"actionId", "msteams", "value", multiInputsKey}
 
 // autoSubmitKeys are the keys on the added Submit's data. It carries no
 // value, so an input with that ID is a real input there.
-var autoSubmitKeys = []string{"actionId", "msteams"}
+var autoSubmitKeys = []string{"actionId", "msteams", multiInputsKey}
+
+// multiInputsKey names, on every Action.Submit of a card with checkboxes or
+// a multi-select, those inputs, whose choices Teams submits joined by
+// commas.
+const multiInputsKey = "chatMultiInputs"
 
 // CardToAdaptiveCard converts a card to an Adaptive Card, with emoji
 // placeholders as Unicode. A nil emoji resolver means the well-known emoji.
@@ -74,7 +79,34 @@ func CardToAdaptiveCard(c *card.Card, emoji *chat.EmojiResolver) (Object, error)
 	if len(r.actions) > 0 {
 		ac["actions"] = r.actions
 	}
+	if len(r.multiInputs) > 0 {
+		markMultiInputs(ac, r.multiInputs)
+	}
 	return ac, nil
+}
+
+// markMultiInputs adds the IDs of the multi-choice inputs to the data of
+// every Action.Submit in o, so that their choices can be split again.
+func markMultiInputs(o any, ids []string) {
+	switch v := o.(type) {
+	case Object:
+		if v["type"] == "Action.Submit" {
+			if data, ok := v["data"].(Object); ok {
+				data[multiInputsKey] = ids
+			}
+		}
+		for _, child := range v {
+			markMultiInputs(child, ids)
+		}
+	case []Object:
+		for _, child := range v {
+			markMultiInputs(child, ids)
+		}
+	case []any:
+		for _, child := range v {
+			markMultiInputs(child, ids)
+		}
+	}
 }
 
 // cardFallbackText renders a card as Markdown text, for notifications and
@@ -101,6 +133,7 @@ type cardRenderer struct {
 	inline          bool // draw buttons in place; see hasContentAfterButtons
 	actions         []Object
 	autoSubmitAdded bool
+	multiInputs     []string // IDs of inputs that take several choices
 }
 
 func (r *cardRenderer) child(child card.Child) ([]Object, error) {
@@ -166,6 +199,18 @@ func (r *cardRenderer) actionsBlock(a card.Actions) []Object {
 		case card.RadioSelect:
 			hasInputs = true
 			elems = append(elems, r.choiceSet(b.ID, b.Label, "", b.Options, b.InitialOption, b.Optional, "expanded"))
+		case card.Checkboxes:
+			hasInputs = true
+			r.multiInputs = append(r.multiInputs, b.ID)
+			set := r.choiceSet(b.ID, b.Label, "", b.Options, strings.Join(b.InitialOptions, ","), b.Optional, "expanded")
+			set["isMultiSelect"] = true
+			elems = append(elems, set)
+		case card.MultiSelect:
+			hasInputs = true
+			r.multiInputs = append(r.multiInputs, b.ID)
+			set := r.choiceSet(b.ID, b.Label, b.Placeholder, b.Options, strings.Join(b.InitialOptions, ","), b.Optional, "compact")
+			set["isMultiSelect"] = true
+			elems = append(elems, set)
 		}
 	}
 	switch {
@@ -385,7 +430,7 @@ func isButton(a card.Action) bool {
 
 func isInput(a card.Action) bool {
 	switch a.(type) {
-	case card.Select, card.RadioSelect:
+	case card.Select, card.RadioSelect, card.Checkboxes, card.MultiSelect:
 		return true
 	}
 	return false
@@ -408,6 +453,28 @@ func cardInputValues(data map[string]any, reserved []string) map[string]string {
 		return nil
 	}
 	return values
+}
+
+// cardMultiValues returns the choices of the multi-choice inputs an
+// Action.Submit payload names, split at commas, or nil.
+func cardMultiValues(data map[string]any) map[string][]string {
+	ids, _ := data[multiInputsKey].([]any)
+	multi := map[string][]string{}
+	for _, id := range ids {
+		key, _ := id.(string)
+		raw, ok := data[key].(string)
+		if key == "" || !ok {
+			continue
+		}
+		multi[key] = []string{}
+		if raw != "" {
+			multi[key] = strings.Split(raw, ",")
+		}
+	}
+	if len(multi) == 0 {
+		return nil
+	}
+	return multi
 }
 
 // submitValue returns a submitted string or number as a string.

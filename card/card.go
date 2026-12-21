@@ -53,8 +53,10 @@ type Child interface {
 	element
 }
 
-// An Action is an element of an Actions row: Button, LinkButton, Select or
-// RadioSelect.
+// An Action is an element of an Actions row: Button, LinkButton, Select,
+// RadioSelect, Checkboxes or MultiSelect. The choices of the inputs in a
+// card reach the handler of a button pressed on it, in ActionEvent.Values
+// and MultiValues, on platforms that support inputs in messages.
 type Action interface {
 	action()
 	element
@@ -274,6 +276,8 @@ func (Button) action()      {}
 func (LinkButton) action()  {}
 func (Select) action()      {}
 func (RadioSelect) action() {}
+func (Checkboxes) action()  {}
+func (MultiSelect) action() {}
 
 func (Text) kind() string       { return "text" }
 func (Image) kind() string      { return "image" }

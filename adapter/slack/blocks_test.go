@@ -141,6 +141,28 @@ func TestCardToBlocksFallsBackToText(t *testing.T) {
 	}
 }
 
+func TestQuestionCardHasInputs(t *testing.T) {
+	c := &card.Card{Title: "Which regions?", Children: []card.Child{
+		card.Actions{card.Checkboxes{ID: "regions", Label: "Regions", Options: []card.Option{{Label: "EU", Value: "eu"}, {Label: "US", Value: "us"}}, InitialOptions: []string{"eu"}}},
+		card.TextInput{ID: "notes", Label: "Anything else?", Optional: true},
+		card.Actions{card.Button{ID: "submit", Label: "Submit", Style: card.Primary}},
+	}}
+	blocks, err := CardToBlocks(c, emoji())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := mustJSONString(t, blocks)
+	for _, want := range []string{
+		`"type":"checkboxes"`, `"action_id":"regions"`, `"initial_options":[{`,
+		`"type":"input"`, `"type":"plain_text_input"`, `"action_id":"notes"`, `"optional":true`,
+		`"action_id":"submit"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("blocks lack %s: %s", want, got)
+		}
+	}
+}
+
 func TestCardToBlocksLimits(t *testing.T) {
 	sectionText := func(c card.Card) string {
 		blocks, err := CardToBlocks(&c, emoji())
@@ -164,8 +186,6 @@ func TestCardToBlocksLimits(t *testing.T) {
 		{"section", sectionText(text(strings.Repeat("b", 5000))), strings.Repeat("b", 2999) + "…"},
 		{"bold keeps its closing asterisk", sectionText(card.Card{Children: []card.Child{card.Text{Content: strings.Repeat("b", 5000), Style: card.Bold}}}),
 			"*" + strings.Repeat("b", 2997) + "…*"},
-		{"text input label never splits an entity", sectionText(card.Card{Children: []card.Child{card.TextInput{ID: "q", Label: strings.Repeat("<", 1000)}}}),
-			strings.Repeat("&lt;", 749) + "…"},
 		{"backs up before an unclosed link", sectionText(text(strings.Repeat("x", 2990) + " <https://example.com|docs>")), strings.Repeat("x", 2990) + " …"},
 		{"backs up before an entity in a link", sectionText(text(head + " <https://e.co?a=1&amp;b=2|docs>")), head + " …"},
 		{"closes an open fence", sectionText(text(fence + " <https://example.com/" + strings.Repeat("u", 200) + ">")), fence + " …\n```"},
@@ -212,3 +232,12 @@ func blocksJSON(t *testing.T, c *card.Card) string {
 }
 
 func emoji() *chat.EmojiResolver { return chat.NewEmojiResolver(nil) }
+
+func mustJSONString(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
