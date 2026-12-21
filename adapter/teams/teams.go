@@ -169,7 +169,7 @@ func New(cfg Config) *Adapter {
 		a.emoji = chat.NewEmojiResolver(nil)
 	}
 	a.tokens = &tokenSource{cfg: cfg, cloud: cloud, http: httpClient, now: func() time.Time { return a.now() }}
-	a.verifier = &tokenVerifier{appID: cfg.AppID, cloud: cloud, http: httpClient, now: func() time.Time { return a.now() }}
+	a.verifier = newTokenVerifier(cfg.AppID, cloud, httpClient, func() time.Time { return a.now() })
 	return a
 }
 

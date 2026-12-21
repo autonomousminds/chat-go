@@ -3,10 +3,9 @@ package slack
 import (
 	"regexp"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/emphasis"
 	"github.com/autonomousminds/chat-go/internal/mention"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -209,51 +208,9 @@ func applyEmphasis(text string) string {
 		i = end
 	}
 	markers := map[int]bool{}
-	findEmphasis(string(masked), '*', `_*\`, "_*", markers)
-	findEmphasis(string(masked), '~', "~", "~", markers)
-	if len(markers) == 0 {
-		return text
-	}
-	var b strings.Builder
-	for i := range len(text) {
-		b.WriteByte(text[i])
-		if markers[i] {
-			b.WriteByte(text[i])
-		}
-	}
-	return b.String()
-}
-
-// findEmphasis records in markers the positions of each pair of marker
-// characters that Slack formats: an opening marker not preceded by any of
-// notBefore, a run of text on one line that starts and ends with a non-space
-// character, and a closing marker not followed by any of notAfter.
-func findEmphasis(s string, marker byte, notBefore, notAfter string, markers map[int]bool) {
-	for open := 0; open < len(s); open++ {
-		if s[open] != marker || open > 0 && strings.IndexByte(notBefore, s[open-1]) >= 0 {
-			continue
-		}
-		// The content cannot hold the marker, so the closing marker is the
-		// next one on the line.
-		end := strings.IndexAny(s[open+1:], string(marker)+"\n")
-		if end <= 0 {
-			continue
-		}
-		closing := open + 1 + end
-		if s[closing] != marker {
-			continue
-		}
-		first, _ := utf8.DecodeRuneInString(s[open+1:])
-		last, _ := utf8.DecodeLastRuneInString(s[:closing])
-		if unicode.IsSpace(first) || unicode.IsSpace(last) {
-			continue
-		}
-		if closing+1 < len(s) && strings.IndexByte(notAfter, s[closing+1]) >= 0 {
-			continue
-		}
-		markers[open], markers[closing] = true, true
-		open = closing
-	}
+	emphasis.Find(string(masked), '*', `_*\`, "_*", markers)
+	emphasis.Find(string(masked), '~', "~", "~", markers)
+	return emphasis.Double(text, markers)
 }
 
 // convertSpecialMentions rewrites <!here>, <!channel>, <!everyone> and user
