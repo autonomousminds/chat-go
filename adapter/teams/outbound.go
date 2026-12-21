@@ -98,7 +98,7 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string
 }
 
 // StartTyping shows the typing indicator. Teams has no status line.
-func (a *Adapter) StartTyping(ctx context.Context, threadID, _ string) error {
+func (a *Adapter) StartTyping(ctx context.Context, threadID string, _ chat.TypingOptions) error {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return err

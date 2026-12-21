@@ -60,9 +60,8 @@ type Adapter interface {
 	// FetchThread returns details of a thread.
 	FetchThread(ctx context.Context, threadID string) (*ThreadInfo, error)
 
-	// StartTyping shows a typing indicator in the thread, with a status line
-	// such as "Searching…" where the platform shows one.
-	StartTyping(ctx context.Context, threadID, status string) error
+	// StartTyping shows a typing indicator in the thread.
+	StartTyping(ctx context.Context, threadID string, opts TypingOptions) error
 
 	// RenderMarkdown renders a Markdown tree in the platform's own markup.
 	RenderMarkdown(root *markdown.Root) string
@@ -154,6 +153,18 @@ func FromAST(root *markdown.Root) PostableMessage { return PostableMessage{AST: 
 
 // CardMessage returns a message holding a card.
 func CardMessage(c *card.Card) PostableMessage { return PostableMessage{Card: c} }
+
+// TypingOptions describe a typing indicator.
+type TypingOptions struct {
+	// Status is a line such as "Searching…", where the platform shows one.
+	Status string
+	// MessageID is the ID of the message the bot is answering, when known.
+	// Some platforms tie the indicator to it.
+	MessageID string
+	// InitiatorUserID is the ID of the user who sent that message, when
+	// known.
+	InitiatorUserID string
+}
 
 // FileUpload is a file to upload with a message.
 type FileUpload struct {

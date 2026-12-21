@@ -238,7 +238,11 @@ func (t *Thread) MergeState(ctx context.Context, fields map[string]any) error {
 // StartTyping shows a typing indicator, with a status such as "Searching…"
 // where the platform shows one. The next post clears it.
 func (t *Thread) StartTyping(ctx context.Context, status string) error {
-	if err := t.adapter.StartTyping(ctx, t.id, status); err != nil {
+	opts := TypingOptions{Status: status}
+	if t.current != nil {
+		opts.MessageID, opts.InitiatorUserID = t.current.ID, t.current.Author.UserID
+	}
+	if err := t.adapter.StartTyping(ctx, t.id, opts); err != nil {
 		return err
 	}
 	t.typing.Store(true)

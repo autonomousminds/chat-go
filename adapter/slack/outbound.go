@@ -256,7 +256,8 @@ func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
 // StartTyping implements chat.Adapter with an assistant thread status, the
 // "is thinking…" line Slack shows under a thread. It needs a thread and the
 // assistant:write scope; outside a thread it does nothing.
-func (a *Adapter) StartTyping(ctx context.Context, threadID, status string) error {
+func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.TypingOptions) error {
+	status := opts.Status
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return err

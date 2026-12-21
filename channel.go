@@ -68,7 +68,7 @@ func (ch *Channel) Schedule(ctx context.Context, m PostableMessage, at time.Time
 
 // StartTyping shows a typing indicator in the channel.
 func (ch *Channel) StartTyping(ctx context.Context, status string) error {
-	return ch.adapter.StartTyping(ctx, ch.id, status)
+	return ch.adapter.StartTyping(ctx, ch.id, TypingOptions{Status: status})
 }
 
 // MentionUser returns the markup that @-mentions a user.

@@ -102,6 +102,15 @@ func TestMessageGetsAReply(t *testing.T) {
 	if sends[1].Auth != "Bearer token" {
 		t.Errorf("Authorization = %q", sends[1].Auth)
 	}
+
+	// Outside a handler, typing finds the user's message in the history.
+	if err := b.adapter.StartTyping(t.Context(), got.ThreadID, chat.TypingOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	sends = b.api.callsTo("/v25.0/1234567890/messages")
+	if last := sends[len(sends)-1].Body; last["message_id"] != "wamid.1" || last["typing_indicator"] == nil {
+		t.Errorf("typing from history = %v", last)
+	}
 }
 
 func TestLongTextIsSplit(t *testing.T) {

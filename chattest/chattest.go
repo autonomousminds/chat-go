@@ -225,10 +225,10 @@ func (a *Adapter) FetchThread(_ context.Context, threadID string) (*chat.ThreadI
 }
 
 // StartTyping implements chat.Adapter.
-func (a *Adapter) StartTyping(_ context.Context, threadID, status string) error {
+func (a *Adapter) StartTyping(_ context.Context, threadID string, opts chat.TypingOptions) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.typing = append(a.typing, threadID+" "+status)
+	a.typing = append(a.typing, threadID+" "+opts.Status)
 	return nil
 }
 

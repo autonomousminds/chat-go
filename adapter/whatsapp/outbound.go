@@ -114,16 +114,20 @@ func (a *Adapter) react(ctx context.Context, threadID, messageID, emoji string) 
 	return err
 }
 
-// StartTyping shows the typing indicator, which WhatsApp ties to the
-// user's latest message and which also marks that message as read. It
-// does nothing when the thread's recorded history has no message from the
-// user. WhatsApp shows no status text.
+// StartTyping shows the typing indicator, which WhatsApp ties to a
+// message from the user and which also marks that message as read: the
+// message being answered, or else the user's latest in the thread's
+// recorded history. It does nothing when there is none. WhatsApp shows no
+// status text.
 //
 // See https://developers.facebook.com/documentation/business-messaging/whatsapp/typing-indicators
-func (a *Adapter) StartTyping(ctx context.Context, threadID, _ string) error {
+func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.TypingOptions) error {
 	thread, err := outboundThread(threadID)
 	if err != nil {
 		return err
+	}
+	if opts.MessageID != "" && opts.InitiatorUserID != a.cfg.PhoneNumberID {
+		return a.markRead(ctx, thread.PhoneNumberID, opts.MessageID, true)
 	}
 	host, err := a.hostOf()
 	if err != nil {
