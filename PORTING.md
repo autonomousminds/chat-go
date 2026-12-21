@@ -32,7 +32,8 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-instagram` (≈1.5k) | `adapter/instagram` | ✅ Signed webhooks and the subscription handshake; messages with attachments and story replies, quick replies and postbacks as actions, reactions; plain text with links written out, cut at 1,000 bytes without breaking a URL; cards as quick replies, generic or button templates, or text; files uploaded and sent first; `PostHumanAgentMessage`; `ErrWindowClosed` for the 24-hour window; profiles; history recorded by the Chat |
 | `adapter-gmail` (≈2.1k) | `adapter/gmail` | ✅ Label-based handoff: Pub/Sub pushes verified by ID token (or a custom verifier), `Watch` and `Sync` with the saved cursor, coalescing to the newest email of a conversation, durable delivered and failed receipts under the TypeScript state keys, a renewed sync lock, rescan of an expired cursor; replies with In-Reply-To and References, reply-all, recipient routes, `PostPrivate`, `Reply`, history paging, attachments restored from Gmail; the API client, MIME parsing and composing, and `Continuation` work without a Chat |
 | `adapter-x` (≈1.7k, without XChat) | `adapter/x` | ✅ Activity API webhooks with the CRC check and signature verification; mentions and DMs (batched DM deliveries, the bot's own echoes recognised without memory); replies chained under the latest mention and the bot's own replies, top-level posts on `x:public`, DMs by participant; plain text with links written out, cards as text; chunked image uploads for posts and DMs; edits, deletes and likes; streaming posted once complete; DM history from X, post history from a bounded cache; static token, token function or managed OAuth refresh with rotated tokens saved (optionally encrypted) in the state store |
-| `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
+| `adapter-twitch` (≈1.8k) | `adapter/twitch` | ✅ EventSub webhooks with signature and age checks, the subscription challenge and revocations; chat messages (structured mentions and replies to the bot, reply parents, shared-chat copies and the bot's own messages dropped) and whispers; one-line plain text cut at a word, tables as "Header: value" pairs, cards joined by " · "; replies, Twitch's drop reasons as `DroppedError`, moderator deletes, longer whispers to people who whispered first; app tokens minted and shared through the state store, user tokens static, from a function or refreshed and shared; renewal and one retry on a 401; `SubscribeToChat` and `SubscribeToWhispers` |
+| `adapter-web` | `adapter/web` | planned |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
 
 ## Translation rules
@@ -254,6 +255,19 @@ X, not yet ported or different on purpose:
 - A post that X reports missing with HTTP 200 and a resource-not-found
   problem counts as not found, as does a 404.
 - The cache's size budget is estimated from Go's byte sizes.
+
+Twitch, not yet ported or different on purpose:
+
+- Configuration is explicit: no `TWITCH_*` environment variables. A user
+  token provider is `Config.UserToken`.
+- App and user tokens are refreshed under a state lock (`internal/tokenstore`,
+  shared with X), and the saved user token is read again whenever the one
+  in memory is about to expire.
+- A whisper's sender is recorded in the state store before the whisper is
+  handled; when that fails, the webhook answers 503 so Twitch sends it
+  again, instead of logging and going on. Reading that record when sending
+  returns its error too.
+- Accepted notifications are answered with 204, not 200 "OK".
 
 Notion, not yet ported or different on purpose:
 
