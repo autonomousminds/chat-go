@@ -343,6 +343,9 @@ chat-go:
   activity's channel, as Microsoft's connector authentication asks.
 - Teams: `Adapter.OpenDMWith` opens a DM by tenant and service URL, for
   users who have not written to the bot; file attachments carry a MIME type.
+- Teams: the Submit button added to a card with inputs is left out when a
+  button follows them (TypeScript only looks for one in the same `Actions`
+  row, and shows two).
 - Twilio splits text over 1,600 characters instead of cutting it.
 - `UserInfo.TimeZone`, filled by Slack.
 - `Host.HandleMessage` and `Host.HandleAction` run handlers in the

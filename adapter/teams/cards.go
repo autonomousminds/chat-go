@@ -21,8 +21,8 @@ const (
 )
 
 // AutoSubmitActionID is the action ID of the Submit button the adapter adds
-// to a card that has selects but no buttons: Teams inputs don't submit on
-// their own as Slack's do.
+// to a card that has selects but no button with or below them: Teams inputs
+// don't submit on their own as Slack's do.
 const AutoSubmitActionID = "__auto_submit"
 
 // buttonSubmitKeys are the keys a button puts on its Action.Submit data.
@@ -49,7 +49,7 @@ func CardToAdaptiveCard(c *card.Card, emoji *chat.EmojiResolver) (Object, error)
 	if emoji == nil {
 		emoji = chat.NewEmojiResolver(nil)
 	}
-	r := &cardRenderer{emoji: emoji, inline: hasContentAfterButtons(c.Children)}
+	r := &cardRenderer{emoji: emoji, inline: hasContentAfterButtons(c.Children), submits: submitsInputs(c.Children)}
 	var body []Object
 	if c.Title != "" {
 		body = append(body, Object{"type": "TextBlock", "text": r.text(c.Title), "weight": "Bolder", "size": "Large", "wrap": true})
@@ -131,6 +131,7 @@ func cardFallbackText(c *card.Card, emoji *chat.EmojiResolver) string {
 type cardRenderer struct {
 	emoji           *chat.EmojiResolver
 	inline          bool // draw buttons in place; see hasContentAfterButtons
+	submits         bool // the card has a button for its selects; see submitsInputs
 	actions         []Object
 	autoSubmitAdded bool
 	multiInputs     []string // IDs of inputs that take several choices
@@ -185,11 +186,10 @@ func (r *cardRenderer) child(child card.Child) ([]Object, error) {
 // the body; buttons go to the action bar, or in place when r.inline.
 func (r *cardRenderer) actionsBlock(a card.Actions) []Object {
 	var buttons, elems []Object
-	hasButtons, hasInputs := false, false
+	hasInputs := false
 	for _, action := range a {
 		switch b := action.(type) {
 		case card.Button:
-			hasButtons = true
 			buttons = append(buttons, r.button(b))
 		case card.LinkButton:
 			buttons = append(buttons, r.linkButton(b))
@@ -221,7 +221,7 @@ func (r *cardRenderer) actionsBlock(a card.Actions) []Object {
 	}
 	// Every submit sends every input on the card, so one added Submit, in
 	// the action bar below all the inputs, serves them all.
-	if hasInputs && !hasButtons && !r.autoSubmitAdded {
+	if hasInputs && !r.submits && !r.autoSubmitAdded {
 		r.autoSubmitAdded = true
 		r.actions = append(r.actions, Object{"type": "Action.Submit", "title": "Submit", "data": Object{"actionId": AutoSubmitActionID}})
 	}
@@ -418,6 +418,26 @@ func hasContentAfterButtons(children []card.Child) bool {
 		}
 	}
 	return false
+}
+
+// submitsInputs reports whether the last of the card's selects has a button,
+// other than a link, next to it or below it, looking into sections.
+func submitsInputs(children []card.Child) bool {
+	submits := false
+	var walk func([]card.Child)
+	walk = func(cs []card.Child) {
+		for _, c := range cs {
+			switch c := c.(type) {
+			case card.Section:
+				walk(c)
+			case card.Actions:
+				button := slices.ContainsFunc(c, func(a card.Action) bool { _, ok := a.(card.Button); return ok })
+				submits = button || submits && !slices.ContainsFunc(c, isInput)
+			}
+		}
+	}
+	walk(children)
+	return submits
 }
 
 func isButton(a card.Action) bool {
