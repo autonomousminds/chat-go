@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 )
@@ -78,7 +79,13 @@ func (c *Client) Do(ctx context.Context, op, method, path string, body io.Reader
 		return &chat.PlatformError{Adapter: c.Adapter, Op: op, StatusCode: resp.StatusCode, Err: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return NewError(c.Adapter, op, resp.StatusCode, data)
+		err := NewError(c.Adapter, op, resp.StatusCode, data)
+		if rl, ok := err.(*chat.RateLimitError); ok {
+			if secs, perr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); perr == nil && secs > 0 {
+				rl.RetryAfter = time.Duration(secs) * time.Second
+			}
+		}
+		return err
 	}
 	if out == nil {
 		return nil

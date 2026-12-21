@@ -28,7 +28,8 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-gitlab` (≈1.9k) | `adapter/gitlab` | ✅ Webhooks verified by signing token (Standard Webhooks), secret token or a function; comments routed to their discussion, reactions (award emoji) both ways, internal and confidential notes kept out, file uploads, cards as Markdown, history, open merge requests as threads, `Request` for other API calls |
 | `adapter-linear` (≈2.7k) | `adapter/linear` | ✅ Signed webhooks with timestamp check, or a verifier function; comment threads (new, edited and deleted comments, reactions both ways) or agent sessions (prompts as mentions, response activities, thoughts as typing, streamed actions, errors and plans); API key, OAuth token, token function, client credentials (renewed, also after a 401), or OAuth installs per organization with encrypted, refreshed tokens; comment ownership checks, history, `GraphQL` for other calls. Every query is checked against Linear's published schema |
 | `adapter-notion` (≈2k) | `adapter/notion` | ✅ Signed webhooks with event dedupe and the verification handshake; comments on pages and on blocks, followed to their page; mention by name, every comment, or keywords; posting new discussions or replies (split at 1,900 characters), files and imported URLs as attachments, edits and deletes after an ownership check, streaming by timed edits, history both ways, a rate limiter and 429/529 retries, `Request` for other API calls |
-| `adapter-gmail`, `adapter-messenger`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
+| `adapter-messenger` (≈1.4k) | `adapter/messenger` | ✅ Signed Page webhooks and the subscription handshake; messages, postbacks (chat callback data or legacy payloads) and reactions; text cut at 2,000 characters; cards as generic or button templates, or text; streaming sent once complete; typing and mark-seen; profiles for thread names; history recorded by the Chat |
+| `adapter-gmail`, `adapter-instagram`, `adapter-x`, `adapter-twitch`, `adapter-web` | `adapter/...` | planned |
 | `catalog`, `create-chat-sdk` | not ported | JavaScript tooling |
 
 ## Translation rules
@@ -187,6 +188,19 @@ Linear, not yet ported or different on purpose:
   `fetchChannelInfo` are not ported; `FetchThread` has the issue.
 - Messages with files return `ErrNotSupported`. `Message.Text` is plain
   text, as everywhere in Go; the Markdown is in `Formatted` and `Raw`.
+
+Messenger, not yet ported or different on purpose:
+
+- Configuration is explicit: no `FACEBOOK_*` environment variables.
+  `Initialize` fails when it cannot learn the Page's ID and name, unless
+  `PageID` and `UserName` are given.
+- History is recorded by the Chat in the state store
+  (`Traits.PersistThreadHistory`), as for WhatsApp, instead of an in-memory
+  message cache, so it is shared between instances. Echoes are dropped.
+- Files and attachments return `ErrNotSupported` instead of being dropped.
+  A raw PSID is not accepted as a thread ID.
+- `fetchChannelInfo` is `FetchThread`; a profile the Page may not read
+  names the thread by ID, as in TypeScript, but other errors are returned.
 
 Notion, not yet ported or different on purpose:
 
