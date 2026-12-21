@@ -293,7 +293,9 @@ func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
 
 // StartTyping implements chat.Adapter with an assistant thread status, the
 // "is thinking…" line Slack shows under a thread. It needs a thread and the
-// assistant:write scope; outside a thread it does nothing.
+// assistant:write scope; outside a thread it does nothing. Under
+// Config.AgentView, typing without a status sets the thread's agent session
+// to processing instead.
 func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.TypingOptions) error {
 	status := opts.Status
 	t, err := DecodeThreadID(threadID)
@@ -302,6 +304,9 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.Ty
 	}
 	if t.ThreadTS == "" {
 		return nil
+	}
+	if a.cfg.AgentView && status == "" {
+		return a.SetSessionStatus(ctx, threadID, chat.SessionProcessing, opts.InitiatorUserID)
 	}
 	if status == "" {
 		status = "Typing..."
@@ -332,11 +337,15 @@ type SuggestedPrompt struct {
 	Message string `json:"message"`
 }
 
-// SetAssistantTitle sets the title of an assistant thread.
+// SetAssistantTitle sets the title of an assistant thread, or under
+// Config.AgentView of its agent session.
 func (a *Adapter) SetAssistantTitle(ctx context.Context, threadID, title string) error {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return err
+	}
+	if a.cfg.AgentView {
+		return a.renameSession(ctx, t.Channel, t.ThreadTS, title)
 	}
 	return a.client.Call(ctx, "assistant.threads.setTitle", Args{"channel_id": t.Channel, "thread_ts": t.ThreadTS, "title": title}, nil)
 }

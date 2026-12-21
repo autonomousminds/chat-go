@@ -74,6 +74,11 @@ type event struct {
 	// app_home_opened
 	Tab string `json:"tab"`
 
+	// agent_session_stopped and agent_session_title_changed
+	StreamingMessageTS []string `json:"streaming_message_ts"`
+	Title              string   `json:"title"`
+	PreviousTitle      string   `json:"previous_title"`
+
 	raw json.RawMessage
 }
 
@@ -97,6 +102,15 @@ func (a *Adapter) dispatchEvent(ctx context.Context, host chat.Host, ev *event) 
 		host.Go(ctx, func(ctx context.Context) error { return a.reactionEvent(ctx, host, ev) })
 	case "assistant_thread_started", "assistant_thread_context_changed":
 		a.assistantEvent(ctx, host, ev)
+	case "agent_session_stopped":
+		host.Go(ctx, func(ctx context.Context) error { return a.sessionStopped(ctx, host, ev) })
+	case "agent_session_title_changed":
+		if ev.ThreadTS != "" {
+			host.ProcessEvent(ctx, &chat.AgentSessionTitleChangedEvent{
+				Adapter: a, ThreadID: ThreadID{Channel: ev.Channel, ThreadTS: ev.ThreadTS}.String(),
+				ChannelID: ev.Channel, ThreadTS: ev.ThreadTS, UserID: ev.User, Title: ev.Title, PreviousTitle: ev.PreviousTitle,
+			})
+		}
 	case "app_home_opened":
 		host.ProcessEvent(ctx, &chat.AppHomeOpenedEvent{Adapter: a, ChannelID: ev.Channel, UserID: ev.User, Tab: ev.Tab})
 	}
@@ -124,13 +138,23 @@ func (a *Adapter) messageEvent(ctx context.Context, host chat.Host, ev *event) {
 	case ignoredSubtypes[ev.Subtype], ev.Channel == "", ev.TS == "":
 		return
 	}
-	threadID := threadIDForMessage(ev)
+	threadID := a.threadIDFor(ev)
 	host.Go(ctx, func(ctx context.Context) error {
+		newSession := a.cfg.AgentView && ev.ChannelType == "im" && ev.ThreadTS == ""
+		if newSession {
+			var err error
+			if threadID, err = a.sessionThread(ctx, host, ev, threadID); err != nil {
+				return err
+			}
+		}
 		m, err := a.parseMessage(ctx, host, ev, threadID)
 		if err != nil {
 			return err
 		}
 		host.ProcessMessage(ctx, a, threadID, m)
+		if newSession {
+			return a.titleSession(ctx, ev, m)
+		}
 		return nil
 	})
 }
@@ -144,7 +168,7 @@ func (a *Adapter) messageChanged(ctx context.Context, host chat.Host, ev *event)
 	inner.ChannelType = firstNonEmpty(inner.ChannelType, ev.ChannelType)
 	inner.TeamID = firstNonEmpty(inner.TeamID, ev.TeamID)
 	inner.raw = ev.raw
-	threadID := threadIDForMessage(inner)
+	threadID := a.threadIDFor(inner)
 	host.Go(ctx, func(ctx context.Context) error {
 		m, err := a.parseMessage(ctx, host, inner, threadID)
 		if err != nil {
@@ -173,7 +197,7 @@ func (a *Adapter) messageDeleted(ctx context.Context, host chat.Host, ev *event)
 		ref.ThreadTS = p.ThreadTS
 		ref.ChannelType = firstNonEmpty(p.ChannelType, ev.ChannelType)
 	}
-	threadID := threadIDForMessage(ref)
+	threadID := a.threadIDFor(ref)
 	e := chat.MessageDeletedEvent{
 		Adapter: a, ThreadID: threadID, ChannelID: "slack:" + ev.Channel,
 		MessageID: deleted, DeletedAt: parseTS(firstNonEmpty(ev.EventTS, ev.TS)), Raw: ev.raw,
@@ -248,13 +272,14 @@ func (a *Adapter) assistantEvent(ctx context.Context, host chat.Host, ev *event)
 	})
 }
 
-// threadIDForMessage maps a message, edit or delete onto its thread; all
-// three must agree. A top-level DM message belongs to the conversation, so
-// that a subscription on the DM (see OpenDM) catches it; a reply belongs to
-// its thread. In channels every message is its own thread until replied to.
-func threadIDForMessage(ev *event) string {
+// threadIDFor maps a message, edit or delete onto its thread; all three
+// must agree. A top-level DM message belongs to the conversation, so that a
+// subscription on the DM (see OpenDM) catches it; a reply belongs to its
+// thread. In channels, and in DMs under Config.AgentView, every message is
+// its own thread until replied to.
+func (a *Adapter) threadIDFor(ev *event) string {
 	ts := firstNonEmpty(ev.ThreadTS, ev.TS)
-	if ev.ChannelType == "im" {
+	if ev.ChannelType == "im" && !a.cfg.AgentView {
 		ts = ev.ThreadTS
 	}
 	return ThreadID{Channel: ev.Channel, ThreadTS: ts}.String()

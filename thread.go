@@ -84,7 +84,7 @@ func (t *Thread) post(ctx context.Context, m PostableMessage) (*PostedMessage, e
 		return nil, err
 	}
 	sent, err := t.adapter.PostMessage(ctx, t.id, m)
-	if terr := t.finishTyping(ctx); err == nil {
+	if terr := t.finishTyping(ctx, SessionActive); err == nil {
 		err = terr
 	}
 	if err != nil {
@@ -127,7 +127,7 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 	}
 	if s, ok := t.adapter.(Streamer); ok {
 		sent, err := s.Stream(ctx, t.id, untilDone(ctx, tapped), opts)
-		if terr := t.finishTyping(ctx); err == nil {
+		if terr := t.finishTyping(ctx, opts.SessionStatus); err == nil {
 			err = terr
 		}
 		if err != nil {
@@ -138,7 +138,7 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 		}
 	}
 	sent, m, err := t.fallbackStream(ctx, untilDone(ctx, tapped), opts)
-	if terr := t.finishTyping(context.WithoutCancel(ctx)); err == nil {
+	if terr := t.finishTyping(context.WithoutCancel(ctx), opts.SessionStatus); err == nil {
 		err = terr
 	}
 	if err != nil {
@@ -469,12 +469,15 @@ func (t *Thread) sentMessage(sent *SentMessage, m PostableMessage, replyTo *Mess
 	}
 }
 
-func (t *Thread) finishTyping(ctx context.Context) error {
+func (t *Thread) finishTyping(ctx context.Context, status SessionStatus) error {
 	if !t.typing.Swap(false) {
 		return nil
 	}
 	if s, ok := t.adapter.(TypingStopper); ok {
-		return s.StopTyping(ctx, t.id)
+		if status == "" {
+			status = SessionActive
+		}
+		return s.StopTyping(ctx, t.id, status)
 	}
 	return nil
 }

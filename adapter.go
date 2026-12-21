@@ -86,6 +86,9 @@ type Host interface {
 	ProcessReaction(ctx context.Context, e ReactionEvent)
 	// ProcessAction delivers a button press or select change.
 	ProcessAction(ctx context.Context, e ActionEvent)
+	// AbortTurn cancels the handler running in a thread, as Chat.AbortTurn
+	// does, for platforms where the user can stop a reply.
+	AbortTurn(ctx context.Context, threadID string) error
 	// HandleMessage and HandleAction are ProcessMessage and ProcessAction
 	// for platforms whose reply is the response to the request that
 	// delivered the message, such as a browser chat. They run the handlers
@@ -409,9 +412,10 @@ type ReadMarker interface {
 }
 
 // TypingStopper is implemented by adapters whose typing indicator must be
-// cleared explicitly.
+// cleared explicitly, such as an agent session whose state goes from
+// processing back to status (SessionActive when empty) when a reply ends.
 type TypingStopper interface {
-	StopTyping(ctx context.Context, threadID string) error
+	StopTyping(ctx context.Context, threadID string, status SessionStatus) error
 }
 
 // Mentioner is implemented by adapters with their own mention syntax. The

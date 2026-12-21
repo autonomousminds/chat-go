@@ -17,7 +17,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `chat/src/otel`, `telemetry.ts` | `otel`, `chat` (root) | ✅ `chat.Telemetry` (spans and decision events, no dependency) and `otel.New` on OpenTelemetry: the same span names, metric names, buckets and attributes as TypeScript |
 | `adapter-shared` | `internal/...` | 🟡 per helper, as adapters need them: `callback` (button data), `codefence`, `meta` (Meta webhooks), `secret`, `utf16` (platform length limits) |
 | `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | ✅ all pass the `statetest` conformance suite; redis uses go-redis (any `UniversalClient`), pg uses `database/sql` with any driver. ioredis needs no port. |
-| `adapter-slack` (16.5k) | `adapter/slack` | 🟡 core ported: webhooks, events, interactivity, slash commands, posting, cards, modals, fetching, multi-workspace installs, native streaming |
+| `adapter-slack` (16.5k) | `adapter/slack` | 🟡 core ported: webhooks, events, interactivity, slash commands, posting, cards, modals, fetching, multi-workspace installs, native streaming, agent view (agent sessions: per-message DM threads, processing/active states, Stop cancelling the turn, session titles and renames) |
 | `adapter-teams` (9k) | `adapter/teams` | 🟡 core ported: Bot Framework token checks, messages, edits, reactions, card actions, dialogs, typeahead, feedback, installs, posting, DMs, native streaming in 1:1 chats |
 | `adapter-whatsapp` (4k) | `adapter/whatsapp` | ✅ webhooks with signature checks, messages, media both ways, reply buttons and call-to-action cards, templates, reactions, typing and read receipts, delivery statuses, user-ID (BSUID) identity linking |
 | `adapter-twilio` (3k) | `adapter/twilio` | ✅ SMS, MMS, RCS and WhatsApp over Programmable Messaging: signed webhooks, media both ways, rich cards through the Content API (cached by hash, plain-text fallback), templates, button taps, typing on WhatsApp/RCS, two-way history. Voice (TwiML) not yet ported |
@@ -66,7 +66,7 @@ non-test TypeScript at the time the port started (December 2026).
   (background work already runs on its own context).
 - `new StreamingPlan(stream, opts)` → `Thread.Stream(ctx, chunks,
   StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` is
-  `EndWith`. `sessionStatus` waits on Slack agent sessions.
+  `EndWith`, `sessionStatus` is `SessionStatus`.
 - `null | undefined` → zero values, or pointers where "unset" differs from zero.
 
 ## Deferred
@@ -84,8 +84,13 @@ Known gaps, to close before calling the core complete:
 
 Slack, not yet ported:
 
-- Socket mode, Slack Code channels and agent view/sessions
-  (`session_status` on streams).
+- Socket mode and Slack Code channels.
+- Suggested prompts set from the configuration on thread open (the
+  adapter's `SetSuggestedPrompts` does it by hand), and the configured
+  default loading messages.
+- Agent view: a session's state is set and its errors returned, not
+  logged and skipped; the turn of a stopped session is cancelled before
+  the stop handlers run.
 - Link unfurl enrichment; parsing rich_text, layout blocks and legacy
   attachments into the message body.
 - Channel and user-group names for incoming `<#C…>` and `<!subteam^…>`
@@ -340,3 +345,7 @@ chat-go:
   users who have not written to the bot; file attachments carry a MIME type.
 - Twilio splits text over 1,600 characters instead of cutting it.
 - `UserInfo.TimeZone`, filled by Slack.
+- `Host.HandleMessage` and `Host.HandleAction` run handlers in the
+  caller's goroutine and return their error, for platforms whose reply is
+  the response to the request (the web adapter). TypeScript's
+  `processMessage` returns a promise the web adapter awaits.

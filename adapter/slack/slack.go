@@ -91,6 +91,21 @@ type Config struct {
 	// Slack ends a stream ten minutes after it starts. Zero means
 	// DefaultStreamSegmentMaxAge.
 	StreamSegmentMaxAge time.Duration
+
+	// AgentView turns on Slack's agent experience, the agent_view manifest
+	// mode. Each top-level direct message starts its own conversation, an
+	// agent session whose state Slack shows: processing while the bot
+	// works, active when it waits for the user. The user can stop a reply,
+	// which cancels the handler's context (see chat.AgentSessionStoppedEvent),
+	// and rename the session.
+	AgentView bool
+
+	// SessionTitle titles a new agent session from its first message.
+	// Nil means the message's first line, cut at 80 characters.
+	SessionTitle func(ctx context.Context, m *chat.Message) (string, error)
+
+	// NoSessionTitle leaves new agent sessions untitled.
+	NoSessionTitle bool
 }
 
 // Adapter is the Slack chat.Adapter. Create one with New.

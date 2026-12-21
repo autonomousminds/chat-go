@@ -212,7 +212,7 @@ func (s *nativeStream) finish(ctx context.Context) (*chat.SentMessage, error) {
 	if s.opts.FeedbackButtons {
 		blocks = append(blocks, feedbackButtons())
 	}
-	res, err := s.stop(ctx, "", nil, blocks)
+	res, err := s.stop(ctx, "", nil, blocks, s.finalStatus())
 	if err != nil {
 		switch {
 		case !s.rendered:
@@ -238,11 +238,19 @@ func (s *nativeStream) finish(ctx context.Context) (*chat.SentMessage, error) {
 		}
 		s.log.WarnContext(ctx, "slack: stream expired before stop; delivering the rest in a new message", "channel", s.thread.Channel)
 		s.startNextSegment(ctx, s.resolved[:s.flushed])
-		if res, err = s.stop(ctx, s.withSegmentPrefix(unconfirmed), nil, blocks); err != nil {
+		if res, err = s.stop(ctx, s.withSegmentPrefix(unconfirmed), nil, blocks, s.finalStatus()); err != nil {
 			return nil, err
 		}
 	}
 	return s.result(firstNonEmpty(res.TS, s.seg.ts), res), nil
+}
+
+// finalStatus is the agent session state a reply leaves.
+func (s *nativeStream) finalStatus() chat.SessionStatus {
+	if s.opts.SessionStatus == "" {
+		return chat.SessionActive
+	}
+	return s.opts.SessionStatus
 }
 
 // flushCommitted sends newly committed text: as a delta on the native
@@ -351,11 +359,11 @@ func (s *nativeStream) rotate(ctx context.Context, delta string) (string, error)
 		}
 	}
 	age := s.segmentAge()
-	_, err := s.stop(ctx, final, closing, nil)
+	_, err := s.stop(ctx, final, closing, nil, chat.SessionProcessing)
 	if code := platformCode(err); err != nil && closing != nil && code != "" && code != errStreamExpired && !slices.Contains(maybeApplied, code) {
 		// Slack rejected the task cards; the text is still buffered.
 		s.disableStructured(ctx, "task_update", err)
-		_, err = s.stop(ctx, "", nil, nil)
+		_, err = s.stop(ctx, "", nil, nil, chat.SessionProcessing)
 	}
 	switch {
 	case err == nil:
@@ -506,7 +514,10 @@ func (s *nativeStream) append(ctx context.Context, text string, chunks []map[str
 
 // stop finishes the segment with the buffer, text, chunks and blocks. On
 // failure the text stays buffered, so a retry sends it.
-func (s *nativeStream) stop(ctx context.Context, text string, chunks []map[string]any, blocks []Block) (*streamResponse, error) {
+//
+// Under Config.AgentView, status is the state the agent session is left in:
+// processing between segments of one reply, as the reply goes on.
+func (s *nativeStream) stop(ctx context.Context, text string, chunks []map[string]any, blocks []Block, status chat.SessionStatus) (*streamResponse, error) {
 	s.seg.buf += text
 	if s.seg.ts == "" {
 		if err := s.start(ctx, Args{}); err != nil {
@@ -517,6 +528,9 @@ func (s *nativeStream) stop(ctx context.Context, text string, chunks []map[strin
 	args["channel"], args["ts"] = s.thread.Channel, s.seg.ts
 	if len(blocks) > 0 {
 		args["blocks"] = blocks
+	}
+	if s.a.cfg.AgentView {
+		args["session_status"] = string(status)
 	}
 	var res streamResponse
 	if err := s.a.client.Call(ctx, "chat.stopStream", args, &res); err != nil {
