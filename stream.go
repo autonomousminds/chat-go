@@ -68,6 +68,11 @@ type StreamOptions struct {
 	// TaskDisplay chooses how task updates are drawn, on platforms that draw
 	// them.
 	TaskDisplay TaskDisplay
+	// EndWith is content in the platform's own format added to the message
+	// when the stream ends, such as Slack blocks with buttons. Platforms
+	// that cannot add it, or streams that fall back to post-and-edit,
+	// leave it out.
+	EndWith any
 }
 
 // TaskDisplay chooses how task updates are drawn.

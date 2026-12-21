@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"log/slog"
 	"regexp"
@@ -48,6 +49,9 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	id, err := DecodeThreadID(threadID)
 	if err != nil {
 		return nil, err
+	}
+	if _, ok := opts.EndWith.([]Block); opts.EndWith != nil && !ok {
+		return nil, fmt.Errorf("slack: StreamOptions.EndWith is %T, not []slack.Block: %w", opts.EndWith, chat.ErrNotSupported)
 	}
 	if opts.RecipientTeamID == "" {
 		if w, ok := workspaceFrom(ctx); ok {
@@ -198,11 +202,15 @@ func (s *nativeStream) run(ctx context.Context, chunks iter.Seq2[chat.StreamChun
 	return s.finish(ctx)
 }
 
-// finish stops the last segment, with the feedback buttons if asked for.
+// finish stops the last segment with the blocks of opts.EndWith, then the
+// feedback buttons if asked for.
 func (s *nativeStream) finish(ctx context.Context) (*chat.SentMessage, error) {
 	var blocks []Block
+	if end, ok := s.opts.EndWith.([]Block); ok {
+		blocks = append(blocks, end...)
+	}
 	if s.opts.FeedbackButtons {
-		blocks = []Block{feedbackButtons()}
+		blocks = append(blocks, feedbackButtons())
 	}
 	res, err := s.stop(ctx, "", nil, blocks)
 	if err != nil {
@@ -585,8 +593,8 @@ func (s *nativeStream) fallbackResult(ctx context.Context) (*chat.SentMessage, e
 	if s.fallbackMsg == nil {
 		return nil, nil
 	}
-	if s.opts.FeedbackButtons {
-		s.log.WarnContext(ctx, "slack: feedback buttons skipped; the stream fell back to post-and-edit", "channel", s.thread.Channel)
+	if s.opts.FeedbackButtons || s.opts.EndWith != nil {
+		s.log.WarnContext(ctx, "slack: stream-end blocks skipped; the stream fell back to post-and-edit", "channel", s.thread.Channel)
 	}
 	return &chat.SentMessage{
 		ID:       s.fallbackMsg.ID,

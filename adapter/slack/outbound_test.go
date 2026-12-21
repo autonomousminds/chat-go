@@ -2,6 +2,7 @@ package slack
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/url"
@@ -176,6 +177,53 @@ func TestNativeBlocksAreSentAsTheyAre(t *testing.T) {
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.PostableMessage{Native: "nope"}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("a Native string: err = %v, want ErrNotSupported", err)
+	}
+}
+
+func TestPlansAreDrawnAsPlanBlocks(t *testing.T) {
+	b := newTestBot(t, Config{})
+	th, err := b.chat.Thread("slack:C1:1700000000.000100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := chat.NewPlan(chat.PlanText("Looking"))
+	if err := th.PostPlan(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	task, err := p.AddTask(t.Context(), chat.AddTaskOptions{Title: chat.PlanText("Query"), Details: chat.PlanItems("orders", "refunds")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.UpdateTask(t.Context(), chat.PlanTaskUpdate{Output: chat.PlanMarkdown("**42** rows")}); err != nil {
+		t.Fatal(err)
+	}
+	posts, updates := b.api.callsTo("chat.postMessage"), b.api.callsTo("chat.update")
+	if len(posts) != 1 || len(updates) != 2 || p.ID() != "1700000000.000500" {
+		t.Fatalf("%d posts, %d updates, plan %q", len(posts), len(updates), p.ID())
+	}
+	if got := posts[0].Args; got.Get("thread_ts") != "1700000000.000100" || got.Get("text") != "Looking\n- (in_progress) Looking" {
+		t.Errorf("post args %v", got)
+	}
+	last := updates[1].Args
+	if last.Get("ts") != "1700000000.000500" || last.Get("text") != "Query\n- (complete) Looking\n- (in_progress) Query" {
+		t.Errorf("update args %v", last)
+	}
+	var blocks []map[string]any
+	if err := json.Unmarshal([]byte(last.Get("blocks")), &blocks); err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"tasks":[{"status":"complete","task_id":"` + p.Tasks()[0].ID + `","title":"Looking","type":"task_card"},` +
+		`{"details":{"elements":[{"elements":[{"elements":[{"text":"orders","type":"text"}],"type":"rich_text_section"},{"elements":[{"text":"refunds","type":"text"}],"type":"rich_text_section"}],"style":"bullet","type":"rich_text_list"}],"type":"rich_text"},` +
+		`"output":{"elements":[{"elements":[{"text":"42 rows","type":"text"}],"type":"rich_text_section"}],"type":"rich_text"},` +
+		`"status":"in_progress","task_id":"` + task.ID + `","title":"Query","type":"task_card"}],"title":"Query","type":"plan"}]`
+	if got, _ := json.Marshal(blocks); string(got) != want {
+		t.Errorf("blocks\n%s\nwant\n%s", got, want)
+	}
+
+	// A plan posted in a channel starts its own thread.
+	sent, err := b.adapter.PostPlan(t.Context(), "slack:C1", chat.NewPlan(chat.PlanText("Top")).Model())
+	if err != nil || sent.ThreadID != "slack:C1:1700000000.000500" {
+		t.Errorf("channel plan: %+v, %v", sent, err)
 	}
 }
 

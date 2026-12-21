@@ -6,11 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -151,6 +153,7 @@ func TestStreamAppendsToANativeStream(t *testing.T) {
 	text := strings.Repeat("Streaming words go here. ", 30) + "\n\nThe end."
 	sent, err := b.adapter.Stream(t.Context(), "slack:C1:1700000000.000100", words(text), chat.StreamOptions{
 		RecipientUserID: "U1", RecipientTeamID: "T0", FeedbackButtons: true,
+		EndWith: []Block{{"type": "context", "elements": []any{map[string]any{"type": "mrkdwn", "text": "AI answer"}}}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -166,11 +169,19 @@ func TestStreamAppendsToANativeStream(t *testing.T) {
 		t.Errorf("startStream args = %v", s)
 	}
 	stops := b.api.callsTo("chat.stopStream")
-	if len(stops) != 1 || !strings.Contains(stops[0].Args.Get("blocks"), "feedback_buttons") {
-		t.Fatalf("stopStream calls = %v, want one with feedback buttons", stops)
+	if len(stops) != 1 || !regexp.MustCompile(`"AI answer".*feedback_buttons`).MatchString(stops[0].Args.Get("blocks")) {
+		t.Fatalf("stopStream calls = %v, want one with the end blocks, then feedback buttons", stops)
 	}
 	if got := b.api.streamedText(); got != text {
 		t.Errorf("streamed text = %q, want %q", got, text)
+	}
+}
+
+func TestStreamRefusesForeignEndBlocks(t *testing.T) {
+	b := newTestBot(t, Config{})
+	_, err := b.adapter.Stream(t.Context(), "slack:C1:1700000000.000100", words("hi"), chat.StreamOptions{RecipientUserID: "U1", RecipientTeamID: "T0", EndWith: "nope"})
+	if !errors.Is(err, chat.ErrNotSupported) || len(b.api.callsTo("chat.startStream")) != 0 {
+		t.Errorf("err = %v", err)
 	}
 }
 

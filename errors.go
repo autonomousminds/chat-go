@@ -26,6 +26,12 @@ var (
 
 	// ErrUnauthorized means a webhook request failed signature verification.
 	ErrUnauthorized = errors.New("chat: webhook signature verification failed")
+
+	// ErrPlanNotPosted means a Plan was changed before it was posted.
+	ErrPlanNotPosted = errors.New("chat: plan is not posted")
+
+	// ErrUnknownTask means a Plan has no task with the ID given.
+	ErrUnknownTask = errors.New("chat: no such task in the plan")
 )
 
 // RateLimitError means the platform refused a request because too many were

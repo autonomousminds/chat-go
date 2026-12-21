@@ -11,7 +11,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `chat/src/types.ts`, `message.ts`, `errors.ts`, `emoji.ts` | `chat` (root) | ✅ |
 | `chat/src/cards.ts`, `modals.ts`, `jsx-runtime.ts` | `card` | ✅ builders, JSON, fallback text |
 | `chat/src/chat.ts`, `thread.ts`, `channel.ts` (≈6.5k) | `chat` (root), `chattest` | ✅ routing, dedupe, locks, drop/queue/debounce/burst/concurrent, turns and abort, modals, state |
-| `chat/src/streaming-markdown.ts`, `plan.ts`, `streaming-plan.ts` | `chat` (root), `markdown` | 🟡 streaming renderer and post-and-edit fallback done; plans not yet |
+| `chat/src/streaming-markdown.ts`, `plan.ts`, `streaming-plan.ts` | `chat` (root), `markdown` | ✅ streaming renderer, post-and-edit fallback, `Plan` (native on Slack, edited text elsewhere); `StreamingPlan` is `StreamOptions` |
 | `chat/src/history`, `transcripts.ts`, `thread-history.ts` | `history` | planned |
 | `chat/src/ai` | `ai` | planned |
 | `chat/src/otel` | `otel` | planned |
@@ -41,6 +41,15 @@ non-test TypeScript at the time the port started (December 2026).
   a goroutine tied to the Chat's lifetime unless the caller supplies its own
   `WaitUntil`.
 - JSX cards → typed builder functions in `card`.
+- `PostableObject` → typed methods: `Thread.PostPlan` and `Channel.PostPlan`
+  take a `*Plan`, and adapters draw plans through `PlanPoster` (typed
+  `PlanModel`, no `kind` string). Plan methods return `ErrPlanNotPosted`
+  where TypeScript returns `null`, and return edit errors instead of
+  logging them. `addTask({autoCompletePrevious: false})` is
+  `AddTaskOptions{KeepPrevious: true}`.
+- `new StreamingPlan(stream, opts)` → `Thread.Stream(ctx, chunks,
+  StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` is
+  `EndWith`. `sessionStatus` waits on Slack agent sessions.
 - `null | undefined` → zero values, or pointers where "unset" differs from zero.
 
 ## Deferred
@@ -51,7 +60,6 @@ Known gaps, to close before calling the core complete:
   `markdown.Heal` covers the common cases only.
 - Callback-URL receipts for buttons and modals.
 - Cancellation scopes beyond a single turn.
-- `PostableObject`, `Plan` and `StreamingPlan`.
 - The `history`/transcripts API, `ai` and `otel` packages.
 - `state/pg` does not yet check table grants at start-up, as the TypeScript
   adapter's `verifySchema` does.
