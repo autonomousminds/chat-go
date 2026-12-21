@@ -27,6 +27,7 @@ package whatsapp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -193,12 +194,31 @@ func (a *Adapter) RenderMarkdown(root *markdown.Root) string { return RenderMark
 
 // OpenDM returns the thread ID of the conversation between the configured
 // business number and the user, a phone number in international format
-// without "+" or a business-scoped user ID. WhatsApp only delivers free-form
-// messages within 24 hours of the user's last message; start other
-// conversations with SendTemplate.
-func (a *Adapter) OpenDM(_ context.Context, userID string) (string, error) {
+// without "+" or a business-scoped user ID. An identifier the user has
+// written from before leads to their existing conversation, even after a
+// change of number. A number its user has left returns an error wrapping
+// ErrNumberRetired, since it may belong to someone else now. WhatsApp only
+// delivers free-form messages within 24 hours of the user's last message;
+// start other conversations with SendTemplate.
+func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
 	if userID == "" || strings.Contains(userID, ":") {
 		return "", fmt.Errorf("whatsapp: invalid user ID %q: %w", userID, chat.ErrInvalidThreadID)
+	}
+	if host, err := a.hostOf(); err == nil {
+		s := host.State()
+		raw, err := s.Get(ctx, identityKey("alias", a.cfg.PhoneNumberID, userID))
+		if err != nil {
+			return "", fmt.Errorf("whatsapp: reading the alias of %s: %w", userID, err)
+		}
+		if raw != nil {
+			if err := json.Unmarshal(raw, &userID); err != nil {
+				return "", fmt.Errorf("whatsapp: decoding the alias of %s: %w", userID, err)
+			}
+		} else if retired, err := s.Get(ctx, identityKey("retired", a.cfg.PhoneNumberID, userID)); err != nil {
+			return "", fmt.Errorf("whatsapp: reading %s: %w", userID, err)
+		} else if retired != nil {
+			return "", fmt.Errorf("whatsapp: %s: %w", userID, ErrNumberRetired)
+		}
 	}
 	return ThreadID{PhoneNumberID: a.cfg.PhoneNumberID, UserID: userID}.String(), nil
 }

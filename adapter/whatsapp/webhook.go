@@ -2,12 +2,14 @@ package whatsapp
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -348,7 +350,12 @@ func (a *Adapter) resolve(ctx context.Context, host chat.Host, phoneNumberID str
 		source = in.From
 	}
 	fallback := firstNonEmpty(source, u.userID)
-	linked, err := a.link(ctx, host.State(), phoneNumberID, nonEmpty(source, u.bsuid, u.parent, u.phone), fallback, func(r route) route {
+	// The number a user changed from is no longer theirs.
+	retire := ""
+	if changed && source != u.phone {
+		retire = source
+	}
+	linked, err := a.link(ctx, host.State(), phoneNumberID, nonEmpty(source, u.bsuid, u.parent, u.phone), fallback, retire, func(r route) route {
 		next := route{BSUID: firstNonEmpty(u.bsuid, r.BSUID), Parent: firstNonEmpty(u.parent, r.Parent), Phone: firstNonEmpty(u.phone, r.Phone)}
 		if changed {
 			// A changed number without a new one means the user hides it now.
@@ -375,7 +382,7 @@ func (a *Adapter) applyUserIDUpdates(ctx context.Context, host chat.Host, phoneN
 			continue
 		}
 		// The previous ID is the fallback, so a thread keyed by it survives.
-		_, err := a.link(ctx, host.State(), phoneNumberID, ids, ids[0], func(r route) route {
+		_, err := a.link(ctx, host.State(), phoneNumberID, ids, ids[0], "", func(r route) route {
 			// The rotation means a new phone number: keep only the update's.
 			return route{BSUID: firstNonEmpty(up.UserID.Current, r.BSUID), Parent: firstNonEmpty(up.ParentUserID.Current, r.Parent), Phone: up.WaID}
 		})
@@ -388,7 +395,13 @@ func (a *Adapter) applyUserIDUpdates(ctx context.Context, host chat.Host, phoneN
 // link finds the canonical user of a set of equivalent identifiers, the
 // first one that already has an alias or else fallback, and stores the
 // aliases and the route that changed.
-func (a *Adapter) link(ctx context.Context, s chat.StateStore, phoneNumberID string, ids []string, fallback string, merge func(route) route) (identity, error) {
+//
+// A phone number the user has left, retire or the route's number before a
+// change, is unlinked: WhatsApp gives numbers to new people, who must not
+// land in the previous owner's conversation. The number is marked retired,
+// so its next user, even without an alias, gets a conversation of their
+// own, keyed by their business-scoped user ID when they have one.
+func (a *Adapter) link(ctx context.Context, s chat.StateStore, phoneNumberID string, ids []string, fallback, retire string, merge func(route) route) (identity, error) {
 	aliases := make([]string, len(ids))
 	userID := ""
 	for i, id := range ids {
@@ -405,8 +418,20 @@ func (a *Adapter) link(ctx context.Context, s chat.StateStore, phoneNumberID str
 			userID = aliases[i]
 		}
 	}
+	claimed := false // fallback is a retired number taken by a new user
 	if userID == "" {
 		userID = fallback
+		retired, err := s.Get(ctx, identityKey("retired", phoneNumberID, fallback))
+		if err != nil {
+			return identity{}, err
+		}
+		if retired != nil {
+			claimed = true
+			userID = fallback + "~" + rand.Text()[:8]
+			if i := slices.IndexFunc(ids, func(id string) bool { return id != fallback }); i >= 0 {
+				userID = ids[i]
+			}
+		}
 	}
 
 	routeKey := identityKey("route", phoneNumberID, userID)
@@ -421,13 +446,33 @@ func (a *Adapter) link(ctx context.Context, s chat.StateStore, phoneNumberID str
 		}
 	}
 	updated := merge(old)
+	if old.Phone != "" && old.Phone != updated.Phone {
+		retire = old.Phone
+	}
 
 	alias, _ := json.Marshal(userID) // a string always marshals
 	for i, id := range ids {
+		if id == retire {
+			continue
+		}
 		if aliases[i] != userID {
 			if err := s.Set(ctx, identityKey("alias", phoneNumberID, id), alias, 0); err != nil {
 				return identity{}, err
 			}
+		}
+	}
+	if claimed {
+		// The retired number has a new user now, whose alias it carries.
+		if err := s.Delete(ctx, identityKey("retired", phoneNumberID, fallback)); err != nil {
+			return identity{}, err
+		}
+	}
+	if retire != "" {
+		if err := s.Delete(ctx, identityKey("alias", phoneNumberID, retire)); err != nil {
+			return identity{}, err
+		}
+		if err := s.Set(ctx, identityKey("retired", phoneNumberID, retire), json.RawMessage("true"), 0); err != nil {
+			return identity{}, err
 		}
 	}
 	if updated != old {
@@ -471,8 +516,6 @@ func (a *Adapter) recipientOf(ctx context.Context, t ThreadID) recipient {
 	return recipient{To: t.UserID}
 }
 
-// identityKey is the state key of an alias or route, as the TypeScript SDK
-// names it.
 // rememberPress records the ID of a button press under the ID of the card
 // it answers, which the action carries: typing can only be shown on a
 // message from the user. A failure is logged, as typing is optional and
@@ -495,6 +538,8 @@ func pressKey(cardID string) string { return "whatsapp:press:" + cardID }
 // business may answer it.
 const pressTTL = 24 * time.Hour
 
+// identityKey is the state key of an alias, route or retired number. Aliases
+// and routes are named as the TypeScript SDK names them.
 func identityKey(kind, phoneNumberID, id string) string {
 	return "whatsapp:identity:" + kind + ":" + phoneNumberID + ":" + id
 }

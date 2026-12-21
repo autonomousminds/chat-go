@@ -95,10 +95,18 @@ Slack, not yet ported:
 - Configurable feedback buttons and caller-supplied stream-end blocks.
 - The mrkdwn parse budget beyond the 16 KiB length cap.
 
-WhatsApp differs from the TypeScript adapter in two small ways: a
-message's `Text` is plain text, as on every Go adapter, and emoji
-placeholders in a card are converted before its text is cut to WhatsApp's
-limits, not after.
+WhatsApp differs from the TypeScript adapter in these ways:
+
+- A message's `Text` is plain text, as on every Go adapter, and emoji
+  placeholders in a card are converted before its text is cut to
+  WhatsApp's limits, not after.
+- A phone number its user changes away from is unlinked from them and
+  marked retired, since WhatsApp reassigns numbers: its next user gets a
+  conversation of their own (keyed by their business-scoped user ID, or the
+  number with a suffix) instead of the previous owner's. A message still in
+  flight from the old number therefore starts a new conversation.
+- `OpenDM` follows a known identifier to the user's existing conversation,
+  and refuses a retired number with `ErrNumberRetired`.
 
 Teams, not yet ported:
 

@@ -10,6 +10,11 @@ import (
 // its ID.
 var ErrNoMessageID = errors.New("whatsapp: the API returned no message ID")
 
+// ErrNumberRetired is returned by OpenDM for a phone number whose user has
+// changed to another: WhatsApp may have given it to someone new. Reach the
+// user by their new number or their business-scoped user ID.
+var ErrNumberRetired = errors.New("whatsapp: the user of this phone number has changed to another number")
+
 // APIError is an error response from the Meta Graph API.
 //
 // The adapter returns throttling, by HTTP status or by Meta's error code,

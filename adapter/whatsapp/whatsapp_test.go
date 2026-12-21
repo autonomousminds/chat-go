@@ -272,6 +272,104 @@ func TestUsernameUsersAreAddressedByUserID(t *testing.T) {
 	}
 }
 
+func TestChangedNumberIsUnlinked(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var threadID string
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		threadID = th.ID()
+		_, err := th.Post(ctx, chat.Text("hi"))
+		return err
+	})
+	from := func(id, phone, userID string) {
+		t.Helper()
+		msg := textMessage(id, "hello")
+		msg["from"] = phone
+		contact := map[string]any{"profile": map[string]any{"name": "Someone"}, "wa_id": phone}
+		if userID != "" {
+			contact["user_id"] = userID
+		}
+		b.mustServeValue(map[string]any{
+			"messaging_product": "whatsapp",
+			"metadata":          map[string]any{"display_phone_number": "15550000000", "phone_number_id": "1234567890"},
+			"contacts":          []any{contact},
+			"messages":          []any{msg},
+		})
+	}
+	const owner = "whatsapp:1234567890:15551111111"
+	from("wamid.1", "15551111111", "")
+	if threadID != owner {
+		t.Fatalf("thread = %q", threadID)
+	}
+	// The owner moves to a new number.
+	b.mustServeValue(map[string]any{
+		"messaging_product": "whatsapp",
+		"metadata":          map[string]any{"display_phone_number": "15550000000", "phone_number_id": "1234567890"},
+		"messages": []any{map[string]any{
+			"id": "wamid.2", "from": "15551111111", "timestamp": "1766300000", "type": "system",
+			"system": map[string]any{"body": "User changed from 15551111111 to 15552222222", "wa_id": "15552222222", "type": "user_changed_number"},
+		}},
+	})
+	if _, err := b.adapter.OpenDM(t.Context(), "15551111111"); !errors.Is(err, ErrNumberRetired) {
+		t.Errorf("OpenDM of the old number: %v", err)
+	}
+	if id, err := b.adapter.OpenDM(t.Context(), "15552222222"); id != owner || err != nil {
+		t.Errorf("OpenDM of the new number = %q, %v", id, err)
+	}
+	from("wamid.3", "15552222222", "")
+	if threadID != owner {
+		t.Errorf("the owner's new number reached %q", threadID)
+	}
+	if sent := b.api.callsTo("/v25.0/1234567890/messages"); sent[len(sent)-1].Body["to"] != "15552222222" {
+		t.Errorf("reply went to %v", sent[len(sent)-1].Body["to"])
+	}
+
+	// Someone new gets the old number: a conversation of their own.
+	from("wamid.4", "15551111111", "US.newcomer")
+	if threadID != "whatsapp:1234567890:US.newcomer" {
+		t.Errorf("the old number's next user reached %q", threadID)
+	}
+	if sent := b.api.callsTo("/v25.0/1234567890/messages"); sent[len(sent)-1].Body["to"] != "15551111111" {
+		t.Errorf("reply went to %v", sent[len(sent)-1].Body["to"])
+	}
+	if id, err := b.adapter.OpenDM(t.Context(), "15551111111"); id != "whatsapp:1234567890:US.newcomer" || err != nil {
+		t.Errorf("OpenDM of the reassigned number = %q, %v", id, err)
+	}
+	from("wamid.5", "15552222222", "")
+	if threadID != owner {
+		t.Errorf("the owner reached %q", threadID)
+	}
+}
+
+func TestChangedNumberWithoutUserIDs(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var threadID string
+	b.chat.OnDirectMessage(func(_ context.Context, th *chat.Thread, _ *chat.Message) error { threadID = th.ID(); return nil })
+	send := func(m map[string]any) {
+		t.Helper()
+		b.mustServeValue(map[string]any{
+			"messaging_product": "whatsapp",
+			"metadata":          map[string]any{"display_phone_number": "15550000000", "phone_number_id": "1234567890"},
+			"messages":          []any{m},
+		})
+	}
+	m := textMessage("wamid.1", "hi")
+	send(m)
+	send(map[string]any{
+		"id": "wamid.2", "from": "15551234567", "timestamp": "1766300000", "type": "system",
+		"system": map[string]any{"wa_id": "15559999999", "type": "user_changed_number"},
+	})
+	send(textMessage("wamid.3", "who is this"))
+	first, _ := strings.CutPrefix(threadID, "whatsapp:1234567890:15551234567~")
+	if first == "" || first == threadID {
+		t.Fatalf("the old number's next user reached %q", threadID)
+	}
+	newcomer := threadID
+	send(textMessage("wamid.4", "me again"))
+	if threadID != newcomer {
+		t.Errorf("the newcomer's second message reached %q, not %q", threadID, newcomer)
+	}
+}
+
 func TestMediaIsDownloadedAndSent(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var att chat.Attachment
