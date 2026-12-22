@@ -113,6 +113,8 @@ func TestCodeBlocksEndWhereDiscordEndsThem(t *testing.T) {
 		{"```py\n>>> 2 + 2\n```\n>>> a\nb", "```py\n>>> 2 + 2\n```\n> a\n> b"},
 		{"> ```go\n> a()\n\n>>> b\n\n---", "> ```go\n> a()\n\n> b\n> \n> \\-\\-\\-"},
 		{"> ```go\n> ---\n---", "> ```go\n> ---\n\\-\\-\\-"},
+		{"> ```html\n > <div>\n<b>", "> ```html\n > <div>\n\\<b>"},
+		{" >```html\n><div>", " >```html\n><div>"},
 		{">>> a\n>>> b", "> a\n> \\>>> b"},
 		{"```go\r\na()\r\n```\r\n>>> b\r\nc", "```go\na()\n```\n> b\n> c"},
 	}

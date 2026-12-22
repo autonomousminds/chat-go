@@ -138,11 +138,11 @@ func unclosedCode(lines []string) []bool {
 	inCode := make([]bool, len(lines))
 	open, quoted := false, false
 	for i, line := range lines {
-		if quoted && !strings.HasPrefix(line, ">") {
+		if quoted && !quoteMarker.MatchString(line) {
 			open, quoted = false, false
 		}
 		if !open && openFence.MatchString(line) {
-			open, quoted = true, strings.HasPrefix(line, ">")
+			open, quoted = true, quoteMarker.MatchString(line)
 		}
 		inCode[i] = open
 	}
@@ -407,7 +407,8 @@ var (
 	backticks            = regexp.MustCompile("`+")
 	listMarker           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-*]|\d+\.)[ \t]+$`)
 	language             = regexp.MustCompile(`^[\w+\-.#]*$`)
-	openFence            = regexp.MustCompile("^(?:> )?[ \t]*```[^`\x00]*$")
+	quoteMarker          = regexp.MustCompile(`^ {0,3}>`) // as Markdown reads it
+	openFence            = regexp.MustCompile("^(?: {0,3}> ?)?[ \t]*```[^`\x00]*$")
 	indented             = regexp.MustCompile(`^(?:> )?(?: {4}| {0,3}\t)`)
 	markerLine           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-+*]|\d{1,9}[.)]|#{1,6}|=+|-+|(?:[-*_][ \t]*){3,}|~{3,}.*)[ \t]*$`)
 	marker               = regexp.MustCompile(`[-+*.)#=_~]`)
