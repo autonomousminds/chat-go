@@ -72,7 +72,11 @@ func bodyLinks(ev *event) []string {
 	}
 	if body := layoutParts(ev); body != nil {
 		for _, p := range body {
-			add(linkTokens(p.mrkdwn))
+			if p.links != nil {
+				add(p.links)
+			} else {
+				add(linkTokens(p.mrkdwn))
+			}
 		}
 		return urls
 	}

@@ -11,7 +11,7 @@ import (
 )
 
 // A part is a piece of what a message shows. Only one of its fields is set,
-// but for rich text, which has both mrkdwn and, for when that is too long to
+// but for rich text, which has mrkdwn, its links and, for when it is too long to
 // parse, literal.
 type part struct {
 	// mrkdwn is text with markup.
@@ -20,6 +20,8 @@ type part struct {
 	// anything; other punctuation stays as written.
 	literal string
 	table   *slackTable
+	// links are the addresses that rich text links to.
+	links []string
 }
 
 // slackTable is the content of a table block.
@@ -145,7 +147,7 @@ func layoutParts(ev *event) []part {
 				return nil
 			}
 			if text := richTextBlock(elements); strings.TrimSpace(text) != "" {
-				parts = append(parts, part{mrkdwn: labelTokens(text, ev.Text), literal: elementText(b)})
+				parts = append(parts, part{mrkdwn: labelTokens(text, ev.Text), literal: elementText(b), links: linkElements(b)})
 				hasText = true
 			}
 		case "section":

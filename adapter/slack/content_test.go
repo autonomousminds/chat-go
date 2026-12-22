@@ -341,7 +341,7 @@ func TestLinks(t *testing.T) {
 		{"text", `{"text":"<https://a.com|A> <https://b.com?x=1&amp;y=2> <https://a.com>"}`, []string{"https://a.com", "https://b.com?x=1&y=2"}},
 		{"rich text list", `{"text":"x","blocks":[{"type":"rich_text","elements":[{"type":"rich_text_list","elements":[{"type":"rich_text_section","elements":[{"type":"link","url":"https://a.com"}]}]}]}]}`, []string{"https://a.com"}},
 		{"layout blocks, not the fallback", `{"text":"<https://no.com>","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com>"}}]}`, []string{"https://a.com"}},
-		{"rich text among layout blocks", `{"text":"<https://no.com>","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com>"}},{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"link","url":"https://b.com","text":"B"}]}]}]}`, []string{"https://a.com", "https://b.com"}},
+		{"rich text among layout blocks", `{"text":"<https://no.com>","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com>"}},{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"link","url":"mailto:a@b.com","text":"B"}]}]},{"type":"section","text":{"type":"mrkdwn","text":"<https://c.com>"}}]}`, []string{"https://a.com", "mailto:a@b.com", "https://c.com"}},
 		{"attachment title", `{"text":"x","attachments":[{"title":"T","title_link":"https://a.com"}]}`, []string{"https://a.com"}},
 	}
 	for _, tt := range tests {
