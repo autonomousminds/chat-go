@@ -63,6 +63,9 @@ func TestStringKeepsTrees(t *testing.T) {
 		"[a\\]b](<c d> \"e\\\"f\")",
 	}
 	for _, tt := range mdastCases(t) {
+		if strings.Contains(tt.Markdown, "| 3\n") {
+			continue // a table is written with the same number of cells in every row
+		}
 		inputs = append(inputs, tt.Markdown)
 	}
 	inputs = append(inputs, "a[^1]\n\n[^1]: note", "\\[^1](x)", "> [!NOTE]\n> text")
@@ -152,6 +155,9 @@ func TestFinishKeepsText(t *testing.T) {
 		{"**bold", "**bold**"},
 		{"```\na *b", "```\na *b\n```"},
 		{"a\n--", "a\n--"},
+		{"https://a.b/?q=*c", "https://a.b/?q=*c"},
+		{"**a *", "**a** *"},
+		{"a *b\n--", "a *b*\n--"},
 		{"````\n```\nx\n```", "````\n```\nx\n```\n````"},
 		{"~~~\n> ~~~\n~~~\nafter", "~~~\n> ~~~\n~~~\nafter"},
 		{"> ~~~\n> > ~~~\n> ~~~\nafter", "> ~~~\n> > ~~~\n> ~~~\nafter"},
@@ -170,16 +176,29 @@ func TestFinishKeepsText(t *testing.T) {
 func TestHostileTextIsFast(t *testing.T) {
 	for _, s := range []string{
 		"[](", "([]", "[a](<", "[a](b \"", "](", "*\n_", "*a ", "**a *b_ ", "~a ", "a\n@",
-		"awww.", "www._", "www.\n!", "http://a(", "> ", "- ", "`", "<", "<!--", "|", "&",
+		"awww.", "www._", "www.\n!", "http://a(", "> ", "- ", "`", "<", "<!--", "<a ", "<a b='", "<a:", "[a](<b", "![a](b)[", "|", "&",
 	} {
-		text := strings.Repeat(s, 64<<10/len(s))
-		start := time.Now()
-		tree := markdown.Parse(text)
-		_ = markdown.String(tree)
-		_ = markdown.PlainText(tree)
-		_ = markdown.Heal(text)
-		if took := time.Since(start); took > 5*time.Second {
-			t.Errorf("64 KB of %q took %v", s, took)
+		read := func(size int) time.Duration {
+			text := strings.Repeat(s, size/len(s))
+			start := time.Now()
+			tree := markdown.Parse(text)
+			_ = markdown.String(tree)
+			_ = markdown.PlainText(tree)
+			_ = markdown.Heal(text)
+			return time.Since(start)
+		}
+		// Slow alone may be a busy machine. Slow, and slower still for more
+		// text, is not: twice the text may take twice as long, not four times.
+		slow := 0
+		for slow < 3 {
+			took := read(64 << 10)
+			if took < time.Second || took < 3*read(32<<10) {
+				break
+			}
+			slow++
+		}
+		if slow == 3 {
+			t.Errorf("reading %q many times takes more than linear time", s)
 		}
 	}
 }

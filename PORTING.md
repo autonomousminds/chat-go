@@ -555,7 +555,8 @@ trees it made, and the tests compare with them), except that:
 - Footnotes stay text, such as `[^1]`, and are written back unescaped, as are
   GitHub's `[!NOTE]` alerts.
 - A line break inside inline code or a heading becomes a space, line endings
-  become `\n`, and short table rows get their missing cells.
+  become `\n`. Short table rows get their missing cells; the cells a row has
+  beyond the header's are kept, as in TypeScript.
 - `_it_😀` is emphasis, as CommonMark asks.
 - Bare addresses that contain odd punctuation, such as `www.x.co<b`, may end
   at a different character.
@@ -567,7 +568,8 @@ trees it made, and the tests compare with them), except that:
 instead of its regular expressions. Unlike `remend` it closes code fences,
 shows an unfinished link as its label, leaves an unfinished HTML tag alone
 (`remend` cuts it, and with it text such as "a <b"), and looks only at the
-last block. `StreamRenderer.Finish` keeps an unfinished link as written.
+last block. It leaves out a marker with nothing after it yet, and brackets that
+may still become a link. `StreamRenderer.Finish` keeps both as written.
 
 The state stores:
 

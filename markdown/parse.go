@@ -160,8 +160,10 @@ func (c *converter) convert(n gast.Node) []Node {
 	case *gast.FencedCodeBlock:
 		lang, meta := "", ""
 		if info := n.Info; info != nil {
-			lang, meta, _ = strings.Cut(string(info.Segment.Value(c.source)), " ")
-			meta = unescape(strings.TrimSpace(meta))
+			lang = string(info.Segment.Value(c.source))
+			if i := strings.IndexAny(lang, " \t"); i >= 0 {
+				lang, meta = lang[:i], unescape(strings.TrimSpace(lang[i:]))
+			}
 		}
 		return []Node{&Code{Value: strings.TrimSuffix(c.lines(n), "\n"), Lang: unescape(lang), Meta: meta}}
 	case *gast.CodeBlock:

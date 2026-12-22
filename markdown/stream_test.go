@@ -44,6 +44,10 @@ func TestCommittable(t *testing.T) {
 		{"backticks inside a tilde fence", "~~~\n```\n*x", "~~~\n```\n*x"},
 		{"line being written in a quoted fence", "> ```\n> a", "> ```\n> a"},
 		{"line being written after a quoted fence", "> ```\n> a\n@ali", "> ```\n> a\n"},
+		{"address with an asterisk", "see https://a.b/?q=*c\nand\n", "see https://a.b/?q=*c\nand\n"},
+		{"address with underscores", "see https://a.b/_c/d\nand\n", "see https://a.b/_c/d\nand\n"},
+		{"HTML tag with an asterisk", "a <b title='*'>c\n", "a <b title='*'>c\n"},
+		{"marker left open in a link", "[a *b](https://c.d) e\n", "[a *b](https://c.d) e\n"},
 		{"longer fence", "````\n```\n| a |\n", "````\n```\n| a |\n"},
 	}
 	for _, tt := range tests {
@@ -137,15 +141,58 @@ func BenchmarkStreamRenderer(b *testing.B) {
 	}
 }
 
-// A long reply must not take longer per token than a short one.
+// A paragraph of many lines is read once, not again with every line.
+func TestStreamRendererGoesOnWhereItStopped(t *testing.T) {
+	for _, line := range []string{"plain *it* text\n", "2 *3 [a\n", "**`open\n"} {
+		var r StreamRenderer
+		for range 100 {
+			r.Push(line)
+			read := r.inline.pos
+			if r.inline.inCode {
+				read = r.inline.searched
+			}
+			if read != r.line || r.inlineBlock != 0 {
+				t.Fatalf("%q: read up to %d of %d", line, read, r.line)
+			}
+		}
+	}
+}
+
+// The state kept between lines must not change what is found.
+func TestCommittableInOnePieceOrLines(t *testing.T) {
+	for _, doc := range []string{
+		"a `b\nc` *d\ne* [f\ng](h \"i\nj\") k\n",
+		"a ![b\nc](d) **e [f*\ng](h) i** `` j\n` k`` l\n",
+		"[a](b \"c\nd\ne\" f *g\nh* i\n",
+	} {
+		var lines, whole StreamRenderer
+		for line := range strings.Lines(doc) {
+			lines.Push(line)
+		}
+		whole.Push(doc)
+		if a, b := lines.Committable(), whole.Committable(); a != b || a != doc {
+			t.Errorf("committed %q in lines and %q in one piece, want all of it", a, b)
+		}
+	}
+}
+
+// A long reply must not take longer per token than a short one. Slow alone may
+// be a busy machine, so a slow run is compared with one of half the length.
 func TestStreamRendererIsLinear(t *testing.T) {
-	started := time.Now()
-	var r StreamRenderer
-	for range 200_000 {
-		r.Push("*word* ")
-		_ = r.Committable()
+	stream := func(tokens int) time.Duration {
+		started := time.Now()
+		var r StreamRenderer
+		for range tokens {
+			r.Push("*word* ")
+			_ = r.Committable()
+		}
+		return time.Since(started)
 	}
-	if took := time.Since(started); took > 2*time.Second {
-		t.Errorf("streaming 1.4 MB on one line took %v", took)
+	for range 3 {
+		took := stream(200_000)
+		if took < time.Second || took < 3*stream(100_000) {
+			return
+		}
 	}
+	t.Error("streaming a line takes more than linear time")
 }

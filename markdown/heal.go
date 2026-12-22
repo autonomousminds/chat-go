@@ -1,6 +1,7 @@
 package markdown
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -30,21 +31,24 @@ func heal(s string, partial bool) string {
 	if partial {
 		tail = closeLinks(tail)
 	}
-	if closers := openMarkers(tail); closers != "" {
-		text := strings.TrimRight(tail, " \t\r\n")
-		_, lines, broken := strings.Cut(tail[len(text):], "\n")
-		tail = text + closers
-		if broken {
-			tail += "\n" + lines
-		}
+	var underline string
+	if end.underline {
+		line := strings.LastIndexByte(tail, '\n')
+		tail, underline = tail[:line], tail[line:]
 	}
+	tail = closeInline(tail, partial)
 	if partial && end.underline {
 		// A paragraph followed by "-" would show as a heading for as long as
 		// it takes the rest of the list item to arrive. A zero-width space
 		// makes the line text.
-		tail = strings.TrimRight(tail, " \t") + "\u200b"
+		underline = strings.TrimRight(underline, " \t") + "\u200b"
 	}
-	return head + tail
+	if strings.TrimSpace(tail) == "" && end.start < len(s) && startsUnderline(head[strings.LastIndexByte(head, '\n')+1:]) {
+		// So would an item that starts with a link of which nothing can be
+		// shown yet.
+		tail = "\u200b"
+	}
+	return head + tail + underline
 }
 
 // blockEnd describes where a partial document stops.
@@ -60,7 +64,7 @@ func scanBlocks(s string) blockEnd {
 		end    blockEnd
 		quotes int  // block quotes around the last line
 		para   bool // whether the last line is paragraph text
-		item   bool // whether that paragraph is in a list item
+		indent int  // the column of that paragraph if it starts a list item
 	)
 	for pos := 0; pos < len(s); {
 		next := len(s)
@@ -87,7 +91,7 @@ func scanBlocks(s string) blockEnd {
 		}
 
 		cutOff := !strings.HasSuffix(line, "\n")
-		end.underline = cutOff && para && !item && c.quotes == quotes && startsUnderline(line)
+		end.underline = cutOff && para && c.quotes == quotes && startsUnderline(line) && indentation(line) >= indent
 		switch {
 		case end.underline:
 		case text == "":
@@ -97,7 +101,10 @@ func scanBlocks(s string) blockEnd {
 		case text[0] == '|':
 			end.start, para = pos+c.width+lastCell(text), false
 		case !para || c.item || c.quotes != quotes:
-			end.start, para, item = pos+c.width, true, c.item
+			end.start, para, indent = pos+c.width, true, 0
+			if c.item {
+				indent = columns(line[:c.width])
+			}
 		}
 		quotes = c.quotes
 		pos = next
@@ -164,6 +171,15 @@ func startsUnderline(line string) bool {
 	}
 	return false
 }
+
+// indentation returns the column at which the text of line starts, after the
+// markers of block quotes.
+func indentation(line string) int {
+	return columns(line[:len(line)-len(strings.TrimLeft(line, "> \t"))])
+}
+
+// columns returns how wide s is when a tab counts as four spaces.
+func columns(s string) int { return len(s) + 3*strings.Count(s, "\t") }
 
 func isHeadingLine(text string) bool {
 	rest := strings.TrimLeft(text, "#")
@@ -285,7 +301,11 @@ func closeLinks(s string) string {
 			if end < 0 && open < lastLine {
 				break // a bracket that is just a bracket
 			}
-			if end >= 0 {
+			if end >= 0 && notLabel.MatchString(s[open:end+1]) {
+				break
+			}
+			// A label that ends the text may get its URL yet.
+			if end >= 0 && end+1 < len(s) {
 				if _, cut := destinationLen(s[end+1:]); !cut {
 					break
 				}
@@ -305,6 +325,10 @@ func closeLinks(s string) string {
 	}
 	return b.String()
 }
+
+// notLabel matches brackets that are a footnote's or a checked checkbox, not a
+// link's.
+var notLabel = regexp.MustCompile(`^\[(\^.*|[xX])\]$`)
 
 // matchBrackets returns, for each bracket in s, the index of its partner, or
 // -1 if it has none.
@@ -338,8 +362,20 @@ func destinationLen(s string) (n int, cut bool) {
 	if !strings.HasPrefix(s, "(") {
 		return 0, false
 	}
-	depth := 0
-	for i := 0; i < len(s); i++ {
+	start := 0
+	if strings.HasPrefix(s, "(<") {
+		// Between "<" and ">" a URL may hold spaces and parentheses.
+		end := strings.IndexAny(s[2:], ">\n")
+		if end < 0 {
+			return 0, true
+		}
+		if s[2+end] == '\n' {
+			return 0, false
+		}
+		start = 2 + end + 1
+	}
+	depth := min(start, 1) // the "(" is behind start
+	for i := start; i < len(s); i++ {
 		switch s[i] {
 		case '\\':
 			i++
@@ -366,7 +402,7 @@ func destinationLen(s string) (n int, cut bool) {
 			}
 			end := strings.IndexByte(rest[1:], quote)
 			if end < 0 {
-				return 0, true
+				return 0, len(rest) <= maxTitle
 			}
 			rest = strings.TrimLeft(rest[end+2:], " \t\n")
 			if rest == "" {
@@ -386,51 +422,182 @@ func destinationLen(s string) (n int, cut bool) {
 // quadratic time.
 const maxParens = 32
 
-// openMarkers returns what closes the emphasis, strikethrough and inline code
-// that s leaves open.
-func openMarkers(s string) string {
-	s = strings.TrimRight(s, " \t\r\n")
-	var (
-		open []marker
-		code string
-	)
-	for i := 0; i < len(s); {
-		n := 1
+// maxTitle is how much of a link's title may arrive before its end does. What
+// is longer is not waited for: it would be read again with every line.
+const maxTitle = 1024
+
+// closeInline closes the emphasis, strikethrough and inline code that s leaves
+// open. What s ends with that has no meaning yet, such as a "**" with nothing
+// after it, would keep a closing marker from working: it is left out if s is
+// partial, and moved after the closing markers if not.
+func closeInline(s string, partial bool) string {
+	text := strings.TrimRight(s, " \t\r\n")
+	var in inlineScanner
+	in.scan(text)
+	closers := ""
+	if in.inCode {
+		closers = openCode(text[in.pos:])
+	}
+	body := text
+	if closers == "" {
+		if in.inCode {
+			body = body[:in.pos]
+		}
+		body = trimLone(strings.TrimRight(body, " \t\r\n"))
+		in = inlineScanner{}
+		in.scan(body)
+	}
+	for _, m := range slices.Backward(in.open) {
+		if strings.Trim(body[m.end:], " \t\n*_~`") == "" {
+			continue // nothing to emphasise
+		}
+		if m.char == '~' && strings.Contains(closers, "~") {
+			continue // a "~~" closes the last one only
+		}
+		closers += strings.Repeat(string(m.char), m.n)
+	}
+	if closers == "" {
+		return s
+	}
+	rest := s[len(text):]
+	if !partial {
+		return body + closers + text[len(body):] + rest
+	}
+	// A space after the text could be the first of a hard line break.
+	if _, lines, broken := strings.Cut(rest, "\n"); broken {
+		return body + closers + "\n" + lines
+	}
+	return body + closers
+}
+
+// trimLone returns s without the backslash or the markers at its end that
+// have nothing after them.
+func trimLone(s string) string {
+	if n := len(s); n > 0 && s[n-1] == '\\' && !escapedAt(s, n-1) {
+		s = strings.TrimRight(s[:n-1], " \t\r\n")
+	}
+	if text := strings.TrimRight(s, "*_~"); text == "" || isSpace(text[len(text)-1]) {
+		s = strings.TrimRight(text, " \t\r\n")
+	}
+	return s
+}
+
+// An inlineScanner finds the inline markup that a text leaves open. It reads
+// as CommonMark does: code, addresses and HTML tags are literal, and emphasis
+// inside a link does not reach out of it.
+//
+// When the text has grown by whole lines, another scan goes on where the last
+// one stopped. The zero value is ready for a new text.
+type inlineScanner struct {
+	pos      int       // what is before it need not be read again
+	open     []marker  // emphasis and strikethrough
+	brackets []bracket // that have no partner
+	// inCode is whether a code span without an end starts at pos, and
+	// searched how far its end was looked for.
+	inCode   bool
+	searched int
+}
+
+// A bracket is a "[" that could start a link.
+type bracket struct {
+	at      int
+	image   bool
+	markers int // how many emphasis markers were open before it
+}
+
+// scan reads s from where the last scan stopped.
+func (in *inlineScanner) scan(s string) {
+	for in.pos < len(s) {
+		i, n := in.pos, 1
 		switch s[i] {
 		case '\\':
 			n = 2
 		case '`':
-			if n = codeSpanLen(s, i); i+n == len(s) {
-				code = openCode(s[i:])
+			if n = in.codeSpan(s); n == 0 {
+				return // the rest is code, so far
+			}
+		case '<':
+			n = max(n, len(tagOrAutolink.FindString(s[i:])))
+		case '[':
+			if len(in.brackets) < maxBlockLinks {
+				in.brackets = append(in.brackets, bracket{i, i > 0 && s[i-1] == '!', len(in.open)})
 			}
 		case ']':
-			size, _ := destinationLen(s[i+1:])
-			n += size
+			if n = in.closeBracket(s); n == 0 {
+				return // the rest is a URL, so far
+			}
 		case '*', '_', '~':
 			n = runLen(s, i)
-			open = delimit(open, s, i, n)
+			in.open = delimit(in.open, s, i, n)
 		case 'h', 'H', 'w', 'W':
+			// Underscores and asterisks are part of an address.
 			if startsURL(s[i:]) && (i == 0 || !isWordRune(rune(s[i-1]))) {
-				// Underscores and tildes are part of a URL.
-				if j := strings.IndexAny(s[i:], " \t\n<>*)]"); j >= 0 {
-					n = j
-				} else {
-					n = len(s) - i
-				}
+				n = max(n, bareURL(s[i:]))
 			}
 		}
-		i += n
+		in.pos += n
 	}
-	var b strings.Builder
-	b.WriteString(code)
-	for _, m := range slices.Backward(open) {
-		if strings.Trim(s[m.end:], " \t\n*_~`") == "" {
-			continue // nothing to emphasise yet
-		}
-		b.WriteString(strings.Repeat(string(m.char), m.n))
-	}
-	return b.String()
 }
+
+// firstOpen returns the offset of the first markup left open, or -1.
+func (in *inlineScanner) firstOpen() int {
+	first := -1
+	if in.inCode {
+		first = in.pos
+	}
+	if len(in.open) > 0 && (first < 0 || in.open[0].at < first) {
+		first = in.open[0].at
+	}
+	if len(in.brackets) > 0 && (first < 0 || in.brackets[0].at < first) {
+		first = in.brackets[0].at
+	}
+	return first
+}
+
+// codeSpan returns the length of the code span that starts at in.pos, or 0
+// if its end has not arrived.
+func (in *inlineScanner) codeSpan(s string) int {
+	run := leadingRun(s[in.pos:])
+	if !in.inCode {
+		in.inCode, in.searched = true, in.pos+len(run)
+	}
+	n := codeSpanEnd(s[in.searched:], run)
+	if n < 0 {
+		in.searched = len(s)
+		return 0
+	}
+	in.inCode = false
+	return in.searched + n - in.pos
+}
+
+// closeBracket handles the "]" at in.pos. It returns its length, with that of
+// the "(url)" after it if they end a link, or 0 if the URL is cut off.
+func (in *inlineScanner) closeBracket(s string) int {
+	last := len(in.brackets) - 1
+	if last < 0 {
+		return 1
+	}
+	n, cut := destinationLen(s[in.pos+1:])
+	if cut {
+		return 0
+	}
+	b := in.brackets[last]
+	in.brackets = in.brackets[:last]
+	if n == 0 {
+		return 1
+	}
+	in.open = in.open[:min(b.markers, len(in.open))]
+	if !b.image {
+		// A link cannot hold another, so what is open around it is text.
+		in.brackets = slices.DeleteFunc(in.brackets, func(b bracket) bool { return !b.image })
+	}
+	return 1 + n
+}
+
+// tagOrAutolink matches the HTML tag, or the address between "<" and ">",
+// that a text starts with. It does not follow a tag into the next line, which
+// may not have arrived.
+var tagOrAutolink = regexp.MustCompile(`^<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|/?[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][\w:.-]*(?:[ \t]*=[ \t]*(?:"[^"\n]*"|'[^'\n]*'|[^\s"'=<>` + "`" + `]+))?)*[ \t]*/?)>`)
 
 // openCode returns what closes the inline code that starts s, if it is open.
 func openCode(s string) string {
@@ -452,6 +619,7 @@ func openCode(s string) string {
 type marker struct {
 	char byte
 	n    int // the characters not used yet
+	at   int // where the run begins
 	end  int // where the text after it begins
 }
 
@@ -495,7 +663,7 @@ func delimit(open []marker, s string, i, n int) []marker {
 	case char == '*' && n == 1 && isWordRune(before) && isWordRune(after):
 		// More often a multiplication than emphasis.
 	default:
-		open = append(open, marker{char: char, n: n, end: i + runLen(s, i)})
+		open = append(open, marker{char: char, n: n, at: i, end: i + runLen(s, i)})
 	}
 	return open
 }
