@@ -52,7 +52,7 @@ func TestMessageContent(t *testing.T) {
 			name: "a divider above a table is not the text",
 			event: `{"text":"after","blocks":[{"type":"divider"},{"type":"table","rows":[[{"type":"raw_text","text":"x"}]]},
 				{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"after"}]}]}]}`,
-			want: "|   |\n| - |\n| x |\n\nafter",
+			want: "|     |\n| --- |\n| x   |\n\nafter",
 		},
 		{
 			name:  "a block of an unknown kind leaves the text",
