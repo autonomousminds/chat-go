@@ -1,0 +1,55 @@
+version: "2"
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - copyloopvar
+    - errcheck
+    - errorlint
+    - gocritic
+    - govet
+    - ineffassign
+    - misspell
+    - nilerr
+    - noctx
+    - revive
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+    - usestdlibvars
+    - wastedassign
+  settings:
+    errcheck:
+      # Closing something that was only read cannot lose data.
+      exclude-functions:
+        - (io.Closer).Close
+        - (io.ReadCloser).Close
+        - (*database/sql.Rows).Close
+        - (*github.com/redis/go-redis/v9.Client).Close
+    revive:
+      rules:
+        - name: exported
+        - name: package-comments
+        - name: receiver-naming
+        - name: context-as-argument
+        - name: error-naming
+        - name: error-strings
+        - name: indent-error-flow
+        - name: redefines-builtin-id
+        - name: unreachable-code
+    misspell:
+      ignore-rules: [noteable] # GitLab's word
+    staticcheck:
+      checks: ["all", "-QF1001", "-QF1002"] # matters of taste
+  exclusions:
+    rules:
+      # Tests may ignore what they do not check.
+      - path: _test\.go
+        linters: [bodyclose, errcheck, noctx, unparam]
+      # An example ends its process on the first error.
+      - path: ^examples/
+        text: exitAfterDefer
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

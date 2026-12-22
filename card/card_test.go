@@ -41,7 +41,7 @@ func TestCardJSONMatchesTypeScript(t *testing.T) {
 }
 
 func TestCardJSONRoundTrip(t *testing.T) {
-	min, initial := 1.0, 3.0
+	least, initial := 1.0, 3.0
 	cards := []*card.Card{
 		{
 			Title: "All", Subtitle: "elements", ImageURL: "https://example.com/i.png", Width: card.WidthFull,
@@ -78,7 +78,7 @@ func TestCardJSONRoundTrip(t *testing.T) {
 		Children: []card.ModalChild{
 			card.TextInput{ID: "t", Label: "T"},
 			card.DateInput{ID: "d", Label: "D", InitialValue: "2026-12-21"},
-			card.NumberInput{ID: "n", Label: "N", Min: &min, InitialValue: &initial},
+			card.NumberInput{ID: "n", Label: "N", Min: &least, InitialValue: &initial},
 			card.ExternalSelect{ID: "e", Label: "E", InitialOption: &card.Option{Label: "X", Value: "x"}, MinQueryLength: 2},
 			card.Checkboxes{ID: "c", Label: "C", Options: []card.Option{{Label: "A", Value: "a"}}, InitialOptions: []string{"a"}},
 			card.MultiSelect{ID: "m", Label: "M", Options: []card.Option{{Label: "A", Value: "a"}}, MaxSelectedItems: 2},

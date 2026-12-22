@@ -225,7 +225,8 @@ func (s *Store) Enqueue(_ context.Context, id string, entry chat.QueueEntry, max
 	if s.queues == nil {
 		s.queues = make(map[string][]chat.QueueEntry)
 	}
-	q := append(s.queues[id], entry)
+	q := s.queues[id]
+	q = append(q, entry)
 	if maxSize > 0 && len(q) > maxSize {
 		q = q[len(q)-maxSize:]
 	}

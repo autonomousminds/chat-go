@@ -304,11 +304,26 @@ type MemberJoinedChannelEvent struct {
 	InviterID string
 }
 
-func (e *AssistantThreadStartedEvent) EventAdapter() Adapter   { return e.Adapter }
-func (e *AssistantContextChangedEvent) EventAdapter() Adapter  { return e.Adapter }
-func (e *AgentSessionStoppedEvent) EventAdapter() Adapter      { return e.Adapter }
+// EventAdapter implements Event.
+func (e *AssistantThreadStartedEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *AssistantContextChangedEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *AgentSessionStoppedEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
 func (e *AgentSessionTitleChangedEvent) EventAdapter() Adapter { return e.Adapter }
-func (e *AppHomeOpenedEvent) EventAdapter() Adapter            { return e.Adapter }
-func (e *AppContextChangedEvent) EventAdapter() Adapter        { return e.Adapter }
-func (e *InstallationEvent) EventAdapter() Adapter             { return e.Adapter }
-func (e *MemberJoinedChannelEvent) EventAdapter() Adapter      { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *AppHomeOpenedEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *AppContextChangedEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *InstallationEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *MemberJoinedChannelEvent) EventAdapter() Adapter { return e.Adapter }
