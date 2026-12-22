@@ -40,6 +40,9 @@ type delivery struct {
 	// copies is how many times it may be in the queue, because the state store
 	// failed to say.
 	copies int
+	// maxQueue is the most messages that the queue may hold with it. Trying
+	// again does not change that.
+	maxQueue int
 }
 
 // place marks the message as placed and lets the next one go on.

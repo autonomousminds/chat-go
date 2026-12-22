@@ -79,12 +79,13 @@ func (q *threadQueue) accept(ctx context.Context, e QueueEntry, d *delivery) err
 		d.dropped = true
 		return nil
 	}
+	d.maxQueue = q.c.cfg.Concurrency.MaxQueueSize
 	return q.join(ctx, e, d)
 }
 
 // join puts e in the queue, and handles the queue if nobody has the lock.
 func (q *threadQueue) join(ctx context.Context, e QueueEntry, d *delivery) error {
-	if err := q.enqueue(ctx, e, q.c.cfg.Concurrency.MaxQueueSize, d); err != nil {
+	if err := q.enqueue(ctx, e, d); err != nil {
 		return err
 	}
 	d.place()
@@ -234,7 +235,8 @@ func (q *threadQueue) start(ctx context.Context, hb *heartbeat, own *ownEntry, d
 		// All messages wait in the store, where they survive a crash. A limit
 		// here would drop the ones left behind, which this holder is about to
 		// handle.
-		if err := q.enqueue(ctx, own.QueueEntry, math.MaxInt32, d); err != nil {
+		d.maxQueue = math.MaxInt32
+		if err := q.enqueue(ctx, own.QueueEntry, d); err != nil {
 			return nil, err
 		}
 		d.place()
@@ -440,9 +442,9 @@ func (q *threadQueue) waiting(ctx context.Context) bool {
 // enqueue puts e, the entry of the message of d, at the end of the queue. The
 // store may have queued e before a call failed, which d.copies counts. The next
 // one must not push another message out.
-func (q *threadQueue) enqueue(ctx context.Context, e QueueEntry, maxSize int, d *delivery) error {
+func (q *threadQueue) enqueue(ctx context.Context, e QueueEntry, d *delivery) error {
 	depth, err := insist(ctx, q.c, func() (int, error) {
-		depth, err := q.c.state.Enqueue(ctx, q.key, e, maxSize+min(d.copies, math.MaxInt32-maxSize))
+		depth, err := q.c.state.Enqueue(ctx, q.key, e, d.maxQueue+min(d.copies, math.MaxInt32-d.maxQueue))
 		if err != nil {
 			d.copies++
 		}

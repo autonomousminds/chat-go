@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -123,6 +124,37 @@ func TestMessageQueuedWithoutAnAnswerIsHandledOnce(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// More messages than fit in the queue were left behind in it, such as by
+// Shutdown. The next one drops none of them, also when the store is down as it
+// comes in.
+func TestOutageOnArrivalKeepsMessagesLeftBehind(t *testing.T) {
+	for _, strategy := range queueing {
+		t.Run(string(strategy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				state := &downStore{StateStore: memory.New(), failing: "Enqueue"}
+				bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: strategy, Debounce: time.Second, MaxQueueSize: 1}})
+				var handled atomic.Int32
+				bot.OnMessage(nil, func(_ context.Context, th *chat.Thread, _ *chat.Message) error {
+					handled.Add(int32(len(th.Skipped()) + 1))
+					return nil
+				})
+				for i := range 9 {
+					queue(t, state, "test:C1:T1", "test:C1:T1", fmt.Sprint(i))
+				}
+				state.down.Store(true)
+				time.AfterFunc(4*time.Second, func() { state.down.Store(false) })
+				a.Receive(t.Context(), "test:C1:T1", "new")
+				time.Sleep(time.Minute)
+				if got := handled.Load(); got != 10 {
+					t.Errorf("handled %d messages, want 10", got)
+				}
+				shutdown(t, bot)
+			})
+		})
 	}
 }
 
