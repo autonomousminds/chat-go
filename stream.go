@@ -269,7 +269,9 @@ func (s *editedStream) stopEditing() {
 }
 
 // finish leaves the whole reply in the thread. streamErr is what ended the
-// stream early, if anything.
+// stream early, if anything. When the platform refuses to blank the
+// placeholder of a reply without text, finish deletes it and returns a
+// message without an ID.
 func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessage, PostableMessage, error) {
 	t := s.thread
 	text := s.renderer.Text()
@@ -289,6 +291,9 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 		}
 		return nil, PostableMessage{}, streamErr
 	case empty:
+		if !s.canEdit {
+			return &SentMessage{ThreadID: t.id}, m, nil // there is no placeholder to replace
+		}
 		text = " "
 		m.Body = MarkdownBody(text)
 	}
@@ -306,7 +311,13 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 			t.chat.reportError(ctx, fmt.Errorf("chat: adding feedback buttons in %s: %w", t.id, err))
 			return s.msg, m, streamErr
 		}
-		if !empty && !errors.Is(err, ErrRateLimited) {
+		if empty {
+			if derr := deleteMessage(ctx, t.adapter, s.threadID(), s.msg.ID); derr != nil {
+				return s.msg, m, errors.Join(err, fmt.Errorf("chat: deleting the stream placeholder: %w", derr))
+			}
+			return &SentMessage{ThreadID: s.threadID()}, m, nil
+		}
+		if !errors.Is(err, ErrRateLimited) {
 			sent, rerr := s.repost(ctx, m)
 			if sent != nil {
 				t.chat.log.WarnContext(ctx, "chat: posted a streamed reply again because its last edit failed", "thread", t.id, "error", err)
@@ -417,8 +428,13 @@ func (c *Chat) untilDone(ctx context.Context, chunks iter.Seq2[StreamChunk, erro
 				yield(StreamChunk{}, context.Cause(ctx))
 				return
 			case <-p.ended:
-				if p.err != nil {
-					yield(StreamChunk{}, p.err)
+				err := p.err
+				if err == nil && ctx.Err() != nil {
+					// The source may have ended early because ctx did.
+					err = context.Cause(ctx)
+				}
+				if err != nil {
+					yield(StreamChunk{}, err)
 				}
 				return
 			case n := <-p.next:

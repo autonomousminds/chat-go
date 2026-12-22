@@ -111,6 +111,12 @@ The core differs from the TypeScript SDK in these ways:
 - When the last edit of a streamed reply fails, other than for a rate limit,
   the reply is posted as a new message and the unfinished one deleted. Slack
   refuses edits longer than one message, which used to lose the reply.
+- When a streamed reply has no text and the platform refuses to blank the
+  placeholder, the placeholder is deleted, and the history does not record a
+  message.
+- A reaction with a skin tone is the emoji without it, and one that lacks the
+  U+FE0F selector is recognised; `RawEmoji` keeps the platform's form. Emoji
+  placeholders may hold any name, such as `party-parrot`.
 - The identity resolver also runs for skipped messages.
 - The context of a modal outlives the modals pushed over it.
 - `Reply` and `PostEphemeral` clear the typing indicator, and a thread knows
@@ -218,6 +224,9 @@ Teams, different on purpose:
   the six oldest reactions.
 - Line breaks and paragraphs in a message's HTML become newlines, where
   TypeScript joins the words on either side.
+- Formatted HTML text reads the same as in Teams: nested formatting, spaces
+  inside `<b>` and code blocks survive, and formatting Markdown can't express
+  is dropped, where TypeScript shows the asterisks.
 - Dialogs can have `Checkboxes` and `MultiSelect`, a disabled button is
   drawn as text, since Teams would let it be pressed, and an updated dialog without a title is called "Dialog".
 
@@ -283,6 +292,11 @@ Google Chat, not yet ported or different on purpose:
 - A subscription about to expire is renewed and a suspended one is
   reactivated, since Google allows an app only one per space. A failed
   operation is returned as an error.
+- The reminders Google sends before a subscription expires renew it, so that
+  a space where nobody writes for a day is still heard. TypeScript ignores
+  them.
+- All text between code fences is code, also on the line of the opening one,
+  and lines of dashes stay text. TypeScript drops both.
 - Editing a message to a card clears the text it had.
 - Batched Workspace Events (`message.v1.batchCreated` and those of
   reactions), which Google sends in place of single ones when several happen
@@ -473,6 +487,8 @@ Gmail, not yet ported or different on purpose:
 - `postEphemeral` is `PostPrivate(ctx, threadID, address, m)`. The Chat's
   ephemeral fallback opens a recipient route, so it starts a new email
   instead of staying in the thread.
+- Markdown is sent as written. TypeScript parses it and writes it again,
+  which puts backslashes such as `5 \* 3` in a plain text email.
 - The Chat runs handlers in the background, so a handler that fails is not
   recorded as a `handler` failure: its error goes to `Config.OnError`, and
   the email counts as delivered.
@@ -547,6 +563,8 @@ Web, not yet ported or different on purpose:
 - Cross-origin requests must be `application/json`, for messages as well as
   actions.
 - A turn stopped by `AbortTurn` ends the response normally.
+- Editing a card that is already in the response does not end the text being
+  streamed, as for tasks.
 - Requests are identified before their body is read, only POST is served,
   and bodies are capped by `Config.MaxBodyBytes` (10 MiB).
 - Files and attachments in a posted message return an error wrapping
@@ -565,6 +583,8 @@ Notion, not yet ported or different on purpose:
 - More than three files is an error, not a list of "📎 name" links, and a
   file that fails to upload returns its error. URL attachments that Notion
   cannot import are still linked.
+- A streamed reply without text leaves no "…" comment behind, and long lines
+  are split between words.
 - An inline discussion's history is read from its block, recorded under the
   state key `notion:discussion-block:{id}`, which TypeScript ignores. Until a
   webhook or the bot's own post records the block, that history is empty.

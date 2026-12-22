@@ -29,6 +29,26 @@ func TestNormalize(t *testing.T) {
 	}
 }
 
+func TestEscapeRules(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"a\n---\nb", "a\n\\---\nb"},
+		{"a\n===", "a\n\\==="},
+		{"* * *", "\\* * *"},
+		{"-- x", "-- x"},
+		{"| a |\n| --- |", "| a |\n| --- |"},
+		{"```\n---\n```\n---", "```\n---\n```\n\\---"},
+		{"- ~~~\n  ---\n  ~~~\n---", "- ~~~\n  ---\n  ~~~\n\\---"},
+		{"````\n```\n---\n````", "````\n```\n---\n````"},
+		{"    ---", "    ---"},
+		{"``` `\n---", "``` `\n\\---"},
+	}
+	for _, tt := range tests {
+		if got := EscapeRules(tt.in); got != tt.want {
+			t.Errorf("EscapeRules(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
 func TestNormalizeConvertsOnlyText(t *testing.T) {
 	double := func(s string) string { return strings.ReplaceAll(s, "*", "**") }
 	if got, want := Normalize("*a* ```*b*``` *c*", double), "**a** \n```\n*b*\n```\n **c**"; got != want {

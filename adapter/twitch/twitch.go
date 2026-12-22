@@ -343,7 +343,11 @@ func DecodeThreadID(id string) (ThreadID, error) {
 }
 
 func (t ThreadID) validate() error {
-	if t.Whisper && t.UserID == "" || !t.Whisper && t.BroadcasterID == "" {
+	id := t.BroadcasterID
+	if t.Whisper {
+		id = t.UserID
+	}
+	if id == "" || strings.Contains(id, ":") {
 		return fmt.Errorf("twitch: thread %s: %w", t, chat.ErrInvalidThreadID)
 	}
 	return nil

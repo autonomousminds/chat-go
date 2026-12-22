@@ -240,6 +240,41 @@ func TestCancelledStreamKeepsWhatArrived(t *testing.T) {
 	}
 }
 
+// The turn is stopped while the platform is busy, and the model client then
+// ends its stream without an error. That must not look like a whole reply.
+func TestCancelledStreamIsAnErrorWhenItsSourceJustEnds(t *testing.T) {
+	bot, _ := newBot(t, chattest.New("test"), chat.Concurrency{})
+	th := thread(t, bot, "test:C1:T1")
+	for range 20000 { // which of the two ends is noticed first is up to the scheduler
+		ctx, cancel := context.WithCancel(t.Context())
+		chunks := func(yield func(string, error) bool) {
+			for ctx.Err() == nil && yield("Half", nil) {
+				cancel()
+			}
+		}
+		if _, err := th.Stream(ctx, chat.TextChunks(chunks), chat.StreamOptions{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Stream error = %v, want %v", err, context.Canceled)
+		}
+	}
+}
+
+// Many platforms refuse a blank message, so the placeholder of a reply
+// without text goes away instead.
+func TestEmptyReplyOnAPlatformThatRefusesBlankMessages(t *testing.T) {
+	a := newFullAdapter()
+	a.noStreaming, a.editErr = true, errPlatform
+	a.TraitsValue.PersistThreadHistory = true
+	bot, state := newFullBot(t, a, chat.Config{})
+	th := thread(t, bot, "test:C1:T1")
+	sent, err := th.Stream(t.Context(), chat.TextChunks(text()), chat.StreamOptions{})
+	if err != nil || sent == nil || sent.ID != "" || len(a.Deletes()) != 1 {
+		t.Errorf("Stream = %+v, %v after deleting %v; want the placeholder deleted", sent, err, a.Deletes())
+	}
+	if ms, err := chat.ThreadHistory(t.Context(), state, th.ID(), 0); err != nil || len(ms) != 0 {
+		t.Errorf("the history has %v, %v; want nothing, as nothing was said", ms, err)
+	}
+}
+
 // The message a stopped stream returns has the text the adapter was given,
 // not what the model produced after the stop.
 func TestStoppedStreamLeavesOutWhatWasNotShown(t *testing.T) {

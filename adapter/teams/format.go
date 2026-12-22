@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/autonomousminds/chat-go/internal/codefence"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -11,20 +12,10 @@ import (
 // is a small subset of HTML, to Markdown: <at> mentions become @name, bold,
 // italic, strikethrough, links and code become their Markdown forms, line
 // breaks and the ends of blocks become newlines, other tags are dropped and
-// entities are decoded.
+// entities are decoded. A line of only dashes, which Markdown would draw as
+// a rule, stays text.
 func MessageToMarkdown(html string) string {
-	s := mentionTag.ReplaceAllString(html, "@$1")
-	s = boldTag.ReplaceAllString(s, "**$2**")
-	s = italicTag.ReplaceAllString(s, "_${2}_")
-	s = strikeTag.ReplaceAllString(s, "~~$2~~")
-	s = linkTag.ReplaceAllString(s, "[$2]($1)")
-	s = codeTag.ReplaceAllString(s, "`$1`")
-	s = preTag.ReplaceAllString(s, "```\n$1\n```")
-	s = ruleLine.ReplaceAllString(s, `$1\$2$3`)
-	s = paragraphBreak.ReplaceAllString(s, "\n\n")
-	s = blockEnd.ReplaceAllString(s, "\n")
-	s = anyTag.ReplaceAllString(s, "")
-	return strings.Trim(decodeEntities(s, false), "\n")
+	return codefence.EscapeRules(htmlToMarkdown(strings.ReplaceAll(html, "\r\n", "\n")))
 }
 
 // ParseMessage parses the text of an incoming Teams message as Markdown.
@@ -130,22 +121,9 @@ const maxParseLength = 16 << 10
 // Go's regular expressions run in linear time, so these are safe on any
 // input.
 var (
-	mentionTag = regexp.MustCompile(`(?i)<at(?:\s[^>]*)?>([^<]+)</at>`)
-	boldTag    = regexp.MustCompile(`(?i)<(b|strong)>([^<]+)</(?:b|strong)>`)
-	italicTag  = regexp.MustCompile(`(?i)<(i|em)>([^<]+)</(?:i|em)>`)
-	strikeTag  = regexp.MustCompile(`(?i)<(s|strike)>([^<]+)</(?:s|strike)>`)
-	linkTag    = regexp.MustCompile(`(?i)<a\s[^>]*href="([^"]+)"[^>]*>([^<]+)</a>`)
-	codeTag    = regexp.MustCompile(`(?i)<code>([^<]+)</code>`)
-	preTag     = regexp.MustCompile(`(?i)<pre>([^<]+)</pre>`)
-	anyTag     = regexp.MustCompile(`<[^>]+>`)
-	// ruleLine is a line of only dashes, or another such character. Markdown would read it
-	// as a rule, or as making a heading of the line above, and drop it.
-	ruleLine = regexp.MustCompile(`(>\s*)(-[- \t]*|=+|\*[* \t]*|_[_ \t]*)(\s*(?:<|$))`)
-	// paragraphBreak is the gap between two paragraphs.
-	paragraphBreak = regexp.MustCompile(`(?i)</p>\s*<p(?:\s[^>]*)?>`)
-	blockEndTag    = regexp.MustCompile(`(?i)^<(?:br\b|/(?:p|div|li|tr|h[1-6]|blockquote|pre|table|ul|ol)\b)`)
-	// blockEnd is a line break or the end of a block, with the newline after it.
-	blockEnd      = regexp.MustCompile(`(?i)<(?:br|/(?:p|div|li|tr|h[1-6]|blockquote|pre|table|ul|ol))\b[^>]*>(?:\r?\n)?`)
+	mentionTag    = regexp.MustCompile(`(?i)<at(?:\s[^>]*)?>([^<]+)</at>`)
+	anyTag        = regexp.MustCompile(`<[^>]+>`)
+	blockEndTag   = regexp.MustCompile(`(?i)^<(?:br\b|/(?:p|div|li|tr|h[1-6]|blockquote|pre|table|ul|ol)\b)`)
 	entity        = regexp.MustCompile(`&(?:lt|gt|amp|quot|#39|nbsp);`)
 	extraNewlines = regexp.MustCompile(`\n{3,}`)
 	lineBreak     = regexp.MustCompile(`\r\n|[\r\n]`)

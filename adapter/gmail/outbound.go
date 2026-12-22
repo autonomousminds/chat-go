@@ -9,7 +9,6 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
-	"github.com/autonomousminds/chat-go/markdown"
 )
 
 // privateNotice opens a private email, so it reads as one if forwarded.
@@ -153,8 +152,7 @@ func (a *Adapter) send(ctx context.Context, out Outgoing, m chat.PostableMessage
 	return &chat.SentMessage{ID: a.encodeMessageID(ref.ID), ThreadID: a.encode(ThreadID{ThreadID: ref.ThreadID}), Raw: ref}, nil
 }
 
-// render returns the email body of m: Text as written, Markdown as
-// Markdown, and a card as its fallback text, all with emoji for the
+// render returns the email body of m: Text and Markdown as written, and a card as its fallback text, all with emoji for the
 // placeholders.
 func (a *Adapter) render(m chat.PostableMessage) string {
 	var text string
@@ -167,7 +165,9 @@ func (a *Adapter) render(m chat.PostableMessage) string {
 	case chat.TextBody:
 		text = string(b)
 	case chat.MarkdownBody:
-		text = a.RenderMarkdown(markdown.Parse(string(b)))
+		// Rendering it again would add escapes, such as "5 \* 3", which
+		// the reader of a plain text email sees.
+		text = strings.TrimRight(string(b), " \t\r\n")
 	case chat.ASTBody:
 		text = a.RenderMarkdown(b.Root)
 	case chat.NativeBody: // send refuses it

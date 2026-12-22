@@ -59,6 +59,9 @@ func TestStreamToAPlatformThatCanOnlyPost(t *testing.T) {
 	if m, err := th.Stream(t.Context(), chat.TextChunks(failing), chat.StreamOptions{}); !errors.Is(err, errModel) || m == nil {
 		t.Errorf("failed stream = %+v, %v", m, err)
 	}
+	if m, err := th.Stream(t.Context(), chat.TextChunks(text(" ")), chat.StreamOptions{}); err != nil || m.ID != "" {
+		t.Errorf("stream without text = %+v, %v", m, err)
+	}
 	posts := platform.Posts()
 	if len(posts) != 2 || posts[0].Message.Body != chat.MarkdownBody("Hello **world**") || posts[1].Message.Body != chat.MarkdownBody("Half an") {
 		t.Errorf("posted %+v", posts)

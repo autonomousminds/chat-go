@@ -2,6 +2,7 @@ package gmail
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"io"
 	"mime"
@@ -160,6 +161,7 @@ func parseSender(values []string) *Address {
 func parseAddresses(values []string) []Address {
 	var out []Address
 	for _, v := range values {
+		v = joinWords(v)
 		parsed, err := addressParser.ParseList(v)
 		if err != nil {
 			out = append(out, scanAddresses(v)...)
@@ -334,13 +336,50 @@ func displayName(s string) string {
 // decodeWords decodes the RFC 2047 encoded words of a header and replaces
 // the line breaks they can hide, which no header may hold, with spaces.
 func decodeWords(s string) string {
-	if d, err := wordDecoder.DecodeHeader(s); err == nil {
+	if d, err := wordDecoder.DecodeHeader(joinWords(s)); err == nil {
 		s = d
 	}
 	return lineBreaks.ReplaceAllString(s, " ")
 }
 
+// joinWords joins neighbouring encoded words of one charset, since some
+// mailers cut a text between the bytes of a character.
+func joinWords(s string) string {
+	return wordRun.ReplaceAllStringFunc(s, func(run string) string {
+		var out []string
+		var charset string // of data, the words not in out yet
+		var data []byte
+		flush := func() {
+			if data != nil {
+				out = append(out, "=?"+charset+"?B?"+base64.StdEncoding.EncodeToString(data)+"?=")
+			}
+			data = nil
+		}
+		for _, parts := range encodedWord.FindAllStringSubmatch(run, -1) { // word, charset, encoding, text
+			text, ok := []byte(nil), false
+			if strings.EqualFold(parts[2], "Q") {
+				text, ok = decodeEscapes(strings.ReplaceAll(parts[3], "_", " "), '='), true
+			} else if d, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(parts[3], "=")); err == nil {
+				text, ok = d, true
+			}
+			if !ok || !strings.EqualFold(parts[1], charset) {
+				flush()
+			}
+			if !ok {
+				out = append(out, parts[0])
+				continue
+			}
+			charset, data = parts[1], append(data, text...)
+		}
+		flush()
+		return strings.Join(out, " ")
+	})
+}
+
 var (
+	encodedWord = regexp.MustCompile(`=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=`)
+	// wordRun matches encoded words with only white space between them.
+	wordRun     = regexp.MustCompile(encodedWord.String() + `(?:\s+` + encodedWord.String() + `)+`)
 	lineBreaks  = regexp.MustCompile(`[\r\n\x00]+`)
 	wordDecoder = mime.WordDecoder{CharsetReader: func(charset string, r io.Reader) (io.Reader, error) {
 		data, err := io.ReadAll(r)

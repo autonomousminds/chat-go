@@ -32,8 +32,9 @@ func TestConversations(t *testing.T) {
 	if page, err := b.adapter.FetchMessages(ctx, dm, chat.FetchOptions{}); err != nil || len(page.Messages) != 0 {
 		t.Errorf("messages = %+v, %v", page, err)
 	}
-	if _, err := b.adapter.FetchThread(ctx, "messenger:GONE"); err == nil {
-		t.Error("an unknown person was described")
+	// Messenger tells nothing about some people, such as those who left.
+	if info, err := b.adapter.FetchThread(ctx, "messenger:GONE"); err != nil || info.ChannelName != "GONE" {
+		t.Errorf("unknown person = %+v, %v", info, err)
 	}
 	for name, call := range map[string]func(id string) error{
 		"OpenDM":        func(string) error { _, err := b.adapter.OpenDM(ctx, "a:b"); return err },

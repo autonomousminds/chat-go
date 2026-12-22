@@ -651,6 +651,20 @@ func TestEmojiPlaceholders(t *testing.T) {
 	}
 }
 
+// Email is plain text, so Markdown goes out without the escapes that only a
+// renderer removes.
+func TestMarkdownIsSentAsWritten(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "", "hi")
+	const text = "5 * 3 = 15 [ok]  \nnext\n\n- one\n- two"
+	if _, err := b.adapter.PostMessage(t.Context(), b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"}), chat.Markdown(text+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(b.api.sent()[0].Email.Text); got != text {
+		t.Errorf("sent %q", got)
+	}
+}
+
 func TestHistoryPages(t *testing.T) {
 	b := newTestBot(t, nil)
 	for i := 1; i <= 5; i++ {
