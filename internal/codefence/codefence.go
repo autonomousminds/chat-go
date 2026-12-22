@@ -201,6 +201,7 @@ func EscapeRules(text string) string {
 		if open.marker != "" {
 			if open.closedBy(lines[i]) {
 				open = openFence{}
+				at.padding = min(at.padding, at.indent) // it ends the lists it is not in
 			}
 			continue
 		}
@@ -247,6 +248,7 @@ func cutQuote(line string, limit int) (rest string, depth int) {
 type position struct {
 	depth   int  // of the quotes the last line was in
 	padding int  // that the text of the list item has
+	indent  int  // of the last line with text, in its quote
 	blank   bool // the last line was
 }
 
@@ -274,7 +276,7 @@ func (p *position) next(line string) (code bool) {
 	if p.blank {
 		p.padding = min(p.padding, indent) // the line left the item
 	}
-	p.blank = false
+	p.blank, p.indent = false, indent
 	if indent >= p.padding+4 {
 		return true
 	}

@@ -75,6 +75,8 @@ func TestEscapeRules(t *testing.T) {
 		{"> - a\n>     ```sql\n>     b", "> - a\n>     \\`\\`\\`sql\n>     b"},
 		{"1. a\n\n    [x]: b\n\nc\n\n    [x]: b", "1. a\n\n    \\[x]: b\n\nc\n\n    [x]: b"},
 		{"- ``` a\n\n    [x]: b", "- \\`\\`\\` a\n\n    \\[x]: b"},
+		{"- a\n```\nb\n```\n\n    [x]: c", "- a\n```\nb\n```\n\n    [x]: c"},
+		{"- a\n  ```\n  b\n  ```\n\n    [x]: c", "- a\n  ```\n  b\n  ```\n\n    \\[x]: c"},
 		{"---~~~\n# 1", "---~~~\n\\# 1"},
 		{"- > [x]: a", `- > \[x]: a`},
 		{"-      ``` a", "-      ``` a"},
