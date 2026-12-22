@@ -756,6 +756,7 @@ func TestDollarSigns(t *testing.T) {
 func TestEscapedDollarSigns(t *testing.T) {
 	for in, want := range map[string]string{
 		`$$\text{\$5}$$ or $\$5$, not \$5 or $5`: `$$\text{\$5}$$ or $\$5$, not \$5 or \$5`,
+		`in $]0,1[$, for $1`:                     `in $]0,1[$, for \$1`,
 		`Total $5 (was \$10). Change ($-5$).`:    `Total \$5 (was \$10). Change ($-5$).`,
 		`$5\$ and $6`:                            `\$5\$ and \$6`,
 	} {
