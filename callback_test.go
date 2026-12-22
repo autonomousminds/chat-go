@@ -148,6 +148,24 @@ func TestDoubleClickCallsBackOnce(t *testing.T) {
 	}
 }
 
+func TestCallbackSurvivesAFailedCleanup(t *testing.T) {
+	receiver := newReceiver(t)
+	a := chattest.New("test")
+	errs := &errorLog{}
+	bot, _ := newBotWith(t, a, chat.Config{State: noDelete{memory.New()}, OnError: errs.add})
+	c := &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", CallbackURL: receiver.URL}}}}
+	if _, err := thread(t, bot, "test:C1:T1").Post(t.Context(), chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: button(a.Posts()[0].Message.Card, 0, 0).Value})
+	}
+	shutdown(t, bot)
+	if n, got := len(receiver.received()), errs.all(); n != 1 || len(got) != 1 || !errors.Is(got[0], errStore) {
+		t.Errorf("callback URL called %d times, reported %v; want one call and the store's error", n, got)
+	}
+}
+
 func TestChannelCallbackWorksInTheThreadItStarts(t *testing.T) {
 	receiver := newReceiver(t)
 	a := chattest.New("test")
@@ -370,6 +388,11 @@ func (r *receiver) received() []map[string]any {
 }
 
 var errStore = errors.New("store is down")
+
+// noDelete is a state store that cannot delete.
+type noDelete struct{ chat.StateStore }
+
+func (noDelete) Delete(context.Context, string) error { return errStore }
 
 // failingStore cannot set keys with the given prefix.
 type failingStore struct {

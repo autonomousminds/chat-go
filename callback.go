@@ -214,7 +214,11 @@ func (c *Chat) takeCallback(ctx context.Context, e *ActionEvent) (*storedCallbac
 	if err != nil || !first {
 		return nil, err
 	}
-	return &stored, c.state.Delete(ctx, callbackKey(token))
+	// The press is claimed, so it calls back whatever becomes of this.
+	if err := c.state.Delete(ctx, callbackKey(token)); err != nil {
+		c.reportError(ctx, fmt.Errorf("chat: deleting the callback token of button %q: %w", stored.ActionID, err))
+	}
+	return &stored, nil
 }
 
 // callBack sends a button press to the button's CallbackURL.

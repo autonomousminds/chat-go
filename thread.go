@@ -80,8 +80,8 @@ func (t *Thread) Skipped() []*Message { return t.skipped }
 // Some platforms split a long message or its files into several. When a
 // later part fails, Post returns the last message that was sent together
 // with the error; otherwise the message is nil when there is an error. The
-// returned message has all of m as its content, and is not recorded in the
-// thread's history.
+// returned message has the part that was sent as its content if the adapter
+// says which that is, and otherwise all of m.
 func (t *Thread) Post(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
 	return traced(ctx, t.chat, "chat.thread.post", t.adapter, func(ctx context.Context) (*PostedMessage, error) {
 		return t.post(ctx, m)
@@ -477,16 +477,16 @@ func (t *Thread) callbackScope() callbackScope {
 	return callbackScope{ID: t.id, Type: "thread"}
 }
 
-// sent returns what the adapter's send of m came to. Which part of m a
-// failed send delivered is not known, so it stays out of the history.
+// sent returns what the adapter's send of m came to. What a failed send
+// delivered is recorded in the history only when the adapter knows it.
 func (t *Thread) sent(ctx context.Context, sent *SentMessage, m PostableMessage, replyTo *Message, err error) (*PostedMessage, error) {
 	switch {
 	case sent == nil:
 		return nil, err
-	case err != nil:
+	case err != nil && sent.Delivered == "":
 		return &PostedMessage{Message: *t.sentMessage(sent, m, replyTo), thread: t}, err
 	}
-	return t.posted(ctx, sent, m, replyTo), nil
+	return t.posted(ctx, sent, m, replyTo), err
 }
 
 // posted builds the PostedMessage for a sent message and records it in the
@@ -508,6 +508,9 @@ func (t *Thread) sentMessage(sent *SentMessage, m PostableMessage, replyTo *Mess
 	threadID := sent.ThreadID
 	if threadID == "" {
 		threadID = t.id
+	}
+	if sent.Delivered != "" {
+		m = PostableMessage{Markdown: sent.Delivered}
 	}
 	text, formatted := m.content()
 	name := t.adapter.UserName()
