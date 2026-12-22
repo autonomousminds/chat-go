@@ -29,10 +29,10 @@ type Thread struct {
 	isDM       bool
 	visibility ChannelVisibility
 
-	current           *Message   // the message being handled, if any
-	skipped           []*Message // queued messages folded into this turn
-	subscribedContext bool
-	wholeChannel      bool // see Channel.asThread
+	current           *Message    // the message being handled, if any
+	skipped           []*Message  // queued messages folded into this turn
+	subscribedContext atomic.Bool // known to be subscribed
+	wholeChannel      bool        // see Channel.asThread
 	typing            atomic.Bool
 
 	mu     sync.Mutex
@@ -128,17 +128,19 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 	if !t.chat.traits(t.adapter).ReasoningChunks {
 		chunks = withoutReasoning(chunks)
 	}
-	var text strings.Builder
+	var text strings.Builder // what the adapter was given
 	tapped := func(yield func(StreamChunk, error) bool) {
-		for c, err := range chunks {
-			text.WriteString(c.Markdown)
+		for c, err := range untilDone(ctx, chunks) {
+			if err == nil {
+				text.WriteString(c.Markdown)
+			}
 			if !yield(c, err) {
 				return
 			}
 		}
 	}
 	if s, ok := t.adapter.(Streamer); ok {
-		sent, err := s.Stream(ctx, t.id, untilDone(ctx, tapped), opts)
+		sent, err := s.Stream(ctx, t.id, tapped, opts)
 		if sent != nil {
 			t.finishTyping(ctx, opts.SessionStatus)
 			return t.posted(ctx, sent, PostableMessage{Markdown: text.String(), AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons}, nil), err
@@ -148,7 +150,7 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 			return nil, err
 		}
 	}
-	sent, m, err := t.fallbackStream(ctx, untilDone(ctx, tapped), opts)
+	sent, m, err := t.fallbackStream(ctx, tapped, opts)
 	t.finishTyping(ctx, opts.SessionStatus)
 	if sent == nil {
 		return nil, err
@@ -171,6 +173,7 @@ func (t *Thread) Reply(ctx context.Context, target *Message, m PostableMessage) 
 		return nil, err
 	}
 	sent, err := r.Reply(ctx, t.id, target.ID, m)
+	t.finishTyping(ctx, SessionActive)
 	return t.sent(ctx, sent, m, target, err)
 }
 
@@ -187,6 +190,7 @@ func (t *Thread) PostEphemeral(ctx context.Context, userID string, m PostableMes
 			return nil, false, err
 		}
 		sent, err := p.PostEphemeral(ctx, t.id, userID, m)
+		t.finishTyping(ctx, SessionActive)
 		return sent, false, err
 	}
 	opener, ok := t.adapter.(DMOpener)
@@ -240,12 +244,13 @@ func (t *Thread) Subscribe(ctx context.Context) error {
 
 // Unsubscribe ends the thread's subscription.
 func (t *Thread) Unsubscribe(ctx context.Context) error {
+	t.subscribedContext.Store(false)
 	return t.chat.state.Unsubscribe(ctx, t.id)
 }
 
 // IsSubscribed reports whether the thread is subscribed.
 func (t *Thread) IsSubscribed(ctx context.Context) (bool, error) {
-	if t.subscribedContext {
+	if t.subscribedContext.Load() {
 		return true, nil
 	}
 	return t.chat.state.IsSubscribed(ctx, t.id)

@@ -83,8 +83,8 @@ type Concurrency struct {
 	// DropNewestWhenFull drops new messages, instead of the oldest queued
 	// ones, when the queue is full.
 	DropNewestWhenFull bool
-	// QueueEntryTTL is how long a queued message stays relevant. Zero means
-	// 90s.
+	// QueueEntryTTL is how long a queued message stays relevant, not counting
+	// the wait of the Debounce and Burst strategies. Zero means 90s.
 	QueueEntryTTL time.Duration
 	// MaxConcurrent limits the handlers running at once per thread under the
 	// Concurrent strategy. Zero means no limit.
@@ -104,8 +104,9 @@ const (
 	// Queue handles it after the running handler, with any other queued
 	// messages in Thread.Skipped.
 	Queue Strategy = "queue"
-	// Debounce waits until messages stop arriving for Debounce, then handles
-	// the last one.
+	// Debounce waits Debounce before each batch of messages, then handles the
+	// last one. A message that arrives meanwhile joins the batch; it does not
+	// start the wait again.
 	Debounce Strategy = "debounce"
 	// Burst waits Debounce after the first message, then handles the last
 	// one.

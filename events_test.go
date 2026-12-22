@@ -617,20 +617,35 @@ func TestHungHandlerLosesItsLock(t *testing.T) {
 }
 
 func TestLockHeartbeatFailures(t *testing.T) {
-	for name, extend := range map[string]func() (bool, error){
-		"taken by another holder": func() (bool, error) { return false, nil },
-		"store unreachable":       func() (bool, error) { return false, errStore },
+	for _, tt := range []struct {
+		name  string
+		taken bool
+		want  []string
+	}{
+		{"taken by another holder", true, []string{"first"}}, // who drains the queue
+		{"store unreachable", false, []string{"first", "queued"}},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				a := chattest.New("test")
-				state := &extendStore{StateStore: memory.New(), extend: extend}
+				state := &extendStore{StateStore: memory.New()}
+				state.extendLock = func(ctx context.Context, lock *chat.Lock, _ time.Duration) (bool, error) {
+					if !tt.taken {
+						return false, errStore
+					}
+					if err := state.ForceReleaseLock(ctx, lock.ID); err != nil {
+						return false, err
+					}
+					_, err := state.AcquireLock(ctx, lock.ID, time.Hour)
+					return false, err
+				}
 				bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: chat.Queue, QueueEntryTTL: time.Hour}})
 				var got []string
 				bot.OnMessage(nil, func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
-					got = append(got, m.Text)
-					a.Receive(ctx, th.ID(), "queued")
-					time.Sleep(time.Minute)
+					if got = append(got, m.Text); len(got) == 1 {
+						a.Receive(ctx, th.ID(), "queued")
+						time.Sleep(time.Minute)
+					}
 					return nil
 				})
 				a.Receive(t.Context(), "test:C1:T1", "first")
@@ -640,9 +655,8 @@ func TestLockHeartbeatFailures(t *testing.T) {
 				if err := bot.Shutdown(ctx); err != nil {
 					t.Fatal(err)
 				}
-				// Whoever has the lock now drains the queue.
-				if !slices.Equal(got, []string{"first"}) {
-					t.Errorf("handled %q after losing the lock", got)
+				if !slices.Equal(got, tt.want) {
+					t.Errorf("handled %q, want %q", got, tt.want)
 				}
 			})
 		})
@@ -957,14 +971,14 @@ func (l *callLog) sorted() []string {
 	return sorted(l.calls)
 }
 
-// extendStore is a state store whose locks cannot be extended.
+// extendStore is a state store that extends locks with extendLock.
 type extendStore struct {
 	chat.StateStore
-	extend func() (bool, error)
+	extendLock func(ctx context.Context, lock *chat.Lock, ttl time.Duration) (bool, error)
 }
 
-func (s *extendStore) ExtendLock(context.Context, *chat.Lock, time.Duration) (bool, error) {
-	return s.extend()
+func (s *extendStore) ExtendLock(ctx context.Context, lock *chat.Lock, ttl time.Duration) (bool, error) {
+	return s.extendLock(ctx, lock, ttl)
 }
 
 // slowState takes a while to store an abort marker.
