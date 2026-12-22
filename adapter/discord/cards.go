@@ -431,7 +431,7 @@ func (r *cardRenderer) selectMenu(action card.Action) (Component, bool) {
 	var id, label, placeholder string
 	var options []card.Option
 	var initial []string
-	optional, multi := false, false
+	var optional, multi bool
 	switch s := action.(type) {
 	case card.Select:
 		id, label, placeholder, options, optional = s.ID, s.Label, s.Placeholder, s.Options, s.Optional

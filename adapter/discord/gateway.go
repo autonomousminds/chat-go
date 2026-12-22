@@ -131,13 +131,13 @@ func (g *gateway) connect(ctx context.Context) error {
 	if err != nil {
 		return g.closeError(err)
 	}
-	defer conn.CloseNow()
+	defer func() { _ = conn.CloseNow() }()
 
 	// The connection outlives ctx for as long as it takes to close it.
 	connCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer context.AfterFunc(ctx, func() {
 		defer time.AfterFunc(closeTimeout, func() { cancel(ctx.Err()) }).Stop()
-		conn.Close(websocket.StatusNormalClosure, "")
+		_ = conn.Close(websocket.StatusNormalClosure, "")
 	})()
 
 	var acked atomic.Bool
@@ -174,7 +174,7 @@ func (g *gateway) connect(ctx context.Context) error {
 		case opHeartbeatACK:
 			acked.Store(true)
 		case opReconnect:
-			conn.Close(websocket.StatusCode(4000), "reconnect")
+			_ = conn.Close(websocket.StatusCode(4000), "reconnect")
 			return errReconnect
 		case opInvalidSession:
 			var resumable bool
@@ -182,7 +182,7 @@ func (g *gateway) connect(ctx context.Context) error {
 			if !resumable {
 				g.forgetSession()
 			}
-			conn.Close(websocket.StatusCode(4000), "invalid session")
+			_ = conn.Close(websocket.StatusCode(4000), "invalid session")
 			// Discord asks for a wait of one to five seconds.
 			select {
 			case <-ctx.Done():
@@ -213,13 +213,13 @@ func (g *gateway) open(ctx context.Context) (_ *websocket.Conn, heartbeat time.D
 	defer cancel()
 	// Only the transport is shared: the client's timeout is for API calls.
 	opts := &websocket.DialOptions{HTTPClient: &http.Client{Transport: g.a.http.Transport}}
-	conn, _, err := websocket.Dial(ctx, strings.TrimRight(url, "/")+"/?v=10&encoding=json", opts)
+	conn, _, err := websocket.Dial(ctx, strings.TrimRight(url, "/")+"/?v=10&encoding=json", opts) //nolint:bodyclose // Dial says never to close it
 	if err != nil {
 		return nil, 0, fmt.Errorf("discord: Gateway: %w", err)
 	}
 	defer func() {
 		if err != nil {
-			conn.CloseNow()
+			_ = conn.CloseNow()
 		}
 	}()
 	conn.SetReadLimit(16 << 20)

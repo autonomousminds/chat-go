@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -524,7 +525,7 @@ func TestPostHistoryKeepsTheNewest100(t *testing.T) {
 		t.Errorf("cursor %q", recent.NextCursor)
 	}
 	older, _ := a.FetchMessages(t.Context(), "x:post:500", chat.FetchOptions{Cursor: recent.NextCursor})
-	all := append(older.Messages, recent.Messages...)
+	all := slices.Concat(older.Messages, recent.Messages)
 	if older.NextCursor != "" || len(all) != 100 || all[0].ID != "2" || all[99].ID != "101" {
 		t.Errorf("history of %d from %s to %s, cursor %q", len(all), all[0].ID, all[len(all)-1].ID, older.NextCursor)
 	}

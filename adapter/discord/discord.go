@@ -88,8 +88,8 @@ const (
 	ContentComponentsV2
 )
 
-// FlagEphemeral, returned by Config.InteractionFlags, makes the answer to a
-// slash command visible only to the user who ran it.
+// FlagEphemeral makes the answer to a slash command visible only to the user
+// who ran it. Config.InteractionFlags returns it.
 const FlagEphemeral = flagEphemeral
 
 // InteractionContext describes a slash command to Config.InteractionFlags.
