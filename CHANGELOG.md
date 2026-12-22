@@ -3,7 +3,7 @@
 The versions follow [semantic versioning](https://semver.org). Before v1, a
 minor version may change the API, and this file says how.
 
-## Unreleased
+## v0.1.0 (2026-12-23)
 
 The first release: a Go port of Vercel's [Chat SDK](https://github.com/vercel/chat)
 with

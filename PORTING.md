@@ -115,7 +115,8 @@ The core differs from the TypeScript SDK in these ways:
   front, in stores that implement `QueueRestorer`, as all three here do.
 - Messages delivered right after each other keep their order: each waits until
   the one before it in its channel has the lock or its place in the queue, for
-  at most 10 seconds.
+  at most 10 seconds. With several processes, that order is kept in the state
+  store, so messages that come in while it fails can change places.
 - Reactions, button presses and slash commands of one user, and edits and the
   deletion of one message, are handled in the order they came in: each waits
   for the handlers of the one before it, for at most a second. Other events
