@@ -85,23 +85,24 @@ func isUnknownElement(v any) bool {
 // line.
 func richTextBlock(elements []any) string {
 	var b strings.Builder
-	// columns are where the content of the last item starts, for each level
-	// of nesting.
-	var columns []int
-	newlines := 0 // at the end of b
-	var previous any
+	var parents []listLevel // of the last item, and that item itself
+	newlines := 0           // at the end of b
+	var previous Block
 	for i, v := range elements {
 		e, _ := v.(Block)
 		var text string
+		nested := false
 		if isList(e) {
-			text, columns = richTextList(e, columns)
+			depth := len(parents)
+			text, parents = richTextList(e, parents)
+			nested = len(parents) > depth
 		} else {
-			text, columns = richTextElement(e), nil
+			text, parents = richTextElement(e), nil
 		}
 		if i > 0 {
 			want := 1
 			first, _, _ := strings.Cut(text, "\n")
-			if isList(e) != isList(previous) || previous.(Block)["type"] == "rich_text_quote" || bareMarker.MatchString(first) || continuesNumbers(e) && indentOf(e) > indentOf(previous.(Block)) {
+			if isList(e) != isList(previous) || previous["type"] == "rich_text_quote" || bareMarker.MatchString(first) || nested && continuesNumbers(e) {
 				want = 2
 			}
 			b.WriteString(strings.Repeat("\n", max(0, want-newlines)))
@@ -113,24 +114,33 @@ func richTextBlock(elements []any) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// richTextList renders a rich_text_list and returns the columns after it. A
-// nested list follows its parent as a list of its own with a higher indent,
-// so each item is indented to the content of the last item one level up.
-func richTextList(e Block, columns []int) (string, []int) {
-	level := min(max(indentOf(e), 0), len(columns))
+// listLevel is a level of nesting: the indent that Slack gives its lists, and
+// the column where the content of its last item starts.
+type listLevel struct{ indent, column int }
+
+// richTextList renders a rich_text_list below the items in parents, outermost
+// first, and returns those of a list after it. A nested list follows its parent
+// as a list of its own with a higher indent, so each item is indented to the
+// content of the last item one level up. The first list may have an indent too.
+func richTextList(e Block, parents []listLevel) (string, []listLevel) {
+	number, _ := e["indent"].(float64)
+	indent := int(number)
+	for len(parents) > 0 && parents[len(parents)-1].indent >= indent {
+		parents = parents[:len(parents)-1]
+	}
 	base := 0
-	if level > 0 {
-		base = columns[level-1]
+	if len(parents) > 0 {
+		base = parents[len(parents)-1].column
 	}
 	offset, _ := e["offset"].(float64)
+	column := base
 	var lines []string
 	for i, item := range list(e["elements"]) {
 		marker := "- "
 		if e["style"] == "ordered" {
 			marker = strconv.Itoa(int(offset)+i+1) + ". "
 		}
-		column := base + len(marker)
-		columns = append(columns[:level], column)
+		column = base + len(marker)
 		// Below a blank first line, the text would not belong to the item.
 		text := strings.Trim(richTextElement(item.(Block)), "\n")
 		for j, line := range strings.Split(text, "\n") {
@@ -141,7 +151,7 @@ func richTextList(e Block, columns []int) (string, []int) {
 			}
 		}
 	}
-	return strings.Join(lines, "\n"), columns
+	return strings.Join(lines, "\n"), append(parents, listLevel{indent, column})
 }
 
 // continuesNumbers reports whether an ordered list starts after 1, which
@@ -149,11 +159,6 @@ func richTextList(e Block, columns []int) (string, []int) {
 func continuesNumbers(e Block) bool {
 	offset, _ := e["offset"].(float64)
 	return e["style"] == "ordered" && offset > 0
-}
-
-func indentOf(list Block) int {
-	indent, _ := list["indent"].(float64)
-	return int(indent)
 }
 
 // richTextElement renders a section, quote or preformatted element.

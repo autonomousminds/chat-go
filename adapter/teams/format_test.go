@@ -149,6 +149,7 @@ func TestRenderMarkdown(t *testing.T) {
 		{"**bold** _it_ ~~gone~~", "**bold** _it_ ~~gone~~"},
 		{"[link text](https://example.com)", "[link text](https://example.com)"},
 		{"Hello @someone", "Hello @someone"},
+		{"42.", "42."},
 		{"| Name | Age |\n|---|---|\n| Alice | 30 |", "| Name | Age |\n| --- | --- |\n| Alice | 30 |"},
 		{"- > first line\n  >\n  > second line", "- > first line\n  >\n  > second line"},
 		{"> Thanks.\n>\n> 1. Open **Settings**.\n> 2. Save.", "> Thanks.\n>\n> 1. Open **Settings**.\n> 2. Save."},

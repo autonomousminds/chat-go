@@ -157,6 +157,8 @@ func TestRichTextBody(t *testing.T) {
 		{"nested lists", nested("ordered", 0, 9, "one") + "," + nested("bullet", 1, 0, "two") + "," + nested("bullet", 2, 0, "three"),
 			"10. one\n    - two\n      - three", "one\ntwo\nthree"},
 		{"indent without a parent", nested("bullet", 3, 0, "a"), "- a", "a"},
+		{"lists side by side that start indented", nested("bullet", 1, 0, "a") + "," + nested("ordered", 1, 2, "b") + "," + nested("bullet", 2, 0, "c"),
+			"- a\n3. b\n   - c", "a\n\nb\nc"},
 		{"blank first lines", item(`{"type":"text","text":"\n\none*"}`), "- one&#42;", "one*"},
 		{"two lines", item(`{"type":"text","text":"one\ntwo"}`), "- one\n  two", "one\ntwo"},
 		{"text around a list", `{"type":"rich_text_section","elements":[{"type":"text","text":"before"}]},` + item(`{"type":"text","text":"x"}`) +
