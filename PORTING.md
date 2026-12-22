@@ -299,6 +299,8 @@ Teams, different on purpose:
 - Backslashes, entities, lines of dashes and number signs that someone typed
   stay text, and a comparison such as `1 < 2 and 3 > 2` is not a tag. In a
   sent message, text that would read as Markdown is escaped.
+- A single line break in card text is sent as an empty line, outside lists,
+  since Teams would join the two lines.
 - A card select can't have an ID that a button's own data uses.
 - Formatted HTML text reads the same as in Teams: nested formatting, spaces
   inside `<b>` and code blocks survive, and formatting Markdown can't express

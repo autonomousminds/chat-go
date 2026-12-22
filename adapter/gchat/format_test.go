@@ -124,6 +124,11 @@ func TestParseMessageKeepsAllText(t *testing.T) {
 		{"*https://x.y/z*", "https://x.y/z"},
 		{"```code``` - item", "code\n\n- item"},
 		{"```code``` \\- item", "code\n\n\\- item"},
+		{"2.", "2."},
+		{"[ERROR]: timeout", "[ERROR]: timeout"},
+		{"``` a", "``` a"},
+		{"> > ``` a\n> > b\n> c", "``` a\nb\nc"},
+		{"```sql\nselect 2 * 3", "```sql\nselect 2 * 3"},
 	}
 	for _, tt := range tests {
 		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {

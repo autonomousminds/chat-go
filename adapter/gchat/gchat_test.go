@@ -579,6 +579,14 @@ func TestCardHasFallbackText(t *testing.T) {
 	}
 }
 
+func TestTableColumnsLineUpBesideEmoji(t *testing.T) {
+	a := New(Config{})
+	body, err := a.messageBody(chat.PostableMessage{Body: chat.MarkdownBody("| a | b |\n|---|---|\n| {{emoji:thumbs_up}} | 1 |\n| ok | 2 |")})
+	if want := "```\na  | b\n---|--\n👍  | 1\nok | 2\n```"; err != nil || body.Text != want {
+		t.Errorf("text = %q, %v, want %q", body.Text, err, want)
+	}
+}
+
 func TestPostedMessageNamesItsThread(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
