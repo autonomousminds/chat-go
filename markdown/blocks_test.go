@@ -13,7 +13,7 @@ func TestFinishFollowsTheBlocksOfParse(t *testing.T) {
 		"", "", "", "  ", "   ", "    ", "      ", "> ", ">", "> > ", "  > ", "- ", "-     ", "  - ", "    - ",
 		"1. ", "2. ", "10. ", "> - ", ">     ", "- > ",
 	}
-	texts := []string{"a", "a", "b c", "", "---", "===", "--", "# h", "- - -"}
+	texts := []string{"a", "a", "b c", "", "---", "===", "--", "# h", "- - -", "| c |", "|---|"}
 	r := rand.New(rand.NewPCG(1, 2))
 	for range 20_000 {
 		lines := make([]string, 1+r.IntN(5))
@@ -34,7 +34,11 @@ func TestFinishFollowsTheBlocksOfParse(t *testing.T) {
 
 		var s StreamRenderer
 		s.Push(doc)
+		committed := s.Committable()
 		got := s.Finish()
+		if !strings.HasPrefix(got, committed) {
+			t.Errorf("Finish(%q) = %q, but %q was sent", doc, got, committed)
+		}
 		if want := inLastBlock(Parse(doc), "~~x"); want && strings.Contains(proseOf(Parse(got)), "~~") || !want && got != doc {
 			t.Errorf("Finish(%q) = %q, want the marker closed: %t", doc, got, want)
 		}
@@ -49,7 +53,7 @@ func inLastBlock(n Node, text string) bool {
 			return false
 		}
 		switch n.(type) {
-		case *Paragraph, *Heading:
+		case *Paragraph, *Heading, *TableCell:
 			return strings.Contains(PlainText(n), text)
 		}
 		n = p.Nodes()[len(p.Nodes())-1]
@@ -59,7 +63,7 @@ func inLastBlock(n Node, text string) bool {
 // proseOf returns the text of the paragraphs and headings in n.
 func proseOf(n Node) string {
 	switch n := n.(type) {
-	case *Paragraph, *Heading:
+	case *Paragraph, *Heading, *TableCell:
 		return PlainText(n) + "\n"
 	case Parent:
 		var b strings.Builder

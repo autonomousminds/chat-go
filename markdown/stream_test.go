@@ -37,6 +37,10 @@ func TestCommittable(t *testing.T) {
 		{"underscores in code in a list item", "100. a `b\n    ___\n", "100. a "},
 		{"line that may end a list item with a fence", "- ```\n ", "- ```\n"},
 		{"line in a fence in a list item", "- ```\n  a", "- ```\n  a"},
+		{"open bold in a heading", "a\n\n**b\n---\n", "a\n\n"},
+		{"open bold in a # heading", "a\n\n# **b\n", "a\n\n# "},
+		{"open bold before a pipe", "a\n\n**b\n| c\n", "a\n\n"},
+		{"link definition", "a\n\n[b]: /_c\n", "a\n\n[b]: /_c\n"},
 		{"list after an underlined heading", "*a\n===\n2. b\n", "*a\n===\n2. b\n"},
 		{"arithmetic", "2 * 3\n", "2 * 3\n"},
 		{"snake case", "use my_var now\n", "use my_var now\n"},
@@ -71,6 +75,33 @@ func TestCommittable(t *testing.T) {
 				t.Errorf("Committable after Finish = %q, want all of %q", got, tt.pushed)
 			}
 		})
+	}
+}
+
+// The table is held back, and what is above it is healed as ever.
+func TestRenderAboveHeldTable(t *testing.T) {
+	var r StreamRenderer
+	r.Push("**a\n| b |\n")
+	if got, want := r.Render(), "**a**\n"; got != want {
+		t.Errorf("Render = %q, want %q", got, want)
+	}
+}
+
+func TestFinishKeepsLinkDefinitions(t *testing.T) {
+	for _, s := range []string{
+		"[a][b]\n\n[b]: /_c",
+		"[a][b]\n\n[b]: /_c\n---\n",
+		"[a][b]\n\n[b]: </_c d> \"e\"\n[f]: /_g\n",
+		"[a][b]\n\n> [b]: /_c\n",
+	} {
+		var r StreamRenderer
+		r.Push(s)
+		if got := r.Finish(); got != s {
+			t.Errorf("Finish after %q = %q", s, got)
+		}
+		if got := Heal(s); got != s {
+			t.Errorf("Heal(%q) = %q", s, got)
+		}
 	}
 }
 

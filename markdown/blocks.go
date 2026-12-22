@@ -1,6 +1,7 @@
 package markdown
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -14,6 +15,10 @@ type blockScanner struct {
 	start int
 	// para is whether that block is a paragraph the next line may go on with.
 	para bool
+	// table is whether the lines of that paragraph are the rows of a table.
+	table bool
+	// cells is how many cells the last line of the paragraph has as a row.
+	cells int
 	// containers holds the block quotes and list items around it, the outer
 	// ones first.
 	containers []container
@@ -65,11 +70,18 @@ func (b *blockScanner) scan(line string, partial bool) (fenced bool) {
 		}
 		b.fence, b.para = openFence{}, false
 	}
-	switch {
-	case b.para && matched && c.indentation() < 4 && isUnderline(c.rest()):
-		b.underline, b.para = begin, false
-		return false
-	case b.para && partial && saysNothing(line):
+	if b.para && !b.table && b.start < begin && c.indentation() < 4 {
+		// The line above can be a heading or the header row of a table.
+		if matched && isUnderline(c.rest()) {
+			b.underline, b.para = begin, false
+			return false
+		}
+		if tableSeparator.MatchString(c.rest()) && cellCount(c.rest()) == b.cells {
+			b.start, b.table = b.pos, true
+			return false
+		}
+	}
+	if b.para && partial && saysNothing(line) {
 		b.unclear = begin
 		return false
 	}
@@ -152,26 +164,41 @@ func (b *blockScanner) scanText(c *cursor, begin, inside int, para, partial bool
 	switch {
 	case text == "", indented && !para:
 	case indented:
+		b.goOn(text, begin, at)
 		return
 	case isRuleLine(text) && (!partial || text[0] == '-'):
 	case isHeadingLine(text):
 		starts = at
-	case text[0] == '|':
-		starts = at + lastCell(text)
 	default:
 		marker := fenceMarker(text)
-		if marker == "" && para {
-			return // it goes on with the paragraph, whose marks it may lack
+		if marker == "" && !para {
+			b.containers = b.containers[:inside]
+			b.start, b.para, b.table = at, true, false
+			if partial && text[0] == '|' {
+				b.start += lastCell(text) // more likely a table than a paragraph
+				return
+			}
 		}
 		if marker == "" {
-			b.containers = b.containers[:inside]
-			b.start, b.para = at, true
+			b.goOn(text, begin, at) // it may lack the marks of the containers
 			return
 		}
 		b.fence = openFence{marker: marker, prefix: blankMarkers(c.line[:c.pos]), text: b.pos}
 	}
 	b.containers = b.containers[:inside]
-	b.start, b.para = starts, false
+	b.start, b.para, b.table = starts, false, false
+}
+
+// goOn reads text, which begins at offset at of the line at begin, as a line of
+// the last paragraph.
+func (b *blockScanner) goOn(text string, begin, at int) {
+	b.cells = cellCount(text)
+	switch {
+	case b.table:
+		b.start = at + lastCell(text)
+	case b.start >= begin && linkDefinition.MatchString(text):
+		b.start = b.pos // it is not part of the paragraph's text
+	}
 }
 
 // holds reports whether line, of which more may come, is certain to be in the
@@ -273,13 +300,26 @@ func isHeadingLine(text string) bool {
 
 // lastCell returns where the last cell of a table row begins.
 func lastCell(row string) int {
-	for i := len(row) - 1; i > 0; i-- {
-		if row[i] == '|' && row[i-1] != '\\' {
+	for i := len(row) - 1; i >= 0; i-- {
+		if row[i] == '|' && (i == 0 || row[i-1] != '\\') {
 			return i + 1
 		}
 	}
-	return 1
+	return 0
 }
+
+// cellCount returns the number of cells in a table row, which may lack the
+// pipes at its ends.
+func cellCount(row string) int {
+	row = strings.TrimSuffix(strings.TrimPrefix(row, "|"), "|")
+	return 1 + strings.Count(row, "|") - strings.Count(row, `\|`)
+}
+
+// linkDefinition matches a line that gives the address of a [label], but not a
+// footnote.
+var linkDefinition = regexp.MustCompile(
+	`^\[(?:[^\[\]\\^]|\\.)(?:[^\[\]\\]|\\.)*\]:[ \t]*(?:<[^<>]*>|[^\s<]\S*)` +
+		`(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?$`)
 
 // An openFence is an open code fence.
 type openFence struct {

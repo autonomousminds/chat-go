@@ -32,6 +32,8 @@ type StreamRenderer struct {
 	// held where they start.
 	table tableState
 	held  int
+	// beforeHeld is what blocks was at held.
+	beforeHeld blockScanner
 	// committed is how much of the complete lines Committable returns.
 	committed int
 }
@@ -74,7 +76,8 @@ func (r *StreamRenderer) Render() string {
 	if !r.finished && !r.blocks.holds(line) {
 		switch {
 		case r.table == tableHeld:
-			return text[:r.held]
+			end := r.beforeHeld.clone()
+			return heal(text[:r.held], &end, true)
 		case r.table == noTable && strings.HasPrefix(strings.TrimLeft(line, " \t"), "|"):
 			text, line = text[:r.line], "" // the header row is arriving
 		}
@@ -111,8 +114,11 @@ func (r *StreamRenderer) Finish() string {
 
 // scanLine takes in one complete line.
 func (r *StreamRenderer) scanLine(line string) {
-	fenced := r.blocks.scan(line, false)
 	text := strings.TrimSpace(line)
+	if r.table == noTable && tableRow.MatchString(text) {
+		r.beforeHeld = r.blocks.clone()
+	}
+	fenced := r.blocks.scan(line, false)
 	switch {
 	case fenced:
 		r.table = noTable
@@ -131,7 +137,8 @@ func (r *StreamRenderer) commit() {
 	if r.table == tableHeld {
 		limit = r.held
 	}
-	if start := r.blocks.start; r.blocks.para && start < limit {
+	// Finish closes what is open in the last block, even in a heading.
+	if start := r.blocks.start; start < limit {
 		if r.inlineBlock != start {
 			r.inline, r.inlineBlock = inlineScanner{}, start
 		}
