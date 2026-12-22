@@ -53,7 +53,7 @@ func Render(c *card.Card, escapeURL func(string) string) string {
 }
 
 // MentionsUser reports whether a Markdown document @-mentions one of names,
-// a user's name or ID, outside code, block quotes and raw HTML. A name goes
+// a user's name or ID, outside code, block quotes, raw HTML and addresses. A name goes
 // on after a dot or a slash: "@milo.smith" is another GitLab user, and
 // "@milo/backend" a GitHub team or GitLab group.
 func MentionsUser(root *markdown.Root, names ...string) bool {
@@ -126,11 +126,16 @@ func renderChild(child card.Child, escapeURL func(string) string) []string {
 		}
 		return lines
 	case card.Image:
-		return []string{"![" + escapeLabel(c.Alt) + "](" + escapeURL(c.URL) + ")"}
+		return []string{"![" + escapeLinkLabel(c.Alt) + "](" + escapeURL(c.URL) + ")"}
 	case card.Link:
-		return []string{"[" + escapeLabel(c.Label) + "](" + escapeURL(c.URL) + ")"}
+		return []string{"[" + escapeLinkLabel(c.Label) + "](" + escapeURL(c.URL) + ")"}
 	case card.Divider:
 		return []string{"---"}
+	case card.TextInput:
+		if label := escape(oneLine(c.Label)); label != "" {
+			return []string{label}
+		}
+		return nil
 	case card.Table:
 		return gfmTable(c)
 	case card.Chart:
@@ -146,12 +151,17 @@ func renderChild(child card.Child, escapeURL func(string) string) []string {
 // A paragraph that the marker would not style, such as a list, and content
 // with a block that goes on over blank lines stay as they are.
 func emphasize(content, marker string) string {
+	content = unixLines.Replace(content)
 	paragraphs := blankLines.Split(strings.TrimSpace(content), -1)
 	if len(markdown.Parse(content).Children) != len(paragraphs) {
 		return content
 	}
 	for i, p := range paragraphs {
-		styled := marker + strings.TrimSpace(p) + marker
+		p = strings.TrimSpace(p)
+		if strings.HasPrefix(p, "~ ") {
+			p = `\` + p // see tilde
+		}
+		styled := marker + p + marker
 		if isStyled(markdown.Parse(styled), marker) {
 			paragraphs[i] = styled
 		}
@@ -209,7 +219,7 @@ func actionLabel(a card.Action, escapeURL func(string) string) (string, bool) {
 	var label string
 	switch a := a.(type) {
 	case card.LinkButton:
-		return "[" + escapeLabel(a.Label) + "](" + escapeURL(a.URL) + ")", true
+		return "[" + escapeLinkLabel(a.Label) + "](" + escapeURL(a.URL) + ")", true
 	case card.Button:
 		label = a.Label
 	case card.Select:
@@ -334,45 +344,133 @@ var (
 // a line is escaped too, as GitLab would run "/close" there as a quick
 // action.
 func escape(s string) string {
-	return literal(&markdown.Paragraph{Container: textIn(s)})
+	return keepLines(literal(&markdown.Paragraph{Container: textIn(unixLines.Replace(s))}))
 }
 
 // escapeInline is escape for text that follows other text on its line.
 func escapeInline(s string) string {
-	first, rest, more := strings.Cut(s, "\n")
+	first, rest, more := strings.Cut(unixLines.Replace(s), "\n")
 	first = literal(&markdown.TableCell{Container: textIn(first)})
 	if !more {
 		return first
 	}
-	return first + "\n" + escape(rest)
+	return keepLines(first + "\n" + escape(rest))
 }
 
-// escapeLabel is escapeInline for text inside "**" or "[]", which must be
-// one line without space around it.
+// escapeLabel is escapeInline for text inside "**", which must be one line
+// without space around it.
 func escapeLabel(s string) string {
-	return escapeInline(strings.Join(strings.Fields(s), " "))
+	return escapeInline(oneLine(s))
 }
 
-// literal writes n, which holds text only.
+// escapeLinkLabel is escapeLabel for text inside the "[]" of a link or an
+// image, where an address is not a link of its own.
+func escapeLinkLabel(s string) string {
+	var c markdown.Container
+	c.Children = appendText(nil, oneLine(s))
+	return literal(&markdown.TableCell{Container: c})
+}
+
+// keepLines ends each line of a paragraph but the last with a hard break.
+func keepLines(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := range len(lines) - 1 {
+		if strings.TrimSpace(lines[i]) != "" && strings.TrimSpace(lines[i+1]) != "" {
+			lines[i] = strings.TrimRight(lines[i], " ") + hardBreak
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// unixLines ends lines with "\n" only, which the Markdown writer looks for.
+var unixLines = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
+// literal writes n, which holds text and the addresses in it.
 func literal(n markdown.Node) string {
 	s := strings.TrimSuffix(markdown.String(n), "\n")
+	s = tilde.ReplaceAllStringFunc(s, func(m string) string {
+		if m == "~" {
+			return `\~`
+		}
+		return m
+	})
 	s = placeholder.ReplaceAllStringFunc(s, func(m string) string { return strings.ReplaceAll(m, `\`, "") })
 	return quickAction.ReplaceAllString(s, `\/`)
 }
 
-// textIn holds s as text. It is cut after each "[", as the writer keeps
-// "[^1]" and "[!NOTE]" whole for GitHub, where they are markup.
+// textIn holds s as text. The platforms make a link of a bare address, up to
+// the next space or "<", and take the backslash of an escape in there as part
+// of it. So an address with an escape in it or right after it becomes a link.
 func textIn(s string) markdown.Container {
 	var c markdown.Container
-	for part := range strings.SplitAfterSeq(s, "[") {
-		c.Children = append(c.Children, &markdown.Text{Value: part})
+	done := 0
+	for from := 0; ; {
+		at := address.FindStringIndex(s[from:])
+		if at == nil {
+			break
+		}
+		start, end := from+at[0], from+at[1]
+		url := trimAddress(s[start:end])
+		from = start + len(url)
+		run, _, _ := strings.Cut(s[start:], " ")
+		run, _, _ = strings.Cut(run, "\n")
+		if !strings.Contains(escapeLinkLabel(run), `\`) {
+			continue
+		}
+		target := url
+		if www := strings.EqualFold(url[:4], "www."); www {
+			if start > 0 && !strings.ContainsRune(" \t\n*_~(", rune(s[start-1])) {
+				from = start + len("www.")
+				continue // it is no link after a letter
+			}
+			target = "http://" + url
+		}
+		c.Children = appendText(c.Children, s[done:start])
+		link := &markdown.Link{URL: target}
+		link.Children = []markdown.Node{&markdown.Text{Value: url}}
+		c.Children = append(c.Children, link)
+		done = from
 	}
+	c.Children = appendText(c.Children, s[done:])
 	return c
 }
 
+// appendText appends s as text. It is cut after each "[", as the writer keeps
+// "[^1]" and "[!NOTE]" whole for GitHub, where they are markup.
+func appendText(nodes []markdown.Node, s string) []markdown.Node {
+	for part := range strings.SplitAfterSeq(s, "[") {
+		nodes = append(nodes, &markdown.Text{Value: part})
+	}
+	return nodes
+}
+
+// trimAddress cuts off what ends the sentence around an address rather than
+// the address: punctuation, and a parenthesis opened before or closed after it.
+func trimAddress(url string) string {
+	for {
+		trimmed := strings.TrimRight(url, `?!.,:;_~'"(`)
+		if strings.HasSuffix(trimmed, ")") && strings.Count(trimmed, ")") > strings.Count(trimmed, "(") {
+			trimmed = strings.TrimSuffix(trimmed, ")")
+		}
+		if trimmed == url {
+			return url
+		}
+		url = trimmed
+	}
+}
+
 var (
+	// address may end in what is not part of it, for trimAddress to cut off,
+	// but has more than that after its prefix.
+	address     = regexp.MustCompile("(?i)(?:(?:https?|ftp)://|www\\.)[^\\s<>*`\\[\\]\\\\]*[^\\s<>*`\\[\\]\\\\?!.,:;_~'\")(][^\\s<>*`\\[\\]\\\\]*")
 	placeholder = regexp.MustCompile(`\{\{emoji:[^{}]+\}\}`)
 	quickAction = regexp.MustCompile(`(?m)^/`)
+	// tilde matches a "~" that the writer left alone, and what to pass over: an
+	// escape or an address. GitHub can take a lone "~" for the end of a
+	// strikethrough, and then "**~ 5 min**" is not bold.
+	tilde = regexp.MustCompile(`\\.|<[^>]*>|~`)
 )
 
 // mentionableText is a document's text without code, quotes and HTML,
@@ -383,6 +481,11 @@ func mentionableText(n markdown.Node) string {
 		return " "
 	case *markdown.Break:
 		return "\n"
+	case *markdown.Link:
+		// "https://example.com/@milo" is an address, not a mention.
+		if text := markdown.PlainText(n); text == n.URL || "http://"+text == n.URL {
+			return " "
+		}
 	case *markdown.Text:
 		return n.Value
 	}
