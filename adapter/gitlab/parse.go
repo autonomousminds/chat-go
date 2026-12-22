@@ -74,11 +74,14 @@ var emojiOfAward = func() map[string]chat.Emoji {
 // awardName is GitLab's name for e. A name the resolver does not know is
 // read as a character, such as "👍", or a Slack alias, such as "+1".
 func (a *Adapter) awardName(e chat.Emoji) string {
-	if name, ok := awardOfCharacter[strings.TrimSuffix(string(e), "\uFE0F")]; ok {
-		return name
-	}
 	if a.emoji.Unicode(e) == string(e) {
-		e = a.emoji.FromSlack(string(a.emoji.FromUnicode(string(e))))
+		character := string(e)
+		e = a.emoji.FromSlack(string(a.emoji.FromUnicode(character)))
+		// Config.Emoji may have given the character a meaning of its own.
+		if name, ok := awardOfCharacter[strings.TrimSuffix(character, "\uFE0F")]; ok &&
+			e == wellKnown.FromUnicode(character) && a.emoji.Slack(e) == wellKnown.Slack(e) {
+			return name
+		}
 	}
 	if name, ok := awardNames[e]; ok {
 		return name
@@ -92,6 +95,8 @@ var awardOfCharacter = map[string]string{
 	"👆": "point_up_2", "😊": "blush", "😂": "joy", "🥳": "partying_face", "📅": "date",
 	"⏳": "hourglass_flowing_sand", "📢": "loudspeaker", "✔": "heavy_check_mark", "✖": "heavy_multiplication_x",
 }
+
+var wellKnown = chat.NewEmojiResolver(nil)
 
 // skinTone ends the award name of an emoji with a skin tone.
 var skinTone = regexp.MustCompile(`_tone[1-5]$`)

@@ -538,6 +538,14 @@ func TestAwardNames(t *testing.T) {
 			t.Errorf("awardName(%q) = %q, want %q", string(e), got, want)
 		}
 	}
+	custom := New(Config{Emoji: chat.NewEmojiResolver(map[chat.Emoji]chat.EmojiFormats{
+		"check": {Slack: []string{"shipit"}, Unicode: []string{"✔️"}},
+	})})
+	for e, want := range map[chat.Emoji]string{"✔️": "shipit", "check": "shipit", "🥳": "partying_face"} {
+		if got := custom.awardName(e); got != want {
+			t.Errorf("custom awardName(%q) = %q, want %q", string(e), got, want)
+		}
+	}
 	for name, want := range map[string]chat.Emoji{
 		"thumbsup": "thumbs_up", "thinking": "thinking", "pencil": "memo", "hugging": "hug",
 		"green_circle": "green_circle", "yellow_circle": "yellow_circle", "partyparrot": "partyparrot",
