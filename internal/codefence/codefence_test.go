@@ -5,6 +5,22 @@ import (
 	"testing"
 )
 
+func TestEscapeBackslashes(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{`C:\dir`, `C:\dir`},
+		{`C:\_dir`, `C:\\\_dir`},
+		{`\\server`, `\\\\server`},
+		{`a\`, `a\\`},
+		{"a\\\nb", "a\\\\\nb"},
+		{`\.`, `\\.`},
+	}
+	for _, tt := range tests {
+		if got := EscapeBackslashes(tt.in); got != tt.want {
+			t.Errorf("EscapeBackslashes(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
 func TestNormalize(t *testing.T) {
 	tests := []struct{ name, in, want string }{
 		{"first code line survives", "```first line\nsecond line```", "```\nfirst line\nsecond line\n```"},

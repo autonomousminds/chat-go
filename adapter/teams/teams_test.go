@@ -336,13 +336,17 @@ func TestDialogWithMultiChoiceInputs(t *testing.T) {
 func TestReactionEmojiReversesReactionType(t *testing.T) {
 	a := New(Config{})
 	for name := range teamsReactions {
-		if got := a.reactionEmoji(reactionType(chat.Emoji(name))); got != chat.Emoji(name) {
+		if got := a.reactionEmoji(reactionType(name)); got != name {
 			t.Errorf("%s comes back as %s", name, got)
 		}
 	}
 	for reaction, want := range map[string]chat.Emoji{
 		"like":                           chat.EmojiThumbsUp,
 		"like-tone2":                     chat.EmojiThumbsUp,
+		"yes":                            chat.EmojiThumbsUp,
+		"no":                             chat.EmojiThumbsDown,
+		"praying":                        chat.EmojiPray,
+		"clappinghands":                  chat.EmojiClap,
 		"heart":                          chat.EmojiHeart,
 		"1f525_fire":                     chat.EmojiFire,
 		"1f44b_wavinghand-tone3":         chat.EmojiWave,

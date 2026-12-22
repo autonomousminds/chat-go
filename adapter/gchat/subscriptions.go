@@ -51,7 +51,7 @@ var subscriptionEventTypes = []string{
 // one otherwise. Concurrent calls for the same space share one attempt.
 //
 // The adapter calls it itself when it is added to a space, when a thread is
-// subscribed to and when a push arrives, and renews the subscription when
+// subscribed to and when a message or a push arrives, and renews the subscription when
 // Google reminds it that it is about to expire. It does nothing when
 // Config.PubSubTopic is empty.
 func (a *Adapter) EnsureSpaceSubscription(ctx context.Context, space string) error {

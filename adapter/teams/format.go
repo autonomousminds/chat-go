@@ -3,6 +3,7 @@ package teams
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/autonomousminds/chat-go/internal/codefence"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -12,8 +13,8 @@ import (
 // is a small subset of HTML, to Markdown: <at> mentions become @name, bold,
 // italic, strikethrough, links and code become their Markdown forms, line
 // breaks and the ends of blocks become newlines, other tags are dropped and
-// entities are decoded. A line of only dashes, which Markdown would draw as
-// a rule, stays text.
+// entities are decoded. What Markdown would take for a rule, a heading, a
+// backslash escape or an entity stays text.
 func MessageToMarkdown(html string) string {
 	return codefence.EscapeRules(htmlToMarkdown(strings.ReplaceAll(html, "\r\n", "\n")))
 }
@@ -33,15 +34,25 @@ func ParseMessage(html string) *markdown.Root {
 // breaks and the ends of blocks become newlines, other tags are dropped and
 // entities are decoded.
 func MessageToPlainText(html string) string {
-	s := mentionTag.ReplaceAllString(html, "@$1")
-	s = anyTag.ReplaceAllStringFunc(s, func(tag string) string {
-		if blockEndTag.MatchString(tag) {
-			return "\n"
+	html = cellBoundary.ReplaceAllString(mentionTag.ReplaceAllString(html, "@$1"), "$1 $2")
+	var b strings.Builder
+	done, last := 0, byte('\n') // last is the last byte written
+	write := func(s string) {
+		if s != "" {
+			b.WriteString(s)
+			last = s[len(s)-1]
 		}
-		return ""
-	})
-	s = decodeEntities(s, true)
-	s = extraNewlines.ReplaceAllString(s, "\n\n")
+	}
+	for _, loc := range anyTag.FindAllStringIndex(html, -1) {
+		write(html[done:loc[0]])
+		done = loc[1]
+		tag := html[loc[0]:loc[1]]
+		if blockEndTag.MatchString(tag) || blockStartTag.MatchString(tag) && last != '\n' {
+			write("\n")
+		}
+	}
+	write(html[done:])
+	s := extraNewlines.ReplaceAllString(decodeEntities(b.String(), true), "\n\n")
 	return strings.Trim(s, "\n")
 }
 
@@ -54,6 +65,25 @@ func renderMarkdown(root *markdown.Root) string {
 
 func nodeToTeams(n markdown.Node) string {
 	switch n := n.(type) {
+	case *markdown.Text:
+		return literalText(n.Value, false)
+	case *markdown.Paragraph:
+		var b strings.Builder
+		for i, child := range n.Children {
+			switch c := child.(type) {
+			case *markdown.Text:
+				b.WriteString(literalText(c.Value, i == 0))
+			case *markdown.Emphasis:
+				s := nodeToTeams(c)
+				if insideWord(n.Children, i) {
+					s = "*" + s[1:len(s)-1] + "*" // "_" does nothing inside a word
+				}
+				b.WriteString(s)
+			default:
+				b.WriteString(nodeToTeams(c))
+			}
+		}
+		return b.String()
 	case *markdown.Strong:
 		return "**" + markdown.RenderChildren(n, nodeToTeams) + "**"
 	case *markdown.Emphasis:
@@ -64,19 +94,112 @@ func nodeToTeams(n markdown.Node) string {
 		// Written so that a backtick or a bracket inside can't end it early.
 		return strings.TrimSuffix(markdown.String(n), "\n")
 	case *markdown.Link:
-		return "[" + markdown.RenderChildren(n, nodeToTeams) + "](" + linkURL.Replace(n.URL) + ")"
+		return "[" + linkLabel(n) + "](" + linkURL.Replace(n.URL) + ")"
 	case *markdown.Blockquote:
 		return markdown.RenderBlockquote(n, nodeToTeams, ">")
 	case *markdown.List:
 		return markdown.RenderList(n, nodeToTeams, markdown.ListStyle{Bullet: "-", IndentContinuation: true})
 	case *markdown.Break:
-		return "\n"
+		return "  \n" // a line break alone is a space in Markdown
 	case *markdown.ThematicBreak:
 		return "---"
 	case *markdown.Table:
 		return tableToGFM(n)
 	}
 	return markdown.RenderChildren(n, nodeToTeams)
+}
+
+// literalText returns text as Markdown that shows it as it is. It adds
+// backslashes only where Markdown would read markup in it, as in __init__.
+// lineStart is whether the text starts a block.
+func literalText(text string, lineStart bool) string {
+	core := strings.TrimSpace(text)
+	if !strings.ContainsAny(core, "*_`~[]<>&\\#+-.)=|") {
+		return text
+	}
+	const word = "x " // keeps the start of the text from starting a block
+	prefix := word
+	if lineStart {
+		prefix = ""
+	}
+	if showsAs(markdown.Parse(prefix+core), prefix+core) {
+		return text
+	}
+	at := strings.Index(text, core)
+	escaped := strings.TrimSuffix(markdown.String(markdown.P(markdown.T(prefix+core))), "\n")
+	return text[:at] + strings.TrimPrefix(escaped, prefix) + text[at+len(core):]
+}
+
+// insideWord reports whether nodes[i] touches a letter or digit of the text
+// before or after it.
+func insideWord(nodes []markdown.Node, i int) bool {
+	if i > 0 {
+		if t, ok := nodes[i-1].(*markdown.Text); ok {
+			if r, _ := utf8.DecodeLastRuneInString(t.Value); t.Value != "" && isWord(r) {
+				return true
+			}
+		}
+	}
+	if i+1 < len(nodes) {
+		if t, ok := nodes[i+1].(*markdown.Text); ok {
+			r, _ := utf8.DecodeRuneInString(t.Value)
+			return t.Value != "" && isWord(r)
+		}
+	}
+	return false
+}
+
+// showsAs reports whether root is one paragraph that shows text and nothing
+// else, apart from links Markdown makes of bare URLs.
+func showsAs(root *markdown.Root, text string) bool {
+	if len(root.Children) != 1 {
+		return false
+	}
+	p, ok := root.Children[0].(*markdown.Paragraph)
+	if !ok {
+		return false
+	}
+	for _, n := range p.Children {
+		switch n.(type) {
+		case *markdown.Text, *markdown.Link:
+		default:
+			return false
+		}
+	}
+	return markdown.PlainText(p) == text
+}
+
+// linkLabel renders a link's label. A bracket without its other half would
+// end the label early, or keep it from ending.
+func linkLabel(n *markdown.Link) string {
+	return markdown.RenderChildren(n, func(child markdown.Node) string {
+		t, ok := child.(*markdown.Text)
+		if !ok {
+			return nodeToTeams(child)
+		}
+		s := literalText(t.Value, false)
+		if s == t.Value && !balanced(s) {
+			s = brackets.Replace(s)
+		}
+		return s
+	})
+}
+
+// balanced reports whether every bracket in s has its other half.
+func balanced(s string) bool {
+	depth := 0
+	for _, r := range s {
+		switch r {
+		case '[':
+			depth++
+		case ']':
+			depth--
+		}
+		if depth < 0 {
+			return false
+		}
+	}
+	return depth == 0
 }
 
 // tableToGFM renders a table as a GFM table, which Teams draws natively.
@@ -99,7 +222,6 @@ func tableToGFM(t *markdown.Table) string {
 var linkURL = strings.NewReplacer("(", "%28", ")", "%29", " ", "%20", "<", "%3C", ">", "%3E")
 
 func escapeTableCell(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, "|", `\|`)
 	return lineBreak.ReplaceAllString(s, " ")
 }
@@ -122,8 +244,10 @@ const maxParseLength = 16 << 10
 // input.
 var (
 	mentionTag    = regexp.MustCompile(`(?i)<at(?:\s[^>]*)?>([^<]+)</at>`)
-	anyTag        = regexp.MustCompile(`<[^>]+>`)
+	anyTag        = regexp.MustCompile(`<(?:/?[A-Za-z]|!--)[^>]*>`)
 	blockEndTag   = regexp.MustCompile(`(?i)^<(?:br\b|/(?:p|div|li|tr|h[1-6]|blockquote|pre|table|ul|ol)\b)`)
+	blockStartTag = regexp.MustCompile(`(?i)^<(?:p|div|li|tr|h[1-6]|blockquote|pre|table|ul|ol)\b`)
+	cellBoundary  = regexp.MustCompile(`(?i)(</t[dh]>)\s*(<t[dh]\b)`)
 	entity        = regexp.MustCompile(`&(?:lt|gt|amp|quot|#39|nbsp);`)
 	extraNewlines = regexp.MustCompile(`\n{3,}`)
 	lineBreak     = regexp.MustCompile(`\r\n|[\r\n]`)
