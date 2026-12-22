@@ -7,6 +7,7 @@ linters:
     - errcheck
     - errorlint
     - gochecksumtype
+    - gocognit
     - gocritic
     - govet
     - ineffassign
@@ -21,6 +22,8 @@ linters:
     - usestdlibvars
     - wastedassign
   settings:
+    gocognit:
+      min-complexity: 30
     errcheck:
       # Closing something that was only read cannot lose data.
       exclude-functions:
@@ -47,7 +50,7 @@ linters:
     rules:
       # Tests may ignore what they do not check.
       - path: _test\.go
-        linters: [bodyclose, errcheck, noctx, unparam]
+        linters: [bodyclose, errcheck, gocognit, noctx, unparam]
       # An example ends its process on the first error.
       - path: ^examples/
         text: exitAfterDefer

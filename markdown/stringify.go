@@ -179,39 +179,35 @@ func (w *Writer) inline(nodes []Node, lineStart bool) string {
 			written[i] = w.Node(n)
 		}
 	}
-	var b strings.Builder
-	last := ""    // the previous node as written
-	bang := false // whether a "!" is held back
 	tildes := 0
 	for _, n := range nodes {
 		if t, ok := n.(*Text); ok {
 			tildes += strings.Count(t.Value, "~")
 		}
 	}
+	var b strings.Builder
+	last := ""    // the previous node as written
+	bang := false // whether a "!" is held back
 	for i, n := range nodes {
 		s := written[i]
 		switch t, isText := n.(*Text); {
 		case isText && !w.custom(n):
 			s = escapeText(t.Value, lineStart && b.Len() == 0 || strings.HasSuffix(last, "\n"), tildes > 1)
-			if i > 0 && w.emphasises(nodes[i-1]) {
-				s = encodeFirst(s, written[i-1])
-			}
-			if i+1 < len(nodes) && w.emphasises(nodes[i+1]) {
-				s = encodeLast(s, written[i+1])
-			}
+			s = w.besideEmphasis(s, nodes, written, i)
 		case n.Kind() == "break" && i == len(nodes)-1:
 			s = "" // with nothing after it, a break would read as a backslash
 		}
-		if bang && s != "" {
+		if s == "" {
+			continue
+		}
+		last = s
+		if bang {
 			// Keep "!" and a link from reading as an image.
 			if n.Kind() == "link" && s[0] == '[' {
 				b.WriteByte('\\')
 			}
 			b.WriteByte('!')
 			bang = false
-		}
-		if s != "" {
-			last = s
 		}
 		if i+1 < len(nodes) && nodes[i+1].Kind() == "link" {
 			s, bang = strings.CutSuffix(s, "!")
@@ -222,6 +218,18 @@ func (w *Writer) inline(nodes []Node, lineStart bool) string {
 		b.WriteByte('!')
 	}
 	return b.String()
+}
+
+// besideEmphasis returns s, the text of nodes[i] as written, with what would
+// keep the markers of an emphasised neighbour from working encoded.
+func (w *Writer) besideEmphasis(s string, nodes []Node, written []string, i int) string {
+	if i > 0 && w.emphasises(nodes[i-1]) {
+		s = encodeFirst(s, written[i-1])
+	}
+	if i+1 < len(nodes) && w.emphasises(nodes[i+1]) {
+		s = encodeLast(s, written[i+1])
+	}
+	return s
 }
 
 // joinEmphasis makes one node of neighbours that are formatted alike, since

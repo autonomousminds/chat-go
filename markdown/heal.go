@@ -335,14 +335,8 @@ func closeLinks(s string) string {
 			if end < 0 && open < lastLine {
 				break // a bracket that is just a bracket
 			}
-			if end >= 0 && notLabel.MatchString(s[open:end+1]) {
+			if end >= 0 && !cutLink(s, open, end) {
 				break
-			}
-			// A label that ends the text may get its URL yet.
-			if end >= 0 && end+1 < len(s) {
-				if _, cut := destinationLen(s[end+1:]); !cut {
-					break
-				}
 			}
 			switch {
 			case open > i:
@@ -358,6 +352,19 @@ func closeLinks(s string) string {
 		i += n
 	}
 	return b.String()
+}
+
+// cutLink reports whether the brackets at open and end hold the label of a link
+// that the end of s cuts off.
+func cutLink(s string, open, end int) bool {
+	if notLabel.MatchString(s[open : end+1]) {
+		return false
+	}
+	if end+1 == len(s) {
+		return true // its URL may follow yet
+	}
+	_, cut := destinationLen(s[end+1:])
+	return cut
 }
 
 // notLabel matches brackets that are a footnote's or a checked checkbox, not a
@@ -422,33 +429,35 @@ func destinationLen(s string) (n int, cut bool) {
 				return i + 1, false
 			}
 		case ' ', '\t', '\n':
-			// Only a title may follow.
-			rest := strings.TrimLeft(s[i:], " \t\n")
-			if rest == "" {
-				return 0, true
+			title, cut := titleLen(s[i:])
+			if title == 0 {
+				return 0, cut
 			}
-			quote := rest[0]
-			if quote == ')' {
-				return len(s) - len(rest) + 1, false
-			}
-			if quote != '"' && quote != '\'' {
-				return 0, false
-			}
-			end := strings.IndexByte(rest[1:], quote)
-			if end < 0 {
-				return 0, len(rest) <= maxTitle
-			}
-			rest = strings.TrimLeft(rest[end+2:], " \t\n")
-			if rest == "" {
-				return 0, true
-			}
-			if rest[0] != ')' {
-				return 0, false
-			}
-			return len(s) - len(rest) + 1, false
+			return i + title, false
 		}
 	}
 	return 0, true
+}
+
+// titleLen returns the length of what may follow the URL of a link, white
+// space and a title up to the closing ")", or 0 if s starts with something
+// else, and whether it is cut off by the end of s.
+func titleLen(s string) (n int, cut bool) {
+	rest := strings.TrimLeft(s, " \t\n")
+	if rest != "" && (rest[0] == '"' || rest[0] == '\'') {
+		end := strings.IndexByte(rest[1:], rest[0])
+		if end < 0 {
+			return 0, len(rest) <= maxTitle
+		}
+		rest = strings.TrimLeft(rest[end+2:], " \t\n")
+	}
+	if rest == "" {
+		return 0, true
+	}
+	if rest[0] != ')' {
+		return 0, false
+	}
+	return len(s) - len(rest) + 1, false
 }
 
 // maxParens is how deep parentheses may nest in a URL. Like the limit in
@@ -682,26 +691,10 @@ func (m marker) push(open *marker) *marker {
 // delimit handles the run of n emphasis characters at s[i], following
 // CommonMark: it closes markers in open, or is added to them.
 func delimit(open *marker, s string, i, n int) *marker {
-	char := s[i]
-	before, _ := utf8.DecodeLastRuneInString(s[:i])
-	after, _ := utf8.DecodeRuneInString(s[i+n:])
-	if i == 0 {
-		before = ' '
-	}
-	if i+n == len(s) {
-		after = ' '
-	}
-	left := !unicode.IsSpace(after) && (!isPunct(after) || unicode.IsSpace(before) || isPunct(before))
-	right := !unicode.IsSpace(before) && (!isPunct(before) || unicode.IsSpace(after) || isPunct(after))
-	canOpen, canClose := left, right
-	if char == '_' {
-		canOpen = left && (!right || isPunct(before))
-		canClose = right && (!left || isPunct(after))
-	}
-
+	r := flank(s, i, n)
 	unused := n
-	for m := open; m != nil && canClose && n > 0; m = m.below {
-		if m.char != char || m.literal || !pairs(m, unused, canOpen, i+unused == len(s)) {
+	for m := open; m != nil && r.canClose && n > 0; m = m.below {
+		if m.char != r.char || m.literal || !pairs(m, unused, r.canOpen, i+unused == len(s)) {
 			continue
 		}
 		used := min(m.n, n)
@@ -713,27 +706,73 @@ func delimit(open *marker, s string, i, n int) *marker {
 			open = &rest
 		}
 	}
-	if n == unused && !unicode.IsSpace(before) && !unicode.In(before, unicode.Ps, unicode.Pi) {
-		// This run looks like the end of an emphasis. If it or its partner
-		// cannot be one by the rules, as in "**a:**b" and "a**(b)**", both are
-		// text, and nothing is left open.
-		for m := open; m != nil; m = m.below {
-			if m.char == char && m.end-m.at == n && (m.literal && canClose || !right) {
-				return m.below
-			}
+	if n == unused {
+		if m := r.failedPartner(open, n); m != nil {
+			return m.below
 		}
 	}
-	literal := right && !left && !unicode.IsSpace(after)
-	if char == '*' && n == 1 && isWordRune(before) && isWordRune(after) {
-		literal = true // more often a multiplication than emphasis
-	}
+	literal := r.literal(n)
 	switch {
-	case !canOpen && !literal || n == 0 || open != nil && open.count == maxBlockEmphasis:
-	case char == '~' && n != 2:
+	case !r.canOpen && !literal || n == 0 || open != nil && open.count == maxBlockEmphasis:
+	case r.char == '~' && n != 2:
 	default:
-		open = marker{char: char, n: n, at: i, end: i + runLen(s, i), literal: literal, closes: canClose}.push(open)
+		open = marker{char: r.char, n: n, at: i, end: i + runLen(s, i), literal: literal, closes: r.canClose}.push(open)
 	}
 	return open
+}
+
+// A flanking is what the characters around a run of emphasis characters say
+// about it.
+type flanking struct {
+	char          byte
+	before, after rune // white space at the ends of the text
+	// left is whether the run stands at the start of a word, and right whether
+	// at the end of one, by CommonMark's rules.
+	left, right       bool
+	canOpen, canClose bool
+}
+
+// flank looks at the run of n emphasis characters at s[i].
+func flank(s string, i, n int) flanking {
+	f := flanking{char: s[i], before: ' ', after: ' '}
+	if i > 0 {
+		f.before, _ = utf8.DecodeLastRuneInString(s[:i])
+	}
+	if i+n < len(s) {
+		f.after, _ = utf8.DecodeRuneInString(s[i+n:])
+	}
+	f.left = !unicode.IsSpace(f.after) && (!isPunct(f.after) || unicode.IsSpace(f.before) || isPunct(f.before))
+	f.right = !unicode.IsSpace(f.before) && (!isPunct(f.before) || unicode.IsSpace(f.after) || isPunct(f.after))
+	f.canOpen, f.canClose = f.left, f.right
+	if f.char == '_' {
+		f.canOpen = f.left && (!f.right || isPunct(f.before))
+		f.canClose = f.right && (!f.left || isPunct(f.after))
+	}
+	return f
+}
+
+// failedPartner returns the marker in open that a run of n characters was
+// meant to close, when either of them cannot be emphasis by the rules, as in
+// "**a:**b" and "a**(b)**". Both are then text. It returns nil if there is none.
+func (f flanking) failedPartner(open *marker, n int) *marker {
+	if unicode.IsSpace(f.before) || unicode.In(f.before, unicode.Ps, unicode.Pi) {
+		return nil // the run does not look like the end of an emphasis
+	}
+	for m := open; m != nil; m = m.below {
+		if m.char == f.char && m.end-m.at == n && (m.literal && f.canClose || !f.right) {
+			return m
+		}
+	}
+	return nil
+}
+
+// literal reports whether a run, of which n characters are not used, was meant
+// to open emphasis but cannot, or is a multiplication sign.
+func (f flanking) literal(n int) bool {
+	if f.char == '*' && n == 1 && isWordRune(f.before) && isWordRune(f.after) {
+		return true
+	}
+	return f.right && !f.left && !unicode.IsSpace(f.after)
 }
 
 // pairs reports whether a run of n characters may close m. atEnd is whether
