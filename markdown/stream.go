@@ -146,7 +146,8 @@ func (r *StreamRenderer) scanLine(line string, end int) {
 		return
 	}
 	r.fence = openFence{}
-	c, para := scanContainers(line), r.block < r.line
+	para := r.block < r.line
+	c := r.items.containers(line, para, r.quotes)
 	r.items = r.items.next(line, c, para && c.quotes <= r.quotes)
 	if fence, ok := fenceIn(line, c); ok {
 		r.fence, r.block, r.table = fence, end, noTable
@@ -165,7 +166,7 @@ func (r *StreamRenderer) scanLine(line string, end int) {
 	}
 	r.table = noTable
 	switch text := strings.TrimSpace(line[c.width:]); {
-	case text == "" || isHeadingLine(text) || c.indented(line, r.items) && !para,
+	case text == "" || isHeadingLine(text) || c.code, c.indented(line, r.items) && !para,
 		isRuleLine(text) && !c.indented(line, r.items):
 		r.block, r.quotes = end, c.quotes
 	case c.item || c.quotes > r.quotes:

@@ -86,7 +86,7 @@ func scanBlocks(s string, partial bool, items itemColumns) blockEnd {
 			next = pos + i + 1
 		}
 		line := s[pos:next]
-		c := scanContainers(line)
+		c := items.containers(line, para, quotes)
 		text := strings.TrimRight(line[c.width:], " \t\r\n")
 
 		if end.fence.marker != "" && end.fence.holds(line) {
@@ -118,7 +118,7 @@ func scanBlocks(s string, partial bool, items itemColumns) blockEnd {
 		case !(partial && cutOff) && !c.indented(line, items) &&
 			(isRuleLine(text) || para && !cutOff && sameItem && isUnderline(text)):
 			end.start, para = next, false
-		case text == "", !para && c.indented(line, items): // or code
+		case text == "", c.code, !para && c.indented(line, items):
 			end.start, para = next, false
 		case isHeadingLine(text):
 			end.start, para = pos+c.width, false
@@ -142,16 +142,23 @@ type containers struct {
 	width  int  // in bytes
 	quotes int  // the number of block quotes
 	item   bool // whether the line starts a list item
+	code   bool // whether that item starts with indented code
 }
 
 func scanContainers(line string) containers {
 	var c containers
-	for {
-		c.width += len(line[c.width:]) - len(strings.TrimLeft(line[c.width:], " \t"))
+	col := 0         // the column at c.width
+	skip := func() { // passes over white space
+		n := len(line[c.width:]) - len(strings.TrimLeft(line[c.width:], " \t"))
+		col = columnAfter(col, line[c.width:c.width+n])
+		c.width += n
+	}
+	for skip(); ; skip() {
 		rest := line[c.width:]
 		if strings.HasPrefix(rest, ">") {
 			c.width++
 			c.quotes++
+			col++
 			continue
 		}
 		n := listMarkerLen(rest)
@@ -160,6 +167,12 @@ func scanContainers(line string) containers {
 		}
 		c.width += n
 		c.item = true
+		col += n
+		end := col
+		if skip(); col > end+4 && strings.TrimSpace(line[c.width:]) != "" {
+			c.code = true
+			return c
+		}
 	}
 }
 
@@ -239,6 +252,24 @@ func (items itemColumns) open(quotes, col int) []int {
 	return cols[:n:n]
 }
 
+// containers is scanContainers for a line that comes after these items. para is
+// whether the line before is a paragraph inside the given number of quotes. A
+// number other than 1 does not start a list in the middle of a paragraph.
+func (items itemColumns) containers(line string, para bool, quotes int) containers {
+	c := scanContainers(line)
+	if !para || !c.item {
+		return c
+	}
+	text := strings.TrimLeft(line, "> \t")
+	number := text[:len(text)-len(strings.TrimLeft(text, "0123456789"))]
+	lead := line[:len(line)-len(text)]
+	if number == "" || strings.TrimLeft(number, "0") == "1" || strings.Count(lead, ">") != quotes ||
+		indentation(line) < items.around(quotes, maxColumn) {
+		return c
+	}
+	return containers{width: len(lead), quotes: quotes}
+}
+
 // next returns the columns after line, whose containers are c. para is whether
 // line may go on with a paragraph. It leaves items as it is.
 func (items itemColumns) next(line string, c containers, para bool) itemColumns {
@@ -279,7 +310,7 @@ func (items itemColumns) next(line string, c containers, para bool) itemColumns 
 // heading: it is code, or goes on with a paragraph.
 func (c containers) indented(line string, items itemColumns) bool {
 	col := indentation(line)
-	return !c.item && col-items.around(c.quotes, col) >= 4
+	return c.code || !c.item && col-items.around(c.quotes, col) >= 4
 }
 
 // isRuleLine reports whether text, a line without the marks of its containers,
@@ -352,7 +383,7 @@ type openFence struct {
 
 func fenceIn(line string, c containers) (openFence, bool) {
 	text := line[c.width:]
-	if text == "" || text[0] != '`' && text[0] != '~' {
+	if c.code || text == "" || text[0] != '`' && text[0] != '~' {
 		return openFence{}, false
 	}
 	n := runLen(text, 0)
