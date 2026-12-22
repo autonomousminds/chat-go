@@ -228,6 +228,11 @@ func TestDisabledButtonsCannotBePressed(t *testing.T) {
 	if cm := CardToMessage(c); len(cm.QuickReplies) != 1 || cm.QuickReplies[0].Title != "On" {
 		t.Errorf("CardToMessage = %+v", cm)
 	}
+	b := newTestBot(t, Config{})
+	c.Children = []card.Child{card.Actions{card.Button{ID: "off", Label: "Off", Disabled: true}}}
+	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{Card: c}); err != nil {
+		t.Errorf("a card with only a disabled button: %v", err)
+	}
 }
 
 func TestQuickReplyLimits(t *testing.T) {

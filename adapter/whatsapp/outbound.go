@@ -406,13 +406,15 @@ type media struct {
 func (m media) captionable() bool { return m.kind != "audio" }
 
 // MediaType returns the WhatsApp message type a file of the MIME type is
-// sent as: JPEG and PNG as "image", MP4 and 3GPP as "video", AAC, AMR, MP3,
+// sent as: JPEG, PNG and WebP as "image", MP4 and 3GPP as "video", AAC, AMR, MP3,
 // MP4 and Ogg audio as "audio", and anything else, other images and sounds
 // included, as "document".
+//
+// See https://developers.facebook.com/documentation/business-messaging/whatsapp/business-phone-numbers/media
 func MediaType(mimeType string) string {
 	t, _, _ := strings.Cut(strings.ToLower(mimeType), ";")
 	switch strings.TrimSpace(t) {
-	case "image/jpeg", "image/png":
+	case "image/jpeg", "image/png", "image/webp":
 		return "image"
 	case "video/mp4", "video/3gpp":
 		return "video"
@@ -471,7 +473,7 @@ func (a *Adapter) resolveMedia(ctx context.Context, phoneNumberID string, m chat
 			mimeType := inferMIMEType(name, att.MIMEType, data)
 			switch {
 			case kind == "image" && strings.HasPrefix(mimeType, "image/"):
-				kind = MediaType(mimeType) // the bytes may show a GIF or a WebP
+				kind = MediaType(mimeType) // the bytes may show a GIF
 			case kind == "audio" && mimeType == "application/ogg":
 				mimeType = "audio/ogg" // what the bytes of any Ogg file show
 			}
@@ -525,8 +527,8 @@ func attachmentName(att chat.Attachment) string {
 
 // attachmentMediaType returns the WhatsApp message type of an attachment. One
 // whose extension shows a format WhatsApp has no image, video or audio message
-// for, such as a GIF, is a document whatever its Type: WhatsApp accepts the
-// message and then fails to deliver it.
+// for, such as a GIF, is a document whatever its Type, as it is when it has a
+// MIME type.
 func attachmentMediaType(att chat.Attachment) string {
 	if att.MIMEType != "" {
 		return MediaType(att.MIMEType)

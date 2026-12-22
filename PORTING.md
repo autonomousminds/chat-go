@@ -178,8 +178,10 @@ WhatsApp differs from the TypeScript adapter in these ways:
 - A code block loses its language, which WhatsApp would show as code.
   Formatting inside a word (`**un**do`) loses its markers and formatting over
   several lines has them on each, since WhatsApp would show them otherwise.
-- An image, video or sound in a format WhatsApp has no such message for (a
-  GIF, a WebP) is sent as a document, also when only its name or bytes tell.
+- An image, video or sound in a format WhatsApp has no such message for, such
+  as a GIF, is sent as a document, also when only its name or bytes tell.
+  Meta does not list such documents as supported, so it may refuse them. A
+  WebP is sent as an image, which Meta now takes.
 - A code block that is split over two messages is closed and opened again.
 - Links are written "label (url)", since WhatsApp shows `[label](url)` as it
   is.

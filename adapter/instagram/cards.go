@@ -81,7 +81,8 @@ type TemplateButton struct {
 // sends the card's text first when that would lose some.
 func CardToMessage(c *card.Card) CardMessage {
 	text := CardToText(c)
-	actions := allActions(c.Children)
+	all := allActions(c.Children)
+	actions := withoutDisabled(all)
 	replies, buttons := quickReplies(actions), templateButtons(actions)
 	fit := 0 // the buttons that a template would show
 	for _, b := range buttons {
@@ -115,7 +116,7 @@ func CardToMessage(c *card.Card) CardMessage {
 			Buttons:      buttons,
 		}}
 	}
-	return CardMessage{Text: withLinks(text, actions)}
+	return CardMessage{Text: cmp.Or(withLinks(text, actions), disabledLabels(all))}
 }
 
 // withLinks adds the link buttons of actions to text, a line each.
@@ -237,18 +238,36 @@ func templateButtons(actions card.Actions) []TemplateButton {
 	return buttons
 }
 
-// allActions returns the actions of every row, looking into sections. Disabled
-// buttons are left out: Instagram would let the person press them.
+// withoutDisabled returns actions without the disabled buttons, which
+// Instagram would let the person press.
+func withoutDisabled(actions card.Actions) card.Actions {
+	return slices.DeleteFunc(slices.Clone(actions), isDisabled)
+}
+
+func isDisabled(a card.Action) bool {
+	b, ok := a.(card.Button)
+	return ok && b.Disabled
+}
+
+// disabledLabels are the labels of the disabled buttons among actions, the
+// text of a card with nothing else.
+func disabledLabels(actions card.Actions) string {
+	var labels []string
+	for _, a := range actions {
+		if b, ok := a.(card.Button); ok && b.Disabled && b.Label != "" {
+			labels = append(labels, "["+b.Label+"]")
+		}
+	}
+	return strings.Join(labels, " | ")
+}
+
+// allActions returns the actions of every row, looking into sections.
 func allActions(children []card.Child) card.Actions {
 	var all card.Actions
 	for _, child := range children {
 		switch c := child.(type) {
 		case card.Actions:
-			for _, a := range c {
-				if b, ok := a.(card.Button); !ok || !b.Disabled {
-					all = append(all, a)
-				}
-			}
+			all = append(all, c...)
 		case card.Section:
 			all = append(all, allActions(c)...)
 		}

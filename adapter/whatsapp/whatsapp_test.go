@@ -491,7 +491,7 @@ func TestMediaTypes(t *testing.T) {
 		}
 	}
 	for want, att := range map[string]chat.Attachment{
-		"image":    {URL: "https://example.com/a.png?sig=1"},
+		"image":    {URL: "https://example.com/a.webp?sig=1"},
 		"video":    {Name: "a.mp4", URL: "https://example.com/1"},
 		"document": {Type: chat.AttachmentFile, Name: "a.png"},
 	} {
@@ -500,7 +500,7 @@ func TestMediaTypes(t *testing.T) {
 		}
 	}
 	for _, att := range []chat.Attachment{
-		{Type: chat.AttachmentImage, URL: "https://example.com/a.webp"},
+		{Type: chat.AttachmentImage, URL: "https://example.com/a.gif"},
 		{Type: chat.AttachmentImage, Name: "a.GIF", URL: "https://example.com/1"},
 		{Type: chat.AttachmentVideo, URL: "https://example.com/a.mov"},
 		{Type: chat.AttachmentAudio, URL: "https://example.com/a.wav"},
