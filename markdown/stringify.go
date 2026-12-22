@@ -75,10 +75,10 @@ func (w *Writer) Node(n Node) string {
 		return escapeText(n.Value, true, w.deleted || strings.Count(n.Value, "~") > 1)
 	case *Emphasis:
 		defer set(&w.emphasis)()
-		return wrap(w.Inline(n.Children), string(w.opts.Emphasis))
+		return w.emphasise(n.Children, 1)
 	case *Strong:
 		defer set(&w.strong)()
-		return wrap(w.Inline(n.Children), strings.Repeat(string(w.opts.Emphasis), 2))
+		return w.emphasise(n.Children, 2)
 	case *Delete:
 		defer set(&w.deleted)()
 		return wrap(w.Inline(n.Children), "~~")
@@ -102,6 +102,31 @@ func (w *Writer) Node(n Node) string {
 		return w.Inline(Children(n))
 	}
 	return ""
+}
+
+// emphasise writes nodes between markers of size characters. The markers of
+// emphasis at an end of the text join them, and then the next ones inside could
+// close the wrong pair, as in "***a**b**c**d*". The other character keeps them
+// apart.
+func (w *Writer) emphasise(nodes []Node, size int) string {
+	marker := string(w.opts.Emphasis)
+	s := w.Inline(nodes)
+	text := strings.TrimSpace(s)
+	if (strings.HasPrefix(text, marker) || strings.HasSuffix(text, marker)) && countRuns(text, marker[0]) > 2 {
+		marker = string(w.otherEmphasis().opts.Emphasis)
+	}
+	return wrap(s, strings.Repeat(marker, size))
+}
+
+// countRuns returns how many runs of c are in s.
+func countRuns(s string, c byte) int {
+	n := 0
+	for i := range len(s) {
+		if s[i] == c && (i == 0 || s[i-1] != c) {
+			n++
+		}
+	}
+	return n
 }
 
 // set sets on, and returns a function that puts back what it was.
@@ -614,7 +639,11 @@ func encodeFirst(text, emphasis string) string {
 	if !blocksMarker(r, marker, inside) {
 		return text
 	}
-	return fmt.Sprintf("&#x%X;", r) + text[size:]
+	after := text[size:]
+	if strings.HasPrefix(after, "_") {
+		after = `\` + after // it is no longer inside a word
+	}
+	return fmt.Sprintf("&#x%X;", r) + after
 }
 
 // encodeLast is encodeFirst for the last letter of text and the markers that
@@ -632,6 +661,8 @@ func encodeLast(text, emphasis string) string {
 	before := text[:len(text)-size]
 	if endsInEscape(before) {
 		before += `\` // the backslash would escape the "&"
+	} else if word, ok := strings.CutSuffix(before, "_"); ok && !endsInEscape(word) {
+		before = word + `\_` // it is no longer inside a word
 	}
 	return before + fmt.Sprintf("&#x%X;", r)
 }
