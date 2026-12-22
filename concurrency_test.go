@@ -303,6 +303,48 @@ func TestShutdownPutsDequeuedMessagesBack(t *testing.T) {
 	}
 }
 
+// Messages that Shutdown put back are handled first when the next one comes
+// in, also when they fill the queue.
+func TestLeftMessagesAreHandledFirst(t *testing.T) {
+	for _, strategy := range []chat.Strategy{chat.Queue, chat.Burst, chat.Debounce} {
+		t.Run(string(strategy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				a.TraitsValue.LockScope = chat.LockChannel
+				bot, state := newBotWith(t, a, chat.Config{Concurrency: chat.Concurrency{
+					Strategy: strategy, MaxQueueSize: 2, Debounce: time.Second,
+				}})
+				var mu sync.Mutex
+				var turns []string
+				bot.OnMessage(nil, func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+					mu.Lock()
+					defer mu.Unlock()
+					turns = append(turns, m.Text)
+					return nil
+				})
+				now := time.Now()
+				for _, text := range []string{"b", "c"} {
+					m := &chat.Message{ID: text, ThreadID: "test:C1:T" + text, Text: text}
+					e := chat.QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(time.Minute)}
+					if _, err := state.Enqueue(t.Context(), "test:C1", e, 2); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, text := range []string{"d", "e", "f"} {
+					a.Receive(t.Context(), "test:C1:T"+text, text)
+				}
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+				mu.Lock()
+				defer mu.Unlock()
+				if len(turns) < 2 || turns[0] != "b" || turns[1] != "c" {
+					t.Errorf("turns = %q, want b and c first", turns)
+				}
+			})
+		})
+	}
+}
+
 // The handler that Shutdown stops has a message waiting behind it. Handling
 // that with a cancelled context would lose it.
 func TestShutdownLeavesTheQueueToOthers(t *testing.T) {

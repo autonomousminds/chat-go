@@ -175,27 +175,37 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 		})
 	}
 	return c.withQueue(ctx, a, s, lock, func(hb *heartbeat) error {
-		switch s {
-		case Debounce:
-			if _, err := c.enqueue(ctx, a, s, lockKey, m); err != nil {
-				return err
-			}
-			return c.debounceLoop(ctx, hb, a, lockKey)
-		case Burst:
-			if _, err := c.enqueue(ctx, a, s, lockKey, m); err != nil {
-				return err
-			}
-			if err := sleep(ctx, cc.Debounce); err != nil {
-				return err
-			}
-			return c.drainQueue(ctx, hb, a, lockKey, true)
-		default:
-			if err := c.dispatchLocked(ctx, hb, a, threadID, m, nil); err != nil {
-				c.reportError(ctx, err)
-			}
-			return c.drainQueue(ctx, hb, a, lockKey, false)
-		}
+		return c.startQueue(ctx, hb, a, s, lockKey, m)
 	})
+}
+
+// startQueue handles m, the first message of a new lock holder, and the
+// messages queued after it. Messages that an earlier holder left behind, such
+// as one that Shutdown stopped, are older than m and go first. They leave the
+// queue before m enters it, so that a full queue does not drop them.
+func (c *Chat) startQueue(ctx context.Context, hb *heartbeat, a Adapter, s Strategy, lockKey string, m *Message) error {
+	left, err := c.dequeueAll(ctx, a, lockKey, s != Queue)
+	if err != nil {
+		c.reportError(ctx, err) // m can still be handled
+	}
+	if s == Queue {
+		if c.dispatchBatch(ctx, hb, a, append(left, m)); len(hb.unhandled) > 0 {
+			return nil
+		}
+		return c.drainQueue(ctx, hb, a, lockKey, nil, false)
+	}
+	if _, err := c.enqueue(ctx, a, s, lockKey, m); err != nil {
+		hb.unhandled = left
+		return err
+	}
+	if s == Debounce {
+		return c.debounceLoop(ctx, hb, a, lockKey, left)
+	}
+	if err := sleep(ctx, c.cfg.Concurrency.Debounce); err != nil {
+		hb.unhandled = left
+		return err
+	}
+	return c.drainQueue(ctx, hb, a, lockKey, left, true)
 }
 
 // withQueue is withLock for a lock whose queue fn empties. A message that is
@@ -320,9 +330,9 @@ func (c *Chat) waitForLock(ctx context.Context, lockKey string) (*Lock, error) {
 // drain handles the messages in the queue the way s does.
 func (c *Chat) drain(ctx context.Context, hb *heartbeat, a Adapter, s Strategy, lockKey string) error {
 	if s == Debounce {
-		return c.debounceLoop(ctx, hb, a, lockKey)
+		return c.debounceLoop(ctx, hb, a, lockKey, nil)
 	}
-	return c.drainQueue(ctx, hb, a, lockKey, false)
+	return c.drainQueue(ctx, hb, a, lockKey, nil, false)
 }
 
 // acquireLock takes the lock on lockKey in a "chat.acquireLock" span.
@@ -357,26 +367,34 @@ func (c *Chat) enqueue(ctx context.Context, a Adapter, s Strategy, lockKey strin
 }
 
 // drainQueue handles queued messages until the queue is empty, a batch at a
-// time. Waited says that the first batch had the wait of Burst.
-func (c *Chat) drainQueue(ctx context.Context, hb *heartbeat, a Adapter, lockKey string, waited bool) error {
+// time. The first batch starts with the messages in batch, which are already
+// out of the queue. Waited says that the first batch had the wait of Burst.
+func (c *Chat) drainQueue(ctx context.Context, hb *heartbeat, a Adapter, lockKey string, batch []*Message, waited bool) error {
 	for !hb.lost() {
 		pending, err := c.dequeueAll(ctx, a, lockKey, waited)
-		if err != nil || len(pending) == 0 {
-			return err
+		if err != nil {
+			if len(batch) == 0 {
+				return err
+			}
+			c.reportError(ctx, err)
 		}
-		if c.dispatchBatch(ctx, hb, a, pending); len(hb.unhandled) > 0 {
+		if batch = append(batch, pending...); len(batch) == 0 {
 			return nil
 		}
-		waited = false
+		if c.dispatchBatch(ctx, hb, a, batch); len(hb.unhandled) > 0 {
+			return nil
+		}
+		batch, waited = nil, false
 	}
+	hb.unhandled = batch
 	c.log.WarnContext(ctx, "chat: stopped draining the queue after losing the lock", "lock", lockKey)
 	return nil
 }
 
 // debounceLoop handles queued messages until the queue is empty, waiting for
-// the debounce period before each batch.
-func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockKey string) error {
-	var batch []*Message
+// the debounce period before each batch. The first batch starts with the
+// messages in batch, which are already out of the queue.
+func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockKey string, batch []*Message) error {
 	for {
 		if err := sleep(ctx, c.cfg.Concurrency.Debounce); err != nil {
 			hb.unhandled = batch
