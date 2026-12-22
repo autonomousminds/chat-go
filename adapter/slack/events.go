@@ -444,9 +444,11 @@ func (a *Adapter) aliasMention(ctx context.Context, host chat.Host, ev *event, t
 			return deliverOnce, err
 		}
 	}
-	// Not part of the delivery: once firstAliasMention has recorded the
-	// mention, an error here would have it dropped when it comes again.
-	host.Go(ctx, func(ctx context.Context) error { return a.learnAlias(ctx, host, found) })
+	if err := a.learnAlias(ctx, host, found); err != nil {
+		// Not for the caller: once firstAliasMention has recorded the mention,
+		// an error would have it dropped when it comes again.
+		host.Go(ctx, func(context.Context) error { return err })
+	}
 	return delivery, nil
 }
 

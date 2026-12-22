@@ -220,21 +220,35 @@ func (a *Adapter) serveEvent(ctx context.Context, host chat.Host, env *eventEnve
 // beforeDeadline runs task and returns its error, so that Slack hears whether
 // the Chat took an event. A task that is still busy when Slack is about to stop
 // waiting, as with a slow lookup, goes on in the background; then the error is
-// errStillBusy.
+// errNotTaken, and what task returns goes to Config.OnError.
 func beforeDeadline(ctx context.Context, host chat.TaskRunner, task func(ctx context.Context) error) error {
 	// Slack hanging up does not stop the task.
 	ctx = context.WithoutCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- host.Do(ctx, task) }()
+	done, late := make(chan error), make(chan struct{})
+	// With Go from the start, so that a serverless platform knows of the task
+	// before it has the answer. In a goroutine, since Config.Go may run the
+	// task before it returns.
+	go host.Go(ctx, func(ctx context.Context) error {
+		defer close(done)
+		err := task(ctx)
+		select {
+		case done <- err:
+			return nil
+		case <-late:
+			return err
+		}
+	})
 	timer := time.NewTimer(answerTimeout)
 	defer timer.Stop()
 	select {
-	case err := <-done:
+	case err, finished := <-done:
+		if !finished { // it panicked, which went to Config.OnError
+			return errNotTaken
+		}
 		return err
 	case <-timer.C:
-		// In a goroutine, since Config.Go may run the task before it returns.
-		go host.Go(ctx, func(context.Context) error { return <-done })
-		return errStillBusy
+		close(late)
+		return errNotTaken
 	}
 }
 
@@ -314,7 +328,7 @@ func writeJSON(w http.ResponseWriter, v any) {
 
 var (
 	errNoPayload = errors.New("slack: interaction has no payload")
-	errStillBusy = errors.New("slack: still busy with the event when Slack's deadline came")
+	errNotTaken  = errors.New("slack: the event was not taken before Slack's deadline")
 )
 
 const (
