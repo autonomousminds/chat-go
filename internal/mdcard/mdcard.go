@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -163,47 +164,63 @@ func renderSection(section card.Section, escapeURL func(string) string) []string
 }
 
 // emphasize puts marker around each paragraph of content, which is Markdown.
-// A paragraph that the marker would not style, such as a list, and content
-// with a block that goes on over blank lines stay as they are.
+// A paragraph that the marker would not style, a block such as a list or a
+// table, and content with a block that goes on over blank lines stay as they
+// are.
 func emphasize(content, marker string) string {
 	content = unixLines.Replace(content)
 	paragraphs := blankLines.Split(strings.TrimSpace(content), -1)
-	if len(markdown.Parse(content).Children) != len(paragraphs) {
+	blocks := markdown.Parse(strings.TrimSpace(content)).Children
+	if len(blocks) != len(paragraphs) {
 		return content
 	}
 	for i, p := range paragraphs {
 		p = strings.TrimSpace(p)
+		text, ok := lineText(blocks[i], p)
+		if !ok {
+			continue
+		}
 		p = tildeAtEdge.ReplaceAllString(p, `$1$3\~$2$4`) // see unescaped
-		styled := marker + p + marker
-		// Next to a marker an emoji counts as punctuation in CommonMark, but as
+		if strings.HasSuffix(text, "*") {
+			p = starAtEnd.ReplaceAllString(p, `$1\*`)
+		}
+		// Next to a marker a symbol counts as punctuation in CommonMark, but as
 		// a letter on GitHub, where "**✅**a****" is not all bold.
-		letters := emoji.ReplaceAllString(styled, "x")
-		if isStyled(markdown.Parse(styled), marker) && isStyled(markdown.Parse(letters), marker) {
-			paragraphs[i] = styled
+		if isStyled(p, marker, text) && isStyled(symbolsAsLetters(p), marker, text) {
+			paragraphs[i] = marker + p + marker
 		}
 	}
 	return strings.Join(paragraphs, "\n\n")
 }
 
-// emoji matches emoji, other symbols and emoji placeholders.
-var emoji = regexp.MustCompile(`\{\{emoji:[^{}]+\}\}|[\p{So}\x{FE0F}]+`)
+// lineText returns the plain text of block, which p is the Markdown of, if it
+// is a paragraph, or a list item of one line, whose bullet or number can stand
+// in styled text as it is.
+func lineText(block markdown.Node, p string) (string, bool) {
+	switch n := block.(type) {
+	case *markdown.Paragraph:
+		return markdown.PlainText(n), true
+	case *markdown.List:
+		item := n.Children[0].(*markdown.ListItem)
+		if item.Checked == nil && !strings.Contains(p, "\n") {
+			return itemMarker.FindString(p) + markdown.PlainText(n), true
+		}
+	}
+	return "", false
+}
 
-// tildeAtEdge matches a "~" on its own that marker would touch.
-var tildeAtEdge = regexp.MustCompile(`^()~(\s|$)|(\s)~()$`)
-
-var blankLines = regexp.MustCompile(`\n(?:[ \t]*\n)+`)
-
-// isStyled reports whether a document is one paragraph, all of it in the
-// style of marker: "**" for bold or "_" for italics.
-func isStyled(root *markdown.Root, marker string) bool {
+// isStyled reports whether marker, "**" for bold or "_" for italics, around p
+// styles all of it and still shows text, so that the markup in p is as it was.
+func isStyled(p, marker, text string) bool {
+	root := markdown.Parse(marker + p + marker)
 	if len(root.Children) != 1 {
 		return false
 	}
-	p, ok := root.Children[0].(*markdown.Paragraph)
-	if !ok || len(p.Children) != 1 {
+	styled, ok := root.Children[0].(*markdown.Paragraph)
+	if !ok || len(styled.Children) != 1 || symbolsAsLetters(markdown.PlainText(styled)) != symbolsAsLetters(text) {
 		return false
 	}
-	switch n := p.Children[0].(type) {
+	switch n := styled.Children[0].(type) {
 	case *markdown.Strong:
 		return marker == "**"
 	case *markdown.Emphasis:
@@ -215,6 +232,29 @@ func isStyled(root *markdown.Root, marker string) bool {
 	}
 	return false
 }
+
+// symbolsAsLetters writes a letter for each emoji placeholder, emoji and other
+// symbol beyond ASCII, such as "€" and "→".
+func symbolsAsLetters(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r > unicode.MaxASCII && unicode.IsSymbol(r) || r == '\uFE0F' {
+			return 'x'
+		}
+		return r
+	}, placeholder.ReplaceAllString(s, "x"))
+}
+
+// itemMarker matches the bullet or number of a list item.
+var itemMarker = regexp.MustCompile(`^\S+\s*`)
+
+// tildeAtEdge matches a "~" on its own that marker would touch.
+var tildeAtEdge = regexp.MustCompile(`^()~(\s|$)|(\s)~()$`)
+
+// starAtEnd matches a word with a "*" after it, as in "Email *" or "Total*",
+// which would run into the marker.
+var starAtEnd = regexp.MustCompile(`((?:^|\s)[\pL\pN()]*)\*$`)
+
+var blankLines = regexp.MustCompile(`\n(?:[ \t]*\n)+`)
 
 // isBlock reports whether a child needs a blank line on either side: right
 // under text a rule would make that text a heading, and text right under a
@@ -232,8 +272,9 @@ func isBlock(child card.Child) bool {
 
 // blockText matches Markdown that may be more than a line of text: several
 // lines, a list item, a quote, a rule, the underline of a heading or of a
-// table's header, a footnote, or an HTML block, which ends at a blank line.
-var blockText = regexp.MustCompile(`\n|^ {0,3}(?:>|(?:[-*+]|\d+[.)])\s|[-=:|][-=:| \t]*$|\[\^[^\]\s]+\]:|<(?:[/!?]|[A-Za-z][\w-]*[\s/>]))`)
+// table's header, a footnote or link definition, or an HTML block, which
+// ends at a blank line.
+var blockText = regexp.MustCompile(`\n|^ {0,3}(?:>|(?:[-*+]|\d+[.)])\s|[-=:|][-=:| \t]*$|\[[^\]]+\]:|<(?:[/!?]|[A-Za-z][\w-]*[\s/>]))`)
 
 // actionLabel is how an action reads in a comment: a link for a link
 // button, the bold label of anything else.
@@ -255,6 +296,9 @@ func actionLabel(a card.Action, escapeURL func(string) string) (string, bool) {
 	default:
 		return "", false
 	}
+	if strings.HasPrefix(strings.TrimSpace(label), "^") {
+		return "**" + escapeLabel("["+oneLine(label)+"]") + "**", true // GitHub can take "[^" for a footnote
+	}
 	return "**[" + escapeLabel(label) + "]**", true
 }
 
@@ -272,7 +316,7 @@ func gfmTable(t card.Table) []string {
 	row := func(cells []string) string {
 		escaped := make([]string, max(len(cells), 1))
 		for i, c := range cells {
-			escaped[i] = tableCell.Replace(c)
+			escaped[i] = tableCell(c)
 		}
 		return "| " + strings.Join(escaped, " | ") + " |"
 	}
@@ -314,24 +358,53 @@ func escapeCells(c card.Chart) card.Chart {
 	points := func(ps []card.Point) []card.Point {
 		out := slices.Clone(ps)
 		for i := range out {
-			out[i].Label = tableCell.Replace(out[i].Label)
+			out[i].Label = tableCell(out[i].Label)
 		}
 		return out
 	}
-	c.XLabel = tableCell.Replace(c.XLabel)
+	c.XLabel = tableCell(c.XLabel)
 	c.Segments = points(c.Segments)
 	c.Categories = slices.Clone(c.Categories)
 	for i, category := range c.Categories {
-		c.Categories[i] = tableCell.Replace(category)
+		c.Categories[i] = tableCell(category)
 	}
 	c.Series = slices.Clone(c.Series)
 	for i, s := range c.Series {
-		c.Series[i] = card.Series{Name: tableCell.Replace(s.Name), Data: points(s.Data)}
+		c.Series[i] = card.Series{Name: tableCell(s.Name), Data: points(s.Data)}
 	}
 	return c
 }
 
-var tableCell = strings.NewReplacer(`\`, `\\`, `|`, `\|`, "\r\n", " ", "\r", " ", "\n", " ")
+// tableCell escapes the pipes, line ends and backslashes of a cell, whose
+// Markdown stays. Code shows its backslashes as they are, and they need
+// escaping only before a pipe.
+func tableCell(s string) string {
+	s = cellLines.Replace(s)
+	ticks := backticks.FindAllStringIndex(s, -1)
+	var b strings.Builder
+	done := 0
+	for i := 0; i < len(ticks); i++ {
+		opening := ticks[i]
+		for j := i + 1; j < len(ticks); j++ {
+			if closing := ticks[j]; closing[1]-closing[0] == opening[1]-opening[0] {
+				b.WriteString(cellText.Replace(s[done:opening[0]]))
+				b.WriteString(cellCode.ReplaceAllString(s[opening[0]:closing[1]], `$1$1\|`))
+				done, i = closing[1], j
+				break
+			}
+		}
+	}
+	b.WriteString(cellText.Replace(s[done:]))
+	return b.String()
+}
+
+var (
+	cellLines = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+	cellText  = strings.NewReplacer(`\`, `\\`, `|`, `\|`)
+	// cellCode matches a pipe and the backslashes before it.
+	cellCode  = regexp.MustCompile(`(\\*)\|`)
+	backticks = regexp.MustCompile("`+")
+)
 
 // escapeLinkURL escapes the characters that end a link's URL: spaces, angle
 // brackets and unbalanced parentheses. A backslash could escape the closing

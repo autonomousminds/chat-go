@@ -397,6 +397,9 @@ func TestPostCardsAndFiles(t *testing.T) {
 
 // A backslash at the end of an address would escape the link's ")".
 func TestEscapeURL(t *testing.T) {
+	if got, want := escapeURL("https://a.b/?$top=5"), `https://a.b/?\$top=5`; got != want {
+		t.Errorf("escapeURL = %q, want %q", got, want)
+	}
 	if got, want := escapeURL(`https://a.b/c d\`), "https://a.b/c%20d%5C"; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}

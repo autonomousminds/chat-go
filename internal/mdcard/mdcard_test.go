@@ -152,6 +152,12 @@ func TestRender(t *testing.T) {
 			`[\^1\]: a](u)`,
 		},
 		{
+			// GitHub shows the escapes in "[^\*a]", for it could be a footnote.
+			"caret at the start of a button's label",
+			&card.Card{Children: []card.Child{card.Actions{card.Button{Label: "^*a"}, card.Button{Label: "^ https://a.b/c"}}}},
+			`**\[^\*a\]** • **\[^ <https://a.b/c>\]**`,
+		},
+		{
 			// GitHub does not show "**~ 5 min**" in bold.
 			"tilde at the start of a label",
 			&card.Card{Title: "~ 5 min", Children: []card.Child{card.Text{Content: "~ 5 min", Style: card.Muted}}},
@@ -166,6 +172,25 @@ func TestRender(t *testing.T) {
 				card.Text{Content: "✅ a", Style: card.Bold},
 			}},
 			"{{emoji:check}}**a**\n\n✅**a**\n\n**✅ a**",
+		},
+		{
+			"other symbols next to markup in styled text",
+			&card.Card{Children: []card.Child{
+				card.Text{Content: "→**a**", Style: card.Bold},
+				card.Text{Content: "€**5**", Style: card.Bold},
+				card.Text{Content: "→ &copy; a", Style: card.Bold},
+			}},
+			"→**a**\n\n€**5**\n\n**→ &copy; a**",
+		},
+		{
+			"star at the end of styled text",
+			&card.Card{Children: []card.Child{
+				card.Text{Content: "Email *", Style: card.Bold},
+				card.Text{Content: "Total*", Style: card.Bold},
+				card.Text{Content: "*a b*", Style: card.Bold},
+				card.Text{Content: "https://a.b/c*", Style: card.Muted},
+			}},
+			"**Email \\***\n\n**Total\\***\n\n***a b***\n\n_https://a.b/c*_",
 		},
 		{
 			"tilde at either end of styled text",
@@ -199,8 +224,15 @@ func TestRender(t *testing.T) {
 			&card.Card{Children: []card.Child{
 				card.Text{Content: "- a\n- b", Style: card.Bold},
 				card.Text{Content: "```\na\n\nb\n```", Style: card.Muted},
+				card.Text{Content: "1. a\n2. b", Style: card.Bold},
+				card.Text{Content: "| a | b |\n| - | - |\n| 1 | 2 |", Style: card.Muted},
+				card.Text{Content: "## a\n\nb", Style: card.Bold},
+				card.Text{Content: "> a", Style: card.Muted},
+				card.Text{Content: "- [x] a", Style: card.Bold},
+				card.Text{Content: "a\n\n    b", Style: card.Bold},
+				card.Text{Content: "a\n- b\n\n  c", Style: card.Bold},
 			}},
-			"- a\n- b\n\n```\na\n\nb\n```",
+			"- a\n- b\n\n```\na\n\nb\n```\n\n1. a\n2. b\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n## a\n\n**b**\n\n> a\n\n- [x] a\n\n**a**\n\n    b\n\na\n- b\n\n  c",
 		},
 		{
 			"nothing for empty elements",
@@ -214,6 +246,14 @@ func TestRender(t *testing.T) {
 				card.Table{Rows: [][]string{{"x"}}, Align: []card.Alignment{card.AlignCenter}},
 			}},
 			"| a | b |  |\n| :--- | ---: | --- |\n| 1 | 2 | 3 |\n\n|  |\n| :---: |\n| x |",
+		},
+		{
+			"code in cells",
+			&card.Card{Children: []card.Child{card.Table{
+				Headers: []string{"`C:\\dir`", `C:\dir`},
+				Rows:    [][]string{{"``a`\\d|b`` \\ `\\.`", "a ` \\ |"}},
+			}}},
+			"| `C:\\dir` | C:\\\\dir |\n| --- | --- |\n| ``a`\\d\\|b`` \\\\ `\\.` | a ` \\\\ \\| |",
 		},
 		{
 			"URLs that would end the link",
@@ -279,6 +319,10 @@ func TestRenderKeepsBlocksApart(t *testing.T) {
 	got := Render(&card.Card{Children: []card.Child{card.Section{card.Text{Content: "a[^1]"}, card.Text{Content: "[^1]: b"}}}}, nil)
 	if want := "a[^1]\n\n[^1]: b"; got != want {
 		t.Errorf("footnote %q, want %q", got, want)
+	}
+	got = Render(&card.Card{Children: []card.Child{card.Section{card.Text{Content: "[a]"}, card.Text{Content: "[a]: https://a.b"}}}}, nil)
+	if want := "[a]\n\n[a]: https://a.b"; got != want {
+		t.Errorf("link definition %q, want %q", got, want)
 	}
 	got = Render(&card.Card{Children: []card.Child{card.Chart{Title: "a_b*", Kind: card.Bar, Categories: []string{"Jan"}, Series: series}}}, nil)
 	if want := "a_b\\*\n\n|     | Sales |\n| ----|------ |\n| Jan | 1 |"; got != want {
