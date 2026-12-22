@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/autonomousminds/chat-go/internal/codefence"
+	"github.com/autonomousminds/chat-go/internal/textsplit"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -35,8 +37,31 @@ func Parse(text string) *markdown.Root {
 // ToMarkdown converts WhatsApp markup to standard Markdown.
 func ToMarkdown(text string) string {
 	return codefence.Normalize(text, func(s string) string {
-		return doubleMarkers(doubleMarkers(s, '*'), '~')
+		s = replaceMarkers(s, '*', "**", `\*`)
+		return replaceMarkers(s, '~', "~~", `\~`)
 	})
+}
+
+// PlainText returns the text of a WhatsApp message without the markers that
+// WhatsApp formats it with. Everything else is kept, such as the numbers of a
+// list or a "#", which a Markdown reading would take for formatting.
+func PlainText(text string) string {
+	parts := strings.Split(text, fence)
+	var b strings.Builder
+	for i, part := range parts {
+		switch {
+		case i%2 == 1 && i < len(parts)-1:
+			b.WriteString(part) // between two fences: code
+			continue
+		case i%2 == 1:
+			b.WriteString(fence) // a fence that is never closed
+		}
+		for _, marker := range []byte("*_~") {
+			part = replaceMarkers(part, marker, "", string(marker))
+		}
+		b.WriteString(replaceInlineCode(part))
+	}
+	return b.String()
 }
 
 // Render renders a Markdown tree as WhatsApp markup. Headings
@@ -48,6 +73,42 @@ func Render(root *markdown.Root) string {
 		Handlers: handlers,
 	}))
 }
+
+// Split splits WhatsApp markup into pieces of at most limit UTF-16 code
+// units, as textsplit.UTF16 does. A code block that a cut falls in, such as a
+// long table, is closed in one piece and opened again in the next.
+func Split(text string, limit int) []string {
+	if !strings.Contains(text, fence) || utf16.Len(text) <= limit {
+		return textsplit.UTF16(text, limit)
+	}
+	const opening, closing = fence + "\n", "\n" + fence
+	var out []string
+	open := false // whether the cut before the piece falls in a code block
+	for _, piece := range textsplit.UTF16(text, limit-len(opening)-len(closing)) {
+		inBlock := open
+		open = open != (strings.Count(piece, fence)%2 == 1)
+		if inBlock {
+			if rest, ok := strings.CutPrefix(piece, fence); ok {
+				piece = strings.TrimSpace(rest) // the block ended at the cut
+			} else {
+				piece = opening + piece
+			}
+		}
+		if open {
+			if rest, ok := strings.CutSuffix(piece, fence); ok {
+				piece = strings.TrimSpace(rest) // the block starts at the cut
+			} else {
+				piece += closing
+			}
+		}
+		if piece != "" {
+			out = append(out, piece)
+		}
+	}
+	return out
+}
+
+const fence = "```"
 
 var handlers = map[string]func(*markdown.Writer, markdown.Node) string{
 	"paragraph": func(w *markdown.Writer, n markdown.Node) string {
@@ -185,11 +246,11 @@ func escapeBlockStarts(value, before string) string {
 	}
 }
 
-// doubleMarkers turns each span that WhatsApp formats, such as *bold*, into
-// its standard **bold** form. A single marker inside a word, as in 2*3*4,
-// formats nothing on WhatsApp and is escaped. Doubled markers and inline
+// replaceMarkers replaces the markers around each span that WhatsApp formats,
+// such as *bold*, by span. A single marker inside a word, as in 2*3*4, formats
+// nothing on WhatsApp and is replaced by inWord. Doubled markers and inline
 // code are left alone.
-func doubleMarkers(s string, marker byte) string {
+func replaceMarkers(s string, marker byte, span, inWord string) string {
 	var b strings.Builder
 	last := 0
 	replace := func(i int, with string) {
@@ -197,7 +258,6 @@ func doubleMarkers(s string, marker byte) string {
 		b.WriteString(with)
 		last = i + 1
 	}
-	double := string([]byte{marker, marker})
 	for i := 0; i < len(s); i++ {
 		if s[i] == '`' {
 			if end := codefence.InlineCodeEnd(s, i); end != -1 {
@@ -209,14 +269,30 @@ func doubleMarkers(s string, marker byte) string {
 			continue
 		}
 		if closing := closingMarker(s, i, marker); closing != -1 {
-			replace(i, double)
-			replace(closing, double)
+			replace(i, span)
+			replace(closing, span)
 			i = closing
 		} else if isWordRuneBefore(s, i) && isWordRuneAt(s, i+1) {
-			replace(i, `\`+string(marker))
+			replace(i, inWord)
 		}
 	}
 	return b.String() + s[last:]
+}
+
+// replaceInlineCode removes the backticks around inline code.
+func replaceInlineCode(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			if end := codefence.InlineCodeEnd(s, i); end > i+2 {
+				b.WriteString(s[i+1 : end-1])
+				i = end - 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // closingMarker returns the offset of the marker that closes the span opened

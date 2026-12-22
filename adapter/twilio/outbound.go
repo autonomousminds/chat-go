@@ -16,7 +16,6 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/cardmap"
-	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -179,7 +178,7 @@ func (a *Adapter) send(ctx context.Context, t ThreadID, form url.Values) (*chat.
 func (a *Adapter) messageForms(t ThreadID, text string, atts []chat.Attachment) []url.Values {
 	var forms []url.Values
 	if strings.TrimSpace(text) != "" {
-		for _, piece := range textsplit.UTF16(text, MaxTextLength) {
+		for _, piece := range splitBody(t, text) {
 			form := a.senderForm(t)
 			form.Set("Body", piece)
 			forms = append(forms, form)
@@ -440,7 +439,7 @@ func (a *Adapter) parseResource(msg *Message, t ThreadID, attachments []chat.Att
 	return &chat.Message{
 		ID:          msg.SID,
 		ThreadID:    t.String(),
-		Text:        msg.Body,
+		Text:        plainBody(t, msg.Body),
 		Formatted:   parseBody(t, msg.Body),
 		Raw:         msg,
 		Author:      chat.Author{UserID: author, UserName: author, FullName: author, IsBot: botness, IsMe: isMe},

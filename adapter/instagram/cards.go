@@ -89,7 +89,10 @@ func CardToMessage(c *card.Card) CardMessage {
 	case c.Title != "" || c.ImageURL != "":
 		title, subtitle, body := plain(c.Title), plain(c.Subtitle), bodyText(c.Children)
 		if title == "" {
-			title, body = cmp.Or(body, subtitle, "Message"), ""
+			title, body = body, ""
+		}
+		if title == "" {
+			title, subtitle = cmp.Or(subtitle, "Message"), ""
 		}
 		return CardMessage{Template: &Template{TemplateType: "generic", Elements: []TemplateElement{{
 			Title:    linktext.TruncateUTF16(title, maxElementTitle),

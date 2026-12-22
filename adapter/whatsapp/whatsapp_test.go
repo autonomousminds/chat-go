@@ -82,7 +82,7 @@ func TestMessageGetsAReply(t *testing.T) {
 	if got == nil {
 		t.Fatal("handler did not run")
 	}
-	if got.Text != "hello *world*" || got.ThreadID != "whatsapp:1234567890:15551234567" {
+	if got.Text != "hello world" || got.ThreadID != "whatsapp:1234567890:15551234567" {
 		t.Errorf("message %q in %s", got.Text, got.ThreadID)
 	}
 	if got.Author.UserName != "Alice" || got.Author.FullName != "Alice" || got.Author.IsMe {

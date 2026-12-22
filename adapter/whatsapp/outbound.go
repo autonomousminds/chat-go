@@ -18,8 +18,8 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/streambuf"
-	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/internal/wamarkup"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -371,7 +371,8 @@ func (a *Adapter) sendMessage(ctx context.Context, thread ThreadID, to recipient
 // SplitText splits text into pieces of at most 4096 characters, WhatsApp's
 // limit, cutting at a paragraph break in the second half of a piece if
 // there is one, else at a line break, else at a space, else at the limit.
-func SplitText(text string) []string { return textsplit.UTF16(text, maxTextLength) }
+// A code block that is cut is closed and opened again.
+func SplitText(text string) []string { return wamarkup.Split(text, maxTextLength) }
 
 // renderText renders the text of m in WhatsApp markup.
 func (a *Adapter) renderText(m chat.PostableMessage) string {

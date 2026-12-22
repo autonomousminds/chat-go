@@ -224,7 +224,7 @@ func TestWhatsAppUsesItsOwnMarkup(t *testing.T) {
 	if got == nil {
 		t.Fatal("handler did not run")
 	}
-	if md := markdown.String(got.Formatted); md != "a **bold** move\n" || got.Text != "a *bold* move" {
+	if md := markdown.String(got.Formatted); md != "a **bold** move\n" || got.Text != "a bold move" {
 		t.Errorf("text %q, formatted %q", got.Text, md)
 	}
 	if got.Author.FullName != "Ada" || got.Author.UserID != "whatsapp:+15550000002" {

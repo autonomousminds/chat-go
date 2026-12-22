@@ -31,8 +31,8 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-gitlab` (≈1.9k) | `adapter/gitlab` | ✅ Webhooks verified by signing token (Standard Webhooks), secret token or a function; comments routed to their discussion, reactions (award emoji) both ways, internal and confidential notes kept out, file uploads, cards as Markdown, history, open merge requests as threads, `Request` for other API calls |
 | `adapter-linear` (≈2.7k) | `adapter/linear` | ✅ Signed webhooks with timestamp check, or a verifier function; comment threads (new, edited and deleted comments, reactions both ways) or agent sessions (prompts as mentions, response activities, thoughts as typing, streamed actions, errors and plans); API key, OAuth token, token function, client credentials (renewed, also after a 401), or OAuth installs per organization with encrypted, refreshed tokens; comment ownership checks, history, `GraphQL` for other calls. Every query is checked against Linear's published schema |
 | `adapter-notion` (≈2k) | `adapter/notion` | ✅ Signed webhooks with event dedupe and the verification handshake; comments on pages and on blocks, followed to their page; mention by name, every comment, or keywords; posting new discussions or replies (split at 1,900 characters), files and imported URLs as attachments, edits and deletes after an ownership check, streaming by timed edits, history both ways, a rate limiter and 429/529 retries, `Request` for other API calls |
-| `adapter-messenger` (≈1.4k) | `adapter/messenger` | ✅ Signed Page webhooks and the subscription handshake; messages, postbacks (chat callback data or legacy payloads) and reactions; text cut at 2,000 characters; cards as generic or button templates, or text; streaming sent once complete; typing and mark-seen; profiles for thread names; history recorded by the Chat |
-| `adapter-instagram` (≈1.5k) | `adapter/instagram` | ✅ Signed webhooks and the subscription handshake; messages with attachments and story replies, quick replies and postbacks as actions, reactions; plain text with links written out, cut at 1,000 bytes without breaking a URL; cards as quick replies, generic or button templates, or text; files uploaded and sent first; `PostHumanAgentMessage`; `ErrWindowClosed` for the 24-hour window; profiles; history recorded by the Chat |
+| `adapter-messenger` (≈1.4k) | `adapter/messenger` | ✅ Signed Page webhooks and the subscription handshake; messages, postbacks (chat callback data or legacy payloads) and reactions; text over 2,000 characters split over several messages; cards as generic or button templates, or text; streaming sent once complete; typing and mark-seen; profiles for thread names; history recorded by the Chat |
+| `adapter-instagram` (≈1.5k) | `adapter/instagram` | ✅ Signed webhooks and the subscription handshake; messages with attachments and story replies, quick replies and postbacks as actions, reactions; plain text with links written out, split over several messages at 1,000 bytes; deletions; cards as quick replies, generic or button templates, or text; files uploaded and sent first; `PostHumanAgentMessage`; `ErrWindowClosed` for the 24-hour window; profiles; history recorded by the Chat |
 | `adapter-gmail` (≈2.1k) | `adapter/gmail` | ✅ Label-based handoff: Pub/Sub pushes verified by ID token (or a custom verifier), `Watch` and `Sync` with the saved cursor, coalescing to the newest email of a conversation, durable delivered and failed receipts under the TypeScript state keys, a renewed sync lock, rescan of an expired cursor; replies with In-Reply-To and References, reply-all, recipient routes, `PostPrivate`, `Reply`, history paging, attachments restored from Gmail; the API client, MIME parsing and composing, and `Continuation` work without a Chat |
 | `adapter-x` (≈1.7k, without XChat) | `adapter/x` | ✅ Activity API webhooks with the CRC check and signature verification; mentions and DMs (batched DM deliveries, the bot's own echoes recognised without memory); replies chained under the latest mention and the bot's own replies, top-level posts on `x:public`, DMs by participant; plain text with links written out, cards as text; chunked image uploads for posts and DMs; edits, deletes and likes; streaming posted once complete; DM history from X, post history from a bounded cache; static token, token function or managed OAuth refresh with rotated tokens saved (optionally encrypted) in the state store |
 | `adapter-twitch` (≈1.8k) | `adapter/twitch` | ✅ EventSub webhooks with signature and age checks, the subscription challenge and revocations; chat messages (structured mentions and replies to the bot, reply parents, shared-chat copies and the bot's own messages dropped) and whispers; one-line plain text cut at a word, tables as "Header: value" pairs, cards joined by " · "; replies, Twitch's drop reasons as `DroppedError`, moderator deletes, longer whispers to people who whispered first; app tokens minted and shared through the state store, user tokens static, from a function or refreshed and shared; renewal and one retry on a 401; `SubscribeToChat` and `SubscribeToWhispers` |
@@ -108,6 +108,14 @@ WhatsApp differs from the TypeScript adapter in these ways:
 - A message's `Text` is plain text, as on every Go adapter, and emoji
   placeholders in a card are converted before its text is cut to
   WhatsApp's limits, not after.
+- `2*3*4` and inline code are read literally, as WhatsApp shows them.
+- A card's tables, charts, links and images are in its text, and the buttons
+  of every row are used, not only the first row's. A body over 1,024
+  characters is sent as text before the buttons instead of being cut.
+- A code block that is split over two messages is closed and opened again.
+- A webhook's contact card is only taken for a message's sender when their
+  IDs match or there is one of each.
+- Audio WhatsApp cannot play, such as WAV, is sent as a document.
 - A phone number its user changes away from is unlinked from them and
   marked retired, since WhatsApp reassigns numbers: its next user gets a
   conversation of their own (keyed by their business-scoped user ID, or the
@@ -128,6 +136,16 @@ Teams, not yet ported:
 Twilio, not yet ported or different on purpose:
 
 - The `voice` subpath (TwiML call helpers).
+- WhatsApp threads get WhatsApp's markup and are read with it; TypeScript
+  sends them standard Markdown.
+- Each WhatsApp message holds one media file, and text goes with it only
+  when it is an image, since WhatsApp drops the text of other media.
+- Rich cards keep their attachments, tables, links and every row of buttons,
+  and a template deleted from the account is made again.
+- A card sent as text lists the URLs of its link buttons, and keeps stars
+  that are not emphasis.
+- A webhook signature is accepted for the URL with and without its port, as
+  Twilio's own SDKs do. A WhatsApp user's profile name is their `FullName`.
 - Credentials as functions (rotating tokens); the Go config takes strings.
 - A typing indicator that fails returns its error instead of being
   swallowed, and `FetchMessage` returns an error for an unknown message
@@ -211,6 +229,9 @@ Linear, not yet ported or different on purpose:
 
 Messenger, not yet ported or different on purpose:
 
+- Text over the limit is split instead of cut, and the text of a card goes
+  first when a template would leave some of it out.
+- Attachments can be downloaded after a message was queued.
 - Configuration is explicit: no `FACEBOOK_*` environment variables.
   `Initialize` fails when it cannot learn the Page's ID and name, unless
   `PageID` and `UserName` are given.
@@ -224,6 +245,10 @@ Messenger, not yet ported or different on purpose:
 
 Instagram, not yet ported or different on purpose:
 
+- Text over the limit is split instead of cut, and the text of a card goes
+  first when a template would leave some of it out.
+- A deleted message reaches `OnMessageDeleted` instead of arriving as an
+  empty message.
 - Configuration is explicit: no `INSTAGRAM_*` environment variables.
   `Initialize` fails when it cannot learn the account's username, unless
   `UserName` is given.
@@ -348,7 +373,11 @@ Go additions beyond the TypeScript SDK:
 - Teams: the Submit button added to a card with inputs is left out when a
   button follows them (TypeScript only looks for one in the same `Actions`
   row, and shows two).
-- Twilio splits text over 1,600 characters instead of cutting it.
+- Twilio, Messenger and Instagram split text over their limit instead of
+  cutting it, at spaces when there is no line break.
+- On WhatsApp, Twilio, Messenger and Instagram, when one of several messages
+  fails, the last one sent is returned with the error. When a stream fails,
+  the text that had arrived is sent and returned with the stream's error.
 - `UserInfo.TimeZone`, filled by Slack.
 - `Host.HandleMessage` and `Host.HandleAction` run handlers in the
   caller's goroutine and return their error, for platforms whose reply is

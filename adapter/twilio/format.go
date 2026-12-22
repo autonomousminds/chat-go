@@ -3,6 +3,7 @@ package twilio
 import (
 	"strings"
 
+	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/internal/wamarkup"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -44,10 +45,27 @@ func parseBody(t ThreadID, body string) *markdown.Root {
 	return ParseMessage(body)
 }
 
+// plainBody is the plain text of a message body of thread t: SMS has no
+// formatting to remove.
+func plainBody(t ThreadID, body string) string {
+	if t.isWhatsApp() {
+		return wamarkup.PlainText(body)
+	}
+	return body
+}
+
 // renderBody renders a Markdown tree for thread t.
 func renderBody(t ThreadID, root *markdown.Root) string {
 	if t.isWhatsApp() {
 		return wamarkup.Render(root)
 	}
 	return RenderMarkdown(root)
+}
+
+// splitBody splits text for thread t into messages of at most MaxTextLength.
+func splitBody(t ThreadID, text string) []string {
+	if t.isWhatsApp() {
+		return wamarkup.Split(text, MaxTextLength)
+	}
+	return textsplit.UTF16(text, MaxTextLength)
 }

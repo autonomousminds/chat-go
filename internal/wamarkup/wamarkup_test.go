@@ -1,9 +1,12 @@
 package wamarkup
 
 import (
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -115,6 +118,42 @@ There's no universal _better_ choice.
 	}
 }
 
+func TestPlainText(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"*bold* _soft_ ~gone~ *_both_*", "bold soft gone both"},
+		{"2*3*4, 5 * 3 * 2, my_file_name, **x**", "2*3*4, 5 * 3 * 2, my_file_name, **x**"},
+		{"1. one\n2. two\n# three\n---", "1. one\n2. two\n# three\n---"},
+		{"[a](https://x.dev/a_b_c) &amp;", "[a](https://x.dev/a_b_c) &amp;"},
+		{"run `*go* test` now", "run *go* test now"},
+		{"```*a* `b```` ok", "*a* `b` ok"},
+		{"*a* ``` *b*", "a ``` b"},
+	}
+	for _, tt := range tests {
+		if got := PlainText(tt.in); got != tt.want {
+			t.Errorf("PlainText(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestSplitKeepsCodeBlocks(t *testing.T) {
+	tests := []struct {
+		name, in string
+		limit    int
+		want     []string
+	}{
+		{"fits", "```\na\n```", 9, []string{"```\na\n```"}},
+		{"no code", "aaaa bbbb", 5, []string{"aaaa", "bbbb"}},
+		{"cut in a block", "```\n| 1 |\n| 2 |\n| 3 |\n```\nend", 24, []string{"```\n| 1 |\n| 2 |\n```", "```\n| 3 |\n```\nend"}},
+		{"cut before the end of a block", "```\n123456789012\n```\nend", 23, []string{"```\n123456789012\n```", "end"}},
+		{"cut after the start of a block", "some text here\n```\n1234567890\n```", 26, []string{"some text here", "```\n1234567890\n```"}},
+	}
+	for _, tt := range tests {
+		if got := Split(tt.in, tt.limit); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
 func TestParse(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"Hello world", "Hello world\n"},
@@ -145,4 +184,27 @@ func TestParseKeepsLongTextPlain(t *testing.T) {
 	if got := markdown.PlainText(root); got != long {
 		t.Errorf("long text was changed")
 	}
+}
+
+func FuzzSplit(f *testing.F) {
+	f.Add("intro\n```\none two\n\n  three\n```\nend ```x``` y", 20)
+	f.Fuzz(func(t *testing.T, text string, limit int) {
+		if limit < 16 || limit > 1<<12 || !utf8.ValidString(text) {
+			t.Skip()
+		}
+		var got strings.Builder
+		for _, piece := range Split(text, limit) {
+			if n := utf16.Len(piece); n > limit {
+				t.Fatalf("piece %q is over %d", piece, limit)
+			}
+			got.WriteString(piece)
+		}
+		// Only white space and whole fences may come and go.
+		squash := func(s string) string {
+			return strings.Join(strings.Fields(strings.ReplaceAll(s, "`", "")), "")
+		}
+		if squash(got.String()) != squash(text) {
+			t.Fatalf("pieces hold %q, want %q", got.String(), text)
+		}
+	})
 }

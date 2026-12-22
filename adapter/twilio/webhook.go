@@ -209,7 +209,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 	host.ProcessMessage(ctx, a, threadID, &chat.Message{
 		ID:          cmp.Or(sid, "twilio:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
 		ThreadID:    threadID,
-		Text:        body,
+		Text:        plainBody(t, body),
 		Formatted:   parseBody(t, body),
 		Raw:         p,
 		Author:      author,

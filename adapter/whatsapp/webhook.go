@@ -17,6 +17,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/callback"
 	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/internal/wamarkup"
 )
 
 // maxRequestSize caps the size of a webhook body.
@@ -173,7 +174,7 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 	host.ProcessMessage(ctx, a, threadID, &chat.Message{
 		ID:          in.ID,
 		ThreadID:    threadID,
-		Text:        text,
+		Text:        wamarkup.PlainText(text),
 		Formatted:   ParseMessage(text),
 		Raw:         &RawMessage{Message: *in, Contact: contact, PhoneNumberID: phoneNumberID, UserID: user.userID},
 		Author:      author,
