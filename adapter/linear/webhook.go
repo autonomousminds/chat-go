@@ -146,7 +146,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvel
 // webhookTenant returns a context that acts for the organization a webhook
 // came from. It reports false, to acknowledge and drop the webhook, when a
 // multi-tenant app has no installation there.
-func (a *Adapter) webhookTenant(ctx context.Context, host chat.Host, orgID string) (context.Context, bool, error) {
+func (a *Adapter) webhookTenant(ctx context.Context, host chat.Services, orgID string) (context.Context, bool, error) {
 	if !a.multiTenant() {
 		if a.BotUserID() == "" {
 			// Learning the bot failed at Initialize. Without it the bot

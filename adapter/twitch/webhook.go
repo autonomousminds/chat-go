@@ -428,7 +428,7 @@ func (a *Adapter) whispererKey(userID string) string {
 	return "twitch:whispered:" + botID + ":" + userID
 }
 
-func (a *Adapter) rememberWhisperer(ctx context.Context, host chat.Host, userID string) error {
+func (a *Adapter) rememberWhisperer(ctx context.Context, host chat.Services, userID string) error {
 	if err := host.State().Set(ctx, a.whispererKey(userID), json.RawMessage("true"), 0); err != nil {
 		return fmt.Errorf("twitch: recording a whisper's sender: %w", err)
 	}

@@ -145,7 +145,7 @@ func deliveryID(h http.Header) string {
 
 // identify makes sure the bot can tell its own comments before one is
 // delivered, retrying GET /user while its ID or username is unknown.
-func (a *Adapter) identify(ctx context.Context, host chat.Host) bool {
+func (a *Adapter) identify(ctx context.Context, host chat.Services) bool {
 	if err := a.detectBotUser(ctx); err != nil {
 		host.Logger().WarnContext(ctx, "gitlab: could not learn the bot user", "error", err)
 	}

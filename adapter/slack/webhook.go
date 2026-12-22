@@ -222,7 +222,7 @@ func (a *Adapter) serveEvent(ctx context.Context, host chat.Host, env *eventEnve
 
 // markDelivered records that an event is about to be dispatched, so that
 // serveEvent drops its redeliveries.
-func (a *Adapter) markDelivered(ctx context.Context, host chat.Host, env *eventEnvelope) error {
+func (a *Adapter) markDelivered(ctx context.Context, host chat.Services, env *eventEnvelope) error {
 	if env.EventID == "" {
 		return nil
 	}

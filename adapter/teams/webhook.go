@@ -501,7 +501,7 @@ func (a *Adapter) author(act *Activity) chat.Author {
 // the service URL and tenant to open a DM with them. Like the other caches
 // of the adapter, a failure is logged, not returned: the message itself is
 // still delivered.
-func (a *Adapter) rememberContext(ctx context.Context, host chat.Host, act *Activity) {
+func (a *Adapter) rememberContext(ctx context.Context, host chat.Services, act *Activity) {
 	if act.From.ID == "" {
 		return
 	}
