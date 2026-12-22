@@ -203,6 +203,7 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 // it lost the lock.
 func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock, fn func(*heartbeat) error) error {
 	lockKey := lock.ID
+	drain := func(hb *heartbeat) error { return c.drain(ctx, hb, a, s, lockKey) }
 	for {
 		var left []*Message
 		err := c.withLock(ctx, lock, func(hb *heartbeat) error {
@@ -213,29 +214,14 @@ func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock,
 			if err != nil {
 				c.reportError(ctx, err)
 			}
-			lock, err = c.waitForLock(ctx, lockKey)
-			if ctx.Err() != nil {
-				err = errors.Join(context.Cause(ctx), c.requeue(ctx, lockKey, left))
-				if lock != nil { // it came just before the end
-					err = errors.Join(err, c.state.ReleaseLock(context.WithoutCancel(ctx), lock))
-				}
-				return err
-			}
-			if err != nil {
-				// Better answered without the lock than not at all.
-				hb := unlocked()
-				c.dispatchBatch(ctx, hb, a, left)
-				err = fmt.Errorf("chat: locking %s again: %w", lockKey, err)
-				if len(hb.unhandled) > 0 {
-					err = errors.Join(err, c.requeue(ctx, lockKey, hb.unhandled))
-				}
+			if lock, err = c.relock(ctx, a, lockKey, left); lock == nil {
 				return err
 			}
 			fn = func(hb *heartbeat) error {
 				if c.dispatchBatch(ctx, hb, a, left); len(hb.unhandled) > 0 {
 					return nil
 				}
-				return c.drain(ctx, hb, a, s, lockKey)
+				return drain(hb)
 			}
 			continue
 		}
@@ -249,8 +235,34 @@ func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock,
 		if lock, err = c.acquireLock(ctx, a, lockKey); err != nil || lock == nil {
 			return err // a new holder handles the queue
 		}
-		fn = func(hb *heartbeat) error { return c.drain(ctx, hb, a, s, lockKey) }
+		fn = drain
 	}
+}
+
+// relock takes the lock on lockKey again to handle the messages left over
+// when it was lost. When it returns no lock it has dealt with them itself: it
+// puts them back in the queue when Shutdown has cancelled ctx, and handles
+// them without the lock when the state store fails.
+func (c *Chat) relock(ctx context.Context, a Adapter, lockKey string, left []*Message) (*Lock, error) {
+	lock, err := c.waitForLock(ctx, lockKey)
+	if ctx.Err() != nil {
+		err = errors.Join(context.Cause(ctx), c.requeue(ctx, lockKey, left))
+		if lock != nil { // it came just before the end
+			err = errors.Join(err, c.state.ReleaseLock(context.WithoutCancel(ctx), lock))
+		}
+		return nil, err
+	}
+	if err != nil {
+		// Better answered without the lock than not at all.
+		hb := unlocked()
+		c.dispatchBatch(ctx, hb, a, left)
+		err = fmt.Errorf("chat: locking %s again: %w", lockKey, err)
+		if len(hb.unhandled) > 0 {
+			err = errors.Join(err, c.requeue(ctx, lockKey, hb.unhandled))
+		}
+		return nil, err
+	}
+	return lock, nil
 }
 
 // requeue puts messages back at the front of the queue when Shutdown has

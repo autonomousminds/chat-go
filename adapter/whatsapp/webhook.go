@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"slices"
 	"strconv"
 	"time"
 
@@ -404,62 +403,35 @@ func (a *Adapter) applyUserIDUpdates(ctx context.Context, host chat.Host, phoneN
 // own, keyed by their business-scoped user ID when they have one.
 func (a *Adapter) link(ctx context.Context, s chat.StateStore, phoneNumberID string, ids []string, fallback, retire string, merge func(route) route) (identity, error) {
 	aliases := make([]string, len(ids))
-	userID := ""
 	for i, id := range ids {
-		raw, err := s.Get(ctx, identityKey("alias", phoneNumberID, id))
-		if err != nil {
+		if err := getJSON(ctx, s, identityKey("alias", phoneNumberID, id), &aliases[i]); err != nil {
 			return identity{}, err
-		}
-		if raw != nil {
-			if err := json.Unmarshal(raw, &aliases[i]); err != nil {
-				return identity{}, fmt.Errorf("whatsapp: decoding alias of %s: %w", id, err)
-			}
-		}
-		if userID == "" {
-			userID = aliases[i]
 		}
 	}
-	claimed := false // fallback is a retired number taken by a new user
+	userID, claimed := cmp.Or(aliases...), false
 	if userID == "" {
-		userID = fallback
-		retired, err := s.Get(ctx, identityKey("retired", phoneNumberID, fallback))
-		if err != nil {
+		var err error
+		if userID, claimed, err = newUserID(ctx, s, phoneNumberID, ids, fallback); err != nil {
 			return identity{}, err
-		}
-		if retired != nil {
-			claimed = true
-			userID = fallback + "~" + rand.Text()[:8]
-			if i := slices.IndexFunc(ids, func(id string) bool { return id != fallback }); i >= 0 {
-				userID = ids[i]
-			}
 		}
 	}
 
 	routeKey := identityKey("route", phoneNumberID, userID)
 	var old route
-	raw, err := s.Get(ctx, routeKey)
-	if err != nil {
+	if err := getJSON(ctx, s, routeKey, &old); err != nil {
 		return identity{}, err
-	}
-	if raw != nil {
-		if err := json.Unmarshal(raw, &old); err != nil {
-			return identity{}, fmt.Errorf("whatsapp: decoding route of %s: %w", userID, err)
-		}
 	}
 	updated := merge(old)
 	if old.Phone != "" && old.Phone != updated.Phone {
 		retire = old.Phone
 	}
 
-	alias, _ := json.Marshal(userID) // a string always marshals
 	for i, id := range ids {
-		if id == retire {
+		if id == retire || aliases[i] == userID {
 			continue
 		}
-		if aliases[i] != userID {
-			if err := s.Set(ctx, identityKey("alias", phoneNumberID, id), alias, 0); err != nil {
-				return identity{}, err
-			}
+		if err := setJSON(ctx, s, identityKey("alias", phoneNumberID, id), userID); err != nil {
+			return identity{}, err
 		}
 	}
 	if claimed {
@@ -472,17 +444,54 @@ func (a *Adapter) link(ctx context.Context, s chat.StateStore, phoneNumberID str
 		if err := s.Delete(ctx, identityKey("alias", phoneNumberID, retire)); err != nil {
 			return identity{}, err
 		}
-		if err := s.Set(ctx, identityKey("retired", phoneNumberID, retire), json.RawMessage("true"), 0); err != nil {
+		if err := setJSON(ctx, s, identityKey("retired", phoneNumberID, retire), true); err != nil {
 			return identity{}, err
 		}
 	}
 	if updated != old {
-		data, _ := json.Marshal(updated) // strings always marshal
-		if err := s.Set(ctx, routeKey, data, 0); err != nil {
+		if err := setJSON(ctx, s, routeKey, updated); err != nil {
 			return identity{}, err
 		}
 	}
 	return identity{bsuid: updated.BSUID, parent: updated.Parent, phone: updated.Phone, userID: userID}, nil
+}
+
+// newUserID returns the canonical ID of a user whom none of ids leads to yet:
+// fallback, unless that is a retired number. A retired number is claimed, and
+// its new user gets another of ids or else an ID made for them.
+func newUserID(ctx context.Context, s chat.StateStore, phoneNumberID string, ids []string, fallback string) (userID string, claimed bool, err error) {
+	retired, err := s.Get(ctx, identityKey("retired", phoneNumberID, fallback))
+	if err != nil || retired == nil {
+		return fallback, false, err
+	}
+	for _, id := range ids {
+		if id != fallback {
+			return id, true, nil
+		}
+	}
+	return fallback + "~" + rand.Text()[:8], true, nil
+}
+
+// getJSON decodes the value at key into v, which it leaves alone when there is
+// none.
+func getJSON(ctx context.Context, s chat.ValueStore, key string, v any) error {
+	raw, err := s.Get(ctx, key)
+	if err != nil || raw == nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		return fmt.Errorf("whatsapp: decoding %s: %w", key, err)
+	}
+	return nil
+}
+
+// setJSON stores v at key until it is deleted.
+func setJSON(ctx context.Context, s chat.ValueStore, key string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("whatsapp: encoding %s: %w", key, err)
+	}
+	return s.Set(ctx, key, raw, 0)
 }
 
 // recipient is whom a message goes to: a phone number, a business-scoped
@@ -500,11 +509,8 @@ var bsuidPattern = regexp.MustCompile(`^[A-Z]{2}\.(?:ENT\.)?[A-Za-z0-9]{1,128}$`
 // the route is logged and the thread's user ID used.
 func (a *Adapter) recipientOf(ctx context.Context, t ThreadID) recipient {
 	if host, err := a.hostOf(); err == nil {
-		raw, err := host.State().Get(ctx, identityKey("route", t.PhoneNumberID, t.UserID))
 		var r route
-		if err == nil && raw != nil {
-			err = json.Unmarshal(raw, &r)
-		}
+		err := getJSON(ctx, host.State(), identityKey("route", t.PhoneNumberID, t.UserID), &r)
 		if err != nil {
 			host.Logger().WarnContext(ctx, "whatsapp: reading recipient", "threadId", t.String(), "error", err)
 		} else if r.Phone != "" || r.BSUID != "" || r.Parent != "" {

@@ -55,44 +55,50 @@ func (a *Adapter) blockPage(ctx context.Context, blockID string, fresh bool) (st
 		}
 	}
 	visited := []string{blockID}
-	current := blockID
 	for range maxBlockDepth {
-		var b block
-		err := a.request(ctx, http.MethodGet, "/blocks/"+current, nil, &b)
-		if isNotFound(err) {
-			return "", ErrNotInThread
-		}
+		pageID, parentID, err := a.blockParent(ctx, visited[len(visited)-1])
 		if err != nil {
 			return "", err
 		}
-		switch {
-		case b.Parent.Type == "page_id" && b.Parent.PageID != "":
-			page, err := NormalizeID(b.Parent.PageID)
-			if err != nil {
-				return "", err
-			}
-			for _, id := range visited {
-				if err := a.remember(ctx, &a.blockPages, "notion:block-page:", id, page); err != nil {
-					return "", err
-				}
-			}
-			return page, nil
-		case b.Parent.Type == "block_id" && b.Parent.BlockID != "":
-			if current, err = NormalizeID(b.Parent.BlockID); err != nil {
-				return "", err
-			}
-			visited = append(visited, current)
-			if v, ok := a.blockPages.Load(current); ok && !fresh {
+		if pageID == "" {
+			visited = append(visited, parentID)
+			if v, ok := a.blockPages.Load(parentID); ok && !fresh {
 				for _, id := range visited {
 					a.blockPages.Store(id, v)
 				}
 				return v.(string), nil
 			}
-		default:
-			return "", ErrNotInThread
+			continue
 		}
+		for _, id := range visited {
+			if err := a.remember(ctx, &a.blockPages, "notion:block-page:", id, pageID); err != nil {
+				return "", err
+			}
+		}
+		return pageID, nil
 	}
 	return "", ErrNotInThread
+}
+
+// blockParent returns the page that a block is directly on, or else the
+// block it is in. It returns ErrNotInThread when the block is gone or is
+// in neither, such as in a database.
+func (a *Adapter) blockParent(ctx context.Context, blockID string) (pageID, parentID string, err error) {
+	var b block
+	err = a.request(ctx, http.MethodGet, "/blocks/"+blockID, nil, &b)
+	switch {
+	case isNotFound(err):
+		return "", "", ErrNotInThread
+	case err != nil:
+		return "", "", err
+	case b.Parent.Type == "page_id" && b.Parent.PageID != "":
+		pageID, err = NormalizeID(b.Parent.PageID)
+	case b.Parent.Type == "block_id" && b.Parent.BlockID != "":
+		parentID, err = NormalizeID(b.Parent.BlockID)
+	default:
+		return "", "", ErrNotInThread
+	}
+	return pageID, parentID, err
 }
 
 // blockTargetPage is the page a new discussion on a block would be on, or
