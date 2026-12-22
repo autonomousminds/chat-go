@@ -153,10 +153,11 @@ func (q *threadQueue) watchUntil(ctx context.Context, end time.Time) {
 		// Taken off before looking: a message queued after that starts a
 		// watch of its own.
 		end := q.c.watches.remove(q.key)
-		if q.c.ctx.Err() != nil || time.Now().After(end) {
+		if q.c.work.isClosed() || time.Now().After(end) {
 			return
 		}
-		q.c.background(ctx, func(ctx context.Context) error { return q.look(ctx, end) })
+		// An error means that Shutdown was called just now, which ends the watch.
+		_ = q.c.start(ctx, func(ctx context.Context) error { return q.look(ctx, end) })
 	})
 }
 
@@ -180,7 +181,21 @@ func (q *threadQueue) look(ctx context.Context, end time.Time) error {
 		q.watchUntil(context.WithoutCancel(ctx), end)
 		return err
 	}
-	return q.hold(ctx, lock, q.drain)
+	return q.hold(ctx, lock, q.recover)
+}
+
+// recover is drain for messages that nobody handled in time. They have waited
+// long enough, so the wait of Debounce does not start again: they could expire
+// during it.
+func (q *threadQueue) recover(ctx context.Context, hb *heartbeat) ([]*Message, error) {
+	batch, err := q.take(ctx, nil, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	if left := q.dispatch(ctx, hb, batch); len(left) > 0 {
+		return left, nil
+	}
+	return q.drain(ctx, hb)
 }
 
 // underLock does w and releases the lock. Messages that Shutdown kept from

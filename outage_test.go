@@ -183,6 +183,51 @@ func TestShutdownDoesNotWaitForAnotherHolder(t *testing.T) {
 	})
 }
 
+// Nor may a message that waits behind another process keep a bot from shutting
+// down that still finishes a reply elsewhere.
+func TestShutdownTakesUpNoWaitingMessages(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, state := newBot(t, a, chat.Concurrency{Strategy: chat.Queue})
+		var turns callLog
+		bot.OnMessage(nil, func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+			time.Sleep(20 * time.Second)
+			return turns.add(m.Text)
+		})
+		if _, err := state.AcquireLock(t.Context(), "test:C1:T1", 12*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		a.Receive(t.Context(), "test:C1:T1", "waiting")
+		a.Receive(t.Context(), "test:C1:T2", "running")
+		time.Sleep(11 * time.Second)
+		if err := bot.Shutdown(t.Context()); err != nil {
+			t.Error(err)
+		}
+		if got := turns.all(); !slices.Equal(got, []string{"running"}) {
+			t.Errorf("turns = %q, want only the one that was running", got)
+		}
+	})
+}
+
+// A message that an outage kept waiting past the wait of Debounce does not wait
+// again, which could make it expire.
+func TestRecoveredMessageDoesNotWaitAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, state := newBot(t, a, chat.Concurrency{Strategy: chat.Debounce, Debounce: 20 * time.Second, QueueEntryTTL: 25 * time.Second})
+		turns := recordTurns(bot)
+		if _, err := state.AcquireLock(t.Context(), "test:C1:T1", 38*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		a.Receive(t.Context(), "test:C1:T1", "one")
+		time.Sleep(2 * time.Minute)
+		if got := turns.all(); !slices.Equal(got, []string{"T1: one"}) {
+			t.Errorf("turns = %q, want one", got)
+		}
+		shutdown(t, bot)
+	})
+}
+
 // Taking the messages out of the queue takes longer than the lock lasts, and
 // another process gets the lock. The messages wait for it.
 func TestSlowDequeueDoesNotOutliveTheLock(t *testing.T) {

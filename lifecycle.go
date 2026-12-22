@@ -65,10 +65,16 @@ func closeAll(ctx context.Context, adapters []Adapter) error {
 // keeps the request's values and ends when the Chat shuts down. A task that
 // panics fails with a *PanicError.
 func (c *Chat) background(ctx context.Context, task func(ctx context.Context) error) {
+	if err := c.start(ctx, task); err != nil {
+		c.reportError(ctx, err)
+	}
+}
+
+// start is background for a caller that deals with ErrShutdown itself.
+func (c *Chat) start(ctx context.Context, task func(ctx context.Context) error) error {
 	ctx, done, err := c.work.begin(context.WithoutCancel(ctx))
 	if err != nil {
-		c.reportError(ctx, err)
-		return
+		return err
 	}
 	run := func() {
 		defer done()
@@ -80,9 +86,10 @@ func (c *Chat) background(ctx context.Context, task func(ctx context.Context) er
 	}
 	if c.cfg.Go != nil {
 		c.cfg.Go(run)
-		return
+		return nil
 	}
 	go run()
+	return nil
 }
 
 // recordTimeout is how long an event waits for the state store. Platforms wait
@@ -264,6 +271,13 @@ func (w *workload) close() <-chan struct{} {
 	w.closed = true
 	w.settle()
 	return w.idle
+}
+
+// isClosed reports whether close was called.
+func (w *workload) isClosed() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.closed
 }
 
 // settle closes idle when there is nothing left to wait for. Nothing can
