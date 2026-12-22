@@ -50,6 +50,11 @@ func (a *Adapter) newTokenStore() *tokenstore.Store {
 			}
 			return host.State(), nil
 		},
+		Go: func(ctx context.Context, task func(context.Context) error) {
+			if host, err := a.hostOf(); err == nil {
+				host.Go(ctx, task)
+			}
+		},
 		Refresh: func(ctx context.Context, current tokenstore.Token) (tokenstore.Token, error) {
 			return a.refresh(ctx, current.RefreshToken)
 		},

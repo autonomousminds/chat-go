@@ -352,13 +352,15 @@ func (r v2Renderer) list(n *markdown.List) string {
 }
 
 // truncate cuts rendered text to limit UTF-16 code units, ending it with
-// an ellipsis. Text within the limit is returned as it is.
+// an ellipsis. Text within the limit is returned as it is: Telegram counts
+// MarkdownV2 as shown, without its marks.
 //
 // For MarkdownV2 the ellipsis is escaped, and the cut moves back past any
 // entity or link the limit would leave open and any orphan backslash, so
-// Telegram can still parse the result.
+// Telegram can still parse the result. When that would cost more than maxDropped
+// bytes, such as a long code block, the open entities are closed instead.
 func truncate(text string, limit int, mode parseMode) string {
-	if iutf16.Len(text) <= limit {
+	if iutf16.Len(text) <= limit || mode == modeMarkdownV2 && shownLen(text) <= limit {
 		return text
 	}
 	ellipsis := "..."
@@ -367,9 +369,73 @@ func truncate(text string, limit int, mode parseMode) string {
 	}
 	cut := iutf16.Prefix(text, limit-len(ellipsis))
 	if mode == modeMarkdownV2 {
-		cut = trimMarkdownV2(cut)
+		trimmed := trimMarkdownV2(cut)
+		if len(cut)-len(trimmed) > maxDropped {
+			trimmed = closeMarkdownV2(cut)
+		}
+		cut = trimmed
 	}
 	return cut + ellipsis
+}
+
+// maxDropped is the most text that a cut gives up to end before an entity.
+const maxDropped = 100
+
+// shownLen returns the length of MarkdownV2 text without its escapes and
+// entity delimiters. It counts link URLs, which are not shown either.
+func shownLen(text string) int {
+	n := iutf16.Len(text)
+	for delimiter, positions := range scanDelimiters(text).markers {
+		for _, i := range positions {
+			if strings.HasPrefix(text[i:], "```") {
+				n -= len("```")
+			} else {
+				n -= len(delimiter)
+			}
+		}
+	}
+	for i := 0; i < len(text)-1; i++ {
+		if text[i] == '\\' {
+			n--
+			i++ // the escaped character is shown
+		}
+	}
+	return n
+}
+
+// closeMarkdownV2 ends the entities that a cut MarkdownV2 string leaves
+// open, or drops them as trimMarkdownV2 does when the cut is inside a link.
+func closeMarkdownV2(text string) string {
+	// An entity cannot end on a line after a quote that it started in.
+	text = strings.TrimRight(text, "\n>")
+	if endsWithOrphanBackslash(text) {
+		text = text[:len(text)-1]
+	}
+	s := scanDelimiters(text)
+	if len(s.openBrackets) > s.closeBrackets {
+		return trimMarkdownV2(text)
+	}
+	var open []int
+	for _, positions := range s.markers {
+		if len(positions)%2 == 1 {
+			open = append(open, positions[len(positions)-1])
+		}
+	}
+	slices.Sort(open)
+	closed := text
+	for _, i := range slices.Backward(open) {
+		mark := text[i : i+1]
+		for _, long := range []string{"```", "__"} {
+			if strings.HasPrefix(text[i:], long) {
+				mark = long
+			}
+		}
+		if i+len(mark) == len(text) || strings.HasSuffix(closed, mark[:1]) {
+			return trimMarkdownV2(text) // nothing inside, or marks that would merge
+		}
+		closed += mark
+	}
+	return closed
 }
 
 // trimMarkdownV2 drops the tail of a cut MarkdownV2 string that would not

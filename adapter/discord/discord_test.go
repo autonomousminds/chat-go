@@ -384,12 +384,12 @@ func TestFilesInAComponentsV2Card(t *testing.T) {
 func TestFileNamesInAComponentsV2Card(t *testing.T) {
 	b := newTestBot(t, Config{ContentFormat: ContentComponentsV2})
 	m := chat.CardMessage(&card.Card{Title: "Report"})
-	m.Files = []chat.FileUpload{{Filename: "Q3 übersicht.csv", Data: []byte("a")}, {Data: []byte("b")}, {Filename: "a.txt", Data: []byte("c")}, {Filename: "a.txt", Data: []byte("d")}}
+	m.Files = []chat.FileUpload{{Filename: "Q3 übersicht.csv", Data: []byte("a")}, {Data: []byte("b")}, {Filename: "2-a.txt", Data: []byte("c")}, {Filename: "a.txt", Data: []byte("d")}, {Filename: "a.txt", Data: []byte("e")}}
 	if _, err := b.adapter.PostMessage(t.Context(), "discord:111:222", m); err != nil {
 		t.Fatal(err)
 	}
 	payload := b.api.callsTo(http.MethodPost, "/channels/222/messages")[0].Form["payload_json"]
-	for _, want := range []string{"attachment://Q3__bersicht.csv", "attachment://file-2", "attachment://a.txt", "attachment://4-a.txt"} {
+	for _, want := range []string{"attachment://Q3__bersicht.csv", "attachment://file-2", "attachment://2-a.txt", "attachment://a.txt", "attachment://3-a.txt"} {
 		if !strings.Contains(payload, want) {
 			t.Errorf("payload lacks %s: %s", want, payload)
 		}

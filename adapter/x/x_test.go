@@ -913,6 +913,53 @@ func TestANewRefreshTokenReplacesARefusedOne(t *testing.T) {
 	}
 }
 
+// X has rotated the refresh token when the handler's time runs out, so a
+// graceful shutdown must wait until the new one is saved.
+func TestShutdownWaitsForAnAbandonedRefresh(t *testing.T) {
+	b := newTestBot(t, Config{AccessToken: "-", ClientID: "client-1", RefreshToken: "configured"})
+	b.api.refreshing, b.api.release = make(chan struct{}), make(chan struct{})
+	bot, err := chat.New(t.Context(), chat.Config{
+		UserName: "testbot",
+		Adapters: []chat.Adapter{b.adapter},
+		State:    memory.New(),
+		Logger:   slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.chat = bot
+	handled := make(chan error, 1)
+	bot.OnMention(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		ctx, cancel := context.WithCancel(ctx)
+		go func() {
+			<-b.api.refreshing
+			cancel()
+		}()
+		_, err := th.Post(ctx, chat.Text("hi"))
+		handled <- err
+		return nil
+	})
+	b.mustServe(mentionEvent("600", "@testbot hi"))
+	if err := <-handled; !errors.Is(err, context.Canceled) {
+		t.Errorf("the handler's post: %v", err)
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- bot.Shutdown(context.Background()) }()
+	select {
+	case err := <-stopped:
+		t.Error("Shutdown did not wait for the refresh")
+		stopped <- err
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(b.api.release)
+	if err := <-stopped; err != nil {
+		t.Error(err)
+	}
+	if got := b.stored("x:oauth:client-1")["refreshToken"]; got != "rotated-1" {
+		t.Errorf("saved refresh token %v", got)
+	}
+}
+
 // testBot is a Chat with the X adapter, talking to a fake X API.
 type testBot struct {
 	t       *testing.T
@@ -1053,6 +1100,9 @@ type fakeAPI struct {
 	refuseRefresh bool
 	deadRefresh   string // a refresh token that is refused
 	rejectToken   string // answered with 401
+	// When set, refreshing is closed as a refresh arrives, which is then
+	// answered once release is closed.
+	refreshing, release chan struct{}
 
 	mu      sync.Mutex
 	calls   []apiCall
@@ -1076,6 +1126,10 @@ func (c apiCall) body() string { return mustJSON(c.Body) }
 func newFakeAPI(t *testing.T) *fakeAPI {
 	f := &fakeAPI{}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.release != nil && r.URL.Path == "/2/oauth2/token" {
+			close(f.refreshing)
+			<-f.release
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		call := apiCall{Route: r.Method + " " + r.URL.Path, Auth: r.Header.Get("Authorization"), Query: r.URL.Query()}

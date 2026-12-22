@@ -41,6 +41,11 @@ type Store struct {
 	// State returns the state store. It is called on each use, so the
 	// Store can be built before the adapter is initialized.
 	State func() (chat.StateStore, error)
+	// Go, when set, runs a background task that the Chat waits for when it
+	// shuts down, as chat.Host's Go does. A caller that gives up leaves such
+	// a task behind, so that the program does not exit before the new token
+	// is saved.
+	Go func(ctx context.Context, task func(context.Context) error)
 	// Refresh obtains a new token. current is the latest known token, whose
 	// RefreshToken it can use. Its context outlives the caller's.
 	Refresh func(ctx context.Context, current Token) (Token, error)
@@ -108,6 +113,9 @@ func (s *Store) AccessToken(ctx context.Context) (string, error) {
 	case <-c.done:
 		return c.token, c.err
 	case <-ctx.Done():
+		if s.Go != nil {
+			s.Go(ctx, c.wait)
+		}
 		return "", ctx.Err()
 	}
 }
@@ -129,6 +137,15 @@ type renewal struct {
 	done  chan struct{}
 	token string
 	err   error
+}
+
+// wait returns when the renewal is over or ctx ends.
+func (c *renewal) wait(ctx context.Context) error {
+	select {
+	case <-c.done: // its error went to the callers
+	case <-ctx.Done():
+	}
+	return nil
 }
 
 // renew gets a usable token for the callers waiting on c. It runs on a

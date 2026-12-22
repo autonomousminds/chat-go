@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -43,6 +44,25 @@ func TestRenderedMarkdownShowsAsWritten(t *testing.T) {
 	}
 }
 
+func TestLongFormattedTextIsKept(t *testing.T) {
+	letters := strings.Repeat("a", 1023)
+	for _, tt := range []struct {
+		name, in string
+		shown    int // the least characters still shown
+	}{
+		{"fits without its marks", "*" + letters + "*", 1023},
+		{"fits without its escapes", strings.Repeat(`\.`, 1000), 1000},
+		{"bold over the limit", "*" + letters + letters + "*", 1000},
+		{"code over the limit", "```go\n" + letters + letters + "\n```", 1000},
+		{"nested over the limit", "*_" + letters + letters + "_*", 1000},
+	} {
+		shown, _, err := parseV2(truncate(tt.in, CaptionLimit, modeMarkdownV2))
+		if n := len(shown); err != nil || n < tt.shown || n > CaptionLimit {
+			t.Errorf("%s: %d characters, error %v", tt.name, n, err)
+		}
+	}
+}
+
 // TestTelegramCanParseAnyMarkdown renders random Markdown, whole and cut at
 // every length.
 func TestTelegramCanParseAnyMarkdown(t *testing.T) {
@@ -59,8 +79,11 @@ func TestTelegramCanParseAnyMarkdown(t *testing.T) {
 			t.Fatalf("%q renders as %q: %v", src, out, err)
 		}
 		for limit := 8; limit < len(out); limit++ {
+			if closed := closeMarkdownV2(utf16.Prefix(out, limit)); second(parseV2(closed)) != nil {
+				t.Fatalf("%q cut to %d is closed as %q", out, limit, closed)
+			}
 			cut := truncate(out, limit, modeMarkdownV2)
-			if _, _, err := parseV2(cut); err != nil {
+			if shown, _, err := parseV2(cut); err != nil || utf16.Len(shown) > limit {
 				t.Fatalf("%q cut to %d is %q: %v", out, limit, cut, err)
 			}
 		}
@@ -131,6 +154,8 @@ func TestAPressOnAnOldMessageStaysInItsTopic(t *testing.T) {
 		t.Errorf("action in %q, want %q", thread, sent.ThreadID)
 	}
 }
+
+func second(_ string, _ []v2Entity, err error) error { return err }
 
 // v2Entity is an entity parseV2 found, by the text it covers.
 type v2Entity struct{ kind, text string }

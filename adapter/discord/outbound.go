@@ -390,8 +390,8 @@ func attachFilesV2(p *MessagePayload, files []upload) error {
 		f := &files[i]
 		title := f.name
 		f.name = attachmentName(f.name)
-		if names[f.name] {
-			f.name = strconv.Itoa(i+1) + "-" + f.name
+		for base, n := f.name, 2; names[f.name]; n++ {
+			f.name = strconv.Itoa(n) + "-" + base
 		}
 		names[f.name] = true
 		ref := Media{URL: "attachment://" + f.name}
