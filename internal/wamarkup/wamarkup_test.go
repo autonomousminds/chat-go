@@ -141,10 +141,19 @@ func TestPlainText(t *testing.T) {
 }
 
 func TestLiteral(t *testing.T) {
-	got := Literal("# Order *42*\n---\n```\n    return 2 * 3\n```\ndone", "1. next ``` open")
-	want := "# Order 42\n---\n\n    return 2 * 3\n\ndone\n\n1. next ``` open"
-	if text := markdown.FromMarkdownToPlainText(got); text != want {
-		t.Errorf("Literal = %q, which reads %q, want %q", got, text, want)
+	tests := []struct{ in, want string }{
+		{"# Order *42*\n---\n```\n    return 2 * 3\n```\ndone", "# Order 42\n---\n\n    return 2 * 3\n\ndone"},
+		{"1. next ``` open", "1. next ``` open"},
+		{"Use --mode=```fast```.", "Use --mode=fast."},
+	}
+	for _, tt := range tests {
+		md := Literal(tt.in)
+		if got := markdown.FromMarkdownToPlainText(md); got != tt.want {
+			t.Errorf("Literal(%q) = %q, which reads %q, want %q", tt.in, md, got, tt.want)
+		}
+	}
+	if got := Literal("a", "b"); got != "a\n\nb" {
+		t.Errorf("two texts = %q", got)
 	}
 }
 

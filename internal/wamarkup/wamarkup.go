@@ -66,22 +66,29 @@ func PlainText(text string) string {
 }
 
 // Literal returns Markdown for the texts of WhatsApp messages as WhatsApp
-// shows them, code blocks as code and the rest as PlainText. Unlike Parse, it
-// takes no "#" for a heading and no number for that of a list.
+// shows them, code of several lines as code and the rest as PlainText. Unlike
+// Parse, it takes no "#" for a heading and no number for that of a list.
 func Literal(texts ...string) string {
 	root := &markdown.Root{}
+	addText := func(s string) {
+		root.Children = append(root.Children, plaintext.Parse(strings.TrimSpace(PlainText(s))).Children...)
+	}
 	for _, text := range texts {
 		parts := strings.Split(text, fence)
-		if n := len(parts); n%2 == 0 {
-			parts = append(parts[:n-2], parts[n-2]+fence+parts[n-1]) // the last fence is never closed
-		}
-		for i, part := range parts {
-			if i%2 == 1 {
-				root.Children = append(root.Children, markdown.CodeBlock(strings.Trim(part, "\n"), ""))
-				continue
+		prose := parts[0]
+		for i := 1; i < len(parts); i += 2 {
+			switch {
+			case i+1 == len(parts):
+				prose += fence + parts[i] // a fence that is never closed
+			case strings.Contains(parts[i], "\n"):
+				addText(prose)
+				root.Children = append(root.Children, markdown.CodeBlock(strings.Trim(parts[i], "\n"), ""))
+				prose = parts[i+1]
+			default:
+				prose += fence + parts[i] + fence + parts[i+1]
 			}
-			root.Children = append(root.Children, plaintext.Parse(strings.TrimSpace(PlainText(part))).Children...)
 		}
+		addText(prose)
 	}
 	return strings.TrimSpace(markdown.String(root))
 }
