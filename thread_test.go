@@ -44,7 +44,8 @@ func TestPartialSendReturnsTheMessageAndTheError(t *testing.T) {
 	ctx := t.Context()
 	a := newFullAdapter()
 	a.sendErr = errPlatform
-	bot, _ := newFullBot(t, a, chat.Config{})
+	a.TraitsValue.PersistThreadHistory = true
+	bot, state := newFullBot(t, a, chat.Config{})
 	th := thread(t, bot, "test:C1:T1")
 	ch, _ := bot.Channel("test:C1")
 	for name, send := range map[string]func() (*chat.PostedMessage, error){
@@ -59,6 +60,18 @@ func TestPartialSendReturnsTheMessageAndTheError(t *testing.T) {
 		if !errors.Is(err, errPlatform) || sent == nil || sent.Text != "hi" {
 			t.Errorf("%s = %v, %v; want what was sent and the error", name, sent, err)
 		}
+	}
+	// Nobody knows which part went out, so the history leaves it out. What a
+	// stream sent is known.
+	if ms, err := chat.ThreadHistory(ctx, state, th.ID(), 0); err != nil || len(ms) != 1 {
+		t.Errorf("history has %d messages, %v; want the stream's only", len(ms), err)
+	}
+	a.delivered = "the **first** half"
+	if sent, err := th.Post(ctx, chat.Text("both halves")); !errors.Is(err, errPlatform) || sent.Text != "the first half" {
+		t.Errorf("Post = %v, %v; want the part the adapter says it sent", sent, err)
+	}
+	if ms, err := chat.ThreadHistory(ctx, state, th.ID(), 1); err != nil || ms[0].Text != "the first half" {
+		t.Errorf("history ends with %v, %v; want the part that was sent", ms, err)
 	}
 	a.nothingSent = true
 	for name, send := range map[string]func() (*chat.PostedMessage, error){
@@ -660,9 +673,10 @@ type fullAdapter struct {
 	modals        []openedModal
 	streamed      []chat.StreamChunk
 	editCalls     int
-	noStreaming   bool  // Stream leaves streams to the Chat
-	sendErr       error // from everything that sends
-	nothingSent   bool  // sendErr came before anything was sent
+	noStreaming   bool   // Stream leaves streams to the Chat
+	sendErr       error  // from everything that sends
+	delivered     string // with sendErr, what was sent
+	nothingSent   bool   // sendErr came before anything was sent
 	editErr       error
 	fetchErr      error
 	receiver      string // where a test's callbacks go
@@ -704,7 +718,7 @@ func (a *fullAdapter) sent(id string) (*chat.SentMessage, error) {
 	if a.nothingSent {
 		return nil, a.sendErr
 	}
-	return &chat.SentMessage{ID: id}, a.sendErr
+	return &chat.SentMessage{ID: id, Delivered: a.delivered}, a.sendErr
 }
 
 func (a *fullAdapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
@@ -793,7 +807,7 @@ func (a *fullAdapter) ListThreads(_ context.Context, _, cursor string, _ int) (*
 	if cursor == "" {
 		return &chat.ThreadPage{Threads: []chat.ThreadSummary{{ID: "T1"}, {ID: "T2"}}, NextCursor: "2"}, nil
 	}
-	return &chat.ThreadPage{Threads: []chat.ThreadSummary{{ID: "T3"}}}, nil
+	return &chat.ThreadPage{Threads: []chat.ThreadSummary{{ID: "T1"}, {ID: "T3"}}}, nil
 }
 
 func (a *fullAdapter) OpenDM(_ context.Context, userID string) (string, error) { return openDM(userID) }

@@ -64,6 +64,7 @@ func TestRenderOpenFence(t *testing.T) {
 		{"~~~\ncode", "~~~\ncode\n~~~"},
 		{"````\n```\n", "````\n```\n````"},
 		{"```go\nx\n```", "```go\nx\n```"},
+		{"```\n[key", "```\n[key\n```"},
 		{"**a\n\n```\n*x", "**a\n\n```\n*x\n```"},
 	}
 	for _, tt := range tests {
@@ -71,6 +72,9 @@ func TestRenderOpenFence(t *testing.T) {
 		r.Push(tt.pushed)
 		if got := r.Render(); got != tt.want {
 			t.Errorf("Render after %q = %q, want %q", tt.pushed, got, tt.want)
+		}
+		if got := r.Finish(); got != tt.want {
+			t.Errorf("Finish after %q = %q, want %q", tt.pushed, got, tt.want)
 		}
 	}
 }

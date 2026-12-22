@@ -79,7 +79,9 @@ func (t *Thread) Skipped() []*Message { return t.skipped }
 //
 // Some platforms split a long message or its files into several. When a
 // later part fails, Post returns the last message that was sent together
-// with the error; otherwise the message is nil when there is an error.
+// with the error; otherwise the message is nil when there is an error. The
+// returned message has the part that was sent as its content if the adapter
+// says which that is, and otherwise all of m.
 func (t *Thread) Post(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
 	return traced(ctx, t.chat, "chat.thread.post", t.adapter, func(ctx context.Context) (*PostedMessage, error) {
 		return t.post(ctx, m)
@@ -93,10 +95,7 @@ func (t *Thread) post(ctx context.Context, m PostableMessage) (*PostedMessage, e
 	}
 	sent, err := t.adapter.PostMessage(ctx, t.id, m)
 	t.finishTyping(ctx, SessionActive)
-	if sent == nil {
-		return nil, err
-	}
-	return t.posted(ctx, sent, m, nil), err
+	return t.sent(ctx, sent, m, nil, err)
 }
 
 // Stream posts a reply whose text arrives in chunks, such as tokens from a
@@ -172,10 +171,7 @@ func (t *Thread) Reply(ctx context.Context, target *Message, m PostableMessage) 
 		return nil, err
 	}
 	sent, err := r.Reply(ctx, t.id, target.ID, m)
-	if sent == nil {
-		return nil, err
-	}
-	return t.posted(ctx, sent, m, target), err
+	return t.sent(ctx, sent, m, target, err)
 }
 
 // PostEphemeral posts m so that only the user sees it. Where the platform
@@ -473,10 +469,24 @@ func (t *Thread) prepare(ctx context.Context, m PostableMessage) (PostableMessag
 }
 
 func (t *Thread) callbackScope() callbackScope {
-	if t.wholeChannel {
-		return callbackScope{ID: t.id, Type: "channel"}
+	if t.wholeChannel || t.isDM {
+		// Pressing the button names the thread the message is in or starts,
+		// which the ID of a channel or an opened direct conversation lacks.
+		return callbackScope{ID: t.channelID, Type: "channel"}
 	}
 	return callbackScope{ID: t.id, Type: "thread"}
+}
+
+// sent returns what the adapter's send of m came to. What a failed send
+// delivered is recorded in the history only when the adapter knows it.
+func (t *Thread) sent(ctx context.Context, sent *SentMessage, m PostableMessage, replyTo *Message, err error) (*PostedMessage, error) {
+	switch {
+	case sent == nil:
+		return nil, err
+	case err != nil && sent.Delivered == "":
+		return &PostedMessage{Message: *t.sentMessage(sent, m, replyTo), thread: t}, err
+	}
+	return t.posted(ctx, sent, m, replyTo), err
 }
 
 // posted builds the PostedMessage for a sent message and records it in the
@@ -498,6 +508,9 @@ func (t *Thread) sentMessage(sent *SentMessage, m PostableMessage, replyTo *Mess
 	threadID := sent.ThreadID
 	if threadID == "" {
 		threadID = t.id
+	}
+	if sent.Delivered != "" {
+		m = PostableMessage{Markdown: sent.Delivered}
 	}
 	text, formatted := m.content()
 	name := t.adapter.UserName()

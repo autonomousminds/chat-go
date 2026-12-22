@@ -311,6 +311,17 @@ func TestStreamWaitsOutARateLimit(t *testing.T) {
 	}
 }
 
+// The reply is in the thread although Slack failed to end it.
+func TestStreamThatCannotBeStoppedReturnsItsMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("chat.stopStream", func(url.Values) any { return map[string]any{"ok": false, "error": "internal_error"} })
+	text := strings.Repeat("One line of a long reply.\n", 40)
+	sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(text), chat.StreamOptions{})
+	if platformCode(err) != "internal_error" || sent == nil || sent.ID == "" {
+		t.Errorf("Stream = %+v, %v; want the message and Slack's error", sent, err)
+	}
+}
+
 func TestStreamThatFailsKeepsWhatArrived(t *testing.T) {
 	errModel := errors.New("model overloaded")
 	text := strings.Repeat("One line of a long reply.\n", 40) + "and half a"
