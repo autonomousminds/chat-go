@@ -116,7 +116,8 @@ func ParseMessage(m *Message) (*Email, error) {
 // ExtractContinuation returns what a reply to e needs. The reply goes to
 // the Reply-To addresses, or else to the sender; when the mailbox itself sent
 // e, to the people it went to, as in Gmail. With replyAll, it also
-// goes to the original To and Cc, without mailbox and without duplicates.
+// goes to the original To and Cc, without duplicates, and without mailbox
+// unless nobody else is left in To.
 // Malformed addresses are left out. Bcc is never copied, and aliases and
 // mailing lists are not expanded.
 func ExtractContinuation(e *Email, mailbox string, replyAll bool) (*Continuation, error) {
@@ -146,6 +147,9 @@ func ExtractContinuation(e *Email, mailbox string, replyAll bool) (*Continuation
 		seen := map[string]bool{}
 		c.To = unique(slices.Concat(recipients, usable(e.To)), account, seen)
 		c.Cc = unique(usable(e.Cc), account, seen)
+		if len(c.To) == 0 {
+			c.To = recipients // an email needs one, even if it is the mailbox
+		}
 	}
 	refs := slices.DeleteFunc(referencePattern.FindAllString(e.References, -1), func(r string) bool { return len(r) > maxHeaderLen })
 	refs = refs[max(0, len(refs)-(maxReferences-1)):]
@@ -422,7 +426,11 @@ func (p *mimeParser) parse(h textproto.MIMEHeader, data []byte, alternative *bod
 		alternative = &body{}
 		p.bodies = append(p.bodies, alternative)
 	}
-	text := strings.ReplaceAll(toUTF8(data, params["charset"]), "\r\n", "\n")
+	declared := params["charset"]
+	if declared == "" && mediaType == "text/html" {
+		declared = htmlCharset(data)
+	}
+	text := strings.ReplaceAll(toUTF8(data, declared), "\r\n", "\n")
 	switch {
 	case mediaType == "text/html":
 		alternative.htmls = append(alternative.htmls, text)

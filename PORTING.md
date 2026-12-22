@@ -514,6 +514,11 @@ Gmail, not yet ported or different on purpose:
   (`header.go`, `mime.go`), because net/mail rejects malformed mail that
   people do send; charsets use `golang.org/x/text`, and HTML-only email is
   read with `golang.org/x/net/html`'s tokenizer instead of html-to-text.
+- Text in a charset that `golang.org/x/text` cannot decode (iso-2022-kr,
+  hz-gb-2312) is kept as written, and an HTML part that declares no charset is
+  read with the one its `<meta>` tag names.
+- A reply to all on an email that only the mailbox itself sent and received
+  goes back to the mailbox, instead of failing without a recipient.
 - An email whose From names several addresses has no sender (author
   "unknown"), where TypeScript takes the first; answering it needs a
   Reply-To.
@@ -608,6 +613,8 @@ Notion, not yet ported or different on purpose:
   complete. Attachments with only `Fetch` are uploaded and count towards the
   three files.
 - A stream that fails before any text arrived deletes its "…" comment.
+- A stream whose context ends once its comment is showing still completes that
+  comment with the text that arrived.
 - Code blocks keep their content when flattened, with the characters Notion
   would read as formatting escaped; thematic breaks are dropped. Dollar signs
   that do not enclose an equation are escaped in Markdown and cards.

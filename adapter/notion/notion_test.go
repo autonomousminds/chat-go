@@ -316,7 +316,7 @@ func TestParseRichText(t *testing.T) {
 	if err := json.Unmarshal(mustJSON(t, spans), &rt); err != nil {
 		t.Fatal(err)
 	}
-	if got := richTextMarkdown(rt); got != "**bold** and `code` [*link*](https://example.com)@Pat$x^2$" {
+	if got := richTextMarkdown(rt); got != "**bold** and `code` _[link](https://example.com)_@Pat$x^2$" {
 		t.Errorf("markdown %q", got)
 	}
 	b := newTestBot(t, Config{})
@@ -707,6 +707,7 @@ func TestFlattenMarkdown(t *testing.T) {
 		"# Title\n\nBody":                  "**Title**\n\nBody",
 		"```\nconst x = 1\n```":            "`const x = 1`",
 		"```go\na\nb\n```":                 "a\nb",
+		"~~~go `x`\na\n```\n~~~\n*b*":      "a\n\\`\\`\\`\n*b*",
 		"- one\n- two\n1. three":           "one\ntwo\nthree",
 		"> quoted":                         "quoted",
 		"| A | B |\n|---|---|\n| 1 | 2 |":  "A — B\n\n1 — 2",
@@ -1024,6 +1025,10 @@ func TestRichTextMarkdownIsParsed(t *testing.T) {
 		{"punctuation after a letter", []RichText{{PlainText: "见"}, {PlainText: "（一）", Annotations: bold}, {PlainText: " a"}}, "见（**一）** a"},
 		{"punctuation before a space", []RichText{{PlainText: "Note:", Annotations: bold}, {PlainText: " a"}}, "**Note:** a"},
 		{"only punctuation", []RichText{{PlainText: "a"}, {PlainText: "...", Annotations: bold}, {PlainText: "b"}}, "a...b"},
+		{"code in a bold sentence", []RichText{{PlainText: "Run (", Annotations: bold}, {PlainText: "make", Annotations: Annotations{Bold: true, Code: true}}, {PlainText: ").", Annotations: bold}}, "**Run (`make`).**"},
+		{"a mention in a bold sentence", []RichText{{PlainText: "Ask ", Annotations: bold}, {Type: "mention", PlainText: "@Pat", Annotations: bold}, {PlainText: "!", Annotations: bold}}, "**Ask @Pat!**"},
+		{"italic beside bold", []RichText{{PlainText: "Due", Annotations: bold}, {PlainText: ": today", Annotations: Annotations{Italic: true}}}, "**Due**_: today_"},
+		{"a mention after a bold colon", []RichText{{PlainText: "See:", Annotations: bold}, {Type: "mention", PlainText: "Roadmap"}}, "**See**:Roadmap"},
 		{"parenthesis in a link", []RichText{{PlainText: "x", Href: "https://e.com/a)b"}}, "[x](<https://e.com/a)b>)"},
 	}
 	for _, tt := range tests {
@@ -1175,6 +1180,24 @@ func TestFailedStream(t *testing.T) {
 				t.Errorf("%d deletions", n)
 			}
 		})
+	}
+}
+
+// A turn stopped while the last edit waits must not leave half a reply.
+func TestStreamCancelledAtItsEndIsCompleted(t *testing.T) {
+	b := newTestBot(t, Config{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sent, err := b.adapter.Stream(ctx, "notion:"+pageID, func(yield func(chat.StreamChunk, error) bool) {
+		if yield(chat.TextChunk("one"), nil) && yield(chat.TextChunk(" two"), nil) {
+			cancel()
+		}
+	}, chat.StreamOptions{})
+	if err != nil || sent == nil || sent.Delivered != nil {
+		t.Errorf("sent %+v, error %v", sent, err)
+	}
+	if edits := b.api.calls("PATCH /comments/"); len(edits) != 1 || edits[0].body["markdown"] != "one two" {
+		t.Errorf("edits %v", edits)
 	}
 }
 

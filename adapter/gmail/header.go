@@ -14,6 +14,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/htmlindex"
 )
@@ -450,7 +451,12 @@ func toUTF8(data []byte, charset string) string {
 		return strings.ToValidUTF8(string(data), "\uFFFD")
 	case "", "us-ascii", "ascii":
 	default:
-		if enc, err := htmlindex.Get(charset); err == nil {
+		if charset == "utf-16" && bytes.HasPrefix(data, []byte("\xfe\xff")) {
+			charset = "utf-16be" // the byte order mark decides
+		}
+		// Browsers replace the text of some old charsets, such as
+		// iso-2022-kr, with U+FFFD. Its ASCII is worth reading.
+		if enc, err := htmlindex.Get(charset); err == nil && enc != encoding.Replacement && enc != charmap.XUserDefined {
 			if out, err := enc.NewDecoder().Bytes(data); err == nil {
 				return string(bytes.TrimPrefix(out, []byte("\uFEFF")))
 			}

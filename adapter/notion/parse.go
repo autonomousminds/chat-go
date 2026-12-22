@@ -170,38 +170,141 @@ func richTextPlain(spans []RichText) string {
 // strikethrough and links, and equations between dollar signs. Mentions
 // are their plain text.
 func richTextMarkdown(spans []RichText) string {
-	spans = mergeSpans(spans)
+	return styledMarkdown(mergeSpans(spans), 0, 0, 0)
+}
+
+// emphasisStyles are the styles that Markdown writes with markers around the
+// text, the outermost first.
+var emphasisStyles = []struct {
+	marker string
+	on     func(Annotations) bool
+}{
+	{"**", func(a Annotations) bool { return a.Bold }},
+	{"*", func(a Annotations) bool { return a.Italic }},
+	{"~~", func(a Annotations) bool { return a.Strikethrough }},
+}
+
+// styledMarkdown writes spans with the emphasis styles from the one at index
+// style on. Neighbouring spans that share a style share its markers, since
+// "**a****`b`**" is not bold. The spans stand between the characters before
+// and after, 0 for none.
+func styledMarkdown(spans []RichText, style int, before, after rune) string {
 	var b strings.Builder
-	for i, s := range spans {
-		switch {
-		case s.Type == "mention":
-			b.WriteString(s.PlainText)
+	if style == len(emphasisStyles) {
+		for _, s := range spans {
+			b.WriteString(s.markdown())
+		}
+		return b.String()
+	}
+	marker, on := emphasisStyles[style].marker, emphasisStyles[style].on
+	for len(spans) > 0 {
+		styled := on(spans[0].Annotations)
+		n := 1
+		for n < len(spans) && on(spans[n].Annotations) == styled {
+			n++
+		}
+		prev, next := before, after
+		if b.Len() > 0 {
+			prev, _ = utf8.DecodeLastRuneInString(b.String())
+		}
+		if n < len(spans) {
+			next = spans[n].firstRune(style)
+		}
+		lead, core, trail := spans[:n], []RichText(nil), []RichText(nil)
+		if styled {
+			lead, core, trail = splitEdges(lead, prev, next)
+		}
+		spans = spans[n:]
+		if len(core) == 0 {
+			b.WriteString(styledMarkdown(slices.Concat(lead, trail), style+1, prev, next))
 			continue
-		case s.Type == "equation" && s.Equation != nil:
-			b.WriteString("$" + s.Equation.Expression + "$")
-			continue
 		}
-		text, url := s.PlainText, s.url()
-		if s.Annotations.Code {
-			text = codeSpan(text)
+		if len(lead) > 0 {
+			b.WriteString(styledMarkdown(lead, style+1, prev, '*'))
+			prev, _ = utf8.DecodeLastRuneInString(b.String())
 		}
-		var before, after rune // what the emphasis is between; 0 for nothing
-		if url == "" {
-			before, _ = utf8.DecodeLastRuneInString(b.String())
-			if b.Len() == 0 {
-				before = 0
-			}
-			if i+1 < len(spans) && spans[i+1].plain() {
-				after, _ = utf8.DecodeRuneInString(spans[i+1].PlainText)
-			}
+		inside := next
+		if len(trail) > 0 {
+			inside = trail[0].firstRune(style + 1)
 		}
-		text = emphasize(text, s.Annotations, before, after)
-		if url != "" {
-			text = link(text, url)
+		m := marker
+		if m == "*" && !isLetter(prev) && !isLetter(inside) {
+			m = "_" // a "*" could join the markers of bold text beside it
 		}
-		b.WriteString(text)
+		b.WriteString(m + styledMarkdown(core, style+1, prev, inside) + m)
+		b.WriteString(styledMarkdown(trail, style+1, '*', next))
 	}
 	return b.String()
+}
+
+// splitEdges splits spans, which share a style and stand between the
+// characters before and after, into those the markers of the style go around
+// and those they cannot hold. White space at the ends stays outside, and so
+// does punctuation next to a letter: "**a:**b" is not bold. A mention or an
+// equation is styled only between text that is.
+func splitEdges(spans []RichText, before, after rune) (lead, core, trail []RichText) {
+	lead, core = splitStart(slices.Clone(spans), before)
+	core, trail = splitEnd(core, after)
+	return lead, core, trail
+}
+
+// splitStart splits off what the markers cannot hold at the start of core,
+// which follows the character before. It changes core.
+func splitStart(core []RichText, before rune) (lead, rest []RichText) {
+	for len(core) > 0 {
+		s := &core[0]
+		if !s.isText() || s.Annotations.Code || s.url() != "" {
+			if s.isText() && (!isLetter(before) || !isPunctuation(s.firstRune(len(emphasisStyles)))) {
+				break
+			}
+			lead, core, before = append(lead, *s), core[1:], s.lastRune()
+			continue
+		}
+		text := strings.TrimLeftFunc(s.PlainText, unicode.IsSpace)
+		if text == s.PlainText && isLetter(before) {
+			text = strings.TrimLeftFunc(text, func(r rune) bool { return !isLetter(r) })
+		}
+		if cut := s.PlainText[:len(s.PlainText)-len(text)]; cut != "" {
+			outside := *s
+			outside.PlainText = cut
+			lead, before = append(lead, outside), 0
+		}
+		if s.PlainText = text; text != "" {
+			break
+		}
+		core = core[1:]
+	}
+	return lead, core
+}
+
+// splitEnd splits off what the markers cannot hold at the end of core, which
+// the character after follows. It changes core.
+func splitEnd(core []RichText, after rune) (rest, trail []RichText) {
+	for len(core) > 0 {
+		s := &core[len(core)-1]
+		if !s.isText() || s.Annotations.Code || s.url() != "" {
+			if s.isText() && (!isLetter(after) || !isPunctuation(s.lastRune())) {
+				break
+			}
+			trail, core, after = append(trail, *s), core[:len(core)-1], s.firstRune(len(emphasisStyles))
+			continue
+		}
+		text := strings.TrimRightFunc(s.PlainText, unicode.IsSpace)
+		if text == s.PlainText && isLetter(after) {
+			text = strings.TrimRightFunc(text, func(r rune) bool { return !isLetter(r) })
+		}
+		if cut := s.PlainText[len(text):]; cut != "" {
+			outside := *s
+			outside.PlainText = cut
+			trail, after = append(trail, outside), 0
+		}
+		if s.PlainText = text; text != "" {
+			break
+		}
+		core = core[:len(core)-1]
+	}
+	slices.Reverse(trail)
+	return core, trail
 }
 
 // mergeSpans joins neighbouring text spans that look the same in Markdown,
@@ -226,9 +329,41 @@ func (s *RichText) isText() bool {
 	return s.Type != "mention" && (s.Type != "equation" || s.Equation == nil)
 }
 
-// plain reports whether s is text without any Markdown.
-func (s *RichText) plain() bool {
-	return s.isText() && s.style() == Annotations{} && s.url() == ""
+// markdown is s as Markdown without its emphasis.
+func (s *RichText) markdown() string {
+	if !s.isText() {
+		if s.Type == "equation" {
+			return "$" + s.Equation.Expression + "$"
+		}
+		return s.PlainText
+	}
+	text := s.PlainText
+	if s.Annotations.Code {
+		text = codeSpan(text)
+	}
+	if url := s.url(); url != "" {
+		text = link(text, url)
+	}
+	return text
+}
+
+// firstRune is the character that the Markdown of s starts with, when it has
+// the emphasis styles from the one at index style on.
+func (s *RichText) firstRune(style int) rune {
+	r, _ := utf8.DecodeRuneInString(s.markdown())
+	for _, e := range emphasisStyles[style:] {
+		if s.isText() && isLetter(r) && e.on(s.Annotations) {
+			return '*'
+		}
+	}
+	return r
+}
+
+// lastRune is the character that the Markdown of s ends with, without its
+// emphasis.
+func (s *RichText) lastRune() rune {
+	r, _ := utf8.DecodeLastRuneInString(s.markdown())
+	return r
 }
 
 // style is the annotations of s that Markdown has.
@@ -252,41 +387,6 @@ func codeSpan(text string) string {
 		return "`` " + text + " ``"
 	}
 	return "`" + text + "`"
-}
-
-// emphasize puts the markers of style around text, which stands between the
-// characters before and after, 0 for none. White space at its ends stays
-// outside, where Markdown needs it, and so does punctuation next to a letter:
-// "**a:**b" is not bold.
-func emphasize(text string, style Annotations, before, after rune) string {
-	var open, end string
-	for _, m := range []struct {
-		on     bool
-		marker string
-	}{{style.Bold, "**"}, {style.Italic, "*"}, {style.Strikethrough, "~~"}} {
-		if m.on {
-			open, end = m.marker+open, end+m.marker
-		}
-	}
-	core := strings.TrimSpace(text)
-	if open == "" || core == "" {
-		return text
-	}
-	lead, trail, _ := strings.Cut(text, core)
-	if !style.Code {
-		if lead == "" && isLetter(before) {
-			rest := strings.TrimLeftFunc(core, isPunctuation)
-			lead, core = core[:len(core)-len(rest)], rest
-		}
-		if trail == "" && isLetter(after) {
-			rest := strings.TrimRightFunc(core, isPunctuation)
-			trail, core = core[len(rest):], rest
-		}
-		if core == "" {
-			return text
-		}
-	}
-	return lead + open + core + end + trail
 }
 
 // isPunctuation reports whether Markdown takes r for punctuation.
