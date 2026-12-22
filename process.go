@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -174,7 +175,7 @@ func (c *Chat) ProcessModalSubmit(ctx context.Context, e ModalSubmitEvent) (Moda
 }
 
 func (c *Chat) modalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalResponse, error) {
-	callbackURL, err := c.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel)
+	stored, err := c.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel)
 	if err != nil {
 		return ModalResponse{}, err
 	}
@@ -189,13 +190,24 @@ func (c *Chat) modalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalRespon
 			break
 		}
 	}
-	if resp.Action != ModalErrors && resp.Action != ModalUpdate && resp.Action != ModalPush {
+	if resp.Action == ModalErrors {
+		return resp, nil
+	}
+	if callbackURL, claim := stored.callback(e); callbackURL != "" {
+		// The platform may send a submission twice; only one calls back.
+		first, err := c.state.SetIfNotExists(ctx, claim, json.RawMessage("true"), modalContextTTL)
+		if err != nil {
+			return ModalResponse{}, fmt.Errorf("chat: claiming the callback of modal %q: %w", e.CallbackID, err)
+		}
+		if first {
+			c.background(ctx, func(ctx context.Context) error { return c.callBackModal(ctx, e, callbackURL) })
+		}
+	}
+	if resp.Action != ModalUpdate && resp.Action != ModalPush {
 		c.deleteModalContext(ctx, e.Adapter, e.ContextID)
+		return resp, nil
 	}
-	if callbackURL != "" && resp.Action != ModalErrors {
-		c.background(ctx, func(ctx context.Context) error { return c.callBackModal(ctx, e, callbackURL) })
-	}
-	return resp, nil
+	return resp, c.followUp(ctx, e, resp.Modal, stored)
 }
 
 // ProcessModalClose implements Host.
@@ -285,42 +297,79 @@ func (c *Chat) openModal(ctx context.Context, a Adapter, triggerID string, m *ca
 	return opener.OpenModal(ctx, triggerID, m, contextID)
 }
 
+// followUp remembers the CallbackURL of a modal that a submission was
+// answered with. The platform gives it the context ID of the first one.
+func (c *Chat) followUp(ctx context.Context, e ModalSubmitEvent, m *card.Modal, stored *storedModalContext) error {
+	if m == nil || m.CallbackURL == "" && stored.CallbackURL == "" && len(stored.CallbackURLs) == 0 {
+		return nil
+	}
+	if e.ContextID == "" {
+		return fmt.Errorf("chat: modal %q cannot have a CallbackURL: the modal before it was not opened by this Chat", m.CallbackID)
+	}
+	if stored.CallbackURLs == nil {
+		stored.CallbackURLs = map[string]string{}
+	}
+	stored.CallbackURLs[m.CallbackID] = m.CallbackURL
+	next := e
+	next.CallbackID = m.CallbackID
+	_, claim := stored.callback(next)
+	return errors.Join(
+		c.state.Delete(ctx, claim), // of an earlier modal with the same CallbackID
+		c.state.Set(ctx, modalContextKey(e.Adapter, e.ContextID), mustJSON(stored), modalContextTTL),
+	)
+}
+
+// storedModalContext is where a modal was opened from, and the CallbackURLs
+// of it and of the modals that followed it.
 type storedModalContext struct {
 	Thread      json.RawMessage `json:"thread,omitempty"`
 	Message     json.RawMessage `json:"message,omitempty"`
 	Channel     json.RawMessage `json:"channel,omitempty"`
 	CallbackURL string          `json:"callbackUrl,omitempty"`
+	// CallbackURLs holds those of the modals that followed, by CallbackID.
+	// The TypeScript SDK does not call them.
+	CallbackURLs map[string]string `json:"callbackUrls,omitempty"`
 }
 
-// loadModalContext fills in where a modal was opened from and returns the
-// modal's CallbackURL.
-func (c *Chat) loadModalContext(ctx context.Context, a Adapter, contextID string, thread **Thread, msg **PostedMessage, ch **Channel) (callbackURL string, err error) {
+// callback returns the CallbackURL of the submitted modal, or "", and the
+// state key that marks it as called.
+func (s *storedModalContext) callback(e ModalSubmitEvent) (callbackURL, claim string) {
+	claim = "modal-callback:" + e.Adapter.Name() + ":" + e.ContextID
+	if u, ok := s.CallbackURLs[e.CallbackID]; ok {
+		return u, claim + ":" + e.CallbackID
+	}
+	return s.CallbackURL, claim
+}
+
+// loadModalContext fills in where a modal was opened from and returns what
+// was stored about it, which is empty when nothing was.
+func (c *Chat) loadModalContext(ctx context.Context, a Adapter, contextID string, thread **Thread, msg **PostedMessage, ch **Channel) (*storedModalContext, error) {
+	stored := &storedModalContext{}
 	if contextID == "" {
-		return "", nil
+		return stored, nil
 	}
-	var stored storedModalContext
-	found, err := getState(ctx, c.state, modalContextKey(a, contextID), &stored)
-	if err != nil || !found {
-		return "", err
+	if _, err := getState(ctx, c.state, modalContextKey(a, contextID), stored); err != nil {
+		return nil, err
 	}
+	var err error
 	if len(stored.Thread) > 0 {
 		if *thread, err = c.ThreadFromJSON(stored.Thread); err != nil {
-			return "", err
+			return nil, err
 		}
 		if len(stored.Message) > 0 {
 			var m Message
 			if err := json.Unmarshal(stored.Message, &m); err != nil {
-				return "", err
+				return nil, err
 			}
 			*msg = (*thread).Posted(&m)
 		}
 	}
 	if len(stored.Channel) > 0 {
 		if *ch, err = c.ChannelFromJSON(stored.Channel); err != nil {
-			return "", err
+			return nil, err
 		}
 	}
-	return stored.CallbackURL, nil
+	return stored, nil
 }
 
 func (c *Chat) deleteModalContext(ctx context.Context, a Adapter, contextID string) {

@@ -293,6 +293,7 @@ func (c *Chat) AbortTurn(ctx context.Context, threadID string) error {
 }
 
 // ErrTurnAborted is the cause of a handler context cancelled by AbortTurn.
+// The error of a handler that returns the cancellation wraps it.
 var ErrTurnAborted = errors.New("chat: turn aborted")
 
 // State implements Host.

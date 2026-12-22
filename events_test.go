@@ -535,6 +535,51 @@ func TestLockIsKeptWhileHandlersMakeProgress(t *testing.T) {
 	})
 }
 
+// A handler that overran its share must not cost the next one its lock.
+func TestLockRecoversForTheNextHandler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, state := newBot(t, a, chat.Concurrency{Strategy: chat.Queue, MaxLockLifetime: time.Minute, QueueEntryTTL: time.Hour})
+		var got []string
+		bot.OnMessage(nil, func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+			got = append(got, m.Text)
+			if m.Text == "slow" {
+				a.Receive(ctx, th.ID(), "next")
+				time.Sleep(75 * time.Second) // past its minute, before the lock lapses
+				return nil
+			}
+			time.Sleep(50 * time.Second)
+			if lock, err := state.AcquireLock(ctx, th.ID(), time.Second); err != nil || lock != nil {
+				t.Errorf("the lock was free while the next handler ran (%v)", err)
+			}
+			return nil
+		})
+		a.Receive(t.Context(), "test:C1:T1", "slow")
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		if err := bot.Shutdown(ctx); err != nil || !slices.Equal(got, []string{"slow", "next"}) {
+			t.Errorf("Shutdown = %v, handled %q", err, got)
+		}
+	})
+}
+
+// MaxLockLifetime is for handlers, not for the wait before them.
+func TestDebounceMayBeLongerThanMaxLockLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBot(t, a, chat.Concurrency{Strategy: chat.Debounce, Debounce: 5 * time.Minute, MaxLockLifetime: time.Minute, QueueEntryTTL: time.Hour})
+		handled := 0
+		bot.OnMessage(nil, func(context.Context, *chat.Thread, *chat.Message) error { handled++; return nil })
+		a.Receive(t.Context(), "test:C1:T1", "hi")
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		if err := bot.Shutdown(ctx); err != nil || handled != 1 {
+			t.Errorf("Shutdown = %v, %d messages handled", err, handled)
+		}
+	})
+}
+
 func TestHungHandlerLosesItsLock(t *testing.T) {
 	for _, strategy := range []chat.Strategy{chat.Queue, chat.Debounce} {
 		t.Run(string(strategy), func(t *testing.T) {

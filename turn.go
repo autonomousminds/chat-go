@@ -84,27 +84,43 @@ type heartbeat struct {
 	stop     chan struct{}
 	done     chan struct{}
 	lostFlag chan struct{}
-	until    time.Time    // when the lock lapses unless extended; beat's
-	turn     atomic.Int64 // when the running handler started, in Unix nanoseconds
+	overdue  chan struct{} // has a value when the lock should be extended at once
+	until    atomic.Int64  // when the lock lapses unless extended, in Unix nanoseconds
+	turn     atomic.Int64  // when the running handler started, or 0 when none is
 }
 
 // startTurn restarts the clock of Concurrency.MaxLockLifetime, which limits
 // each handler and not a busy thread's whole queue.
-func (h *heartbeat) startTurn() { h.turn.Store(time.Now().UnixNano()) }
+func (h *heartbeat) startTurn() {
+	h.turn.Store(time.Now().UnixNano())
+	if h.left() > lockTTL/2 {
+		return
+	}
+	// The handler before outlived its share, so the lock is about to lapse.
+	select {
+	case h.overdue <- struct{}{}:
+	default:
+	}
+}
+
+func (h *heartbeat) endTurn() { h.turn.Store(0) }
+
+// left returns how long the lock lasts unless it is extended.
+func (h *heartbeat) left() time.Duration { return time.Until(time.Unix(0, h.until.Load())) }
 
 func (h *heartbeat) lost() bool {
 	select {
 	case <-h.lostFlag:
 		return true
 	default:
-		return false
+		return h.left() <= 0
 	}
 }
 
 // withLock runs fn while extending lock, and releases it afterwards.
 func (c *Chat) withLock(ctx context.Context, lock *Lock, fn func(*heartbeat) error) (err error) {
-	hb := &heartbeat{stop: make(chan struct{}), done: make(chan struct{}), lostFlag: make(chan struct{}), until: lock.ExpiresAt}
-	hb.startTurn()
+	hb := &heartbeat{stop: make(chan struct{}), done: make(chan struct{}), lostFlag: make(chan struct{}), overdue: make(chan struct{}, 1)}
+	hb.until.Store(lock.ExpiresAt.UnixNano())
 	go c.beat(ctx, lock, hb)
 	defer func() {
 		close(hb.stop)
@@ -120,30 +136,30 @@ func (c *Chat) beat(ctx context.Context, lock *Lock, hb *heartbeat) {
 	defer close(hb.done)
 	tick := time.NewTicker(lockTTL / 3)
 	defer tick.Stop()
+	var warned int64 // the turn that was last found to take too long
 	for {
 		select {
 		case <-hb.stop:
 			return
+		case <-hb.overdue:
 		case <-tick.C:
 		}
-		if time.Since(time.Unix(0, hb.turn.Load())) >= c.cfg.Concurrency.MaxLockLifetime {
-			c.log.WarnContext(ctx, "chat: handler outlived MaxLockLifetime; its lock will lapse", "lock", lock.ID)
-			select {
-			case <-hb.stop:
-			case <-time.After(time.Until(hb.until)):
-				close(hb.lostFlag)
+		if turn := hb.turn.Load(); turn != 0 && time.Since(time.Unix(0, turn)) >= c.cfg.Concurrency.MaxLockLifetime {
+			if turn != warned {
+				c.log.WarnContext(ctx, "chat: handler outlived MaxLockLifetime; its lock will lapse", "lock", lock.ID)
+				warned = turn
 			}
-			return
+			continue // the next handler may still start in time
 		}
 		ok, err := c.state.ExtendLock(context.WithoutCancel(ctx), lock, lockTTL)
 		switch {
 		case err == nil && ok:
-			hb.until = time.Now().Add(lockTTL)
+			hb.until.Store(time.Now().Add(lockTTL).UnixNano())
 		case err == nil:
 			c.log.WarnContext(ctx, "chat: lost the lock while a handler was running", "lock", lock.ID)
 			close(hb.lostFlag)
 			return
-		case time.Now().After(hb.until):
+		case hb.left() <= 0:
 			c.log.WarnContext(ctx, "chat: lock lapsed while the state store was unreachable", "lock", lock.ID, "error", err)
 			close(hb.lostFlag)
 			return
