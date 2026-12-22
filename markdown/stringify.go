@@ -588,9 +588,9 @@ func (w *Writer) list(n *List, alternate bool) string {
 			}
 			if li.Checked != nil {
 				if len(children) > 0 && children[0].Kind() != "paragraph" {
-					// A checkbox needs text on its line, and the block a
-					// line of its own.
-					content = "&#32;\n\n" + content
+					// The block needs a line of its own, and a checkbox text
+					// beside it: a no-break space, which shows in no format.
+					content = "\u00a0\n\n" + content
 				}
 				content = map[bool]string{true: "[x] ", false: "[ ] "}[*li.Checked] + content
 			}
