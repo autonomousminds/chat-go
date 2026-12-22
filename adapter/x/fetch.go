@@ -49,19 +49,19 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 // FetchMessage returns one message, from the adapter's memory or, for a
 // post, from X. It returns nil and no error when there is no such message.
 func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) (*chat.Message, error) {
-	if m := a.cache.get(messageID); m != nil {
-		return m, nil
-	}
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return nil, err
+	}
+	if m := a.cache.get(messageID); m != nil && m.ThreadID == threadID {
+		return m, nil
 	}
 	if t.Kind != KindPost {
 		return nil, nil
 	}
 	q := url.Values{
 		"expansions":   {"author_id"},
-		"tweet.fields": {"author_id,conversation_id,created_at"},
+		"tweet.fields": {"author_id,conversation_id,created_at,note_tweet"},
 		"user.fields":  {"name,username"},
 	}
 	r, err := call[Post](ctx, a, http.MethodGet, "/2/tweets/"+escape(messageID)+"?"+q.Encode(), nil)

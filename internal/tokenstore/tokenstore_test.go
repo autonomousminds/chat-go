@@ -123,6 +123,59 @@ func TestFailures(t *testing.T) {
 	}
 }
 
+// A caller that gives up must not cost the bot the rotated refresh token.
+func TestACancelledCallerKeepsTheRotatedToken(t *testing.T) {
+	state := memory.New()
+	ctx, cancel := context.WithCancel(t.Context())
+	r := &refresher{}
+	s := newStore(state, r)
+	s.Refresh = func(refreshCtx context.Context, current Token) (Token, error) {
+		cancel() // the provider has rotated the token; its answer is on the way
+		if err := refreshCtx.Err(); err != nil {
+			return Token{}, err
+		}
+		if _, ok := refreshCtx.Deadline(); !ok {
+			t.Error("the refresh is unbounded")
+		}
+		return r.refresh(refreshCtx, current)
+	}
+	if got, err := s.AccessToken(ctx); got != "access-1" || err != nil {
+		t.Errorf("AccessToken = %q, %v", got, err)
+	}
+	if raw, _ := state.Get(t.Context(), "key"); !strings.Contains(string(raw), "refresh-1") {
+		t.Errorf("saved %s", raw)
+	}
+}
+
+func TestFallsBackToTheConfiguredRefreshToken(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"rejected", fmt.Errorf("HTTP 400: %w", ErrRejected), true},
+		// The stored token may still work, and using an old one can revoke it.
+		{"unreachable", errors.New("connection reset"), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			state := memory.New()
+			save(t, state, `{"accessToken":"old","expiresAt":0,"refreshToken":"stored"}`)
+			r := &refresher{}
+			s := newStore(state, r)
+			s.Refresh = func(ctx context.Context, current Token) (Token, error) {
+				if current.RefreshToken == "stored" {
+					return Token{}, tt.err
+				}
+				return r.refresh(ctx, current)
+			}
+			_, err := s.AccessToken(t.Context())
+			if (err == nil) != tt.want || (r.calls == 1) != tt.want {
+				t.Errorf("error %v after %d refreshes", err, r.calls)
+			}
+		})
+	}
+}
+
 // refresher mints access-N and refresh-N, recording the refresh tokens it
 // was given.
 type refresher struct {

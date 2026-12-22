@@ -280,15 +280,18 @@ func (a *Adapter) ChannelID(threadID string) (string, error) {
 }
 
 // IsDM implements chat.DMChecker. Private chats have positive IDs; groups
-// and channels negative ones.
+// and channels negative ones or, when public, an "@name".
 func (a *Adapter) IsDM(threadID string) bool {
 	t, err := resolveThreadID(threadID)
-	return err == nil && !strings.HasPrefix(t.ChatID, "-")
+	return err == nil && !strings.HasPrefix(t.ChatID, "-") && !strings.HasPrefix(t.ChatID, "@")
 }
 
 // OpenDM implements chat.DMOpener. A private chat's ID is the user's ID;
 // the user must have started the bot before it can write to them.
 func (a *Adapter) OpenDM(_ context.Context, userID string) (string, error) {
+	if id, err := strconv.ParseInt(userID, 10, 64); err != nil || id <= 0 {
+		return "", fmt.Errorf("telegram: %q is not a user ID", userID)
+	}
 	return ThreadID{ChatID: userID}.String(), nil
 }
 

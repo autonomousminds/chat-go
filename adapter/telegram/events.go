@@ -58,7 +58,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) {
 		a.callbackQuery(ctx, host, u.CallbackQuery)
 	}
 	if u.MessageReaction != nil {
-		a.reaction(ctx, host, u.MessageReaction)
+		a.reaction(ctx, host, u.UpdateID, u.MessageReaction)
 	}
 	if a.cfg.BusinessMode && business != nil {
 		isEdit := u.BusinessMessage == nil
@@ -100,8 +100,13 @@ func (a *Adapter) incoming(ctx context.Context, host chat.Host, m *Message, thre
 		host.Go(ctx, func(ctx context.Context) error { return a.collectMediaGroup(ctx, host, m, threadID) })
 		return
 	}
-	a.typeInPrivate(ctx, host, m, threadID)
 	parsed := a.parseMessage(m, threadID, nil)
+	if parsed.Text == "" && len(parsed.Attachments) == 0 && m.RichMessage == nil {
+		// Telegram's own notice, such as that someone joined or pinned a
+		// message. Nobody wrote it, so it needs no answer.
+		return
+	}
+	a.typeInPrivate(ctx, host, m, threadID)
 	a.cache.put(parsed)
 	host.ProcessMessage(ctx, a, threadID, parsed)
 }
@@ -142,6 +147,8 @@ func (a *Adapter) slashCommand(ctx context.Context, host chat.Host, m *Message, 
 		Text:      text,
 		User:      parsed.Author,
 		Raw:       m,
+		// A business chat numbers its messages apart from the bot's own.
+		DeliveryID: threadID + ":" + parsed.ID,
 	})
 	return true
 }
@@ -182,13 +189,14 @@ func (a *Adapter) callbackQuery(ctx context.Context, host chat.Host, q *Callback
 	threadID := threadOf(q.Message, &ThreadID{BusinessConnectionID: q.Message.BusinessConnectionID}).String()
 	actionID, value := DecodeCallbackData(q.Data)
 	host.ProcessAction(ctx, chat.ActionEvent{
-		Adapter:   a,
-		ThreadID:  threadID,
-		MessageID: messageID(strconv.FormatInt(q.Message.Chat.ID, 10), q.Message.MessageID),
-		ActionID:  actionID,
-		Value:     value,
-		User:      a.author(&q.From),
-		Raw:       q,
+		Adapter:    a,
+		ThreadID:   threadID,
+		MessageID:  messageID(strconv.FormatInt(q.Message.Chat.ID, 10), q.Message.MessageID),
+		ActionID:   actionID,
+		Value:      value,
+		User:       a.author(&q.From),
+		Raw:        q,
+		DeliveryID: q.ID,
 	})
 	host.Go(ctx, func(ctx context.Context) error {
 		return a.call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": q.ID}, nil)
@@ -196,15 +204,22 @@ func (a *Adapter) callbackQuery(ctx context.Context, host chat.Host, q *Callback
 }
 
 // reaction delivers the reactions a user added to and removed from a
-// message.
-func (a *Adapter) reaction(ctx context.Context, host chat.Host, r *MessageReactionUpdated) {
+// message, in the update with the given ID.
+func (a *Adapter) reaction(ctx context.Context, host chat.Host, updateID int64, r *MessageReactionUpdated) {
 	chatID := strconv.FormatInt(r.Chat.ID, 10)
-	// The update does not say whether the message is in a topic, so it
-	// goes to the chat's thread.
+	msgID := messageID(chatID, r.MessageID)
+	// The update does not say whether the message is in a topic: it goes to
+	// the message's thread when the adapter has seen it, else the chat's.
 	threadID := ThreadID{ChatID: chatID}.String()
+	if m := a.cache.get(threadID, msgID); m != nil {
+		threadID = m.ThreadID
+	}
 	user := chatAuthor(&r.Chat)
-	if r.User != nil {
+	switch {
+	case r.User != nil:
 		user = a.author(r.User)
+	case r.ActorChat != nil:
+		user = chatAuthor(r.ActorChat)
 	}
 	deliver := func(from, against []ReactionType, added bool) {
 		for _, rt := range from {
@@ -213,14 +228,15 @@ func (a *Adapter) reaction(ctx context.Context, host chat.Host, r *MessageReacti
 				continue
 			}
 			host.ProcessReaction(ctx, chat.ReactionEvent{
-				Adapter:   a,
-				ThreadID:  threadID,
-				MessageID: messageID(chatID, r.MessageID),
-				Emoji:     a.reactionEmoji(rt),
-				RawEmoji:  key,
-				Added:     added,
-				User:      user,
-				Raw:       r,
+				Adapter:    a,
+				ThreadID:   threadID,
+				MessageID:  msgID,
+				Emoji:      a.reactionEmoji(rt),
+				RawEmoji:   key,
+				Added:      added,
+				User:       user,
+				Raw:        r,
+				DeliveryID: fmt.Sprintf("%d:%s:%t", updateID, key, added),
 			})
 		}
 	}
@@ -228,19 +244,19 @@ func (a *Adapter) reaction(ctx context.Context, host chat.Host, r *MessageReacti
 	deliver(r.OldReaction, r.NewReaction, false)
 }
 
-// reactionKey identifies a reaction: its emoji, or "custom:{id}".
+// reactionKey identifies a reaction: its emoji, "custom:{id}" or "paid".
 func reactionKey(r ReactionType) string {
 	if r.Type == "custom_emoji" {
 		return "custom:" + r.CustomEmojiID
 	}
-	return r.Emoji
+	return firstNonEmpty(r.Emoji, r.Type) // a paid reaction has no emoji
 }
 
 func (a *Adapter) reactionEmoji(r ReactionType) chat.Emoji {
 	if r.Type == "custom_emoji" {
 		return chat.Emoji("custom:" + r.CustomEmojiID)
 	}
-	return a.emoji.FromUnicode(r.Emoji)
+	return a.emoji.FromUnicode(reactionKey(r))
 }
 
 // mediaGroupEntry is one album item waiting in the state store. Its JSON

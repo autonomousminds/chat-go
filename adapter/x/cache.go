@@ -184,8 +184,10 @@ func paginate(msgs []*chat.Message, opts chat.FetchOptions) *chat.MessagePage {
 	page := &chat.MessagePage{}
 	if opts.Direction == chat.Backward {
 		end := len(msgs)
-		if cursor >= 0 {
-			end = cursor
+		if opts.Cursor != "" {
+			// A cursor no longer in memory was among the oldest messages, so
+			// nothing older is left.
+			end = max(cursor, 0)
 		}
 		start := max(0, end-limit)
 		page.Messages = msgs[start:end]
@@ -228,6 +230,10 @@ func newRecent(limit int) *recent {
 func (r *recent) set(key, value string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.setLocked(key, value)
+}
+
+func (r *recent) setLocked(key, value string) {
 	if e, ok := r.items[key]; ok {
 		r.order.MoveToBack(e)
 	} else {
@@ -246,6 +252,20 @@ func (r *recent) get(key string) (string, bool) {
 	defer r.mu.Unlock()
 	v, ok := r.value[key]
 	return v, ok
+}
+
+// replace sets key to value when it holds old. A key that is not there
+// counts as holding missing.
+func (r *recent) replace(key, old, value, missing string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current, ok := r.value[key]
+	if !ok {
+		current = missing
+	}
+	if current == old {
+		r.setLocked(key, value)
+	}
 }
 
 // deleteIf removes key when it holds value.

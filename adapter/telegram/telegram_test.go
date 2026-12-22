@@ -17,6 +17,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -164,14 +165,19 @@ func TestCardButtonsBecomeAKeyboardAndPressesActions(t *testing.T) {
 		got = append(got, e)
 		return nil
 	})
-	b.mustPost([]byte(`{"update_id":2,"callback_query":{"id":"cq1","data":"chat:{\"a\":\"approve\",\"v\":\"v1.2\"}",
+	press := []byte(`{"update_id":2,"callback_query":{"id":"cq1","data":"chat:{\"a\":\"approve\",\"v\":\"v1.2\"}",
 		"from":{"id":500,"is_bot":false,"first_name":"Alice","username":"alice"},
-		"message":` + groupMessage(11, "Deploy?") + `}}`))
+		"message":` + groupMessage(11, "Deploy?") + `}}`)
+	b.mustPost(press)
 	if len(got) != 1 || got[0].Value != "v1.2" || got[0].MessageID != "-100:11" || got[0].ThreadID != "telegram:-100" || got[0].User.UserID != "500" {
 		t.Fatalf("actions %+v", got)
 	}
 	if calls := b.api.callsTo("answerCallbackQuery"); len(calls) != 1 || calls[0].JSON["callback_query_id"] != "cq1" {
 		t.Errorf("answered %v", calls)
+	}
+	b.mustPost(press) // delivered again
+	if len(got) != 1 {
+		t.Errorf("a redelivered press was handled again")
 	}
 }
 
@@ -191,7 +197,8 @@ func TestSlashCommand(t *testing.T) {
 		return data
 	}
 	b.mustPost(command(1, "/status@test_bot  prod eu"))
-	b.mustPost(command(2, "/status@other_bot prod")) // for another bot
+	b.mustPost(command(1, "/status@test_bot  prod eu")) // delivered again
+	b.mustPost(command(2, "/status@other_bot prod"))    // for another bot
 	if len(got) != 1 || got[0].Command != "/status" || got[0].Text != "prod eu" || got[0].ChannelID != "telegram:-100" {
 		t.Fatalf("commands %+v", got)
 	}
@@ -204,10 +211,12 @@ func TestReactionsAreDiffed(t *testing.T) {
 		got = append(got, fmt.Sprintf("%s %s %v %s", e.MessageID, e.RawEmoji, e.Added, e.User.UserID))
 		return nil
 	})
-	b.mustPost([]byte(`{"update_id":3,"message_reaction":{"chat":{"id":-100,"type":"supergroup"},"message_id":10,"date":1,
+	update := []byte(`{"update_id":3,"message_reaction":{"chat":{"id":-100,"type":"supergroup"},"message_id":10,"date":1,
 		"user":{"id":500,"is_bot":false,"first_name":"Alice"},
 		"old_reaction":[{"type":"emoji","emoji":"👍"},{"type":"emoji","emoji":"🔥"}],
-		"new_reaction":[{"type":"emoji","emoji":"🔥"},{"type":"custom_emoji","custom_emoji_id":"77"}]}}`))
+		"new_reaction":[{"type":"emoji","emoji":"🔥"},{"type":"custom_emoji","custom_emoji_id":"77"}]}}`)
+	b.mustPost(update)
+	b.mustPost(update) // delivered again
 	want := []string{"-100:10 custom:77 true 500", "-100:10 👍 false 500"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("reactions %q, want %q", got, want)
@@ -274,7 +283,7 @@ func TestSplitLongMessages(t *testing.T) {
 		clock.advance(d)
 		return nil
 	}
-	b.api.failOnce("sendMessage#2", http.StatusTooManyRequests, "Too Many Requests: retry after 4")
+	b.api.failOnce("sendMessage#2", http.StatusTooManyRequests, "Too Many Requests: retry after 1")
 
 	var paragraphs []string
 	for i := range 3 {
@@ -294,11 +303,43 @@ func TestSplitLongMessages(t *testing.T) {
 			t.Errorf("send %d: %.20q (%d bytes)", i, text, len(text))
 		}
 	}
-	if fmt.Sprint(waits) != "[3.1s 4s 3.1s]" {
+	if fmt.Sprint(waits) != "[3.1s 3.1s]" {
 		t.Errorf("waits %v", waits)
 	}
 	if sent.ID != "-100:3" {
 		t.Errorf("returned %q, want the last part", sent.ID)
+	}
+}
+
+func TestEmojiPlaceholdersInMarkdownV2(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.adapter.richOff.Store(true)
+	for _, m := range []chat.PostableMessage{
+		chat.Markdown("Done! **{{emoji:thumbs_up}}** `{{emoji:rocket}}`"),
+		{AST: markdown.Parse("Done! **{{emoji:thumbs_up}}** `{{emoji:rocket}}`")},
+	} {
+		if _, err := b.adapter.PostMessage(t.Context(), "telegram:-100", m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, call := range b.api.callsTo("sendMessage") {
+		if got := call.JSON["text"]; got != "Done\\! *👍* `🚀`" {
+			t.Errorf("sent %q", got)
+		}
+	}
+}
+
+func TestSplitFailureReturnsTheLastPartSent(t *testing.T) {
+	b := newTestBot(t, Config{LongMessages: LongMessagesSplit})
+	b.adapter.richOff.Store(true)
+	b.adapter.sleep = func(context.Context, time.Duration) error { return nil }
+	b.api.failOnce("sendMessage#2", http.StatusForbidden, "Forbidden: bot was kicked")
+	sent, err := b.adapter.PostMessage(t.Context(), "telegram:-100", chat.Text(strings.Repeat("word ", 1500)))
+	if err == nil || sent == nil || sent.ID != "-100:1" {
+		t.Errorf("got %+v, %v; want the first part and an error", sent, err)
+	}
+	if n := len(sent.Delivered); n == 0 || n > MessageLimit || strings.Trim(sent.Delivered, "word ") != "" {
+		t.Errorf("delivered %d bytes, want those of the first part", n)
 	}
 }
 
@@ -352,7 +393,7 @@ func TestStreamWaitsOutARateLimitBeforeTheLastEdit(t *testing.T) {
 		clock.advance(d)
 		return nil
 	}
-	b.api.failOnce("editMessageText", http.StatusTooManyRequests, "Too Many Requests: retry after 2")
+	b.api.failOnce("editMessageText", http.StatusTooManyRequests, "Too Many Requests: retry after 1")
 	th, _ := b.chat.Thread("telegram:-100")
 	chunks := func(yield func(chat.StreamChunk, error) bool) {
 		_ = yield(chat.TextChunk("one"), nil) && yield(chat.TextChunk(" two"), nil) && yield(chat.TextChunk(" three"), nil)
@@ -364,8 +405,9 @@ func TestStreamWaitsOutARateLimitBeforeTheLastEdit(t *testing.T) {
 	if len(edits) != 2 || edits[1].JSON["text"] != "one two three" {
 		t.Errorf("edits %v", edits)
 	}
-	// The Chat's default edit interval, then the rate limit.
-	if fmt.Sprint(waits) != "[500ms 2s]" {
+	// The Chat's default edit interval; the rate limit is waited out in the
+	// call.
+	if fmt.Sprint(waits) != "[500ms]" {
 		t.Errorf("waits %v", waits)
 	}
 }
@@ -700,8 +742,14 @@ func (f *fakeTelegram) handle(call apiCall) (string, *apiFailure) {
 	case "sendMessage":
 		return f.sent(call, call.JSON["text"].(string)), nil
 	case "editMessageText":
-		m := f.message(call, int(call.JSON["message_id"].(float64)), call.JSON["text"].(string))
-		return m, nil
+		text, ok := call.JSON["text"].(string)
+		if !ok {
+			if !f.richOK {
+				return "", &apiFailure{http.StatusBadRequest, "Bad Request: message text is empty"}
+			}
+			text = call.JSON["rich_message"].(map[string]any)["markdown"].(string)
+		}
+		return f.message(call, int(call.JSON["message_id"].(float64)), text), nil
 	default:
 		return "true", nil
 	}

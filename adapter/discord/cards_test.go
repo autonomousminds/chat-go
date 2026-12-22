@@ -128,3 +128,12 @@ func renderJSON(t *testing.T, c *card.Card, format ContentFormat) string {
 	}
 	return string(b)
 }
+
+func TestCustomIDLengthCountsCharacters(t *testing.T) {
+	if _, err := EncodeCustomID("wählen", strings.Repeat("ü", 90)); err != nil {
+		t.Errorf("97 characters refused: %v", err)
+	}
+	if _, err := EncodeCustomID("a", strings.Repeat("ü", 99)); !errors.Is(err, ErrCustomIDTooLong) {
+		t.Errorf("101 characters: error %v", err)
+	}
+}

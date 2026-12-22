@@ -54,7 +54,7 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	}
 	body := postBody(text, mediaIDs)
 	body["reply"] = map[string]string{"in_reply_to_tweet_id": target}
-	sent, err := a.createPost(ctx, threadID, body, text)
+	sent, err := a.createPost(ctx, threadID, body, text, "")
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +72,7 @@ func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m ch
 	if err != nil {
 		return nil, err
 	}
-	return a.createPost(ctx, "", postBody(text, mediaIDs), text)
+	return a.createPost(ctx, "", postBody(text, mediaIDs), text, "")
 }
 
 // EditMessage replaces the text of the bot's post, which gives it a new ID:
@@ -93,10 +93,17 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	if strings.TrimSpace(text) == "" {
 		return nil, ErrEmptyMessage
 	}
-	return a.createPost(ctx, threadID, map[string]any{
+	sent, err := a.createPost(ctx, threadID, map[string]any{
 		"text":         text,
 		"edit_options": map[string]string{"previous_post_id": messageID},
-	}, text)
+	}, text, messageID)
+	if err != nil {
+		return nil, err
+	}
+	// The next reply answers the new version. In a thread without replies
+	// it would answer the post that started it.
+	a.replyTo.replace(threadID, messageID, sent.ID, t.ConversationID)
+	return sent, nil
 }
 
 // DeleteMessage deletes a post, or removes a DM for the bot: X cannot
@@ -116,10 +123,11 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string)
 	if err != nil {
 		return err
 	}
-	if r.Data != nil && r.Data.Deleted {
-		a.cache.remove(messageID)
-		a.replyTo.deleteIf(threadID, messageID)
+	if r.Data == nil || !r.Data.Deleted {
+		return fmt.Errorf("%w: %s", ErrNotDeleted, messageID)
 	}
+	a.cache.remove(messageID)
+	a.replyTo.deleteIf(threadID, messageID)
 	return nil
 }
 
@@ -180,7 +188,8 @@ func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error
 
 // Stream posts a streamed reply once it is complete. Editing a public post
 // as text arrives is rate-limited, limited by plan and reads as noisy
-// automation under X's rules.
+// automation under X's rules. A stream that fails posts nothing, so half an
+// answer is never published; its error is returned.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
 	var text strings.Builder
 	for c, err := range chunks {
@@ -227,8 +236,9 @@ func (a *Adapter) render(m chat.PostableMessage) (string, error) {
 }
 
 // createPost creates a post and remembers it as the bot's. threadID is ""
-// for a top-level post, which starts its own thread.
-func (a *Adapter) createPost(ctx context.Context, threadID string, body map[string]any, text string) (*chat.SentMessage, error) {
+// for a top-level post, which starts its own thread. replaces is the ID of
+// the post that this one is an edit of, or "".
+func (a *Adapter) createPost(ctx context.Context, threadID string, body map[string]any, text, replaces string) (*chat.SentMessage, error) {
 	r, err := call[struct {
 		ID string `json:"id"`
 	}](ctx, a, http.MethodPost, "/2/tweets", body)
@@ -249,12 +259,20 @@ func (a *Adapter) createPost(ctx context.Context, threadID string, body map[stri
 	botID, _ := a.identity()
 	raw := &RawMessage{Kind: KindPost, Post: &Post{
 		ID:             data.ID,
-		Text:           text,
+		Text:           escapeText.Replace(text),
 		AuthorID:       botID,
 		ConversationID: conversation,
 		CreatedAt:      time.Now().UTC().Format(time.RFC3339Nano),
 	}}
-	a.cache.put(a.postMessage(raw, threadID, true, false))
+	m := a.postMessage(raw, threadID, true, false)
+	if replaces != "" {
+		m.Metadata.Edited = true
+		if old := a.cache.get(replaces); old != nil {
+			m.Metadata.DateSent = old.Metadata.DateSent
+		}
+		a.cache.remove(replaces) // first, so that a full thread drops no other
+	}
+	a.cache.put(m)
 	return &chat.SentMessage{ID: data.ID, ThreadID: threadID, Raw: raw}, nil
 }
 
