@@ -12,6 +12,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/once"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -459,7 +460,7 @@ func (a *Adapter) firstAliasMention(ctx context.Context, host chat.Services, key
 	if subscribed, err := host.State().IsSubscribed(ctx, threadID); err != nil || subscribed {
 		return deliverOnce, err
 	}
-	first, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), eventDedupeTTL)
+	first, err := once.Record(ctx, host.State(), key, eventDedupeTTL)
 	if err != nil || first {
 		return deliverAgain, err
 	}

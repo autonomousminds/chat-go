@@ -19,6 +19,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/failstore"
+	"github.com/autonomousminds/chat-go/internal/once"
 	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -328,53 +329,55 @@ func TestUpdateSurvivesAFailureOfTheStateStore(t *testing.T) {
 		{"business edit", []string{`"edited_business_message":{"message_id":5,"date":1,"edit_date":2,"text":"new",` + customer + `}`}, "[edit 800:5 new]"},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			for n := 1; ; n++ {
-				store := failstore.New(n)
-				b := newTestBot(t, Config{BusinessMode: true, AllowUnverifiedWebhooks: true}, asyncTasks, func(b *testBot) {
-					b.state = store
-					b.onError = func(err error) {
-						if !errors.Is(err, failstore.ErrDown) {
-							t.Errorf("chat error: %v", err)
+		for how, newStore := range map[string]func(n int) *failstore.Store{"refused": failstore.New, "answer lost": failstore.NewLosing} {
+			t.Run(tt.name+"/"+how, func(t *testing.T) {
+				for n := 1; ; n++ {
+					store := newStore(n)
+					b := newTestBot(t, Config{BusinessMode: true, AllowUnverifiedWebhooks: true}, asyncTasks, func(b *testBot) {
+						b.state = store
+						b.onError = func(err error) {
+							if !errors.Is(err, failstore.ErrDown) {
+								t.Errorf("chat error: %v", err)
+							}
+						}
+					})
+					// Time runs twenty times faster, so an album settles in 50ms.
+					start := time.Now()
+					b.adapter.now = func() time.Time { return start.Add(20 * time.Since(start)) }
+					b.adapter.sleep = func(ctx context.Context, d time.Duration) error { return pause.For(ctx, d/20) }
+					var mu sync.Mutex
+					var got []string
+					record := func(s string) {
+						mu.Lock()
+						defer mu.Unlock()
+						got = append(got, s)
+					}
+					message := func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+						record(fmt.Sprintf("%s %s %d", m.ID, m.Text, len(m.Attachments)))
+						return nil
+					}
+					b.chat.OnMention(message)
+					b.chat.OnDirectMessage(message)
+					b.chat.OnMessageUpdated(func(_ context.Context, _ *chat.Thread, m, _ *chat.Message) error {
+						record("edit " + m.ID + " " + m.Text)
+						return nil
+					})
+					for i, u := range tt.updates {
+						body := []byte(fmt.Sprintf(`{"update_id":%d,%s}`, 40+i, u))
+						if b.post(body, "").Code != http.StatusOK {
+							b.mustPost(body) // Telegram sends it again
 						}
 					}
-				})
-				// Time runs twenty times faster, so an album settles in 50ms.
-				start := time.Now()
-				b.adapter.now = func() time.Time { return start.Add(20 * time.Since(start)) }
-				b.adapter.sleep = func(ctx context.Context, d time.Duration) error { return pause.For(ctx, d/20) }
-				var mu sync.Mutex
-				var got []string
-				record := func(s string) {
-					mu.Lock()
-					defer mu.Unlock()
-					got = append(got, s)
-				}
-				message := func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
-					record(fmt.Sprintf("%s %s %d", m.ID, m.Text, len(m.Attachments)))
-					return nil
-				}
-				b.chat.OnMention(message)
-				b.chat.OnDirectMessage(message)
-				b.chat.OnMessageUpdated(func(_ context.Context, _ *chat.Thread, m, _ *chat.Message) error {
-					record("edit " + m.ID + " " + m.Text)
-					return nil
-				})
-				for i, u := range tt.updates {
-					body := []byte(fmt.Sprintf(`{"update_id":%d,%s}`, 40+i, u))
-					if b.post(body, "").Code != http.StatusOK {
-						b.mustPost(body) // Telegram sends it again
+					b.wait()
+					if fmt.Sprint(got) != tt.want {
+						t.Errorf("when %q failed: handled %v, want %s", store.Failed(), got, tt.want)
+					}
+					if store.Failed() == "" {
+						return
 					}
 				}
-				b.wait()
-				if fmt.Sprint(got) != tt.want {
-					t.Errorf("when %q failed: handled %v, want %s", store.Failed(), got, tt.want)
-				}
-				if store.Failed() == "" {
-					return
-				}
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -682,10 +685,11 @@ func TestEditsReachTheUpdateHandler(t *testing.T) {
 // hold it up for good.
 func TestRecordingAnEditHasALimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		const limit = dispatchTimeout + once.ConfirmTimeout
 		start := time.Now()
 		err := New(Config{}).dispatch(t.Context(), hangingHost{}, &Update{UpdateID: 1, EditedMessage: &Message{}})
-		if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > dispatchTimeout {
-			t.Errorf("dispatch = %v after %v, want a timeout within %v", err, took, dispatchTimeout)
+		if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > limit {
+			t.Errorf("dispatch = %v after %v, want a timeout within %v", err, took, limit)
 		}
 	})
 }
@@ -861,7 +865,7 @@ func (h *recordingHost) ProcessMessage(_ context.Context, _ chat.Adapter, _ stri
 	return nil
 }
 
-// hangingHost has a state store that never answers a write.
+// hangingHost has a state store that never answers.
 type hangingHost struct{ chat.Host }
 
 func (hangingHost) State() chat.StateStore { return hangingStore{} }
@@ -871,6 +875,11 @@ type hangingStore struct{ chat.StateStore }
 func (hangingStore) SetIfNotExists(ctx context.Context, _ string, _ json.RawMessage, _ time.Duration) (bool, error) {
 	<-ctx.Done()
 	return false, ctx.Err()
+}
+
+func (hangingStore) Get(ctx context.Context, _ string) (json.RawMessage, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 // groupMessage is a message from Alice in supergroup -100.
