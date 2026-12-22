@@ -5,6 +5,7 @@ package graph
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/apierr"
 	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
@@ -231,6 +233,15 @@ func (e *Error) Error() string {
 		s += ": " + msg
 	}
 	return s
+}
+
+// As lets errors.As read e as a *chat.PlatformError.
+func (e *Error) As(target any) bool {
+	code := ""
+	if e.Code != 0 {
+		code = strconv.Itoa(e.Code)
+	}
+	return apierr.As(target, chat.PlatformError{Adapter: e.Adapter, Op: e.Op, Code: code, StatusCode: e.StatusCode}, cmp.Or(e.Message, e.Body))
 }
 
 // RateLimited reports whether Meta refused the request for being over a

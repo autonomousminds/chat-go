@@ -1,6 +1,7 @@
 package teams
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"iter"
@@ -129,7 +130,7 @@ func (s *teamsStream) update(ctx context.Context) {
 	}
 	if err == nil {
 		s.sent, s.sequence = text, sequence
-		s.id = firstNonEmpty(s.id, id)
+		s.id = cmp.Or(s.id, id)
 		return
 	}
 	if s.id != "" {

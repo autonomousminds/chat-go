@@ -1,6 +1,7 @@
 package notion
 
 import (
+	"cmp"
 	"encoding/json"
 	"regexp"
 	"slices"
@@ -54,8 +55,8 @@ func (a *Adapter) message(c *Comment, threadID string, event *WebhookEvent) *cha
 		Raw:       &RawMessage{Comment: *c, Event: event, PageID: t.PageID},
 		Author: chat.Author{
 			UserID:   c.CreatedBy.ID,
-			UserName: firstNonEmpty(c.CreatedBy.Name, c.CreatedBy.ID),
-			FullName: firstNonEmpty(fullName, c.CreatedBy.ID),
+			UserName: cmp.Or(c.CreatedBy.Name, c.CreatedBy.ID),
+			FullName: cmp.Or(fullName, c.CreatedBy.ID),
 			IsBot:    botStatus,
 			IsMe:     isMe,
 		},

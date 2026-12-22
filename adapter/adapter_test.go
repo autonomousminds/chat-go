@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -117,6 +118,16 @@ func TestPlatformFailures(t *testing.T) {
 					t.Errorf("PostMessage did not give up: %v", err)
 				case name == "rate limit" && !errors.Is(err, chat.ErrRateLimited):
 					t.Errorf("not ErrRateLimited: %v", err)
+				}
+				platformErr, ok := errors.AsType[*chat.PlatformError](err)
+				if !ok {
+					t.Fatalf("not a PlatformError: %#v", err)
+				}
+				if platformErr.Adapter != b.adapter.Name() || platformErr.Op == "" {
+					t.Errorf("PlatformError = %+v", platformErr)
+				}
+				if status, ok := strings.CutPrefix(name, "HTTP "); ok && strconv.Itoa(platformErr.StatusCode) != status {
+					t.Errorf("status %d in %v, want %s", platformErr.StatusCode, err, status)
 				}
 			})
 		})

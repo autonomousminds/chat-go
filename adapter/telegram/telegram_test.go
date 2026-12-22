@@ -17,6 +17,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
@@ -247,7 +248,7 @@ func TestMediaGroupIsOneMessage(t *testing.T) {
 	// Time runs ten times faster, so the album settles in 100ms.
 	start := time.Now()
 	b.adapter.now = func() time.Time { return start.Add(10 * time.Since(start)) }
-	b.adapter.sleep = func(ctx context.Context, d time.Duration) error { return sleep(ctx, d/10) }
+	b.adapter.sleep = func(ctx context.Context, d time.Duration) error { return pause.For(ctx, d/10) }
 	for i, extra := range []string{`"caption":"Holiday"`, `"document":{"file_id":"d2","file_unique_id":"u2","file_name":"b.pdf"}`} {
 		media := `"photo":[{"file_id":"p1","file_unique_id":"u1","width":90,"height":90}]`
 		if i == 1 {

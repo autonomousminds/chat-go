@@ -1,6 +1,7 @@
 package gchat
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -373,7 +374,7 @@ func (a *Adapter) parseListed(ctx context.Context, m *Message, space string, dm 
 		}
 		name = strings.Replace(m.senderID(), "users/", "User ", 1)
 	}
-	return a.parseMessage(m, threadID, name, firstNonEmpty(m.senderEmail(), email), m)
+	return a.parseMessage(m, threadID, name, cmp.Or(m.senderEmail(), email), m)
 }
 
 // isThreadRoot reports whether m starts its thread: its ID,

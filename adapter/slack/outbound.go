@@ -180,7 +180,7 @@ func (a *Adapter) update(ctx context.Context, t ThreadID, ts string, args Args) 
 	if err := a.client.Call(ctx, "chat.update", args, &resp); err != nil {
 		return nil, err
 	}
-	return &chat.SentMessage{ID: firstNonEmpty(resp.TS, ts), ThreadID: t.String(), Raw: resp.raw()}, nil
+	return &chat.SentMessage{ID: cmp.Or(resp.TS, ts), ThreadID: t.String(), Raw: resp.raw()}, nil
 }
 
 // DeleteMessage implements chat.MessageDeleter.

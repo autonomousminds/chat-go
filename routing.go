@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"slices"
 	"time"
+
+	"github.com/autonomousminds/chat-go/internal/pause"
 )
 
 func (c *Chat) processMessage(ctx context.Context, a Adapter, threadID string, m *Message, dedupe bool) error {
@@ -655,13 +657,10 @@ func sameThread(ms []*Message, threadID string) []*Message {
 	return out
 }
 
+// sleep waits for d, or returns the cause of ctx's end if that comes first.
 func sleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-ctx.Done():
+	if pause.For(ctx, d) != nil {
 		return context.Cause(ctx)
 	}
+	return nil
 }

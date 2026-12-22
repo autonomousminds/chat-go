@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -409,7 +410,7 @@ func (s *nativeStream) finish(ctx context.Context, blocks []Block) (*chat.SentMe
 		}
 	}
 	s.flushed = s.appended
-	return s.result(append(s.finalized, firstNonEmpty(res.TS, s.seg.ts)), res), nil
+	return s.result(append(s.finalized, cmp.Or(res.TS, s.seg.ts)), res), nil
 }
 
 // finalStatus is the agent session state a reply leaves.
@@ -1073,8 +1074,8 @@ func recipientTeam(ctx context.Context, userID string) string {
 				TeamID string `json:"team_id"`
 			}
 			// Without a team in this form, ctx's is the best guess.
-			if json.Unmarshal(raw, &ev) == nil && firstNonEmpty(ev.TeamID, ev.Team) != "" {
-				return firstNonEmpty(ev.TeamID, ev.Team)
+			if json.Unmarshal(raw, &ev) == nil && cmp.Or(ev.TeamID, ev.Team) != "" {
+				return cmp.Or(ev.TeamID, ev.Team)
 			}
 		}
 	}

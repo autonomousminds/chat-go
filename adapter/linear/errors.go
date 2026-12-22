@@ -1,9 +1,13 @@
 package linear
 
 import (
+	"cmp"
 	"errors"
 	"regexp"
 	"strings"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/apierr"
 )
 
 var (
@@ -42,6 +46,11 @@ func (e *APIError) Error() string {
 	}
 	b.WriteString(e.Message)
 	return b.String()
+}
+
+// As lets errors.As read e as a *chat.PlatformError.
+func (e *APIError) As(target any) bool {
+	return apierr.As(target, chat.PlatformError{Adapter: "linear", Op: "graphql", Code: cmp.Or(e.Code, e.Type), StatusCode: e.StatusCode}, e.Message)
 }
 
 // unansweredError means that Linear's own answer to a request is missing or

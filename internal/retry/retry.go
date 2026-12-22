@@ -14,6 +14,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/pause"
 )
 
 const (
@@ -56,11 +57,7 @@ func Do(ctx context.Context, op func(ctx context.Context) error) error {
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < wait {
 			return err
 		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
+		if pause.For(ctx, wait) != nil {
 			return fmt.Errorf("%w; stopped waiting: %w", err, context.Cause(ctx))
 		}
 	}

@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/apierr"
 )
 
 var (
@@ -40,6 +43,11 @@ func (e *APIError) Error() string {
 		msg += " (Notion only lets a connection change the comments it wrote)"
 	}
 	return msg
+}
+
+// As lets errors.As read e as a *chat.PlatformError.
+func (e *APIError) As(target any) bool {
+	return apierr.As(target, chat.PlatformError{Adapter: "notion", Op: e.Method + " " + e.Path, Code: e.Code, StatusCode: e.StatusCode}, e.Message)
 }
 
 // isNotFound reports whether err is a 404 for a lookup.

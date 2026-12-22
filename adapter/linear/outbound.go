@@ -1,6 +1,7 @@
 package linear
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -202,7 +203,7 @@ func (a *Adapter) sentComment(ctx context.Context, c *Comment, t ThreadID, threa
 		Kind:           kindComment,
 		OrganizationID: a.identityOf(ctx).organizationID,
 		Comment: CommentData{
-			ID: c.ID, Body: c.Body, IssueID: t.IssueID, ParentID: firstNonEmpty(c.parentID(), t.CommentID),
+			ID: c.ID, Body: c.Body, IssueID: t.IssueID, ParentID: cmp.Or(c.parentID(), t.CommentID),
 			User: a.botActor(ctx), CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, URL: c.URL,
 		},
 	}

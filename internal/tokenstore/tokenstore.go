@@ -18,6 +18,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/internal/secret"
 )
 
@@ -195,10 +196,8 @@ func (s *Store) obtain(ctx context.Context) (string, error) {
 		if time.Now().After(deadline) {
 			return "", fmt.Errorf("another instance is still refreshing the token: %w", context.DeadlineExceeded)
 		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(poll):
+		if err := pause.For(ctx, poll); err != nil {
+			return "", err
 		}
 	}
 }

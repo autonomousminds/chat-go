@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 )
@@ -423,7 +424,7 @@ func (t *RichText) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		t.Type, t.Text, t.URL, t.User = v.Type, v.Text, v.URL, v.User
-		t.Value = firstNonEmpty(v.EmailAddress, v.PhoneNumber, v.Expression, v.AlternativeText)
+		t.Value = cmp.Or(v.EmailAddress, v.PhoneNumber, v.Expression, v.AlternativeText)
 		return nil
 	case string(data) == "null":
 		return nil

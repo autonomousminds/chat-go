@@ -1,6 +1,7 @@
 package notion
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -229,7 +230,7 @@ func (a *Adapter) render(ctx context.Context, m chat.PostableMessage, attach boo
 
 // fetchAttachment downloads an attachment that has no URL.
 func fetchAttachment(ctx context.Context, att chat.Attachment) (chat.FileUpload, error) {
-	name := firstNonEmpty(att.Name, "file")
+	name := cmp.Or(att.Name, "file")
 	r, err := att.Fetch(ctx)
 	if err != nil {
 		return chat.FileUpload{}, fmt.Errorf("notion: fetching %s: %w", name, err)

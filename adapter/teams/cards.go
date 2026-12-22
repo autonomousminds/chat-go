@@ -1,6 +1,7 @@
 package teams
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -142,7 +143,7 @@ func (r *cardRenderer) child(child card.Child) ([]Object, error) {
 	case card.Text:
 		return []Object{textBlock(c, r.emoji)}, nil
 	case card.Image:
-		return []Object{{"type": "Image", "url": c.URL, "altText": firstNonEmpty(r.text(c.Alt), "Image"), "size": "Auto"}}, nil
+		return []Object{{"type": "Image", "url": c.URL, "altText": cmp.Or(r.text(c.Alt), "Image"), "size": "Auto"}}, nil
 	case card.Divider:
 		return []Object{{"type": "Container", "separator": true, "items": []Object{}}}, nil
 	case card.Actions:
@@ -605,15 +606,6 @@ func nonNil(s []Object) []Object {
 		return []Object{}
 	}
 	return s
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 // formatNumber formats a number as JavaScript's String does for the values

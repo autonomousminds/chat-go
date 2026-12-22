@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -359,7 +360,7 @@ func (a *Adapter) payload(m chat.PostableMessage) (*MessagePayload, []upload, er
 	files := make([]upload, len(m.Files))
 	for i, f := range m.Files {
 		// Without a name, Discord takes the part for a field, not a file.
-		name := firstNonEmpty(f.Filename, "file-"+strconv.Itoa(i+1))
+		name := cmp.Or(f.Filename, "file-"+strconv.Itoa(i+1))
 		files[i] = upload{name: name, mimeType: f.MIMEType, data: f.Data}
 	}
 	if err := attachFilesV2(p, files); err != nil {

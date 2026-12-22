@@ -2,6 +2,7 @@ package notion
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -100,12 +101,12 @@ func (a *Adapter) do(ctx context.Context, method, path string, out any, body fun
 		}
 		resp, err := a.http.Do(req)
 		if err != nil {
-			return fmt.Errorf("notion: %s %s: %w", method, path, err)
+			return &chat.PlatformError{Adapter: "notion", Op: method + " " + path, Err: err}
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
 		resp.Body.Close()
 		if err != nil {
-			return fmt.Errorf("notion: %s %s: reading response: %w", method, path, err)
+			return &chat.PlatformError{Adapter: "notion", Op: method + " " + path, StatusCode: resp.StatusCode, Err: fmt.Errorf("reading response: %w", err)}
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 529 {
 			wait := retryAfter(resp.Header.Get("Retry-After"), a.now())
@@ -124,7 +125,7 @@ func (a *Adapter) do(ctx context.Context, method, path string, out any, body fun
 			return nil
 		}
 		if err := json.Unmarshal(data, out); err != nil {
-			return fmt.Errorf("notion: %s %s: decoding response: %w", method, path, err)
+			return &chat.PlatformError{Adapter: "notion", Op: method + " " + path, StatusCode: resp.StatusCode, Err: fmt.Errorf("decoding response: %w", err)}
 		}
 		return nil
 	}
@@ -173,7 +174,7 @@ func retryAfter(h string, now time.Time) time.Duration {
 }
 
 func fileHeader(f chat.FileUpload) map[string][]string {
-	mime := firstNonEmpty(f.MIMEType, "application/octet-stream")
+	mime := cmp.Or(f.MIMEType, "application/octet-stream")
 	return map[string][]string{
 		"Content-Disposition": {multipartDisposition(f.Filename)},
 		"Content-Type":        {mime},

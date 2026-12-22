@@ -1,6 +1,7 @@
 package gchat
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"strings"
@@ -71,8 +72,8 @@ func (c *userCache) set(ctx context.Context, u *User) error {
 	isBot := u.Type == "BOT"
 	entry := cachedUser{DisplayName: u.DisplayName, Email: u.Email, AvatarURL: u.AvatarURL, IsBot: &isBot}
 	if existing != nil {
-		entry.Email = firstNonEmpty(entry.Email, existing.Email)
-		entry.AvatarURL = firstNonEmpty(entry.AvatarURL, existing.AvatarURL)
+		entry.Email = cmp.Or(entry.Email, existing.Email)
+		entry.AvatarURL = cmp.Or(entry.AvatarURL, existing.AvatarURL)
 	}
 	entry = c.remember(u.Name, entry)
 	raw, _ := json.Marshal(entry) // strings and a bool always encode
@@ -104,9 +105,9 @@ func (c *userCache) get(ctx context.Context, id string) (*cachedUser, error) {
 		return nil, nil
 	}
 	if ok {
-		stored.DisplayName = firstNonEmpty(inMemory.DisplayName, stored.DisplayName)
-		stored.Email = firstNonEmpty(inMemory.Email, stored.Email)
-		stored.AvatarURL = firstNonEmpty(inMemory.AvatarURL, stored.AvatarURL)
+		stored.DisplayName = cmp.Or(inMemory.DisplayName, stored.DisplayName)
+		stored.Email = cmp.Or(inMemory.Email, stored.Email)
+		stored.AvatarURL = cmp.Or(inMemory.AvatarURL, stored.AvatarURL)
 		if inMemory.IsBot != nil {
 			stored.IsBot = inMemory.IsBot
 		}
@@ -166,8 +167,8 @@ func (c *userCache) remember(id string, u cachedUser) cachedUser {
 		clear(c.memory)
 	}
 	known := c.memory[id]
-	u.Email = firstNonEmpty(u.Email, known.Email)
-	u.AvatarURL = firstNonEmpty(u.AvatarURL, known.AvatarURL)
+	u.Email = cmp.Or(u.Email, known.Email)
+	u.AvatarURL = cmp.Or(u.AvatarURL, known.AvatarURL)
 	if u.IsBot == nil {
 		u.IsBot = known.IsBot
 	}

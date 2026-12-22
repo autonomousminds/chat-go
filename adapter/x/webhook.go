@@ -2,6 +2,7 @@ package x
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -184,7 +185,7 @@ func (a *Adapter) ParseMessage(raw *RawMessage) (*chat.Message, error) {
 	case raw.Kind == KindPost && raw.Post != nil:
 		m = a.postMessage(raw, postThread(raw.Post), false, false)
 	case raw.Kind == KindDM && raw.DMEvent != nil:
-		participant := firstNonEmpty(a.otherParticipant(raw.DMEvent), raw.DMEvent.ID)
+		participant := cmp.Or(a.otherParticipant(raw.DMEvent), raw.DMEvent.ID)
 		m = a.dmMessage(raw, ThreadID{Kind: KindDM, ConversationID: participant}.String())
 	default:
 		return nil, ErrInvalidRaw
@@ -289,7 +290,7 @@ func (a *Adapter) otherParticipant(e *DMEvent) string {
 	if botID, _ := a.identity(); botID != "" && e.SenderID == botID {
 		return e.RecipientID
 	}
-	return firstNonEmpty(e.SenderID, e.RecipientID)
+	return cmp.Or(e.SenderID, e.RecipientID)
 }
 
 func (a *Adapter) author(userID string, u *User, isMe bool) chat.Author {
@@ -303,7 +304,7 @@ func (a *Adapter) author(userID string, u *User, isMe bool) chat.Author {
 	if u != nil {
 		name, handle = u.Name, u.Username
 	}
-	userName := firstNonEmpty(handle, name, userID)
+	userName := cmp.Or(handle, name, userID)
 	bot := chat.BotUnknown
 	if isMe {
 		_, userName = a.identity()
@@ -312,7 +313,7 @@ func (a *Adapter) author(userID string, u *User, isMe bool) chat.Author {
 	return chat.Author{
 		UserID:   userID,
 		UserName: userName,
-		FullName: firstNonEmpty(name, userName),
+		FullName: cmp.Or(name, userName),
 		IsBot:    bot,
 		IsMe:     isMe,
 	}
@@ -342,7 +343,7 @@ func isRepost(p *Post, includes *Includes) bool {
 // postThread returns the thread of a post: its conversation, which a post
 // that starts one lacks.
 func postThread(p *Post) string {
-	return ThreadID{Kind: KindPost, ConversationID: firstNonEmpty(p.ConversationID, p.ID)}.String()
+	return ThreadID{Kind: KindPost, ConversationID: cmp.Or(p.ConversationID, p.ID)}.String()
 }
 
 // Webhook signatures and CRC responses are "sha256=" and the base64

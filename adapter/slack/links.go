@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -25,7 +26,7 @@ func (a *Adapter) links(ev *event) []chat.LinkPreview {
 	for _, att := range ev.Attachments {
 		if isPreview(att) {
 			u := unfurledURL(att)
-			if u == "" || firstNonEmpty(str(att["title"]), str(att["text"])) == "" {
+			if u == "" || cmp.Or(str(att["title"]), str(att["text"])) == "" {
 				continue
 			}
 			bare := strings.TrimSuffix(u, "/")
@@ -43,7 +44,7 @@ func (a *Adapter) links(ev *event) []chat.LinkPreview {
 		link := chat.LinkPreview{URL: u, FetchMessage: a.messageFetcher(u)}
 		if att, ok := previews[strings.TrimSuffix(u, "/")]; ok {
 			link.Title, link.Description = str(att["title"]), str(att["text"])
-			link.ImageURL = firstNonEmpty(str(att["image_url"]), str(att["thumb_url"]))
+			link.ImageURL = cmp.Or(str(att["image_url"]), str(att["thumb_url"]))
 			link.SiteName = str(att["service_name"])
 		}
 		links = append(links, link)

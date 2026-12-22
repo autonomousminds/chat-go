@@ -1,6 +1,7 @@
 package teams
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -152,7 +153,7 @@ func (a *Adapter) cardAction(ctx context.Context, host chat.Host, act *Activity,
 	e := chat.ActionEvent{
 		Adapter:   a,
 		ThreadID:  act.threadID(),
-		MessageID: firstNonEmpty(act.ReplyToID, act.ID),
+		MessageID: cmp.Or(act.ReplyToID, act.ID),
 		User:      a.author(act),
 		Raw:       act,
 	}
@@ -240,8 +241,8 @@ func (a *Adapter) dialogOpen(ctx context.Context, host chat.Host, act *Activity,
 	e := chat.ActionEvent{
 		Adapter:     a,
 		ThreadID:    act.threadID(),
-		MessageID:   firstNonEmpty(act.ReplyToID, act.ID),
-		ActionID:    firstNonEmpty(actionID, "dialog.open"),
+		MessageID:   cmp.Or(act.ReplyToID, act.ID),
+		ActionID:    cmp.Or(actionID, "dialog.open"),
 		Value:       value,
 		Values:      singleValues(cardInputValues(data, buttonSubmitKeys), multi),
 		MultiValues: multi,
@@ -482,9 +483,9 @@ func (a *Adapter) message(act *Activity, threadID string) *chat.Message {
 // author describes an activity's sender.
 func (a *Adapter) author(act *Activity) chat.Author {
 	author := chat.Author{
-		UserID:   firstNonEmpty(act.From.ID, "unknown"),
-		UserName: firstNonEmpty(act.From.Name, "unknown"),
-		FullName: firstNonEmpty(act.From.Name, "unknown"),
+		UserID:   cmp.Or(act.From.ID, "unknown"),
+		UserName: cmp.Or(act.From.Name, "unknown"),
+		FullName: cmp.Or(act.From.Name, "unknown"),
 		IsMe:     a.isBot(act.From.ID),
 	}
 	if strings.EqualFold(act.From.Role, "bot") || strings.HasPrefix(act.From.ID, botIDPrefix) || author.IsMe {

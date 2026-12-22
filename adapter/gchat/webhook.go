@@ -1,6 +1,7 @@
 package gchat
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -183,7 +184,7 @@ func (a *Adapter) handleClick(ctx context.Context, host chat.Host, e *Event) {
 	if c := e.CommonEventObject; c != nil {
 		params, invoked = c.Parameters, c.InvokedFunction
 	}
-	actionID := firstNonEmpty(params["actionId"], invoked)
+	actionID := cmp.Or(params["actionId"], invoked)
 	if actionID == "" {
 		host.Logger().DebugContext(ctx, "gchat: card click without an action ID")
 		return
@@ -345,7 +346,7 @@ func (a *Adapter) handlePushedMessage(ctx context.Context, host chat.Host, n *No
 		host.Logger().WarnContext(ctx, "gchat: looking up the sender", "error", err)
 		name = strings.Replace(n.Message.senderID(), "users/", "User ", 1)
 	}
-	host.ProcessMessage(ctx, a, threadID, a.parseMessage(n.Message, threadID, name, firstNonEmpty(n.Message.senderEmail(), email), n))
+	host.ProcessMessage(ctx, a, threadID, a.parseMessage(n.Message, threadID, name, cmp.Or(n.Message.senderEmail(), email), n))
 }
 
 // handleReaction delivers a reaction. It fetches the message to find its
@@ -373,7 +374,7 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 			thread = msg.Thread.Name
 		}
 		msgSpace = msg.Space
-		space = firstNonEmpty(space, spaceOf(msg))
+		space = cmp.Or(space, spaceOf(msg))
 	}
 	if n.Space.saysType() {
 		msgSpace = n.Space
@@ -386,7 +387,7 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 	var user User
 	if r.User != nil {
 		user = *r.User
-		userID = firstNonEmpty(user.Name, userID)
+		userID = cmp.Or(user.Name, userID)
 	}
 	who := author(&user, a.isSelf(&user))
 	if cached, err := a.users.get(ctx, userID); err != nil {
@@ -418,7 +419,7 @@ func (a *Adapter) reactionEmoji(r *Reaction) (emoji chat.Emoji, raw string) {
 	if c == nil {
 		return a.emoji.FromUnicode(r.Emoji.Unicode), r.Emoji.Unicode
 	}
-	raw = firstNonEmpty(c.EmojiName, c.Name)
+	raw = cmp.Or(c.EmojiName, c.Name)
 	return chat.Emoji(strings.Trim(raw, ":")), raw
 }
 
@@ -488,9 +489,9 @@ func DecodePush(push *PubSubPush) (*Notification, error) {
 	return &Notification{
 		Subscription:   push.Subscription,
 		TargetResource: attrs["ce-subject"],
-		EventID:        firstNonEmpty(attrs["ce-id"], push.Message.MessageID),
+		EventID:        cmp.Or(attrs["ce-id"], push.Message.MessageID),
 		EventType:      attrs["ce-type"],
-		EventTime:      firstNonEmpty(attrs["ce-time"], push.Message.PublishTime),
+		EventTime:      cmp.Or(attrs["ce-time"], push.Message.PublishTime),
 		Message:        payload.Message,
 		Reaction:       payload.Reaction,
 		Space:          payload.Space,
@@ -514,7 +515,7 @@ func (a *Adapter) parseMessage(m *Message, threadID, name, email string, raw any
 	formatted := ParseMessage(a.normalizeMentions(m))
 	isMention, checked := a.mentionsBot(m)
 	sender := author(m.Sender, a.isSelf(m.Sender))
-	sender.UserName, sender.FullName = firstNonEmpty(name, "unknown"), firstNonEmpty(name, "unknown")
+	sender.UserName, sender.FullName = cmp.Or(name, "unknown"), cmp.Or(name, "unknown")
 	sender.Email = email
 	out := &chat.Message{
 		ID:             m.Name,
@@ -652,13 +653,13 @@ func author(u *User, isMe bool) chat.Author {
 	if u == nil {
 		u = &User{}
 	}
-	name := firstNonEmpty(u.DisplayName, "unknown")
+	name := cmp.Or(u.DisplayName, "unknown")
 	bot := chat.NotBot
 	if u.Type == "BOT" {
 		bot = chat.Bot
 	}
 	return chat.Author{
-		UserID:   firstNonEmpty(u.Name, "unknown"),
+		UserID:   cmp.Or(u.Name, "unknown"),
 		UserName: name,
 		FullName: name,
 		Email:    u.Email,
@@ -680,7 +681,7 @@ func (m *Message) senderID() string {
 	if m.Sender == nil {
 		return "unknown"
 	}
-	return firstNonEmpty(m.Sender.Name, "unknown")
+	return cmp.Or(m.Sender.Name, "unknown")
 }
 
 func (m *Message) senderName() string {

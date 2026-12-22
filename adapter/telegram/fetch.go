@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strconv"
@@ -135,7 +136,7 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 	id := strconv.FormatInt(c.ID, 10)
 	return &chat.UserInfo{
 		UserID:   id,
-		UserName: firstNonEmpty(c.Username, c.FirstName, id),
-		FullName: firstNonEmpty(chatName(&c), id),
+		UserName: cmp.Or(c.Username, c.FirstName, id),
+		FullName: cmp.Or(chatName(&c), id),
 	}, nil
 }

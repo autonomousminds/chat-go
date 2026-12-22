@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -156,8 +157,8 @@ func (a *Adapter) serveInteraction(ctx context.Context, w http.ResponseWriter, h
 	raw := json.RawMessage(payload)
 	user := chat.Author{
 		UserID:   p.User.ID,
-		UserName: firstNonEmpty(p.User.Username, p.User.Name, "unknown"),
-		FullName: firstNonEmpty(p.User.Name, p.User.Username, "unknown"),
+		UserName: cmp.Or(p.User.Username, p.User.Name, "unknown"),
+		FullName: cmp.Or(p.User.Name, p.User.Username, "unknown"),
 		IsBot:    chat.NotBot,
 	}
 	switch p.Type {
@@ -165,8 +166,8 @@ func (a *Adapter) serveInteraction(ctx context.Context, w http.ResponseWriter, h
 		a.blockActions(ctx, host, &p, user, raw)
 		w.WriteHeader(http.StatusOK)
 	case "block_suggestion":
-		user.UserName = firstNonEmpty(p.User.Username, p.User.Name, p.User.ID)
-		user.FullName = firstNonEmpty(p.User.Name, p.User.Username, p.User.ID)
+		user.UserName = cmp.Or(p.User.Username, p.User.Name, p.User.ID)
+		user.FullName = cmp.Or(p.User.Name, p.User.Username, p.User.ID)
 		writeJSON(w, a.loadOptions(ctx, host, chat.OptionsLoadEvent{Adapter: a, ActionID: p.ActionID, Query: p.Value, User: user, Raw: raw}))
 	case "view_submission":
 		a.viewSubmission(ctx, w, host, &p, user, raw)
@@ -218,10 +219,10 @@ func (a *Adapter) blockActions(ctx context.Context, host chat.Host, p *interacti
 		channel = p.Channel.ID
 	}
 	if p.Message != nil {
-		messageTS = firstNonEmpty(p.Message.TS, messageTS)
-		threadTS = firstNonEmpty(p.Message.ThreadTS, threadTS)
+		messageTS = cmp.Or(p.Message.TS, messageTS)
+		threadTS = cmp.Or(p.Message.ThreadTS, threadTS)
 	}
-	threadTS = firstNonEmpty(threadTS, messageTS)
+	threadTS = cmp.Or(threadTS, messageTS)
 	if channel == "" && !isView {
 		host.Logger().WarnContext(ctx, "slack: block action without a channel")
 		return
@@ -442,15 +443,6 @@ func decodeEphemeralID(id string) (*ephemeralRef, error) {
 		return nil, fmt.Errorf("slack: message ID %q has no user or no Slack response URL", id)
 	}
 	return ref, nil
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func nilIfEmpty[M ~map[K]V, K comparable, V any](m M) M {

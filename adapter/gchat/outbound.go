@@ -1,6 +1,7 @@
 package gchat
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -209,7 +210,7 @@ func (a *Adapter) messageBody(m chat.PostableMessage) (*Message, error) {
 		return &Message{CardsV2: cards, FallbackText: b.FallbackText}, nil
 	case chat.CardBody:
 		c := RenderCard(b.Card, CardOptions{CardID: newCardID(), EndpointURL: a.buttonEndpoint(), Emoji: a.emoji})
-		return &Message{CardsV2: []CardV2{c}, FallbackText: firstNonEmpty(b.FallbackText, markdown.PlainText(markdown.Parse(CardText(b.Card, a.emoji))))}, nil
+		return &Message{CardsV2: []CardV2{c}, FallbackText: cmp.Or(b.FallbackText, markdown.PlainText(markdown.Parse(CardText(b.Card, a.emoji))))}, nil
 	case chat.MarkdownBody:
 		text = RenderMarkdown(markdown.Parse(string(b)))
 	case chat.ASTBody:

@@ -30,6 +30,7 @@
 package twitch
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -155,8 +156,8 @@ func New(cfg Config) *Adapter {
 	}
 	return &Adapter{
 		cfg:      cfg,
-		apiURL:   strings.TrimSuffix(firstNonEmpty(cfg.APIURL, DefaultAPIURL), "/"),
-		authURL:  strings.TrimSuffix(firstNonEmpty(cfg.AuthURL, DefaultAuthURL), "/"),
+		apiURL:   strings.TrimSuffix(cmp.Or(cfg.APIURL, DefaultAPIURL), "/"),
+		authURL:  strings.TrimSuffix(cmp.Or(cfg.AuthURL, DefaultAuthURL), "/"),
 		http:     httpClient,
 		emoji:    emoji,
 		botID:    cfg.UserID,
@@ -430,13 +431,4 @@ func (a *Adapter) newUserTokenStore() *tokenstore.Store {
 		Seed:          hex.EncodeToString(seed[:]),
 		EncryptionKey: a.key,
 	}
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

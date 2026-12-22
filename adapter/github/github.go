@@ -22,6 +22,7 @@
 package github
 
 import (
+	"cmp"
 	"context"
 	"crypto/rsa"
 	"errors"
@@ -132,7 +133,7 @@ func New(cfg Config) *Adapter {
 	}
 	a := &Adapter{
 		cfg:       cfg,
-		api:       strings.TrimRight(firstNonEmpty(cfg.APIURL, "https://api.github.com"), "/"),
+		api:       strings.TrimRight(cmp.Or(cfg.APIURL, "https://api.github.com"), "/"),
 		http:      httpClient,
 		emoji:     emoji,
 		detecting: make(semaphore, 1),
@@ -147,7 +148,7 @@ func New(cfg Config) *Adapter {
 func (a *Adapter) Name() string { return "github" }
 
 // UserName implements chat.Adapter.
-func (a *Adapter) UserName() string { return firstNonEmpty(a.cfg.UserName, "github-bot") }
+func (a *Adapter) UserName() string { return cmp.Or(a.cfg.UserName, "github-bot") }
 
 // BotUserID implements chat.Adapter. It is "" until the ID is known.
 func (a *Adapter) BotUserID() string {
@@ -298,13 +299,4 @@ func commentID(msgID string) (int64, error) {
 		return 0, fmt.Errorf("%w: %q", ErrMessageID, msgID)
 	}
 	return id, nil
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

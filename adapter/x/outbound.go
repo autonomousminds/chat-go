@@ -2,6 +2,7 @@ package x
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -343,7 +344,7 @@ func (a *Adapter) uploadMedia(ctx context.Context, m chat.PostableMessage, kind 
 	}
 	for _, att := range m.Attachments {
 		if att.Fetch == nil {
-			return nil, fmt.Errorf("%w: %q", ErrNoMediaSource, firstNonEmpty(att.Name, att.URL))
+			return nil, fmt.Errorf("%w: %q", ErrNoMediaSource, cmp.Or(att.Name, att.URL))
 		}
 		uploads = append(uploads, upload{name: att.Name, mimeType: att.MIMEType, fetch: att.Fetch})
 	}
@@ -473,7 +474,7 @@ func mediaType(mimeType, name string) (string, error) {
 	}
 	mt, _, err := mime.ParseMediaType(mimeType)
 	if err != nil || !supportedImage(mt) {
-		return "", fmt.Errorf("%w: %q (%s); X takes PNG, JPEG and WebP images", ErrUnsupportedMedia, name, firstNonEmpty(mimeType, "unknown type"))
+		return "", fmt.Errorf("%w: %q (%s); X takes PNG, JPEG and WebP images", ErrUnsupportedMedia, name, cmp.Or(mimeType, "unknown type"))
 	}
 	return mt, nil
 }

@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"encoding/json"
 	"strings"
 	"time"
@@ -175,7 +176,7 @@ func isPreview(att Block) bool {
 
 // unfurledURL returns the link an attachment previews, or "".
 func unfurledURL(att Block) string {
-	return firstNonEmpty(str(att["from_url"]), str(att["original_url"]))
+	return cmp.Or(str(att["from_url"]), str(att["original_url"]))
 }
 
 // attachmentParts returns the content of an attachment, the older way for
@@ -418,7 +419,7 @@ func elementText(v any) string {
 	case "team":
 		return str(e["team_id"])
 	}
-	if text := firstNonEmpty(text, str(e["label"]), str(e["url"]), str(e["file_id"]), scalar(e["value"])); text != "" {
+	if text := cmp.Or(text, str(e["label"]), str(e["url"]), str(e["file_id"]), scalar(e["value"])); text != "" {
 		return text
 	}
 	children := list(e["elements"])

@@ -3,6 +3,9 @@ package github
 import (
 	"errors"
 	"fmt"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/apierr"
 )
 
 var (
@@ -31,4 +34,9 @@ func (e *APIError) Error() string {
 		msg += ": " + e.Message
 	}
 	return msg
+}
+
+// As lets errors.As read e as a *chat.PlatformError.
+func (e *APIError) As(target any) bool {
+	return apierr.As(target, chat.PlatformError{Adapter: "github", Op: e.Method + " " + e.Path, StatusCode: e.StatusCode}, e.Message)
 }

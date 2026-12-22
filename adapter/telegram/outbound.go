@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -396,8 +397,8 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 	switch body := m.Body.(type) {
 	case chat.CardBody:
 		b = bodies{
-			a.markdownV2(markdown.Parse(firstNonEmpty(body.FallbackText, cardMarkdown(body.Card)))),
-			firstNonEmpty(body.FallbackText, card.FallbackText(body.Card)),
+			a.markdownV2(markdown.Parse(cmp.Or(body.FallbackText, cardMarkdown(body.Card)))),
+			cmp.Or(body.FallbackText, card.FallbackText(body.Card)),
 		}
 	case chat.TextBody:
 		b = bodies{string(body), string(body)}
@@ -694,7 +695,7 @@ func (a *Adapter) sendDocument(ctx context.Context, thread ThreadID, f chat.File
 		if reply != nil {
 			fields["reply_parameters"] = reply
 		}
-		return a.callForm(ctx, "sendDocument", fields, []formFile{{"document", firstNonEmpty(f.Filename, "file"), f.MIMEType, f.Data}}, &out)
+		return a.callForm(ctx, "sendDocument", fields, []formFile{{"document", cmp.Or(f.Filename, "file"), f.MIMEType, f.Data}}, &out)
 	})
 	if err != nil {
 		return nil, err
@@ -736,7 +737,7 @@ func (a *Adapter) sendAttachment(ctx context.Context, thread ThreadID, att chat.
 			fields[field] = att.URL
 			return a.call(ctx, method, fields, &out)
 		}
-		return a.callForm(ctx, method, fields, []formFile{{field, firstNonEmpty(att.Name, "attachment"), att.MIMEType, data}}, &out)
+		return a.callForm(ctx, method, fields, []formFile{{field, cmp.Or(att.Name, "attachment"), att.MIMEType, data}}, &out)
 	})
 	if err != nil {
 		return nil, err
@@ -760,7 +761,7 @@ func (a *Adapter) sendDocumentGroup(ctx context.Context, thread ThreadID, files 
 			return nil, fmt.Errorf("telegram: file %q is over the 50 MiB upload limit", f.Filename)
 		}
 		name := "media" + strconv.Itoa(i)
-		items[i] = groupItem{kind: "document", media: "attach://" + name, file: &formFile{name, firstNonEmpty(f.Filename, "file-"+strconv.Itoa(i)), f.MIMEType, f.Data}}
+		items[i] = groupItem{kind: "document", media: "attach://" + name, file: &formFile{name, cmp.Or(f.Filename, "file-"+strconv.Itoa(i)), f.MIMEType, f.Data}}
 	}
 	return a.sendGroup(ctx, thread, items, b, mode, keyboard, reply)
 }
@@ -797,7 +798,7 @@ func (a *Adapter) sendAttachmentGroup(ctx context.Context, thread ThreadID, atts
 		if data != nil {
 			name := "media" + strconv.Itoa(i)
 			item.media = "attach://" + name
-			item.file = &formFile{name, firstNonEmpty(att.Name, "attachment-"+strconv.Itoa(i)), att.MIMEType, data}
+			item.file = &formFile{name, cmp.Or(att.Name, "attachment-"+strconv.Itoa(i)), att.MIMEType, data}
 		}
 		items[i] = item
 	}

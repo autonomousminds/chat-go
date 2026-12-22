@@ -28,6 +28,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -198,7 +199,7 @@ func New(cfg Config) *Adapter {
 		emoji:    cfg.Emoji,
 		userName: cfg.UserName,
 		now:      time.Now,
-		sleep:    sleep,
+		sleep:    pause.For,
 	}
 	if a.emoji == nil {
 		a.emoji = chat.NewEmojiResolver(nil)
@@ -364,19 +365,4 @@ func (a *Adapter) isBot(accountID string) bool {
 	appID := strings.ToLower(a.cfg.AppID)
 	id := strings.ToLower(accountID)
 	return appID != "" && (id == appID || strings.HasSuffix(id, ":"+appID))
-}
-
-// sleep waits for d, or until ctx is done.
-func sleep(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return nil
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }

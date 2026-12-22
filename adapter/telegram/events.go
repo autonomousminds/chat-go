@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -257,7 +258,7 @@ func reactionKey(r ReactionType) string {
 	if r.Type == "custom_emoji" {
 		return "custom:" + r.CustomEmojiID
 	}
-	return firstNonEmpty(r.Emoji, r.Type) // a paid reaction has no emoji
+	return cmp.Or(r.Emoji, r.Type) // a paid reaction has no emoji
 }
 
 func (a *Adapter) reactionEmoji(r ReactionType) chat.Emoji {

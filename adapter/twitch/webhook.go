@@ -1,6 +1,7 @@
 package twitch
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -384,7 +385,7 @@ func (a *Adapter) mentionsBot(e *ChatMessageEvent) bool {
 }
 
 func (a *Adapter) author(userID, login, displayName string, isMe bool) chat.Author {
-	userName := firstNonEmpty(login, userID)
+	userName := cmp.Or(login, userID)
 	bot := chat.BotUnknown
 	if isMe {
 		_, userName = a.identity()
@@ -393,7 +394,7 @@ func (a *Adapter) author(userID, login, displayName string, isMe bool) chat.Auth
 	return chat.Author{
 		UserID:   userID,
 		UserName: userName,
-		FullName: firstNonEmpty(displayName, userName),
+		FullName: cmp.Or(displayName, userName),
 		IsBot:    bot,
 		IsMe:     isMe,
 	}

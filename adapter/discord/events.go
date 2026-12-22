@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -38,7 +39,7 @@ func (a *Adapter) handleForwarded(ctx context.Context, host chat.Host, ev *Forwa
 // handleMessage delivers a new message. A mention outside a thread starts a
 // Discord thread on the message, where the conversation goes on.
 func (a *Adapter) handleMessage(ctx context.Context, host chat.Host, m *Message) {
-	guild := firstNonEmpty(m.GuildID, dmGuild)
+	guild := cmp.Or(m.GuildID, dmGuild)
 	parent, thread := a.conversation(ctx, host, guild, m.ChannelID, m.Thread, m.ChannelType)
 	mentioned := a.isMentioned(m, parent)
 	own := m.Author.ID == a.cfg.ApplicationID // the Chat ignores these
@@ -62,7 +63,7 @@ func (a *Adapter) handleMessage(ctx context.Context, host chat.Host, m *Message)
 
 // handleReaction delivers a reaction added or removed.
 func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, r *Reaction, added bool) {
-	guild := firstNonEmpty(r.GuildID, dmGuild)
+	guild := cmp.Or(r.GuildID, dmGuild)
 	parent, thread := a.conversation(ctx, host, guild, r.ChannelID, r.Thread, r.ChannelType)
 	user := r.User
 	if user == nil && r.Member != nil {
@@ -81,7 +82,7 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, r *Reactio
 		host.Logger().WarnContext(ctx, "discord: reaction without a user", "message", r.MessageID)
 		return
 	}
-	name := firstNonEmpty(r.Emoji.Name, "unknown")
+	name := cmp.Or(r.Emoji.Name, "unknown")
 	raw := name
 	emoji := a.emoji.FromUnicode(name)
 	if r.Emoji.ID != "" {
@@ -209,7 +210,7 @@ func (a *Adapter) parseMessage(raw *Message, threadID string) *chat.Message {
 // attachment URLs are signed, so Fetch needs no token; they expire after a
 // day.
 func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
-	url := firstNonEmpty(att.FetchMetadata["url"], att.URL)
+	url := cmp.Or(att.FetchMetadata["url"], att.URL)
 	if !strings.HasPrefix(url, "https://") {
 		return att
 	}

@@ -49,7 +49,7 @@ func (a *Adapter) author(u User) chat.Author {
 	return chat.Author{
 		UserID:   strconv.FormatInt(u.ID, 10),
 		UserName: u.Username,
-		FullName: firstNonEmpty(u.Name, u.Username),
+		FullName: cmp.Or(u.Name, u.Username),
 		IsBot:    bot,
 		IsMe:     a.isSelf(u),
 	}

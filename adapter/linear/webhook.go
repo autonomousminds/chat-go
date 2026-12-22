@@ -2,6 +2,7 @@ package linear
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -201,7 +202,7 @@ func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent
 		if e.Data.IssueID == "" || e.Data.ID == "" {
 			return
 		}
-		t := ThreadID{IssueID: e.Data.IssueID, CommentID: firstNonEmpty(e.Data.ParentID, e.Data.ID)}
+		t := ThreadID{IssueID: e.Data.IssueID, CommentID: cmp.Or(e.Data.ParentID, e.Data.ID)}
 		host.ProcessMessageDeleted(ctx, chat.MessageDeletedEvent{
 			Adapter:         a,
 			ThreadID:        t.String(),
@@ -263,7 +264,7 @@ func (a *Adapter) commentEventMessage(ctx context.Context, e *commentEvent) *cha
 // one.
 func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent) {
 	s := &e.AgentSession
-	issueID := firstNonEmpty(s.IssueID, s.Issue.id())
+	issueID := cmp.Or(s.IssueID, s.Issue.id())
 	if issueID == "" {
 		return
 	}
@@ -300,7 +301,7 @@ func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent
 			return
 		}
 		raw.Comment = CommentData{
-			ID: firstNonEmpty(act.SourceCommentID, act.ID), Body: act.Content.Body, IssueID: issueID,
+			ID: cmp.Or(act.SourceCommentID, act.ID), Body: act.Content.Body, IssueID: issueID,
 			User: webhookActor(act.User), CreatedAt: act.CreatedAt, UpdatedAt: act.CreatedAt, URL: s.URL,
 		}
 		if s.Comment != nil {
@@ -333,7 +334,7 @@ func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEve
 	if d.CommentID == "" || (e.Action != "create" && e.Action != "remove") {
 		return
 	}
-	id := firstNonEmpty(d.UserID, d.ExternalUserID)
+	id := cmp.Or(d.UserID, d.ExternalUserID)
 	user := chat.Author{UserID: id, UserName: id, FullName: id, IsBot: chat.BotUnknown}
 	if d.User != nil {
 		actor := webhookActor(*d.User)
@@ -352,7 +353,7 @@ func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEve
 		if c.issueID() == "" {
 			return nil
 		}
-		t := ThreadID{IssueID: c.issueID(), CommentID: firstNonEmpty(c.parentID(), c.ID)}
+		t := ThreadID{IssueID: c.issueID(), CommentID: cmp.Or(c.parentID(), c.ID)}
 		host.ProcessReaction(ctx, chat.ReactionEvent{
 			Adapter:    a,
 			ThreadID:   t.String(),
@@ -374,5 +375,5 @@ func webhookActor(u webhookUser) Actor {
 	if name == "" {
 		name = u.ID
 	}
-	return Actor{Type: "user", ID: u.ID, DisplayName: name, FullName: firstNonEmpty(u.Name, u.ID), Email: u.Email, AvatarURL: u.AvatarURL}
+	return Actor{Type: "user", ID: u.ID, DisplayName: name, FullName: cmp.Or(u.Name, u.ID), Email: u.Email, AvatarURL: u.AvatarURL}
 }

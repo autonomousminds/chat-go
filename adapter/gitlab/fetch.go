@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"cmp"
 	"context"
 	"net/url"
 	"slices"
@@ -105,7 +106,7 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 	out := &chat.ThreadPage{NextCursor: h.Get("X-Next-Page")}
 	for _, mr := range mrs {
 		t := ThreadID{ProjectID: project, MergeRequest: true, IID: mr.IID}
-		n := Note{ID: mr.ID, Body: firstNonEmpty(mr.Description, mr.Title), Author: mr.Author, CreatedAt: mr.CreatedAt, UpdatedAt: mr.UpdatedAt}
+		n := Note{ID: mr.ID, Body: cmp.Or(mr.Description, mr.Title), Author: mr.Author, CreatedAt: mr.CreatedAt, UpdatedAt: mr.UpdatedAt}
 		root := a.message(rawOf(n, t), "mr-"+strconv.FormatInt(mr.IID, 10))
 		out.Threads = append(out.Threads, chat.ThreadSummary{ID: t.String(), RootMessage: root, LastReplyAt: mr.UpdatedAt.Time})
 	}
@@ -142,7 +143,7 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 	return &chat.UserInfo{
 		UserID:    strconv.FormatInt(u.ID, 10),
 		UserName:  u.Username,
-		FullName:  firstNonEmpty(u.Name, u.Username),
+		FullName:  cmp.Or(u.Name, u.Username),
 		Email:     u.PublicEmail,
 		AvatarURL: u.AvatarURL,
 		IsBot:     u.isBot(),

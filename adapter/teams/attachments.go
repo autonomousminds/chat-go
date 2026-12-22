@@ -2,6 +2,7 @@ package teams
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -23,7 +24,7 @@ import (
 // RehydrateAttachment implements chat.AttachmentRehydrater: it rebuilds
 // Fetch from the metadata of an attachment that was serialised.
 func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
-	fileURL := firstNonEmpty(att.FetchMetadata["url"], att.URL)
+	fileURL := cmp.Or(att.FetchMetadata["url"], att.URL)
 	if fileURL == "" {
 		return att
 	}
@@ -105,7 +106,7 @@ func (a *Adapter) download(ctx context.Context, fileURL string, authenticated bo
 func outboundAttachments(ctx context.Context, attachments []chat.Attachment) ([]Object, error) {
 	var out []Object
 	for _, att := range attachments {
-		o := Object{"contentType": firstNonEmpty(att.MIMEType, "application/octet-stream"), "contentUrl": att.URL, "name": att.Name}
+		o := Object{"contentType": cmp.Or(att.MIMEType, "application/octet-stream"), "contentUrl": att.URL, "name": att.Name}
 		switch {
 		case att.Fetch != nil:
 			mimeType, data, err := fetchImage(ctx, att)
@@ -245,8 +246,8 @@ func attachmentType(mimeType string) chat.AttachmentType {
 // a file name extension such as "pdf", or else by its name. The table is
 // fixed, since the system's own differs from machine to machine.
 func fileMIMEType(name, fileType string) string {
-	ext := firstNonEmpty(strings.TrimPrefix(fileType, "."), strings.TrimPrefix(path.Ext(name), "."))
-	return firstNonEmpty(fileMIMETypes[strings.ToLower(ext)], "application/octet-stream")
+	ext := cmp.Or(strings.TrimPrefix(fileType, "."), strings.TrimPrefix(path.Ext(name), "."))
+	return cmp.Or(fileMIMETypes[strings.ToLower(ext)], "application/octet-stream")
 }
 
 var fileMIMETypes = map[string]string{

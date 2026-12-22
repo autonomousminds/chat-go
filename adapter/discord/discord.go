@@ -18,6 +18,7 @@
 package discord
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
@@ -147,7 +148,7 @@ func New(cfg Config) *Adapter {
 	}
 	a := &Adapter{
 		cfg:              cfg,
-		api:              strings.TrimRight(firstNonEmpty(cfg.APIURL, "https://discord.com/api/v10"), "/"),
+		api:              strings.TrimRight(cmp.Or(cfg.APIURL, "https://discord.com/api/v10"), "/"),
 		http:             httpClient,
 		emoji:            emoji,
 		now:              time.Now,
@@ -161,7 +162,7 @@ func New(cfg Config) *Adapter {
 func (a *Adapter) Name() string { return "discord" }
 
 // UserName implements chat.Adapter.
-func (a *Adapter) UserName() string { return firstNonEmpty(a.cfg.UserName, "bot") }
+func (a *Adapter) UserName() string { return cmp.Or(a.cfg.UserName, "bot") }
 
 // BotUserID implements chat.Adapter: a bot's user ID is its application ID.
 func (a *Adapter) BotUserID() string { return a.cfg.ApplicationID }
@@ -346,13 +347,4 @@ func (c *channelCache) sweep() {
 			delete(c.entries, id)
 		}
 	}
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

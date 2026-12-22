@@ -69,7 +69,9 @@ func (e *RateLimitError) Unwrap() error { return e.Err }
 // Is reports whether target is ErrRateLimited.
 func (e *RateLimitError) Is(target error) bool { return target == ErrRateLimited }
 
-// PlatformError is an error response from a platform's API.
+// PlatformError is an error response from a platform's API. The errors of
+// every adapter can be read as one with errors.As, also where the adapter has a
+// type of its own that says more, such as github.APIError.
 type PlatformError struct {
 	// Adapter is the adapter's name, such as "slack".
 	Adapter string

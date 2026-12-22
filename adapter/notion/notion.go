@@ -31,6 +31,7 @@
 package notion
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -41,6 +42,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -173,13 +175,13 @@ func New(cfg Config) *Adapter {
 	}
 	a := &Adapter{
 		cfg:        cfg,
-		api:        strings.TrimRight(firstNonEmpty(cfg.APIURL, "https://api.notion.com/v1"), "/"),
-		version:    firstNonEmpty(cfg.NotionVersion, Version),
+		api:        strings.TrimRight(cmp.Or(cfg.APIURL, "https://api.notion.com/v1"), "/"),
+		version:    cmp.Or(cfg.NotionVersion, Version),
 		http:       httpClient,
 		emoji:      emoji,
 		pollDelays: delays,
 		now:        time.Now,
-		sleep:      sleepContext,
+		sleep:      pause.For,
 	}
 	a.limiter = newLimiter(rps, a)
 	for _, k := range cfg.Keywords {
@@ -194,7 +196,7 @@ func New(cfg Config) *Adapter {
 func (a *Adapter) Name() string { return "notion" }
 
 // UserName implements chat.Adapter.
-func (a *Adapter) UserName() string { return firstNonEmpty(a.cfg.UserName, "notion-bot") }
+func (a *Adapter) UserName() string { return cmp.Or(a.cfg.UserName, "notion-bot") }
 
 // BotUserID implements chat.Adapter: the connection's bot user, known
 // after Initialize.
@@ -384,27 +386,4 @@ func (s *ttlSet) has(key string, now time.Time) bool {
 	defer s.mu.Unlock()
 	t, ok := s.m[key]
 	return ok && now.Before(t)
-}
-
-func sleepContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

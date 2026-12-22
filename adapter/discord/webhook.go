@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/subtle"
@@ -136,7 +137,7 @@ func (a *Adapter) handleComponent(ctx context.Context, host chat.Host, in *Inter
 		ThreadID:   a.interactionThreadID(in),
 		MessageID:  in.Message.ID,
 		ActionID:   actionID,
-		Value:      firstNonEmpty(value, actionID),
+		Value:      cmp.Or(value, actionID),
 		User:       a.author(user),
 		Raw:        in,
 		DeliveryID: in.ID,
@@ -261,7 +262,7 @@ func optionValue(raw json.RawMessage) string {
 // interactionThreadID returns the conversation an interaction happened in.
 // In a thread it is the thread under its parent channel.
 func (a *Adapter) interactionThreadID(in *Interaction) string {
-	t := ThreadID{Guild: firstNonEmpty(in.GuildID, dmGuild), Channel: in.ChannelID}
+	t := ThreadID{Guild: cmp.Or(in.GuildID, dmGuild), Channel: in.ChannelID}
 	if c := in.Channel; c != nil && isThread(c.Type) && c.ParentID != "" {
 		a.channels.remember(in.ChannelID, c.ParentID)
 		t.Channel, t.Thread = c.ParentID, in.ChannelID

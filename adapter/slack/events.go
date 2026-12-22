@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -234,9 +235,9 @@ func (a *Adapter) messageChanged(ctx context.Context, host chat.Host, ev *event)
 	if inner == nil || ev.Channel == "" || inner.Subtype == "tombstone" || !ev.isEdit() {
 		return
 	}
-	inner.Channel = firstNonEmpty(inner.Channel, ev.Channel)
-	inner.ChannelType = firstNonEmpty(inner.ChannelType, ev.ChannelType)
-	inner.TeamID = firstNonEmpty(inner.TeamID, ev.TeamID)
+	inner.Channel = cmp.Or(inner.Channel, ev.Channel)
+	inner.ChannelType = cmp.Or(inner.ChannelType, ev.ChannelType)
+	inner.TeamID = cmp.Or(inner.TeamID, ev.TeamID)
 	inner.raw = ev.raw
 	threadID := a.threadIDFor(inner)
 	host.Go(ctx, func(ctx context.Context) error {
@@ -246,8 +247,8 @@ func (a *Adapter) messageChanged(ctx context.Context, host chat.Host, ev *event)
 		}
 		var previous *chat.Message
 		if p := ev.PreviousMessage; p != nil {
-			p.Channel = firstNonEmpty(p.Channel, ev.Channel)
-			p.TeamID = firstNonEmpty(p.TeamID, ev.TeamID)
+			p.Channel = cmp.Or(p.Channel, ev.Channel)
+			p.TeamID = cmp.Or(p.TeamID, ev.TeamID)
 			if previous, err = a.parseMessage(ctx, host, p, threadID); err != nil {
 				return err
 			}
@@ -268,15 +269,15 @@ func (a *Adapter) messageDeleted(ctx context.Context, host chat.Host, ev *event)
 	ref := &event{Channel: ev.Channel, ChannelType: ev.ChannelType, TS: deleted}
 	if p := ev.PreviousMessage; p != nil {
 		ref.ThreadTS = p.ThreadTS
-		ref.ChannelType = firstNonEmpty(p.ChannelType, ev.ChannelType)
+		ref.ChannelType = cmp.Or(p.ChannelType, ev.ChannelType)
 	}
 	threadID := a.threadIDFor(ref)
 	e := chat.MessageDeletedEvent{
 		Adapter: a, ThreadID: threadID, ChannelID: "slack:" + ev.Channel,
-		MessageID: deleted, DeletedAt: parseTS(firstNonEmpty(ev.EventTS, ev.TS)), Raw: ev.raw,
+		MessageID: deleted, DeletedAt: parseTS(cmp.Or(ev.EventTS, ev.TS)), Raw: ev.raw,
 	}
 	if p := ev.PreviousMessage; p != nil {
-		p.Channel = firstNonEmpty(p.Channel, ev.Channel)
+		p.Channel = cmp.Or(p.Channel, ev.Channel)
 		e.PreviousMessage = a.messageFromEvent(ctx, p, threadID, nil, func(s string) string { return s })
 	}
 	host.ProcessMessageDeleted(ctx, e)
@@ -352,7 +353,7 @@ func (a *Adapter) assistantEvent(ctx context.Context, host chat.Host, ev *event)
 // thread. In channels, and in DMs under Config.AgentView, every message is
 // its own thread until replied to.
 func (a *Adapter) threadIDFor(ev *event) string {
-	ts := firstNonEmpty(ev.ThreadTS, ev.TS)
+	ts := cmp.Or(ev.ThreadTS, ev.TS)
 	if ev.ChannelType == "im" && !a.cfg.AgentView {
 		ts = ev.ThreadTS
 	}
@@ -405,9 +406,9 @@ func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID stri
 		userID = ev.BotProfile.UserID
 	}
 	author := chat.Author{
-		UserID:   firstNonEmpty(userID, ev.BotID, "unknown"),
-		UserName: firstNonEmpty(ev.Username, ev.User, "unknown"),
-		FullName: firstNonEmpty(ev.Username, ev.User, "unknown"),
+		UserID:   cmp.Or(userID, ev.BotID, "unknown"),
+		UserName: cmp.Or(ev.Username, ev.User, "unknown"),
+		FullName: cmp.Or(ev.Username, ev.User, "unknown"),
 		IsSystem: ev.User == slackSystemUser,
 		IsMe:     userID != "" && userID == botUserID || botID != "" && ev.BotID == botID,
 	}
@@ -463,7 +464,7 @@ func (a *Adapter) attachment(ctx context.Context, f file, ev *event) chat.Attach
 	// The app reads the file as the workspace it is installed in. The sender's
 	// may be another, in a channel shared between organisations.
 	team, _ := TeamFrom(ctx)
-	if team = firstNonEmpty(team, ev.TeamID, ev.Team); team != "" {
+	if team = cmp.Or(team, ev.TeamID, ev.Team); team != "" {
 		meta["teamId"] = team
 	}
 	if w, ok := workspaceFrom(ctx); ok && w.enterpriseID != "" {
@@ -489,7 +490,7 @@ func (a *Adapter) attachment(ctx context.Context, f file, ev *event) chat.Attach
 // Fetch from the file's URL and workspace.
 func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
 	meta := att.FetchMetadata
-	fileURL := firstNonEmpty(meta["url"], att.URL)
+	fileURL := cmp.Or(meta["url"], att.URL)
 	if fileURL == "" {
 		return att
 	}

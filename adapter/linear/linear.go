@@ -27,6 +27,7 @@
 package linear
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -169,8 +170,8 @@ func New(cfg Config) *Adapter {
 	return &Adapter{
 		cfg:      cfg,
 		mode:     mode,
-		apiURL:   firstNonEmpty(cfg.APIURL, "https://api.linear.app/graphql"),
-		tokenURL: firstNonEmpty(cfg.TokenURL, "https://api.linear.app/oauth/token"),
+		apiURL:   cmp.Or(cfg.APIURL, "https://api.linear.app/graphql"),
+		tokenURL: cmp.Or(cfg.TokenURL, "https://api.linear.app/oauth/token"),
 		http:     httpClient,
 		emoji:    emoji,
 		now:      time.Now,
@@ -181,7 +182,7 @@ func New(cfg Config) *Adapter {
 func (a *Adapter) Name() string { return "linear" }
 
 // UserName implements chat.Adapter.
-func (a *Adapter) UserName() string { return firstNonEmpty(a.cfg.UserName, "linear-bot") }
+func (a *Adapter) UserName() string { return cmp.Or(a.cfg.UserName, "linear-bot") }
 
 // BotUserID implements chat.Adapter: the user ID of the configured
 // credentials, or "" before Initialize has learnt it and in multi-tenant
@@ -285,7 +286,7 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.Ty
 	if t.AgentSessionID == "" {
 		return nil
 	}
-	_, err = a.createActivity(ctx, t.AgentSessionID, bodyContent("thought", firstNonEmpty(opts.Status, "Thinking...")), true)
+	_, err = a.createActivity(ctx, t.AgentSessionID, bodyContent("thought", cmp.Or(opts.Status, "Thinking...")), true)
 	return err
 }
 
@@ -375,12 +376,3 @@ func (a *Adapter) hostOrErr() (chat.Host, error) {
 }
 
 var errNoHost = errors.New("linear: adapter is not initialized")
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}

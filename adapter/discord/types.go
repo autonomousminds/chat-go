@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"cmp"
 	"encoding/json"
 	"time"
 )
@@ -66,7 +67,7 @@ type User struct {
 }
 
 // displayName is the user's global display name, else their user name.
-func (u *User) displayName() string { return firstNonEmpty(u.GlobalName, u.Username) }
+func (u *User) displayName() string { return cmp.Or(u.GlobalName, u.Username) }
 
 // Member is a user's membership of a guild.
 type Member struct {

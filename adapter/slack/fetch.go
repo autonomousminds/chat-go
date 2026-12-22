@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -112,7 +113,7 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 		return nil, err
 	}
 	var resp historyResponse
-	ts := firstNonEmpty(t.ThreadTS, messageID)
+	ts := cmp.Or(t.ThreadTS, messageID)
 	// The thread's parent comes along with a reply.
 	if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": ts, "oldest": messageID, "inclusive": true, "limit": 2}, &resp); err != nil {
 		if platformCode(err) == "thread_not_found" {
@@ -174,7 +175,7 @@ func (a *Adapter) FetchChannelMessages(ctx context.Context, channelID string, op
 		if strings.HasPrefix(channel, "D") && !a.cfg.AgentView {
 			return ThreadID{Channel: channel}.String()
 		}
-		return ThreadID{Channel: channel, ThreadTS: firstNonEmpty(m.ThreadTS, m.TS)}.String()
+		return ThreadID{Channel: channel, ThreadTS: cmp.Or(m.ThreadTS, m.TS)}.String()
 	})
 }
 
@@ -217,7 +218,7 @@ func (a *Adapter) history(ctx context.Context, channel string, opts chat.FetchOp
 // channel back to after.
 func (a *Adapter) historyAfter(ctx context.Context, channel, after string, limit int) (msgs []*event, next string, err error) {
 	// Without a start, begin before any message.
-	args := Args{"channel": channel, "limit": limit, "oldest": firstNonEmpty(after, "1"), "inclusive": false}
+	args := Args{"channel": channel, "limit": limit, "oldest": cmp.Or(after, "1"), "inclusive": false}
 	more := false
 	for {
 		var resp historyResponse

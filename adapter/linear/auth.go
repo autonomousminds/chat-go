@@ -1,6 +1,7 @@
 package linear
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/secret"
 )
 
@@ -41,7 +43,7 @@ func OrganizationFrom(ctx context.Context) (string, bool) {
 func (a *Adapter) ForOrganization(ctx context.Context, orgID string) (context.Context, error) {
 	if !a.multiTenant() {
 		id := a.identityOf(ctx)
-		id.organizationID = firstNonEmpty(orgID, id.organizationID)
+		id.organizationID = cmp.Or(orgID, id.organizationID)
 		return withTenant(ctx, tenant{identity: id}), nil
 	}
 	inst, err := a.Installation(ctx, orgID)
@@ -346,7 +348,7 @@ func (a *Adapter) fetchToken(ctx context.Context, form url.Values) (*tokenRespon
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, &chat.PlatformError{Adapter: "linear", Op: "token", Err: err}
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
@@ -358,7 +360,7 @@ func (a *Adapter) fetchToken(ctx context.Context, form url.Values) (*tokenRespon
 	}
 	var tok tokenResponse
 	if err := json.Unmarshal(body, &tok); err != nil {
-		return nil, fmt.Errorf("decoding token response: %w", err)
+		return nil, &chat.PlatformError{Adapter: "linear", Op: "token", StatusCode: resp.StatusCode, Err: fmt.Errorf("decoding response: %w", err)}
 	}
 	if tok.AccessToken == "" {
 		return nil, errors.New("token response has no access token")

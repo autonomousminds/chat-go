@@ -2,6 +2,7 @@ package x
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/apierr"
 	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
@@ -32,10 +34,15 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	s := fmt.Sprintf("x: %s: HTTP %d", e.Op, e.StatusCode)
-	if msg := firstNonEmpty(e.Detail, e.Title); msg != "" {
+	if msg := cmp.Or(e.Detail, e.Title); msg != "" {
 		s += ": " + msg
 	}
 	return s
+}
+
+// As lets errors.As read e as a *chat.PlatformError.
+func (e *APIError) As(target any) bool {
+	return apierr.As(target, chat.PlatformError{Adapter: "x", Op: e.Op, Code: e.Title, StatusCode: e.StatusCode}, e.Detail)
 }
 
 // NotFound reports whether the post, DM or user does not exist. X reports
@@ -171,7 +178,7 @@ func call[T any](ctx context.Context, a *Adapter, method, path string, body any)
 	var out response[T]
 	if len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, &out); err != nil {
-			return nil, fmt.Errorf("x: %s %s: decoding response: %w", method, opPath(path), err)
+			return nil, &chat.PlatformError{Adapter: "x", Op: method + " " + opPath(path), StatusCode: http.StatusOK, Err: fmt.Errorf("decoding response: %w", err)}
 		}
 	}
 	if out.Data == nil && len(out.Errors) > 0 {
@@ -236,12 +243,12 @@ func (a *Adapter) sendOnce(ctx context.Context, method, path string, body []byte
 	}
 	res, err := a.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("x: %s: %w", op, err)
+		return nil, &chat.PlatformError{Adapter: "x", Op: op, Err: err}
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseSize))
 	if err != nil {
-		return nil, fmt.Errorf("x: %s: reading response: %w", op, err)
+		return nil, &chat.PlatformError{Adapter: "x", Op: op, StatusCode: res.StatusCode, Err: fmt.Errorf("reading response: %w", err)}
 	}
 	if res.StatusCode < 300 {
 		return data, nil
@@ -267,7 +274,7 @@ func newAPIError(op string, status int, problems []problem) *APIError {
 	if len(problems) > 0 {
 		e.Type = problems[0].Type
 		e.Title = problems[0].Title
-		e.Detail = firstNonEmpty(problems[0].Detail, problems[0].Message)
+		e.Detail = cmp.Or(problems[0].Detail, problems[0].Message)
 	}
 	return e
 }
@@ -298,12 +305,3 @@ func opPath(path string) string {
 }
 
 func escape(id string) string { return url.PathEscape(id) }
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}

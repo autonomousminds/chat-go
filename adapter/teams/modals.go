@@ -1,6 +1,7 @@
 package teams
 
 import (
+	"cmp"
 	"log/slog"
 	"maps"
 	"slices"
@@ -34,7 +35,7 @@ func ModalToAdaptiveCard(m *card.Modal, contextID string, emoji *chat.EmojiResol
 		"body":    body,
 		"actions": []Object{{
 			"type":  "Action.Submit",
-			"title": firstNonEmpty(r.text(m.SubmitLabel), "Submit"),
+			"title": cmp.Or(r.text(m.SubmitLabel), "Submit"),
 			"style": "positive",
 			"data":  data,
 		}},
@@ -161,7 +162,7 @@ func taskModuleResponse(r chat.ModalResponse, contextID string, emoji *chat.Emoj
 
 // modalResponse shows a modal in the dialog.
 func modalResponse(m *card.Modal, contextID string, emoji *chat.EmojiResolver) Object {
-	return continueResponse(firstNonEmpty(unicodeEmoji(m.Title, emoji), "Dialog"), ModalToAdaptiveCard(m, contextID, emoji))
+	return continueResponse(cmp.Or(unicodeEmoji(m.Title, emoji), "Dialog"), ModalToAdaptiveCard(m, contextID, emoji))
 }
 
 // continueResponse shows a card in the dialog.

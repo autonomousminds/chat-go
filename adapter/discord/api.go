@@ -2,6 +2,7 @@ package discord
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,10 +12,12 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/apierr"
 	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
@@ -48,6 +51,15 @@ func (e *APIError) Error() string {
 		s += ": " + e.Message
 	}
 	return s
+}
+
+// As lets errors.As read e as a *chat.PlatformError.
+func (e *APIError) As(target any) bool {
+	code := ""
+	if e.Code != 0 {
+		code = strconv.Itoa(e.Code)
+	}
+	return apierr.As(target, chat.PlatformError{Adapter: "discord", Op: e.Op, Code: code, StatusCode: e.StatusCode}, e.Message)
 }
 
 // hasCode reports whether err is an APIError with Discord error code code.
@@ -113,7 +125,7 @@ func (a *Adapter) callWithFiles(ctx context.Context, op, method, path string, as
 	for i, f := range files {
 		h := textproto.MIMEHeader{}
 		h.Set("Content-Disposition", multipart.FileContentDisposition(fmt.Sprintf("files[%d]", i), f.name))
-		h.Set("Content-Type", firstNonEmpty(f.mimeType, "application/octet-stream"))
+		h.Set("Content-Type", cmp.Or(f.mimeType, "application/octet-stream"))
 		part, err := w.CreatePart(h)
 		if err != nil {
 			return err

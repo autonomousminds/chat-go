@@ -369,7 +369,7 @@ func (r v2Renderer) node(n markdown.Node) string {
 	case *markdown.Code:
 		return r.code(n.Lang, n.Value)
 	case *markdown.Link:
-		return "[" + firstNonEmpty(r.inline(n), EscapeMarkdownV2(n.URL)) + "](" + escapeLinkURL(n.URL) + ")"
+		return "[" + cmp.Or(r.inline(n), EscapeMarkdownV2(n.URL)) + "](" + escapeLinkURL(n.URL) + ")"
 	case *markdown.Blockquote:
 		return r.blockquote(n)
 	case *markdown.List:
@@ -381,7 +381,7 @@ func (r v2Renderer) node(n markdown.Node) string {
 	case *markdown.Break:
 		return "\n"
 	case *markdown.Image:
-		return "[" + EscapeMarkdownV2(firstNonEmpty(n.Alt, n.URL)) + "](" + escapeLinkURL(n.URL) + ")"
+		return "[" + EscapeMarkdownV2(cmp.Or(n.Alt, n.URL)) + "](" + escapeLinkURL(n.URL) + ")"
 	case *markdown.HTML:
 		// MarkdownV2 has no HTML; show it as written.
 		return EscapeMarkdownV2(n.Value)

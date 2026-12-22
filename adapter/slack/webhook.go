@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -157,7 +158,7 @@ func (env *eventEnvelope) installation() (teamID, enterpriseID string, enterpris
 		return env.TeamID, env.EnterpriseID, env.IsEnterpriseInstall
 	}
 	auth := env.Authorizations[0]
-	return firstNonEmpty(auth.TeamID, env.TeamID), firstNonEmpty(auth.EnterpriseID, env.EnterpriseID), auth.IsEnterpriseInstall
+	return cmp.Or(auth.TeamID, env.TeamID), cmp.Or(auth.EnterpriseID, env.EnterpriseID), auth.IsEnterpriseInstall
 }
 
 // serveEvent finds the event's workspace, drops redeliveries of events

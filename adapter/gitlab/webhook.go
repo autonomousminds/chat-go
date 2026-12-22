@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -139,7 +140,7 @@ func (a *Adapter) award(ctx context.Context, host chat.Host, p *webhookPayload, 
 //
 // See https://docs.gitlab.com/user/project/integrations/webhooks/#delivery-headers
 func deliveryID(h http.Header) string {
-	return firstNonEmpty(h.Get("Webhook-Id"), h.Get("Idempotency-Key"))
+	return cmp.Or(h.Get("Webhook-Id"), h.Get("Idempotency-Key"))
 }
 
 // identify makes sure the bot can tell its own comments before one is

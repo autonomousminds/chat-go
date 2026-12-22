@@ -1,6 +1,7 @@
 package linear
 
 import (
+	"cmp"
 	"context"
 	"net/url"
 	"regexp"
@@ -22,7 +23,7 @@ func (a *Adapter) ParseRaw(ctx context.Context, raw *RawMessage) *chat.Message {
 // to find an @-mention in.
 func (a *Adapter) message(ctx context.Context, raw *RawMessage) *chat.Message {
 	c := &raw.Comment
-	t := ThreadID{IssueID: c.IssueID, CommentID: firstNonEmpty(c.ParentID, c.ID)}
+	t := ThreadID{IssueID: c.IssueID, CommentID: cmp.Or(c.ParentID, c.ID)}
 	session := raw.Kind == kindSessionEntry
 	if session {
 		t = ThreadID{IssueID: c.IssueID, AgentSessionID: raw.AgentSessionID}
@@ -75,9 +76,9 @@ func (a *Adapter) commentRaw(ctx context.Context, c *Comment, issueID, sessionID
 		b := c.BotActor
 		actor = Actor{
 			Type:        "bot",
-			ID:          firstNonEmpty(b.ID, id.botUserID),
-			DisplayName: firstNonEmpty(b.UserDisplayName, b.Name, "unknown"),
-			FullName:    firstNonEmpty(b.Name, b.UserDisplayName, "unknown"),
+			ID:          cmp.Or(b.ID, id.botUserID),
+			DisplayName: cmp.Or(b.UserDisplayName, b.Name, "unknown"),
+			FullName:    cmp.Or(b.Name, b.UserDisplayName, "unknown"),
 			AvatarURL:   b.AvatarURL,
 		}
 	case c.ExternalUser != nil:
@@ -92,7 +93,7 @@ func (a *Adapter) commentRaw(ctx context.Context, c *Comment, issueID, sessionID
 		Kind:           kindComment,
 		OrganizationID: id.organizationID,
 		Comment: CommentData{
-			ID: c.ID, Body: c.Body, IssueID: firstNonEmpty(c.issueID(), issueID), ParentID: c.parentID(),
+			ID: c.ID, Body: c.Body, IssueID: cmp.Or(c.issueID(), issueID), ParentID: c.parentID(),
 			User: actor, CreatedAt: c.CreatedAt, UpdatedAt: updated, URL: c.URL,
 		},
 	}
@@ -115,8 +116,8 @@ func (a *Adapter) activityRaw(ctx context.Context, act *AgentActivity, issueID, 
 		if u.App {
 			actor.Type = "bot"
 		}
-		actor.DisplayName = firstNonEmpty(u.DisplayName, u.Name, actor.DisplayName)
-		actor.FullName = firstNonEmpty(u.Name, u.DisplayName, actor.FullName)
+		actor.DisplayName = cmp.Or(u.DisplayName, u.Name, actor.DisplayName)
+		actor.FullName = cmp.Or(u.Name, u.DisplayName, actor.FullName)
 		actor.Email, actor.AvatarURL = u.Email, u.AvatarURL
 	}
 	return &RawMessage{
@@ -124,7 +125,7 @@ func (a *Adapter) activityRaw(ctx context.Context, act *AgentActivity, issueID, 
 		OrganizationID: id.organizationID,
 		AgentSessionID: sessionID,
 		Comment: CommentData{
-			ID: firstNonEmpty(act.commentID(), act.ID), Body: act.Content.text(), IssueID: issueID, User: actor,
+			ID: cmp.Or(act.commentID(), act.ID), Body: act.Content.text(), IssueID: issueID, User: actor,
 			CreatedAt: act.CreatedAt, UpdatedAt: act.UpdatedAt, URL: url,
 		},
 	}

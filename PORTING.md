@@ -671,6 +671,8 @@ Go additions beyond the TypeScript SDK:
 - An edit that gives a message a new ID, as on X, is followed by the
   `PostedMessage` and `Plan`.
 - `StateStore` is made of five smaller interfaces.
+- `errors.As` reads every adapter's API and network errors as a
+  `*PlatformError`, whatever type of its own the adapter has.
 - `Host.Do` runs an adapter's own fetching as work that `Shutdown` waits for,
   so Gmail's `Sync` never marks an email as delivered that the Chat refused.
 - Task lists keep their `[x]` and `[ ]` on every platform.

@@ -1,6 +1,7 @@
 package gchat
 
 import (
+	"cmp"
 	"context"
 	"crypto/rsa"
 	"encoding/json"
@@ -87,7 +88,7 @@ func (s *tokenSource) load(credentials []byte) error {
 		return fmt.Errorf("gchat: Credentials: %w", err)
 	}
 	s.email, s.key, s.keyID = key.ClientEmail, pk, key.PrivateKeyID
-	s.tokenURL = firstNonEmpty(key.TokenURI, defaultTokenURL)
+	s.tokenURL = cmp.Or(key.TokenURI, defaultTokenURL)
 	return nil
 }
 
