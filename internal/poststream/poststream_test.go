@@ -18,6 +18,7 @@ func TestPost(t *testing.T) {
 		want    string // the text posted, "" for no post
 	}{
 		{"complete", []string{"a ", "**b"}, nil, nil, "a **b"},
+		{"blank", []string{" \n"}, nil, nil, ""},
 		{"post fails", []string{"a"}, nil, errPost, "a"},
 		{"fails before any text", []string{" "}, errModel, nil, ""},
 		{"fails with text", []string{"a ", "**b"}, errModel, nil, "a **b**"},
@@ -49,7 +50,11 @@ func TestPost(t *testing.T) {
 				}
 				return &chat.SentMessage{ID: "1", ThreadID: threadID}, nil
 			})
-			if posted != tt.want || (sent != nil) != (tt.want != "" && tt.postErr == nil) {
+			blank := tt.want == "" && tt.fail == nil
+			if blank && (sent == nil || *sent != chat.SentMessage{ThreadID: "t"}) {
+				t.Errorf("a blank reply returned %+v", sent)
+			}
+			if posted != tt.want || (sent != nil) != (blank || tt.want != "" && tt.postErr == nil) {
 				t.Errorf("posted %q, returned %+v", posted, sent)
 			}
 			if sent != nil && tt.fail != nil && sent.Delivered != tt.want {
@@ -64,5 +69,28 @@ func TestPost(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+func TestPostKeepsTheTextOfAStoppedTurn(t *testing.T) {
+	errStopped := errors.New("stopped by the user")
+	for _, arrived := range []string{"Half an", ""} {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		// The producer sees the cancellation and just ends.
+		chunks := func(yield func(chat.StreamChunk, error) bool) {
+			yield(chat.TextChunk(arrived), nil)
+			cancel(errStopped)
+		}
+		posted := ""
+		sent, err := Post(ctx, "t", chunks, func(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+			posted = m.Markdown
+			if _, limited := ctx.Deadline(); ctx.Err() != nil || !limited {
+				t.Errorf("posting with error %v, time limit %v", ctx.Err(), limited)
+			}
+			return &chat.SentMessage{ID: "1", ThreadID: threadID}, nil
+		})
+		if posted != arrived || (sent != nil) != (arrived != "") || !errors.Is(err, errStopped) {
+			t.Errorf("posted %q, returned %+v, error %v", posted, sent, err)
+		}
 	}
 }

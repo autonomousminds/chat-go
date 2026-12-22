@@ -143,7 +143,9 @@ func togglePort(u string) string {
 		end = len(rest)
 	}
 	host, path := rest[:end], rest[end:]
-	if i := strings.LastIndexByte(host, ':'); i > strings.LastIndexByte(host, ']') {
+	// A colon before "@" is in the credentials, and one before "]" in an IPv6
+	// address.
+	if i := strings.LastIndexByte(host, ':'); i > strings.LastIndexAny(host, "@]") {
 		return scheme + "://" + host[:i] + path
 	}
 	port := ":80"

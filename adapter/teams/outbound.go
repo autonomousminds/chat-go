@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
+	"unicode"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
@@ -278,6 +281,36 @@ var teamsReactions = map[string]string{
 	"thinking":  "think",
 	"thumbs_up": "like",
 	"x":         "274c_crossmark",
+}
+
+// reactionEmoji returns the emoji of a Teams reaction, the reverse of
+// reactionType. Most of Teams' reaction IDs are the emoji's code points and
+// a name, such as "1f525_fire", with "-tone3" after it for a skin tone.
+func (a *Adapter) reactionEmoji(reaction string) chat.Emoji {
+	reaction, _, _ = strings.Cut(reaction, "-tone")
+	for e, r := range teamsReactions {
+		if r == reaction {
+			return chat.Emoji(e)
+		}
+	}
+	var char strings.Builder
+	parts := strings.Split(reaction, "_")
+	for _, p := range parts[:len(parts)-1] {
+		code, err := strconv.ParseUint(p, 16, 32)
+		if err != nil || len(p) < 4 || code > unicode.MaxRune {
+			break
+		}
+		char.WriteRune(rune(code))
+	}
+	if char.Len() > 0 {
+		// The ID leaves out the selector that asks for a colored emoji.
+		for _, s := range []string{char.String(), char.String() + "\ufe0f"} {
+			if e := a.emoji.FromUnicode(s); string(e) != s {
+				return e
+			}
+		}
+	}
+	return a.emoji.FromTeams(reaction)
 }
 
 // OpenModal opens a dialog for a dialog button press. triggerID is the
