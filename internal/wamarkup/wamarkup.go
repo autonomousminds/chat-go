@@ -42,7 +42,7 @@ func Parse(text string) *markdown.Root {
 		return markdown.Parse(ToMarkdown(text)) // no stand-in to tell apart
 	}
 	text = strings.ReplaceAll(text, `\`, backslash)
-	text = tildeRun.ReplaceAllStringFunc(text, func(run string) string { return strings.Repeat(tilde, len(run)) })
+	text = tildeFence.ReplaceAllString(text, "${1}"+tilde+tilde+tilde)
 	root := markdown.Parse(ToMarkdown(text))
 	restoreStandIns(root)
 	return root
@@ -52,7 +52,8 @@ func Parse(text string) *markdown.Root {
 func ToMarkdown(text string) string {
 	return codefence.EscapeRules(codefence.Normalize(text, func(s string) string {
 		s = replaceMarkers(s, '*', "**", `\*`)
-		return replaceMarkers(s, '~', "~~", `\~`)
+		s = replaceMarkers(s, '~', "~~", `\~`)
+		return tildeFence.ReplaceAllString(s, `${1}\~\~\~`)
 	}))
 }
 
@@ -339,16 +340,42 @@ func escapeStrayMarkers(nodes []markdown.Node, out []string) {
 	}
 }
 
-// escapeStrayBackticks escapes the backticks of each text beside another node
-// with one, which would make code of what is between them.
+// escapeStrayBackticks escapes the backticks of each text that share a line
+// with one of another node, which would make code of what is between them.
 func escapeStrayBackticks(nodes []markdown.Node, out []string) {
-	total := strings.Count(strings.Join(out, ""), "`")
-	for i, n := range nodes {
-		count := strings.Count(out[i], "`")
-		if n.Kind() == "text" && count > 0 && count < total {
-			out[i] = escapeOutsideURLs(strings.ReplaceAll(out[i], "\\`", "`"), '`')
+	joined := strings.Join(out, "")
+	start := 0
+	for i, s := range out {
+		end := start + len(s)
+		if nodes[i].Kind() == "text" {
+			out[i] = escapeEach(s, '`', func(offset int) bool {
+				lineStart := strings.LastIndexByte(joined[:start+offset], '\n') + 1
+				line, _, _ := strings.Cut(joined[lineStart:], "\n")
+				lineEnd := lineStart + len(line)
+				return strings.Contains(joined[lineStart:max(lineStart, start)], "`") || strings.Contains(joined[min(end, lineEnd):lineEnd], "`")
+			})
+		}
+		start = end
+	}
+}
+
+// escapeEach escapes the markers of s that are not escaped yet and that stray,
+// given their offset, reports true for.
+func escapeEach(s string, marker byte, stray func(offset int) bool) string {
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(s); i++ {
+		if end := literalEnd(s, i); end > i {
+			i = end - 1
+			continue
+		}
+		if s[i] == marker && (i == 0 || s[i-1] != '\\') && stray(i) {
+			b.WriteString(s[last:i])
+			b.WriteByte('\\')
+			last = i
 		}
 	}
+	return b.String() + s[last:]
 }
 
 // escapeFirstStray escapes the first marker that escapeStrayMarkers looks for,
@@ -559,7 +586,9 @@ const (
 	tilde     = "\u2053" // ⁓, as three or more real ones could open a code block
 )
 
-var tildeRun = regexp.MustCompile(`~{3,}`)
+// tildeFence matches the start of a line, after the blanks and the markers of
+// quotes and list items, where three tildes open a code block in Markdown.
+var tildeFence = regexp.MustCompile(`(?m)^((?:[ \t>]|[-+*][ \t]|\d{1,9}[.)][ \t])*)~~~`)
 
 // restoreStandIns puts the backslashes and tildes back into the nodes under
 // root.

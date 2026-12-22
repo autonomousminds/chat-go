@@ -114,9 +114,10 @@ func TestRenderWritesCodeWithBackticksAsText(t *testing.T) {
 
 func TestRenderKeepsALiteralBacktickApartFromCode(t *testing.T) {
 	for in, want := range map[string]string{
-		"```a``b`c``` or `d`": "a\\`\\`b\\`c or `d`",
-		"the \\` key, `x`":    "the \\` key, `x`",
-		"the \\` key, **x**":  "the ` key, *x*",
+		"```a``b`c``` or `d`":                        "a\\`\\`b\\`c or `d`",
+		"the \\` key, `x`":                           "the \\` key, `x`",
+		"Get-ChildItem \\`\n  -Force\nor `Get-Help`": "Get-ChildItem `\n-Force\nor `Get-Help`",
+		"the \\` key, **x**":                         "the ` key, *x*",
 	} {
 		got := Render(markdown.Parse(in))
 		if got != want {
@@ -312,6 +313,7 @@ func TestParseKeepsWhatWhatsAppShowsAsItIs(t *testing.T) {
 		"~~~ party\nsee you":        "~~~ party\nsee you",
 		"> ```\n> ~~~ party\n> ```": "~~~ party",
 		"\n\n    ~~~ x\n":           "~~~ x",
+		"~~~ party\nsee ⁓":          "~~~ party\nsee ⁓",
 		"~~~a~~~ *b* ~c~":           "~~~a~~~ b c",
 		"- a\n  ~~~~":               "a\n~~~~",
 		"- a\n\n      C:\\.b":       "a\nC:\\.b",
@@ -320,6 +322,29 @@ func TestParseKeepsWhatWhatsAppShowsAsItIs(t *testing.T) {
 		if got := markdown.PlainText(Parse(in)); got != want {
 			t.Errorf("Parse(%q) reads %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestParseLinksAnAddressWithoutTheTildesAfterIt(t *testing.T) {
+	root := Parse("See https://x.dev/help.~~~")
+	links := 0
+	for n := range markdown.All(root) {
+		if link, ok := n.(*markdown.Link); ok {
+			links++
+			if link.URL != "https://x.dev/help" {
+				t.Errorf("link to %q", link.URL)
+			}
+		}
+	}
+	if got, want := markdown.PlainText(root), "See https://x.dev/help.~~~"; got != want || links != 1 {
+		t.Errorf("reads %q with %d links, want %q with 1", got, links, want)
+	}
+}
+
+func TestToMarkdownKeepsALineOfTildes(t *testing.T) {
+	const in = "~~~ party\nsee you"
+	if got := markdown.FromMarkdownToPlainText(ToMarkdown(in)); got != in {
+		t.Errorf("ToMarkdown(%q) reads %q", in, got)
 	}
 }
 
