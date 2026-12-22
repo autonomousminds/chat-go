@@ -276,6 +276,8 @@ func TestStickersAndPollsAreDescribed(t *testing.T) {
 		{`{"id":"1","message_snapshots":[{"message":{"content":"","sticker_items":[{"id":"5","name":"Wave","format_type":1}]}}]}`, "Wave", "https://cdn.discordapp.com/stickers/5.png"},
 		{`{"id":"1","poll":{"question":{"text":"Lunch?"},"answers":[{"answer_id":1,"poll_media":{"text":"Pizza"}},{"answer_id":2,"poll_media":{"text":"Soup"}}]}}`, "📊 Lunch?\n\nPizza\nSoup", ""},
 		{`{"id":"1","poll":{"question":{"text":"Ship?"},"answers":[{"poll_media":{"emoji":{"name":"👍"}}},{"poll_media":{"emoji":{"id":"7","name":"nope"},"text":"No"}}]}}`, "📊 Ship?\n\n👍\n:nope: No", ""},
+		{`{"id":"1","poll":{"question":{"text":"*Which*?"},"answers":[{"poll_media":{"text":"2. a_b_"}},{"poll_media":{"emoji":{"id":"7","name":"__yes__"}}}]}}`, "📊 *Which*?\n\n2. a_b_\n:__yes__:", ""},
+		{`{"id":"1","sticker_items":[{"id":"5","name":"# Wave","format_type":3}]}`, "# Wave", ""},
 	}
 	for _, tt := range tests {
 		var m Message

@@ -396,6 +396,9 @@ func plain(src string) (string, int) {
 	return src[:1], 1
 }
 
+// escapeSyntax writes text so that ParseMessage reads it as it is.
+func escapeSyntax(text string) string { return asciiPunctuation.ReplaceAllString(text, `\$0`) }
+
 // blocks groups what read returned into the blocks of a document: a blank line
 // or a block ends a paragraph, also inside formatted text.
 func blocks(nodes []markdown.Node) []markdown.Node {
@@ -524,16 +527,17 @@ var lineEndings = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 // Go's regular expressions run in linear time, so these are safe on any
 // input.
 var (
-	quoteRest       = regexp.MustCompile(`^ *>>> `) // quotes the rest of the message
-	quoteLines      = regexp.MustCompile(`^(?: *> [^\n]*(?:\n|$))+`)
-	quoteMarker     = regexp.MustCompile(`(?m)^ *> `)
-	heading         = regexp.MustCompile(`^(#{1,3}) +([^\n]*[^\s])[ \t]*(?:\n|$)`)
-	listItem        = regexp.MustCompile(`^(( *)([-*]|\d{1,9}\.) +)[^\s]`)
-	codeBlockSyntax = regexp.MustCompile("(?i)^```(?:([a-z0-9_+\\-.#]+)\n)?\n*([^\n](?s:.*?))\n*```")
-	bracketedLink   = regexp.MustCompile(`(?i)^<((?:https?|discord|steam)://[^\s<>]+|(?:mailto|tel|sms):[^\s<>]+|[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+)>`)
-	linkTarget      = regexp.MustCompile(`(?i)^\([ \t]*(?:<(https?://[^\s<>]+)>|(https?://(?:[^\s()\\]|\\.|\([^\s()]*\))+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*\)`)
-	webAddress      = regexp.MustCompile(`(?i)^https?://[^\s<]+`)
-	token           = regexp.MustCompile(`^<(?:(@[!&]?|#)(\w+)|a?:(\w+):\d+)>`)
-	blankLines      = regexp.MustCompile(`\n[ \t]*\n\s*`)
-	trailingSpace   = regexp.MustCompile(`[ \t]+\n`)
+	asciiPunctuation = regexp.MustCompile("[!-/:-@[-`{-~]")
+	quoteRest        = regexp.MustCompile(`^ *>>> `) // quotes the rest of the message
+	quoteLines       = regexp.MustCompile(`^(?: *> [^\n]*(?:\n|$))+`)
+	quoteMarker      = regexp.MustCompile(`(?m)^ *> `)
+	heading          = regexp.MustCompile(`^(#{1,3}) +([^\n]*[^\s])[ \t]*(?:\n|$)`)
+	listItem         = regexp.MustCompile(`^(( *)([-*]|\d{1,9}\.) +)[^\s]`)
+	codeBlockSyntax  = regexp.MustCompile("(?i)^```(?:([a-z0-9_+\\-.#]+)\n)?\n*([^\n](?s:.*?))\n*```")
+	bracketedLink    = regexp.MustCompile(`(?i)^<((?:https?|discord|steam)://[^\s<>]+|(?:mailto|tel|sms):[^\s<>]+|[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+)>`)
+	linkTarget       = regexp.MustCompile(`(?i)^\([ \t]*(?:<(https?://[^\s<>]+)>|(https?://(?:[^\s()\\]|\\.|\([^\s()]*\))+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*\)`)
+	webAddress       = regexp.MustCompile(`(?i)^https?://[^\s<]+`)
+	token            = regexp.MustCompile(`^<(?:(@[!&]?|#)(\w+)|a?:(\w+):\d+)>`)
+	blankLines       = regexp.MustCompile(`\n[ \t]*\n\s*`)
+	trailingSpace    = regexp.MustCompile(`[ \t]+\n`)
 )

@@ -225,17 +225,18 @@ func (a *Adapter) parseMessage(raw *Message, threadID string) *chat.Message {
 }
 
 // describeContent describes a poll or stickers sent without text, so that such
-// a message never arrives empty.
+// a message never arrives empty. Discord shows their words as typed, so marks in
+// them are escaped.
 func describeContent(poll *Poll, stickers []Sticker) string {
 	var lines []string
 	if poll != nil {
-		lines = append(lines, "📊 "+poll.Question.Text)
+		lines = append(lines, "📊 "+escapeSyntax(poll.Question.Text))
 		for _, answer := range poll.Answers {
-			lines = append(lines, "- "+describePollMedia(answer.PollMedia))
+			lines = append(lines, "- "+escapeSyntax(describePollMedia(answer.PollMedia)))
 		}
 	}
 	for _, s := range stickers {
-		lines = append(lines, cmp.Or(s.Name, "sticker"))
+		lines = append(lines, escapeSyntax(cmp.Or(s.Name, "sticker")))
 	}
 	return strings.Join(lines, "\n")
 }
