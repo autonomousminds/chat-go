@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -273,23 +275,28 @@ func (c *Chat) OpenDM(ctx context.Context, adapter, userID string) (*Thread, err
 	return c.newThread(c.ctx, a, threadID, nil), nil
 }
 
-// AbortTurn cancels the context of the handler running in a thread,
-// including one running in another process that shares the state store.
+// AbortTurn cancels the contexts of the handlers running in a thread,
+// including those in other processes that share the state store. Messages
+// that wait in the thread's queue are still handled.
 func (c *Chat) AbortTurn(ctx context.Context, threadID string) error {
 	if _, err := c.adapterFor(threadID); err != nil {
 		return err
 	}
-	key := threadID
 	c.turnsMu.Lock()
-	for t := range c.turns[key] {
-		t.cancel(ErrTurnAborted)
-	}
+	local := slices.Collect(maps.Keys(c.turns[threadID]))
 	c.turnsMu.Unlock()
-	active, err := c.state.Get(ctx, activeTurnKey(key))
-	if err != nil || active == nil {
-		return err
-	}
-	return c.state.Set(ctx, abortTurnKey(key), active, activeTurnTTL)
+	// Mark the stop first: once a turn here is cancelled the next one may
+	// start, and it must find the marker already there to outlive it.
+	// That matters less than stopping, so a slow state store does not hold
+	// the stop up for long.
+	cancel := sync.OnceFunc(func() {
+		for _, t := range local {
+			t.cancel(ErrTurnAborted)
+		}
+	})
+	defer time.AfterFunc(time.Second, cancel).Stop()
+	defer cancel()
+	return c.publishAbort(ctx, threadID)
 }
 
 // ErrTurnAborted is the cause of a handler context cancelled by AbortTurn.

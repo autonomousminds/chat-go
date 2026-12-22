@@ -647,35 +647,128 @@ func TestLockHeartbeatFailures(t *testing.T) {
 	}
 }
 
+// A stop reaches every turn that was running, and none that starts later.
 func TestAbortTurnReachesOtherProcesses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		state := memory.New()
 		a := chattest.New("test")
 		a.TraitsValue.TurnCancellation = true
-		here, _ := newBotWith(t, a, chat.Config{State: state})
+		here, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: chat.Concurrent}})
 		there, _ := newBotWith(t, chattest.New("test"), chat.Config{State: state})
-		var cause error
-		here.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+		ends := map[string]chan struct{}{"first": make(chan struct{}), "second": make(chan struct{}), "later": make(chan struct{})}
+		var mu sync.Mutex
+		causes := make(map[string]error)
+		here.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, m *chat.Message) error {
+			select {
+			case <-ctx.Done():
+			case <-ends[m.Text]:
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			causes[m.Text] = context.Cause(ctx)
+			return nil
+		})
+		stop := func() {
+			t.Helper()
+			if err := there.AbortTurn(t.Context(), "test:C1:T1"); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Second)
+		}
+		want := func(text string, cause error) {
+			t.Helper()
+			mu.Lock()
+			defer mu.Unlock()
+			if got, ended := causes[text]; !ended || !errors.Is(got, cause) {
+				t.Errorf("%s: ended %t with %v, want %v", text, ended, got, cause)
+			}
+		}
+		receive := func(text string) {
+			a.Receive(t.Context(), "test:C1:T1", text)
+			time.Sleep(time.Second)
+		}
+
+		// Both turns, though only the newest is published.
+		receive("first")
+		receive("second")
+		stop()
+		want("first", chat.ErrTurnAborted)
+		want("second", chat.ErrTurnAborted)
+
+		// A turn that starts after the stop runs to its end.
+		receive("later")
+		close(ends["later"])
+		synctest.Wait()
+		want("later", nil)
+
+		// The older turn, though the newest has ended.
+		receive("first")
+		receive("second")
+		close(ends["second"])
+		synctest.Wait()
+		stop()
+		want("second", nil)
+		want("first", chat.ErrTurnAborted)
+
+		shutdown(t, here)
+		if v, err := state.Get(t.Context(), "active-turn:test:C1:T1"); v != nil || err != nil {
+			t.Errorf("active turn is still %s, %v", v, err)
+		}
+		if err := there.AbortTurn(t.Context(), "nonsense"); err == nil {
+			t.Error("AbortTurn accepted an invalid thread ID")
+		}
+	})
+}
+
+// The message that waits behind a stopped reply gets its own.
+func TestAbortTurnSparesTheNextTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		a.TraitsValue.TurnCancellation = true
+		bot, _ := newBotWith(t, a, chat.Config{State: &slowState{StateStore: memory.New(), delay: 100 * time.Millisecond}, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		causes := make(chan error, 2)
+		bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Minute):
+			}
+			causes <- context.Cause(ctx)
+			return nil
+		})
+		a.Receive(t.Context(), "test:C1:T1", "first")
+		time.Sleep(time.Second)
+		a.Receive(t.Context(), "test:C1:T1", "second")
+		time.Sleep(time.Second)
+		if err := bot.AbortTurn(t.Context(), "test:C1:T1"); err != nil {
+			t.Fatal(err)
+		}
+		if first, second := <-causes, <-causes; !errors.Is(first, chat.ErrTurnAborted) || second != nil {
+			t.Errorf("first ended with %v, second with %v", first, second)
+		}
+		shutdown(t, bot)
+	})
+}
+
+// A state store that hangs does not keep a reply going.
+func TestAbortTurnDoesNotWaitForTheStateStore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBotWith(t, a, chat.Config{State: &slowState{StateStore: memory.New(), delay: time.Hour}})
+		var stopped time.Duration
+		bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+			start := time.Now()
 			<-ctx.Done()
-			cause = context.Cause(ctx)
+			stopped = time.Since(start)
 			return nil
 		})
 		a.Receive(t.Context(), "test:C1:T1", "work")
 		synctest.Wait()
-		if err := there.AbortTurn(t.Context(), "test:C1:T1"); err != nil {
+		if err := bot.AbortTurn(t.Context(), "test:C1:T1"); err != nil {
 			t.Fatal(err)
 		}
-		shutdown(t, here)
-		if !errors.Is(cause, chat.ErrTurnAborted) {
-			t.Errorf("cause = %v, want ErrTurnAborted", cause)
-		}
-		for _, key := range []string{"active-turn:test:C1:T1", "abort-turn:test:C1:T1"} {
-			if v, err := state.Get(t.Context(), key); v != nil || err != nil {
-				t.Errorf("%s is still %s, %v", key, v, err)
-			}
-		}
-		if err := there.AbortTurn(t.Context(), "nonsense"); err == nil {
-			t.Error("AbortTurn accepted an invalid thread ID")
+		shutdown(t, bot)
+		if stopped != time.Second {
+			t.Errorf("stopped after %v", stopped)
 		}
 	})
 }
@@ -870,4 +963,17 @@ type extendStore struct {
 
 func (s *extendStore) ExtendLock(context.Context, *chat.Lock, time.Duration) (bool, error) {
 	return s.extend()
+}
+
+// slowState takes a while to store an abort marker.
+type slowState struct {
+	chat.StateStore
+	delay time.Duration
+}
+
+func (s *slowState) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
+	if strings.HasPrefix(key, "abort-turn:") {
+		time.Sleep(s.delay)
+	}
+	return s.StateStore.Set(ctx, key, value, ttl)
 }

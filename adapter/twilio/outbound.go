@@ -260,7 +260,10 @@ func (a *Adapter) replaceEmoji(s string) string {
 
 // DeleteMessage deletes a message from the account's logs. It does not
 // recall a delivered SMS.
-func (a *Adapter) DeleteMessage(ctx context.Context, _, messageID string) error {
+func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string) error {
+	if _, err := DecodeThreadID(threadID); err != nil {
+		return err
+	}
 	return a.do(ctx, "delete message", http.MethodDelete, a.accountURL("/Messages/"+url.PathEscape(messageID)+".json"), nil, "", nil)
 }
 

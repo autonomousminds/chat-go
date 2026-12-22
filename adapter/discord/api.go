@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -195,8 +194,8 @@ func responseError(op string, resp *http.Response, data []byte) error {
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		after := time.Duration(body.RetryAfter * float64(time.Second))
-		if s, err := strconv.ParseFloat(resp.Header.Get("Retry-After"), 64); after == 0 && err == nil {
-			after = time.Duration(s * float64(time.Second))
+		if after == 0 {
+			after = retry.After(resp.Header.Get("Retry-After"), time.Now())
 		}
 		return &chat.RateLimitError{RetryAfter: after, Err: e}
 	}

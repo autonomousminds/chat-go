@@ -172,6 +172,26 @@ func TestFallbackStreamSurvivesFailingEdits(t *testing.T) {
 	}
 }
 
+func TestFallbackStreamSaysWhatArrived(t *testing.T) {
+	a := newFullAdapter()
+	a.noStreaming = true
+	bot, _ := newFullBot(t, a, chat.Config{StreamingUpdateInterval: time.Millisecond})
+	chunks := func(yield func(string, error) bool) {
+		if !yield("One.\n\n", nil) {
+			return
+		}
+		waitFor(t, func() bool { return len(a.Edits()) > 0 })
+		a.mu.Lock()
+		a.editErr = errPlatform
+		a.mu.Unlock()
+		yield("Two.", nil)
+	}
+	sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(chunks), chat.StreamOptions{})
+	if !errors.Is(err, errPlatform) || sent == nil || strings.TrimSpace(sent.Text) != "One." {
+		t.Errorf("Stream = %+v, %v; want the text that was shown and the error", sent, err)
+	}
+}
+
 func TestCancelledStreamKeepsWhatArrived(t *testing.T) {
 	a := chattest.New("test")
 	bot, _ := newBot(t, a, chat.Concurrency{})

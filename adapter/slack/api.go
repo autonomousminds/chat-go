@@ -130,7 +130,7 @@ func (c *Client) callOnce(ctx context.Context, method string, args Args, out any
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return &chat.RateLimitError{
-			RetryAfter: retryAfter(resp.Header.Get("Retry-After")),
+			RetryAfter: retry.After(resp.Header.Get("Retry-After"), time.Now()),
 			Err:        &chat.PlatformError{Adapter: "slack", Op: method, Code: "ratelimited", StatusCode: resp.StatusCode},
 		}
 	}
@@ -145,7 +145,7 @@ func (c *Client) callOnce(ctx context.Context, method string, args Args, out any
 		}
 		perr := &chat.PlatformError{Adapter: "slack", Op: method, Code: code, StatusCode: resp.StatusCode}
 		if code == "ratelimited" {
-			return &chat.RateLimitError{RetryAfter: retryAfter(resp.Header.Get("Retry-After")), Err: perr}
+			return &chat.RateLimitError{RetryAfter: retry.After(resp.Header.Get("Retry-After"), time.Now()), Err: perr}
 		}
 		return perr
 	}
@@ -448,14 +448,6 @@ func encodeArgs(args Args) (string, error) {
 		}
 	}
 	return form.Encode(), nil
-}
-
-func retryAfter(header string) time.Duration {
-	secs, err := strconv.Atoi(strings.TrimSpace(header))
-	if err != nil || secs <= 0 {
-		return 0
-	}
-	return time.Duration(secs) * time.Second
 }
 
 // maxResponseSize bounds how much of a response body is read.

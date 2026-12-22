@@ -180,7 +180,13 @@ func DecodeThreadID(id string) (ThreadID, error) {
 
 // ChannelID returns threadID: each conversation is its own channel, which
 // keeps one conversation's history out of another's.
-func (a *Adapter) ChannelID(threadID string) (string, error) { return threadID, nil }
+func (a *Adapter) ChannelID(threadID string) (string, error) {
+	// Config.ThreadID is free to choose what follows the prefix.
+	if rest, ok := strings.CutPrefix(threadID, "web:"); !ok || rest == "" {
+		return "", fmt.Errorf("%w: %q is not a web thread", chat.ErrInvalidThreadID, threadID)
+	}
+	return threadID, nil
+}
 
 // IsDM reports true: every web conversation is between the bot and one
 // person.
@@ -188,12 +194,19 @@ func (a *Adapter) IsDM(string) bool { return true }
 
 // FetchThread describes a conversation.
 func (a *Adapter) FetchThread(_ context.Context, threadID string) (*chat.ThreadInfo, error) {
-	return &chat.ThreadInfo{ID: threadID, ChannelID: threadID, IsDM: true, Metadata: map[string]any{}}, nil
+	channelID, err := a.ChannelID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	return &chat.ThreadInfo{ID: threadID, ChannelID: channelID, IsDM: true, Metadata: map[string]any{}}, nil
 }
 
 // FetchMessages returns no messages: the web keeps no history but the
 // Chat's own record of it.
-func (a *Adapter) FetchMessages(context.Context, string, chat.FetchOptions) (*chat.MessagePage, error) {
+func (a *Adapter) FetchMessages(_ context.Context, threadID string, _ chat.FetchOptions) (*chat.MessagePage, error) {
+	if _, err := a.ChannelID(threadID); err != nil {
+		return nil, err
+	}
 	return &chat.MessagePage{}, nil
 }
 

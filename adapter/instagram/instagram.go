@@ -248,7 +248,10 @@ func (a *Adapter) FetchThread(ctx context.Context, threadID string) (*chat.Threa
 
 // FetchMessages returns an empty page: the adapter reads no message
 // history from Instagram. The Chat reads the history it recorded instead.
-func (a *Adapter) FetchMessages(context.Context, string, chat.FetchOptions) (*chat.MessagePage, error) {
+func (a *Adapter) FetchMessages(_ context.Context, threadID string, _ chat.FetchOptions) (*chat.MessagePage, error) {
+	if _, err := DecodeThreadID(threadID); err != nil {
+		return nil, err
+	}
 	return &chat.MessagePage{}, nil
 }
 

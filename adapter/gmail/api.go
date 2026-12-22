@@ -463,10 +463,7 @@ func (e *APIError) NotFound() bool { return e.StatusCode == http.StatusNotFound 
 // readJSON decodes a response into out, or returns the API's error.
 func readJSON(res *http.Response, op string, out any) error {
 	if res.StatusCode >= 300 {
-		e := &APIError{Op: op, StatusCode: res.StatusCode}
-		if s, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil && s >= 0 {
-			e.RetryAfter = time.Duration(s) * time.Second
-		}
+		e := &APIError{Op: op, StatusCode: res.StatusCode, RetryAfter: retry.After(res.Header.Get("Retry-After"), time.Now())}
 		data, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorSize)) // the status is the error; the body only adds a reason
 		e.Reason = errorReason(data)
 		if e.RateLimited() {

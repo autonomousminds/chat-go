@@ -229,11 +229,7 @@ func responseError(op string, resp *http.Response, data []byte) error {
 		e.Message = strings.TrimSpace(string(data[:min(len(data), 500)]))
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		var after time.Duration
-		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
-			after = time.Duration(s) * time.Second
-		}
-		return &chat.RateLimitError{RetryAfter: after, Err: e}
+		return &chat.RateLimitError{RetryAfter: retry.After(resp.Header.Get("Retry-After"), time.Now()), Err: e}
 	}
 	return e
 }
