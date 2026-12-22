@@ -131,7 +131,8 @@ var codeEscaper = strings.NewReplacer(`\`, `\\`, "*", `\*`, "~", `\~`, "`", "\\`
 
 // escapeDollars escapes the dollar signs of inline Markdown that do not
 // enclose an equation, so that "$5 to $10" stays two prices. An equation
-// has no space inside its dollar signs, and no letter or digit after them.
+// has no space inside its dollar signs, does not end in an opening bracket,
+// and has no letter or digit after it.
 func escapeDollars(md string) string {
 	var b strings.Builder
 	for {
@@ -155,7 +156,7 @@ func escapeDollars(md string) string {
 // dollars matches an equation or a lone dollar sign, and what a dollar sign
 // needs no escape in: another escape, inline code and URLs.
 var dollars = regexp.MustCompile("\\\\.|`+[^`]*`+|\\]\\([^)\\s]*\\)|https?://[^\\s)]+" +
-	`|\$\$(?:\\.|[^$\\\n])+\$\$|\$(?:\\.|[^\s$\\])(?:(?:\\.|[^$\\\n])*(?:\\.|[^\s$\\]))?\$|\$`)
+	`|\$\$(?:\\.|[^$\\\n])+\$\$|\$(?:\\.|[^\s$\\])(?:(?:\\.|[^$\\\n])*(?:\\.|[^\s$\\([{]))?\$|\$`)
 
 var paragraphBreak = regexp.MustCompile(`\n{2,}`)
 
