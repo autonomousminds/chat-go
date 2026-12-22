@@ -3,6 +3,7 @@ package instagram
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -67,26 +68,32 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not an Instagram subscription", http.StatusNotFound)
 		return
 	}
+	var failed error
 	for _, entry := range payload.Entry {
 		for i := range entry.Messaging {
-			a.dispatch(ctx, host, entry.ID, &entry.Messaging[i])
+			failed = errors.Join(failed, a.dispatch(ctx, host, entry.ID, &entry.Messaging[i]))
 		}
+	}
+	if failed != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
 	}
 	_, _ = io.WriteString(w, "EVENT_RECEIVED") // the status is sent; a failed write has no one to tell
 }
 
 // dispatch hands one messaging event of the account accountID to the Chat.
 // A quick reply is a button press, not a message.
-func (a *Adapter) dispatch(ctx context.Context, host chat.Host, accountID string, e *Event) {
+func (a *Adapter) dispatch(ctx context.Context, host chat.Host, accountID string, e *Event) error {
 	if e.Message != nil && e.Message.IsEcho {
-		return
+		return nil
 	}
 	t := ThreadID{AccountID: accountID, UserID: e.Sender.ID}
 	if t.validate() != nil {
 		host.Logger().WarnContext(ctx, "instagram: event without a valid account or sender", "account", accountID, "sender", e.Sender.ID)
-		return
+		return nil //nolint:nilerr // sent again, it would be the same
 	}
 	threadID := t.String()
+	var failed error
 	switch {
 	case e.Message != nil && e.Message.IsDeleted:
 		host.ProcessMessageDeleted(ctx, chat.MessageDeletedEvent{
@@ -95,20 +102,20 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, accountID string
 		})
 	case e.Message != nil && e.Message.QuickReply != nil:
 		if e.Message.QuickReply.Payload != "" {
-			host.ProcessAction(ctx, a.action(e, threadID, e.Message.QuickReply.Payload, e.Message.MID))
+			failed = host.ProcessAction(ctx, a.action(e, threadID, e.Message.QuickReply.Payload, e.Message.MID))
 		}
 	case e.Message != nil:
-		host.ProcessMessage(ctx, a, threadID, a.parseMessage(e, threadID))
+		failed = host.ProcessMessage(ctx, a, threadID, a.parseMessage(e, threadID))
 	}
 	if e.Postback != nil {
-		host.ProcessAction(ctx, a.action(e, threadID, e.Postback.Payload, e.Postback.MID))
+		failed = errors.Join(failed, host.ProcessAction(ctx, a.action(e, threadID, e.Postback.Payload, e.Postback.MID)))
 	}
 	if e.Reaction != nil {
 		raw := e.Reaction.Emoji
 		if raw == "" {
 			raw = e.Reaction.Reaction
 		}
-		host.ProcessReaction(ctx, chat.ReactionEvent{
+		failed = errors.Join(failed, host.ProcessReaction(ctx, chat.ReactionEvent{
 			Adapter:    a,
 			ThreadID:   threadID,
 			MessageID:  e.Reaction.MID,
@@ -118,8 +125,9 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, accountID string
 			User:       author(e.Sender.ID),
 			Raw:        e,
 			DeliveryID: deliveryID(e, e.Reaction.MID, e.Reaction.Action, raw),
-		})
+		}))
 	}
+	return failed
 }
 
 // action converts a quick reply or postback to a button press. Payloads the

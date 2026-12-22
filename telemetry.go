@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 )
@@ -77,30 +78,48 @@ const (
 // attributes for the result; an outcome among them decides whether the
 // span failed, so an expected error such as a dropped message is not one.
 func (c *Chat) trace(ctx context.Context, name string, attrs []slog.Attr, op func(ctx context.Context) error, describe func(err error) []slog.Attr) error {
-	if c.cfg.Telemetry == nil {
-		return op(ctx)
-	}
-	ctx, span := c.cfg.Telemetry.StartSpan(ctx, name, attrs...)
-	returned := false
-	defer func() {
-		if !returned {
-			span.End(true) // op panicked
-		}
-	}()
-	err := op(ctx)
-	returned = true
-	var result []slog.Attr
-	if describe != nil {
-		result = describe(err)
-	}
-	failed := err != nil
-	for _, a := range result {
-		if a.Key == AttrOutcome {
-			failed = a.Value.String() == "error"
-		}
-	}
-	span.End(failed, result...)
+	ctx, end := c.startSpan(ctx, spanOf{name, attrs, describe})
+	err := errPanicked // unless op returns
+	defer func() { end(err) }()
+	err = op(ctx)
 	return err
+}
+
+// errPanicked ends the span of a function that panicked.
+var errPanicked = errors.New("chat: panicked")
+
+// spanOf describes a span: its name and attributes, and as trace has it,
+// how its result is described.
+type spanOf struct {
+	name     string
+	attrs    []slog.Attr
+	describe func(err error) []slog.Attr
+}
+
+// eventSpan is the span of a Process method's event.
+func eventSpan(name, event string, a Adapter) spanOf {
+	return spanOf{name: name, attrs: append(platformAttrs(a), slog.String(AttrEvent, event))}
+}
+
+// startSpan starts the span s, which the caller ends with its result.
+func (c *Chat) startSpan(ctx context.Context, s spanOf) (context.Context, func(err error)) {
+	if c.cfg.Telemetry == nil {
+		return ctx, func(error) {}
+	}
+	ctx, span := c.cfg.Telemetry.StartSpan(ctx, s.name, s.attrs...)
+	return ctx, func(err error) {
+		var result []slog.Attr
+		if s.describe != nil {
+			result = s.describe(err)
+		}
+		failed := err != nil
+		for _, a := range result {
+			if a.Key == AttrOutcome {
+				failed = a.Value.String() == "error"
+			}
+		}
+		span.End(failed, result...)
+	}
 }
 
 // traced runs op in a span named name on a's platform and returns its
@@ -128,8 +147,7 @@ func (c *Chat) traceEvent(name, event string, a Adapter, task func(ctx context.C
 		return task
 	}
 	return func(ctx context.Context) error {
-		attrs := []slog.Attr{slog.String(AttrPlatform, adapterName(a)), slog.String(AttrEvent, event)}
-		return c.trace(ctx, name, attrs, task, nil)
+		return c.trace(ctx, name, eventSpan(name, event, a).attrs, task, nil)
 	}
 }
 
