@@ -125,8 +125,8 @@ func TestRender(t *testing.T) {
 		},
 		{
 			"address with a host to fill in",
-			&card.Card{Title: "https://$HOST/a", Subtitle: "https://api.${HOST}/_b https://a.b/?c=$D"},
-			`**https&#58;//\$HOST/a**` + "  \n" + `https&#58;//api.\${HOST}/\_b <https://a.b/?c=$D>`,
+			&card.Card{Title: "https://$HOST/a", Subtitle: "https://api.${HOST}/_b https://a.b/?c=$D https://$u@a.b"},
+			`**https&#58;//\$HOST/a**` + "  \n" + `https&#58;//api.\${HOST}/\_b <https://a.b/?c=$D> <https://$u@a.b>`,
 		},
 		{
 			// GitLab would link "www.a.b\]".

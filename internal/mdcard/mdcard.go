@@ -511,8 +511,8 @@ var (
 	// it, for trimAddress to cut off, but has more than that.
 	addressTail = regexp.MustCompile("^[^\\s<>*`\\[\\]\\\\]*[^\\s<>*`\\[\\]\\\\?!.,:;_~'\")(][^\\s<>*`\\[\\]\\\\]*")
 	// templateHost matches a tail whose host is yet to be filled in, as in
-	// "https://$HOST/api".
-	templateHost = regexp.MustCompile(`^[^/?#]*[${}]`)
+	// "https://$HOST/api". What is before an "@" is the user, not the host.
+	templateHost = regexp.MustCompile(`^[^/?#]*[${}][^/?#@]*(?:[/?#]|$)`)
 	// prefixEntity writes the character that makes a prefix one as an entity.
 	prefixEntity = strings.NewReplacer(":", "&#58;", ".", "&#46;")
 	entity       = regexp.MustCompile(`&#?[[:alnum:]]+;`)
