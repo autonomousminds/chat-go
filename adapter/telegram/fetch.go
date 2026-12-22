@@ -2,7 +2,9 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
 )
@@ -59,7 +61,7 @@ func (a *Adapter) FetchThread(ctx context.Context, threadID string) (*chat.Threa
 		}
 		return &chat.ThreadInfo{
 			ID:          t.String(),
-			ChannelID:   t.ChatID,
+			ChannelID:   t.String(),
 			ChannelName: chatName(&c),
 			Visibility:  chat.VisibilityPrivate,
 			IsDM:        true,
@@ -117,11 +119,14 @@ func visibility(c *Chat) chat.ChannelVisibility {
 }
 
 // FetchUser implements chat.UserFetcher with getChat, which knows users who
-// have talked to the bot. It returns nil for groups and channels. Telegram
+// have talked to the bot. It returns nil for others, groups and channels. Telegram
 // does not say there whether the user is a bot.
 func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo, error) {
 	var c Chat
 	if err := a.call(ctx, "getChat", map[string]any{"chat_id": userID}, &c); err != nil {
+		if e, ok := errors.AsType[*APIError](err); ok && strings.Contains(strings.ToLower(e.Description), "chat not found") {
+			return nil, nil
+		}
 		return nil, err
 	}
 	if c.Type != ChatPrivate {

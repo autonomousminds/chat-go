@@ -75,6 +75,9 @@ func (a *Adapter) messagePage(ctx context.Context, channel, threadID string, opt
 	}
 	slices.Reverse(list)
 	for i := range list {
+		if !list[i].isWritten() && list[i].Type != messageTypeThreadStarter {
+			continue // Discord's own notice; events leave it out too
+		}
 		page.Messages = append(page.Messages, a.parseMessage(&list[i], threadID))
 	}
 	return page, nil
@@ -222,10 +225,14 @@ func (a *Adapter) threadSummary(ctx context.Context, channel ThreadID, th Channe
 	return s, nil
 }
 
-// FetchUser implements chat.UserFetcher. Discord does not share users'
+// FetchUser implements chat.UserFetcher. It returns nil and no error when
+// there is no such user. Discord does not share users'
 // email addresses with bots.
 func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo, error) {
 	u, err := a.fetchUser(ctx, userID)
+	if hasStatus(err, http.StatusNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

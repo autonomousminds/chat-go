@@ -544,7 +544,10 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 			return &chat.SentMessage{ID: composite, ThreadID: thread.String()}, nil
 		}
 		if content == nil {
-			content = &sentContent{text: b.text, formatted: markdown.Parse(b.text)}
+			content = &sentContent{text: b.plain, formatted: parseIncoming(b.plain)}
+			if mode == modePlain {
+				content.formatted = markdown.Doc(markdown.P(markdown.T(b.plain)))
+			}
 		}
 		existing.Text, existing.Formatted = content.text, content.formatted
 		existing.Metadata.Edited, existing.Metadata.EditedAt = true, a.now()

@@ -227,6 +227,29 @@ func TestChannelCacheStaysFast(t *testing.T) {
 	}
 }
 
+func TestHistoryLeavesOutDiscordsOwnMessages(t *testing.T) {
+	a, _ := newScriptedAPI(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"id":"3","type":0,"content":"hi"},{"id":"2","type":18,"content":"Thread name"},{"id":"1","type":19,"content":"yes"}]`))
+	})
+	page, err := a.FetchMessages(t.Context(), "discord:111:222", chat.FetchOptions{Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 2 || page.Messages[0].ID != "1" || page.Messages[1].ID != "3" || page.NextCursor != "1" {
+		t.Errorf("page %+v", page)
+	}
+}
+
+func TestFetchUserWhoIsUnknown(t *testing.T) {
+	a, _ := newScriptedAPI(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":10013,"message":"Unknown User"}`))
+	})
+	if u, err := a.FetchUser(t.Context(), "42"); u != nil || err != nil {
+		t.Errorf("FetchUser = %+v, %v", u, err)
+	}
+}
+
 // newScriptedAPI returns an adapter whose API is handler, and a function
 // that lists the calls it received.
 func newScriptedAPI(t *testing.T, handler http.HandlerFunc) (*Adapter, func() []string) {

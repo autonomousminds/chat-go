@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 
 	iutf16 "github.com/autonomousminds/chat-go/internal/utf16"
@@ -64,9 +65,18 @@ func ApplyEntities(text string, entities []MessageEntity) string {
 	units := utf16.Encode([]rune(text))
 	var spans []entitySpan
 	for _, e := range entities {
-		open, end, ok := entityMarkup(e)
 		from := min(max(e.Offset, 0), len(units))
 		to := min(max(e.Offset+e.Length, from), len(units))
+		if e.Type != "code" && e.Type != "pre" {
+			// Markdown has no emphasis that starts or ends in white space.
+			for from < to && unicode.IsSpace(rune(units[from])) {
+				from++
+			}
+			for from < to && unicode.IsSpace(rune(units[to-1])) {
+				to--
+			}
+		}
+		open, end, ok := entityMarkup(e, string(utf16.Decode(units[from:to])))
 		if ok && from < to {
 			spans = append(spans, entitySpan{from, to, open, end, e.Type == "text_link"})
 		}
@@ -95,18 +105,25 @@ type entitySpan struct {
 
 // entityMarkup returns the Markdown that goes before and after the text of
 // an entity, or false for one that needs none.
-func entityMarkup(e MessageEntity) (open, end string, ok bool) {
+func entityMarkup(e MessageEntity, text string) (open, end string, ok bool) {
 	switch e.Type {
 	case "text_link":
-		return "[", "](" + e.URL + ")", e.URL != ""
+		url := e.URL
+		if strings.Count(url, "(") != strings.Count(url, ")") {
+			url = strings.NewReplacer("(", `\(`, ")", `\)`).Replace(url)
+		}
+		return "[", "](" + url + ")", url != ""
 	case "bold":
 		return "**", "**", true
 	case "italic":
 		return "*", "*", true
 	case "code":
-		return "`", "`", true
+		span := inlineCode(text)
+		n := (len(span) - len(text)) / 2
+		return span[:n], span[n+len(text):], text != ""
 	case "pre":
-		return "```" + e.Language + "\n", "\n```", true
+		fence := codeFence(text)
+		return fence + e.Language + "\n", "\n" + fence, true
 	case "strikethrough":
 		return "~~", "~~", true
 	}

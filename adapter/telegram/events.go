@@ -240,19 +240,19 @@ func (a *Adapter) reaction(ctx context.Context, host chat.Host, r *MessageReacti
 	deliver(r.OldReaction, r.NewReaction, false)
 }
 
-// reactionKey identifies a reaction: its emoji, or "custom:{id}".
+// reactionKey identifies a reaction: its emoji, "custom:{id}" or "paid".
 func reactionKey(r ReactionType) string {
 	if r.Type == "custom_emoji" {
 		return "custom:" + r.CustomEmojiID
 	}
-	return r.Emoji
+	return firstNonEmpty(r.Emoji, r.Type) // a paid reaction has no emoji
 }
 
 func (a *Adapter) reactionEmoji(r ReactionType) chat.Emoji {
 	if r.Type == "custom_emoji" {
 		return chat.Emoji("custom:" + r.CustomEmojiID)
 	}
-	return a.emoji.FromUnicode(r.Emoji)
+	return a.emoji.FromUnicode(reactionKey(r))
 }
 
 // mediaGroupEntry is one album item waiting in the state store. Its JSON
