@@ -32,7 +32,8 @@ func ParseMessage(text string) *markdown.Root {
 // of *bold* and ~strike~, puts code fences on lines of their own, since
 // Google Chat takes all that is between them as code, and escapes what is
 // only text there: lines of dashes, number signs, backslashes and entities.
-// Italic and inline code are the same in both.
+// A <url|label> link becomes a Markdown link. Italic and inline code are the
+// same in both.
 func ToMarkdown(text string) string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	return codefence.EscapeRules(codefence.Normalize(text, doubleMarkers))
@@ -41,20 +42,33 @@ func ToMarkdown(text string) string {
 // doubleMarkers doubles the markers of *bold* and ~strike~ in text and
 // escapes the backslashes and entities that Markdown would read, except in
 // inline code and in the fences that Normalize leaves alone, those in a quote.
-// Nothing in a URL is changed.
+// It writes labelled links as Markdown. Nothing in a URL is changed.
 func doubleMarkers(text string) string {
 	mask := func(s string) string { return strings.Repeat("x", len(s)) }
 	same := func(s string) string { return s }
 	escape := func(s string) string {
 		return entity.ReplaceAllString(codefence.EscapeBackslashes(s), `\$0`)
 	}
-	text = codefence.MapText(text, func(s string) string { return codefence.MapURLs(s, same, escape) }, same)
+	text = codefence.MapText(text, func(s string) string { return convertLinks(codefence.MapURLs(s, same, escape)) }, same)
 	masked := codefence.MapText(text, func(s string) string { return codefence.MapURLs(s, mask, same) }, mask)
 	markers := map[int]bool{}
 	emphasis.Find(masked, '*', `_*\`, "_*", markers)
 	emphasis.Find(masked, '~', "~", "~", markers)
 	return emphasis.Double(text, markers)
 }
+
+// convertLinks rewrites the <url|label> links of text as Markdown links.
+func convertLinks(text string) string {
+	return labelledLink.ReplaceAllStringFunc(text, func(token string) string {
+		m := labelledLink.FindStringSubmatch(token)
+		return "[" + brackets.Replace(m[2]) + "](<" + entity.ReplaceAllString(m[1], `\$0`) + ">)"
+	})
+}
+
+var (
+	labelledLink = regexp.MustCompile(`<((?:https?://|mailto:|tel:)[^\s<>|]+)\|([^<>\n]+)>`)
+	brackets     = strings.NewReplacer("[", `\[`, "]", `\]`)
+)
 
 // entity matches what Markdown reads as a character reference.
 var entity = regexp.MustCompile(`&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);`)
@@ -67,11 +81,11 @@ func RenderMarkdown(root *markdown.Root) string {
 func nodeToText(n markdown.Node) string {
 	switch n := n.(type) {
 	case *markdown.Strong:
-		return "*" + markdown.RenderChildren(n, nodeToText) + "*"
+		return mark(markdown.RenderChildren(n, nodeToText), "*")
 	case *markdown.Emphasis:
-		return "_" + markdown.RenderChildren(n, nodeToText) + "_"
+		return mark(markdown.RenderChildren(n, nodeToText), "_")
 	case *markdown.Delete:
-		return "~" + markdown.RenderChildren(n, nodeToText) + "~"
+		return mark(markdown.RenderChildren(n, nodeToText), "~")
 	case *markdown.InlineCode:
 		return "`" + n.Value + "`"
 	case *markdown.Code:
@@ -92,6 +106,21 @@ func nodeToText(n markdown.Node) string {
 		return codeFence + "\n" + markdown.TableASCII(n) + "\n" + codeFence
 	}
 	return markdown.RenderChildren(n, nodeToText)
+}
+
+// mark puts marker around each line of text, since Google Chat formats
+// nothing that goes on over a line break.
+func mark(text, marker string) string {
+	lines := strings.Split(text, "\n")
+	if len(lines) == 1 {
+		return marker + text + marker
+	}
+	for i, line := range lines {
+		if core := strings.TrimSpace(line); core != "" {
+			lines[i] = marker + core + marker
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // renderLink writes a link as its bare URL when the label adds nothing,

@@ -97,6 +97,8 @@ func TestCardTextIsHTML(t *testing.T) {
 		{"lines", card.Text{Content: "one\ntwo\n\nthree"}, "one<br>two<br><br>three"},
 		{"quote", card.Text{Content: "> a\n>\n> b"}, "a<br><br>b"},
 		{"list", card.Text{Content: "- a\n- b"}, "<ul><li>a</li><li>b</li></ul>"},
+		{"task list", card.Text{Content: "- [ ] a\n- [x] b"}, "<ul><li>☐ a</li><li>☑ b</li></ul>"},
+		{"list from 2", card.Text{Content: "2. a\n3. b"}, "2. a<br>3. b"},
 		{"link", card.Text{Content: `[A&B](https://example.com/?a=1&b="2")`}, `<a href="https://example.com/?a=1&amp;b=%222%22">A&amp;B</a>`},
 		{"bold", card.Text{Content: "Ship it", Style: card.Bold}, "<b>Ship it</b>"},
 		{"link element", card.Link{Label: "Docs", URL: "https://example.com"}, `<a href="https://example.com">Docs</a>`},

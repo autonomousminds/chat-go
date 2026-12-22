@@ -350,6 +350,7 @@ func TestReactionEmojiReversesReactionType(t *testing.T) {
 		"heart":                          chat.EmojiHeart,
 		"1f525_fire":                     chat.EmojiFire,
 		"1f44b_wavinghand-tone3":         chat.EmojiWave,
+		"smileeyes":                      chat.EmojiSmile,
 		"26a0_warning":                   chat.EmojiWarning,
 		"1f468_200d_1f9b0_maleredhaired": "1f468_200d_1f9b0_maleredhaired",
 		"stareyes":                       "stareyes",
