@@ -124,6 +124,11 @@ func TestRender(t *testing.T) {
 			`**www&#46;\*.a.b**` + "  \n" + `www.a.b and www. or awww.\*`,
 		},
 		{
+			"address with a host to fill in",
+			&card.Card{Title: "https://$HOST/a", Subtitle: "https://api.${HOST}/_b https://a.b/?c=$D"},
+			`**https&#58;//\$HOST/a**` + "  \n" + `https&#58;//api.\${HOST}/\_b <https://a.b/?c=$D>`,
+		},
+		{
 			// GitLab would link "www.a.b\]".
 			"address without a scheme in brackets",
 			&card.Card{Subtitle: "[www.a.b]"},

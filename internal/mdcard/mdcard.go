@@ -442,7 +442,7 @@ func textIn(s string) markdown.Container {
 		start, prefixEnd := from+at[0], from+at[1]
 		url := s[start:prefixEnd]
 		isAddress := false
-		if tail := addressTail.FindString(s[prefixEnd:]); tail != "" {
+		if tail := addressTail.FindString(s[prefixEnd:]); tail != "" && !templateHost.MatchString(tail) {
 			url, isAddress = trimAddress(url+tail), true
 		}
 		from = start + len(url)
@@ -510,6 +510,9 @@ var (
 	// addressTail is the rest of an address. It may end in what is not part of
 	// it, for trimAddress to cut off, but has more than that.
 	addressTail = regexp.MustCompile("^[^\\s<>*`\\[\\]\\\\]*[^\\s<>*`\\[\\]\\\\?!.,:;_~'\")(][^\\s<>*`\\[\\]\\\\]*")
+	// templateHost matches a tail whose host is yet to be filled in, as in
+	// "https://$HOST/api".
+	templateHost = regexp.MustCompile(`^[^/?#]*[${}]`)
 	// prefixEntity writes the character that makes a prefix one as an entity.
 	prefixEntity = strings.NewReplacer(":", "&#58;", ".", "&#46;")
 	entity       = regexp.MustCompile(`&#?[[:alnum:]]+;`)
