@@ -243,7 +243,11 @@ func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock,
 				// Better answered without the lock than not at all.
 				hb := unlocked()
 				c.dispatchBatch(ctx, hb, a, left)
-				return errors.Join(fmt.Errorf("chat: locking %s again: %w", lockKey, err), c.requeue(ctx, lockKey, hb.unhandled))
+				err = fmt.Errorf("chat: locking %s again: %w", lockKey, err)
+				if len(hb.unhandled) > 0 {
+					err = errors.Join(err, c.requeue(ctx, lockKey, hb.unhandled))
+				}
+				return err
 			}
 			fn = func(hb *heartbeat) error {
 				if c.dispatchBatch(ctx, hb, a, left); len(hb.unhandled) > 0 {
@@ -268,35 +272,21 @@ func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock,
 }
 
 // requeue puts messages back in the queue when Shutdown has cancelled ctx,
-// for another process or the next start to handle. They go before those that
-// were queued after them, because the last message of a thread is the one
-// that its handler gets.
+// for another process or the next start to handle. They go behind those that
+// were queued meanwhile: taking these out to restore the order could lose
+// them if the store is slow. So a thread's handler may get the older message
+// as the newest, with the newer one in Thread.Skipped.
 func (c *Chat) requeue(ctx context.Context, lockKey string, messages []*Message) error {
-	if len(messages) == 0 {
-		return nil
-	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	var entries []QueueEntry
+	cc := c.cfg.Concurrency
+	depth, err := c.state.QueueDepth(ctx, lockKey)
+	errs := []error{err}
 	for _, m := range messages {
 		now := time.Now()
-		ttl := c.cfg.Concurrency.QueueEntryTTL + c.cfg.Concurrency.Debounce
-		entries = append(entries, QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(ttl)})
-	}
-	var errs []error
-	for {
-		later, err := c.state.Dequeue(ctx, lockKey)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("chat: dequeueing %s: %w", lockKey, err))
-		}
-		if later == nil {
-			break
-		}
-		entries = append(entries, *later)
-	}
-	for _, e := range entries {
-		if _, err := c.state.Enqueue(ctx, lockKey, e, c.cfg.Concurrency.MaxQueueSize+len(entries)); err != nil {
-			errs = append(errs, fmt.Errorf("chat: queueing %s again: %w", lockKey, err))
+		e := QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(cc.QueueEntryTTL + cc.Debounce)}
+		if _, err := c.state.Enqueue(ctx, lockKey, e, max(cc.MaxQueueSize, depth)+len(messages)); err != nil {
+			errs = append(errs, fmt.Errorf("chat: queueing message %s again: %w", m.ID, err))
 		}
 	}
 	return errors.Join(errs...)

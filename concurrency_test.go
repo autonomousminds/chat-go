@@ -275,7 +275,7 @@ func TestShutdownPutsDequeuedMessagesBack(t *testing.T) {
 					}
 					queued = append(queued, e.Message.Text)
 				}
-				if want := []string{"c", "c2"}; !slices.Equal(queued, want) {
+				if want := []string{"c2", "c"}; !slices.Equal(queued, want) {
 					t.Errorf("the queue has %q, want %q", queued, want)
 				}
 				if got := turns.sorted(); !slices.Equal(got, []string{"a", "b"}) {
