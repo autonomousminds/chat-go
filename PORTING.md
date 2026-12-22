@@ -173,7 +173,15 @@ WhatsApp differs from the TypeScript adapter in these ways:
   of every row are used, not only the first row's. A body over 1,024
   characters is sent as text before the buttons instead of being cut.
 - Card text escapes only the characters that would format it, since WhatsApp
-  shows the backslash, and a card that captions a file keeps its images.
+  shows the backslash, and a card that captions a file keeps its images. The
+  Markdown of a `card.Text` becomes WhatsApp's markup.
+- A code block loses its language, which WhatsApp would show as code.
+  Formatting inside a word (`**un**do`) loses its markers and formatting over
+  several lines has them on each, since WhatsApp would show them otherwise.
+- An image, video or sound in a format WhatsApp has no such message for, such
+  as a GIF, is sent as a document, also when only its name or bytes tell.
+  Meta does not list such documents as supported, so it may refuse them. A
+  WebP is sent as an image, which Meta now takes.
 - A code block that is split over two messages is closed and opened again.
 - Links are written "label (url)", since WhatsApp shows `[label](url)` as it
   is.
@@ -249,6 +257,9 @@ Twilio, not yet ported or different on purpose:
   row of buttons, and a template deleted from the account is made again.
 - A card sent as text lists the URLs of its link buttons, and keeps stars
   that are not emphasis.
+- `OpenDM` keeps both addresses on one channel: a `whatsapp:` user is reached
+  from the `whatsapp:` form of `PhoneNumber`, and an `rcs:` user from the
+  Messaging Service or RCS agent.
 - A webhook signature is accepted for the URL with and without its port, as
   Twilio's own SDKs do. A WhatsApp user's profile name is their `FullName`.
 - Credentials as functions (rotating tokens); the Go config takes strings.
@@ -350,8 +361,12 @@ GitHub, not yet ported or different on purpose:
   alerts and footnotes survive.
 - Cards, here and for GitLab and Linear, end their lines with hard breaks and
   escape literal text further: HTML, code, whatever would start a heading,
-  list or quote, and a slash that would start a GitLab quick action. Tables
-  keep their column alignment, and cells beyond the header.
+  list or quote, and a slash that would start a GitLab quick action. An
+  address next to an escaped character is written as a link, since GitHub
+  takes the backslash as part of a bare one. Tables keep their column
+  alignment, and cells beyond the header; as in TypeScript, Markdown and HTML
+  in a cell stay live.
+- An address such as `https://example.com/@name` is not a mention of `name`.
 
 GitLab, not yet ported or different on purpose:
 
@@ -632,6 +647,8 @@ Go additions beyond the TypeScript SDK:
   row, and shows two).
 - Twilio, Messenger and Instagram split text over their limit instead of
   cutting it, at spaces when there is no line break.
+- On WhatsApp, Twilio, Messenger and Instagram a disabled button is not sent as
+  one that can be pressed.
 - On WhatsApp, Twilio, Messenger and Instagram, when one of several messages
   fails, the last one sent is returned with the error. When a stream fails,
   the text that had arrived is sent and returned with the stream's error.

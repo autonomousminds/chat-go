@@ -11,6 +11,7 @@ import (
 	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/internal/wamarkup"
+	"github.com/autonomousminds/chat-go/markdown"
 )
 
 // WhatsApp's limits on interactive messages.
@@ -187,9 +188,9 @@ func childText(child card.Child) []string {
 		case card.Bold:
 			return []string{bold(c.Content)}
 		case card.Muted:
-			return []string{"_" + wamarkup.Escape(c.Content, "_", "_") + "_"}
+			return []string{wamarkup.Wrap(wamarkup.Escape(c.Content, "_", "_"), "_")}
 		}
-		return []string{escape(c.Content)}
+		return []string{RenderMarkdown(markdown.Parse(c.Content))}
 	case card.Fields:
 		lines := make([]string, len(c))
 		for i, f := range c {
@@ -237,12 +238,12 @@ func childText(child card.Child) []string {
 // up.
 func monospace(c card.Child) string { return "```\n" + card.ChildFallbackText(c) + "\n```" }
 
-// plainText renders the text of an element without formatting, or "" for
-// buttons and dividers.
+// plainText renders the text of an element for an interactive body, without
+// the formatting of its style, or "" for buttons and dividers.
 func plainText(child card.Child) string {
 	switch c := child.(type) {
 	case card.Text:
-		return c.Content
+		return RenderMarkdown(markdown.Parse(c.Content))
 	case card.Fields:
 		lines := make([]string, len(c))
 		for i, f := range c {
@@ -297,13 +298,13 @@ func envelope(c *card.Card, kind, body string, conv func(string) string) *Intera
 	return in
 }
 
-// replyButtons returns the card's first three buttons. Link buttons cannot
-// be reply buttons.
+// replyButtons returns the card's first three buttons that can be pressed.
+// Link buttons cannot be reply buttons.
 func replyButtons(c *card.Card) []card.Button {
 	var buttons []card.Button
 	for _, actions := range allActions(c.Children) {
 		for _, a := range actions {
-			if b, ok := a.(card.Button); ok && b.ID != "" {
+			if b, ok := a.(card.Button); ok && b.ID != "" && !b.Disabled {
 				buttons = append(buttons, b)
 			}
 		}
@@ -390,7 +391,7 @@ func allActions(children []card.Child) []card.Actions {
 }
 
 // bold writes s as bold text.
-func bold(s string) string { return "*" + wamarkup.Escape(s, "*", "*") + "*" }
+func bold(s string) string { return wamarkup.Wrap(wamarkup.Escape(s, "*", "*"), "*") }
 
 // escape writes s as unformatted text.
 func escape(s string) string { return wamarkup.Escape(s, "\n", "\n") }

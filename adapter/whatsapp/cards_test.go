@@ -29,6 +29,8 @@ func TestCardText(t *testing.T) {
 		}}, "*Pic*\n\nhttps://example.com/a.png\n\nB: https://example.com/b.png\n\n---\n\n_end_"},
 		{"escaping", &card.Card{Title: "a*b", Children: []card.Child{card.Text{Content: "snake_case ~x~", Style: card.Bold}}},
 			"*a*b*\n\n*snake_case \\~x\\~*"},
+		{"markdown", &card.Card{Children: []card.Child{card.Text{Content: "**Total:** 5\n- [Docs](https://x.dev)"}}}, "*Total:* 5\n\n- Docs (https://x.dev)"},
+		{"bold lines", &card.Card{Children: []card.Child{card.Text{Content: "a\nb", Style: card.Bold}}}, "*a*\n*b*"},
 		{"link and table", &card.Card{Children: []card.Child{
 			card.Link{Label: "Docs", URL: "https://x.dev"}, card.Table{Headers: []string{"A"}, Rows: [][]string{{"1"}}},
 		}}, "Docs: https://x.dev\n\n```\n" + card.ChildFallbackText(card.Table{Headers: []string{"A"}, Rows: [][]string{{"1"}}}) + "\n```"},
@@ -57,6 +59,8 @@ func TestRenderCard(t *testing.T) {
 			card.Button{ID: "1", Label: "One"}, card.Button{ID: "2", Label: "Two"}, card.Button{ID: "3", Label: "Three"}, card.Button{ID: "4", Label: "Four"},
 		}}}, CardOptions{},
 			`{"type":"button","body":{"text":"Please choose an option"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"1\"}","title":"One"}},{"type":"reply","reply":{"id":"chat:{\"a\":\"2\"}","title":"Two"}},{"type":"reply","reply":{"id":"chat:{\"a\":\"3\"}","title":"Three"}}]}}`},
+		{"markdown in the body", &card.Card{Children: []card.Child{card.Text{Content: "**Total:** 5"}, card.Actions{card.Button{ID: "1", Label: "One"}}}}, CardOptions{},
+			`{"type":"button","body":{"text":"*Total:* 5"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"1\"}","title":"One"}}]}}`},
 		{"link buttons listed in the body", &card.Card{Children: []card.Child{card.Text{Content: "Pick one"}, card.Actions{
 			card.Button{ID: "approve", Label: "Approve"}, card.LinkButton{Label: "Docs", URL: "https://example.com/docs"},
 		}}}, CardOptions{},
@@ -92,6 +96,14 @@ func TestRenderCard(t *testing.T) {
 		if string(got) != tt.want || text != "" {
 			t.Errorf("%s:\n got %s\nwant %s", tt.name, got, tt.want)
 		}
+	}
+}
+
+func TestDisabledButtonsCannotBePressed(t *testing.T) {
+	c := &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "off", Label: "Off", Disabled: true}, card.Button{ID: "on", Label: "On"}}}}
+	in, _ := RenderCard(c, CardOptions{})
+	if in == nil || len(in.Action.Buttons) != 1 || in.Action.Buttons[0].Reply.Title != "On" {
+		t.Errorf("RenderCard = %+v", in)
 	}
 }
 

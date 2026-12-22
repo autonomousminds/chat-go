@@ -195,17 +195,32 @@ func (a *Adapter) RenderMarkdown(root *markdown.Root) string { return RenderMark
 
 // OpenDM returns the thread ID of a conversation with a user, an E.164
 // phone number or a "whatsapp:" or "rcs:" address, from the configured
-// PhoneNumber, else MessagingServiceSID, else RCSSenderID.
+// PhoneNumber, else MessagingServiceSID, else RCSSenderID. An "rcs:" address
+// is reached from the MessagingServiceSID or RCSSenderID first, as inbound RCS
+// is. Between a phone number and a "whatsapp:" address the conversation is on
+// WhatsApp.
 func (a *Adapter) OpenDM(_ context.Context, userID string) (string, error) {
-	sender := cmp.Or(a.cfg.PhoneNumber, a.cfg.MessagingServiceSID)
-	if sender == "" && a.cfg.RCSSenderID != "" {
-		sender = rcsAddress(a.cfg.RCSSenderID)
+	rcsSender := ""
+	if a.cfg.RCSSenderID != "" {
+		rcsSender = rcsAddress(a.cfg.RCSSenderID)
+	}
+	sender := cmp.Or(a.cfg.PhoneNumber, a.cfg.MessagingServiceSID, rcsSender)
+	if IsRCSAddress(userID) {
+		sender = cmp.Or(a.cfg.MessagingServiceSID, rcsSender, a.cfg.PhoneNumber)
 	}
 	if sender == "" {
 		return "", errors.New("twilio: OpenDM needs Config.PhoneNumber, MessagingServiceSID or RCSSenderID")
 	}
 	if userID == "" {
 		return "", fmt.Errorf("twilio: empty user ID: %w", chat.ErrInvalidThreadID)
+	}
+	// Twilio refuses a message between two channels, and an inbound WhatsApp
+	// message has the prefix on both addresses.
+	switch {
+	case IsWhatsAppAddress(userID) && strings.HasPrefix(sender, "+"):
+		sender = whatsappPrefix + sender
+	case IsWhatsAppAddress(sender) && strings.HasPrefix(userID, "+"):
+		userID = whatsappPrefix + userID
 	}
 	return ThreadID{Sender: sender, Recipient: userID}.String(), nil
 }

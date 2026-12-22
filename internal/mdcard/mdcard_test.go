@@ -66,17 +66,17 @@ func TestRender(t *testing.T) {
 			// GitLab runs a line that starts with a quick action.
 			"quick actions in literal text",
 			&card.Card{Subtitle: "/close", Children: []card.Child{card.Fields{{Label: "Log", Value: "a/b\n/merge"}}}},
-			"\\/close\n\n**Log:** a/b\n\\/merge",
+			"\\/close\n\n**Log:** a/b  \n\\/merge",
 		},
 		{
 			"block markers in literal text",
 			&card.Card{Title: "Issues", Subtitle: "# 5 open", Children: []card.Child{card.Fields{{Label: "Log", Value: "1. a\n- b\n---"}}}},
-			"**Issues**  \n\\# 5 open\n\n**Log:** 1. a\n\\- b\n\\---",
+			"**Issues**  \n\\# 5 open\n\n**Log:** 1. a  \n\\- b  \n\\---",
 		},
 		{
 			"definitions and footnotes in literal text",
 			&card.Card{Subtitle: "[!NOTE]: https://example.com\n[^1]: a", Children: []card.Child{card.Fields{{Label: "a", Value: "[^1]"}}}},
-			"\\[!NOTE\\]: https://example.com\n\\[^1\\]: a\n\n**a:** \\[^1\\]",
+			"\\[!NOTE\\]: https://example.com  \n\\[^1\\]: a\n\n**a:** \\[^1\\]",
 		},
 		{
 			"no underline in a subtitle",
@@ -87,6 +87,46 @@ func TestRender(t *testing.T) {
 			"strikethrough, entities and addresses in a value",
 			&card.Card{Children: []card.Child{card.Fields{{Label: "a", Value: "~~x~~ &copy; https://a.b/x_y_z"}}}},
 			"**a:** \\~\\~x\\~\\~ \\&copy; https://a.b/x_y_z",
+		},
+		{
+			"Windows line ends",
+			&card.Card{Subtitle: "- a\r\n- b", Children: []card.Child{
+				card.Fields{{Label: "Log", Value: "a\r\n# b"}},
+				card.Text{Content: "a\r\n\r\nb", Style: card.Bold},
+			}},
+			"\\- a  \n\\- b\n\n**Log:** a  \n\\# b\n\n**a**\n\n**b**",
+		},
+		{
+			// GitHub takes a backslash that touches an address as part of it.
+			"escapes next to an address",
+			&card.Card{Title: "[https://a.b/c_d]", Children: []card.Child{
+				card.Fields{{Label: "a", Value: "*https://a.b/~c*, www.a.b[1] or https://a.b/c_d."}},
+				card.Link{Label: "[https://a.b]", URL: "https://c.d"},
+			}},
+			`**\[<https://a.b/c_d>\]**` + "\n\n" +
+				`**a:** \*<https://a.b/~c>\*, [www.a.b](http://www.a.b)\[1\] or https://a.b/c_d.` + "\n\n" +
+				`[\[https://a.b\]](https://c.d)`,
+		},
+		{
+			"parentheses in and around an address",
+			&card.Card{Title: "[https://a.b/c_(d)]", Subtitle: "*(see https://a.b/c)*"},
+			`**\[<https://a.b/c_(d)>\]**` + "  \n" + `\*(see <https://a.b/c>)\*`,
+		},
+		{
+			"punctuation at either end of an address",
+			&card.Card{Title: "[https://_a.b]", Subtitle: "https://a.b([c]) [http://...]"},
+			`**\[<https://_a.b>\]**` + "  \n" + `<https://a.b>(\[c\]) \[http://...\]`,
+		},
+		{
+			// GitHub does not show "**~ 5 min**" in bold.
+			"tilde at the start of a label",
+			&card.Card{Title: "~ 5 min", Children: []card.Child{card.Text{Content: "~ 5 min", Style: card.Muted}}},
+			"**\\~ 5 min**\n\n_\\~ 5 min_",
+		},
+		{
+			"label of a form input",
+			&card.Card{Children: []card.Child{card.TextInput{Label: "# of *seats*"}}},
+			`\# of \*seats\*`,
 		},
 		{
 			"labels on one line",
@@ -216,6 +256,7 @@ func TestMentionsUser(t *testing.T) {
 		{"name<br>@review[bot]", true},
 		{"name`example`@review[bot]", true},
 		{"@review`example`[bot]", false},
+		{"[@review[bot]](https://example.com)", true},
 		{"- first\n- @review[bot]", true},
 		{"> @review[bot]", false},
 		{"```\n@review[bot]\n```", false},
@@ -240,6 +281,9 @@ func TestMentionsUserNotALongerName(t *testing.T) {
 		"@milo.smith please":    false, // another GitLab user
 		"@milo/backend please":  false, // a team or group
 		"@milo-2":               false,
+		"https://a.b/@milo":     false,
+		"www.a.b/@milo":         false,
+		"[@milo](https://a.b)":  true,
 		"@milo.smith and @milo": true,
 		"@milo @milo.smith":     true,
 		"jane@milo.com":         false,
