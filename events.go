@@ -21,6 +21,10 @@ type ReactionEvent struct {
 	Added    bool
 	User     Author
 	Raw      any
+	// DeliveryID identifies this delivery of the event. When an adapter sets
+	// it, an event with an ID seen before is dropped, so a webhook that the
+	// platform sends again does not run handlers twice.
+	DeliveryID string
 }
 
 // MessageDeletedEvent is a message deletion. Platforms rarely send the
@@ -43,6 +47,8 @@ type ActionEvent struct {
 	// action did not come from a thread, such as from a Slack App Home.
 	Thread    *Thread
 	MessageID string
+	// Ephemeral reports that only User can see the message.
+	Ephemeral bool
 	// ActionID is the ID of the button or select.
 	ActionID string
 	// Value is the button's value or the selected option.
@@ -57,6 +63,8 @@ type ActionEvent struct {
 	TriggerID string
 	User      Author
 	Raw       any
+	// DeliveryID is as in ReactionEvent.
+	DeliveryID string
 
 	openModal func(m *card.Modal) (string, error)
 }
@@ -157,6 +165,8 @@ type SlashCommandEvent struct {
 	TriggerID string
 	User      Author
 	Raw       any
+	// DeliveryID is as in ReactionEvent.
+	DeliveryID string
 
 	openModal func(m *card.Modal) (string, error)
 }
@@ -296,11 +306,26 @@ type MemberJoinedChannelEvent struct {
 	InviterID string
 }
 
-func (e *AssistantThreadStartedEvent) EventAdapter() Adapter   { return e.Adapter }
-func (e *AssistantContextChangedEvent) EventAdapter() Adapter  { return e.Adapter }
-func (e *AgentSessionStoppedEvent) EventAdapter() Adapter      { return e.Adapter }
+// EventAdapter implements Event.
+func (e *AssistantThreadStartedEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *AssistantContextChangedEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *AgentSessionStoppedEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
 func (e *AgentSessionTitleChangedEvent) EventAdapter() Adapter { return e.Adapter }
-func (e *AppHomeOpenedEvent) EventAdapter() Adapter            { return e.Adapter }
-func (e *AppContextChangedEvent) EventAdapter() Adapter        { return e.Adapter }
-func (e *InstallationEvent) EventAdapter() Adapter             { return e.Adapter }
-func (e *MemberJoinedChannelEvent) EventAdapter() Adapter      { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *AppHomeOpenedEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *AppContextChangedEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *InstallationEvent) EventAdapter() Adapter { return e.Adapter }
+
+// EventAdapter implements Event.
+func (e *MemberJoinedChannelEvent) EventAdapter() Adapter { return e.Adapter }

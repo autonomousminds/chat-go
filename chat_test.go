@@ -3,6 +3,7 @@ package chat_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"regexp"
 	"slices"
@@ -360,14 +361,15 @@ func TestThreadState(t *testing.T) {
 func TestAbortTurnCancelsTheHandler(t *testing.T) {
 	ctx := context.Background()
 	a := chattest.New("test")
-	bot, _ := newBot(t, a, chat.Concurrency{})
+	errs := &errorLog{}
+	bot, _ := newBotWith(t, a, chat.Config{OnError: errs.add})
 	cause := make(chan error, 1)
 	started := make(chan struct{})
 	bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
 		close(started)
 		<-ctx.Done()
 		cause <- context.Cause(ctx)
-		return nil
+		return fmt.Errorf("asking the model: %w", ctx.Err())
 	})
 	a.Receive(ctx, "test:C1:T1", "work")
 	<-started
@@ -378,6 +380,9 @@ func TestAbortTurnCancelsTheHandler(t *testing.T) {
 		t.Errorf("cause = %v, want ErrTurnAborted", err)
 	}
 	shutdown(t, bot)
+	if got := errs.all(); len(got) != 1 || !errors.Is(got[0], chat.ErrTurnAborted) || !errors.Is(got[0], context.Canceled) {
+		t.Errorf("OnError got %v, want the handler's error marked as an aborted turn", got)
+	}
 }
 
 func TestThreadJSONRoundTrip(t *testing.T) {

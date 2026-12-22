@@ -3,6 +3,7 @@ package chat
 import (
 	"context"
 	"regexp"
+	"slices"
 )
 
 // MessageHandler handles a message. ctx is cancelled when the Chat shuts
@@ -153,12 +154,14 @@ func addKeyed[H any](c *Chat, list *[]keyed[H], key string, h H) {
 	*list = append(*list, keyed[H]{key, h})
 }
 
-// matching returns the handlers registered for key or for all keys.
-func matching[H any](c *Chat, list []keyed[H], match func(key string) bool) []H {
+// matching returns the handlers in list, one of c.handlers' fields, whose
+// key matches, and those registered for all keys. It takes a pointer so that
+// the list is read under the lock.
+func matching[H any](c *Chat, list *[]keyed[H], match func(key string) bool) []H {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var out []H
-	for _, k := range list {
+	for _, k := range *list {
 		if k.key == "" || match(k.key) {
 			out = append(out, k.handler)
 		}
@@ -166,10 +169,11 @@ func matching[H any](c *Chat, list []keyed[H], match func(key string) bool) []H 
 	return out
 }
 
-func snapshot[T any](c *Chat, list []T) []T {
+// snapshot returns a copy of list, one of c.handlers' fields.
+func snapshot[T any](c *Chat, list *[]T) []T {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return append([]T(nil), list...)
+	return slices.Clone(*list)
 }
 
 func equals(s string) func(string) bool { return func(k string) bool { return k == s } }

@@ -80,7 +80,7 @@ func (c *Client) Do(ctx context.Context, op, method, path string, body io.Reader
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		err := NewError(c.Adapter, op, resp.StatusCode, data)
-		if rl, ok := err.(*chat.RateLimitError); ok {
+		if rl, ok := errors.AsType[*chat.RateLimitError](err); ok {
 			if secs, perr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); perr == nil && secs > 0 {
 				rl.RetryAfter = time.Duration(secs) * time.Second
 			}

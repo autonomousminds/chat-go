@@ -185,7 +185,7 @@ func (a *Adapter) blockActions(ctx context.Context, host chat.Host, p *interacti
 			multiValues[action.ActionID] = optionValues(action.SelectedOptions)
 		}
 		host.ProcessAction(ctx, chat.ActionEvent{
-			Adapter: a, ThreadID: threadID, MessageID: messageID, ActionID: action.ActionID,
+			Adapter: a, ThreadID: threadID, MessageID: messageID, Ephemeral: p.Container != nil && p.Container.IsEphemeral, ActionID: action.ActionID,
 			Value: value, Values: single, MultiValues: nilIfEmpty(multiValues),
 			TriggerID: p.TriggerID, User: user, Raw: raw,
 		})

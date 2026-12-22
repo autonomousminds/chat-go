@@ -78,7 +78,9 @@ Known gaps, to close before calling the core complete:
 
 - A full port of `remend` (vercel/streamdown) for healing partial Markdown.
   `markdown.Heal` covers the common cases only.
-- Callback-URL receipts for buttons and modals.
+- `chat/workflow` (durable workflows) and the approvals built on it.
+- Per-installation isolation of state and locks, for one bot installed in
+  many workspaces.
 - Cancellation scopes beyond a single turn.
 - `ai.decide` (it needs the AI SDK's decision model). `history.channel.listThreadsWithMessages`
   is not ported (`Channel.Threads` then `Thread.Messages` does the same).
@@ -385,3 +387,26 @@ Go additions beyond the TypeScript SDK:
   caller's goroutine and return their error, for platforms whose reply is
   the response to the request (the web adapter). TypeScript's
   `processMessage` returns a promise the web adapter awaits.
+- A panic in a handler is recovered and reported as a `*PanicError`; it ends
+  that turn only. The TypeScript SDK gets this from promises.
+- `Shutdown` refuses new webhooks with a 503, and new events with
+  `ErrShutdown`, while it waits for the work already accepted.
+- `Thread.Post`, `Reply` and `Stream` return the message together with the
+  error when only part of it was sent. What goes wrong after a message is
+  out, such as recording its history, goes to `Config.OnError` instead.
+- `MessageFrom` returns the message being handled, for adapters that keep
+  request values in the context: a queued message is handled under the
+  context of the one before it.
+- An adapter can set `DeliveryID` on reactions, actions and slash commands
+  to have redelivered ones dropped, as messages are.
+- A button's callback and its receipt have the choices of multi-value inputs
+  (`multiValues`), and no message ID for an ephemeral message, whose ID on
+  Slack holds the URL that changes it. `ActionEvent.Ephemeral` marks those.
+- A modal that a submission is answered with can have its own
+  `CallbackURL`.
+- `MergeState` takes a short lock, so that concurrent calls keep each
+  other's fields.
+- `Concurrency.MaxLockLifetime` limits each handler and not the whole time
+  that a busy thread's queue is being drained.
+- A stream that fails before any text arrived removes its placeholder.
+- Paging goes on past an empty page that has a next cursor.

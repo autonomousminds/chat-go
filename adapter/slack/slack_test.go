@@ -284,6 +284,121 @@ func TestStreamContinuesALongReplyInANewMessage(t *testing.T) {
 	}
 }
 
+func TestStreamWaitsOutARateLimit(t *testing.T) {
+	b := newTestBot(t, Config{})
+	refused := false
+	b.api.respond("chat.appendStream", func(url.Values) any {
+		if !refused {
+			refused = true
+			return tooManyRequests{}
+		}
+		return map[string]any{"ok": true}
+	})
+	text := strings.Repeat("One line of a long reply.\n", 40)
+	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(text), chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !refused {
+		t.Fatal("chat.appendStream was not called")
+	}
+	stops := b.api.callsTo("chat.stopStream")
+	if len(stops) != 1 {
+		t.Fatalf("chat.stopStream called %d times, want 1", len(stops))
+	}
+	// The refused call is recorded too, so count the reply's last line.
+	if got := b.api.streamedText(); !strings.HasSuffix(got, "One line of a long reply.\n") {
+		t.Errorf("streamed text ends in %q", got[max(0, len(got)-40):])
+	}
+}
+
+// The reply is in the thread although Slack failed to end it.
+func TestStreamThatCannotBeStoppedReturnsItsMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("chat.stopStream", func(url.Values) any { return map[string]any{"ok": false, "error": "internal_error"} })
+	text := strings.Repeat("One line of a long reply.\n", 40)
+	sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(text), chat.StreamOptions{})
+	if platformCode(err) != "internal_error" || sent == nil || sent.ID == "" {
+		t.Errorf("Stream = %+v, %v; want the message and Slack's error", sent, err)
+	}
+}
+
+func TestStreamThatFailsKeepsWhatArrived(t *testing.T) {
+	errModel := errors.New("model overloaded")
+	text := strings.Repeat("One line of a long reply.\n", 40) + "and half a"
+	tests := []struct {
+		name    string
+		text    string
+		respond map[string]string // Slack's error for a method
+		posted  bool              // by post-and-edit
+		none    bool              // nothing is left in the thread
+	}{
+		{name: "long", text: text},
+		{name: "still in the buffer", text: "Half a sen"},
+		{name: "nothing arrived", none: true},
+		{name: "fallen back", text: text, respond: map[string]string{"chat.startStream": "feature_not_enabled"}, posted: true},
+		{name: "stopped by the user", text: text, respond: map[string]string{"chat.stopStream": "stopped_by_user"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			for method, code := range tt.respond {
+				b.api.respond(method, func(url.Values) any { return map[string]any{"ok": false, "error": code} })
+			}
+			chunks := func(yield func(chat.StreamChunk, error) bool) {
+				stopped := false
+				words(tt.text)(func(c chat.StreamChunk, err error) bool {
+					stopped = !yield(c, err)
+					return !stopped
+				})
+				if !stopped {
+					yield(chat.StreamChunk{}, errModel)
+				}
+			}
+			sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{FeedbackButtons: true})
+			if !errors.Is(err, errModel) {
+				t.Errorf("error = %v, want the model's", err)
+			}
+			if tt.none {
+				if sent != nil || len(b.api.callsTo("chat.startStream")) != 0 {
+					t.Errorf("sent = %+v, want nothing", sent)
+				}
+				return
+			}
+			if sent == nil {
+				t.Fatal("no message returned with the error")
+			}
+			if tt.posted {
+				edits := b.api.callsTo("chat.update")
+				if len(edits) == 0 || edits[len(edits)-1].Args.Get("markdown_text") != tt.text {
+					t.Errorf("edits = %v, want the last one to hold the whole text", edits)
+				}
+				return
+			}
+			if got := b.api.streamedText(); got != tt.text {
+				t.Errorf("streamed %d bytes, want all %d that arrived", len(got), len(tt.text))
+			}
+			stops := b.api.callsTo("chat.stopStream")
+			if len(stops) != 1 || stops[0].Args.Has("blocks") {
+				t.Errorf("stopStream calls = %v, want one without feedback buttons", stops)
+			}
+		})
+	}
+}
+
+func TestStreamResolvesAMentionSplitAcrossChunks(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.mustServe(b.signedJSON(mentionEvent("Ev1", "hi")))
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk("Thanks @al"), nil) && yield(chat.TextChunk("ice for this"), nil)
+	}
+	if _, err := b.adapter.Stream(t.Context(), "slack:C1:1700000000.000100", chunks, chat.StreamOptions{RecipientUserID: "U1", RecipientTeamID: "T0"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.api.streamedText(); got != "Thanks <@U1> for this" {
+		t.Errorf("streamed %q, want a mention of Alice", got)
+	}
+}
+
 const testSigningSecret = "test-signing-secret"
 
 // testBot is a Chat with a Slack adapter that talks to a fake Slack API.
@@ -430,12 +545,20 @@ func newFakeSlack(t *testing.T) *fakeSlack {
 		if m, ok := res.(map[string]any); ok && method == "chat.startStream" && m["ok"] == true && n > 1 {
 			m["ts"] = "1700000000.00090" + strconv.Itoa(n)
 		}
+		if _, ok := res.(tooManyRequests); ok {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(res)
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
 }
+
+// tooManyRequests is a response that refuses the call with HTTP 429.
+type tooManyRequests struct{}
 
 func (f *fakeSlack) respond(method string, h func(url.Values) any) {
 	f.mu.Lock()

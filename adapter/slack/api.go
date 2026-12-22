@@ -15,6 +15,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // DefaultAPIURL is the base URL of the Slack Web API.
@@ -59,7 +60,9 @@ type Response struct {
 // the context (see WithToken) or from the adapter's Config.
 //
 // A response with ok false returns a *chat.PlatformError whose Code is
-// Slack's error, such as "channel_not_found". HTTP 429 returns a
+// Slack's error, such as "channel_not_found". A call refused because of a
+// rate limit is made again after the wait Slack asks for; when that would
+// take more than a couple of minutes, or outlast ctx, Call returns a
 // *chat.RateLimitError.
 func (c *Client) Call(ctx context.Context, method string, args Args, out any) error {
 	token, err := c.tokenFor(ctx)
@@ -73,6 +76,12 @@ func (c *Client) Call(ctx context.Context, method string, args Args, out any) er
 // Authorization header, for methods such as oauth.v2.access that
 // authenticate with the app's client secret.
 func (c *Client) call(ctx context.Context, method string, args Args, out any, token string) error {
+	return retry.Do(ctx, func(ctx context.Context) error {
+		return c.callOnce(ctx, method, args, out, token)
+	})
+}
+
+func (c *Client) callOnce(ctx context.Context, method string, args Args, out any, token string) error {
 	form, err := encodeArgs(args)
 	if err != nil {
 		return &chat.PlatformError{Adapter: "slack", Op: method, Err: err}
@@ -111,7 +120,7 @@ func (c *Client) call(ctx context.Context, method string, args Args, out any, to
 		}
 		perr := &chat.PlatformError{Adapter: "slack", Op: method, Code: code, StatusCode: resp.StatusCode}
 		if code == "ratelimited" {
-			return &chat.RateLimitError{Err: perr}
+			return &chat.RateLimitError{RetryAfter: retryAfter(resp.Header.Get("Retry-After")), Err: perr}
 		}
 		return perr
 	}
@@ -281,9 +290,9 @@ func (c *Client) awaitShare(ctx context.Context, fileID, channelID string) (stri
 	return "", nil
 }
 
-// fetchFile downloads a file Slack hosts. It sends the token only to
-// Slack's own file hosts.
-func (c *Client) fetchFile(ctx context.Context, fileURL string) ([]byte, error) {
+// fetchFile opens a file Slack hosts for reading; the caller closes it. It
+// sends the token only to Slack's own file hosts.
+func (c *Client) fetchFile(ctx context.Context, fileURL string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
 	if err != nil {
 		return nil, err
@@ -299,11 +308,11 @@ func (c *Client) fetchFile(ctx context.Context, fileURL string) ([]byte, error) 
 	if err != nil {
 		return nil, &chat.PlatformError{Adapter: "slack", Op: "files.fetch", Err: err}
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
 		return nil, &chat.PlatformError{Adapter: "slack", Op: "files.fetch", StatusCode: resp.StatusCode}
 	}
-	return io.ReadAll(resp.Body)
+	return resp.Body, nil
 }
 
 // postResponseURL posts payload to an interaction's response_url, which

@@ -1,0 +1,869 @@
+package chat_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"iter"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/chattest"
+	"github.com/autonomousminds/chat-go/state/memory"
+)
+
+func TestPostSucceedsWhenWhatFollowsFails(t *testing.T) {
+	ctx := t.Context()
+	a := newFullAdapter()
+	a.TraitsValue.PersistThreadHistory = true
+	a.stopTypingErr = errPlatform
+	errs := &errorLog{}
+	bot, _ := newFullBot(t, a, chat.Config{State: brokenHistory{memory.New()}, OnError: errs.add})
+	th := thread(t, bot, "test:C1:T1")
+	if err := th.StartTyping(ctx, "Thinking"); err != nil {
+		t.Fatal(err)
+	}
+	sent, err := th.Post(ctx, chat.Text("hi"))
+	if err != nil || sent == nil || sent.Text != "hi" {
+		t.Fatalf("Post = %v, %v; the message is out, so want it and no error", sent, err)
+	}
+	got := errs.all()
+	if len(got) != 2 || !errors.Is(got[0], errPlatform) || !errors.Is(got[1], errStore) {
+		t.Errorf("OnError got %v, want the typing and the history failure", got)
+	}
+}
+
+// Platforms split long messages, so a send can fail part-way.
+func TestPartialSendReturnsTheMessageAndTheError(t *testing.T) {
+	ctx := t.Context()
+	a := newFullAdapter()
+	a.sendErr = errPlatform
+	a.TraitsValue.PersistThreadHistory = true
+	bot, state := newFullBot(t, a, chat.Config{})
+	th := thread(t, bot, "test:C1:T1")
+	ch, _ := bot.Channel("test:C1")
+	for name, send := range map[string]func() (*chat.PostedMessage, error){
+		"Post":         func() (*chat.PostedMessage, error) { return th.Post(ctx, chat.Text("hi")) },
+		"Reply":        func() (*chat.PostedMessage, error) { return th.Reply(ctx, &chat.Message{ID: "m1"}, chat.Text("hi")) },
+		"Channel.Post": func() (*chat.PostedMessage, error) { return ch.Post(ctx, chat.Text("hi")) },
+		"Stream": func() (*chat.PostedMessage, error) {
+			return th.Stream(ctx, chat.TextChunks(text("hi")), chat.StreamOptions{})
+		},
+	} {
+		sent, err := send()
+		if !errors.Is(err, errPlatform) || sent == nil || sent.Text != "hi" {
+			t.Errorf("%s = %v, %v; want what was sent and the error", name, sent, err)
+		}
+	}
+	// Nobody knows which part went out, so the history leaves it out. What a
+	// stream sent is known.
+	if ms, err := chat.ThreadHistory(ctx, state, th.ID(), 0); err != nil || len(ms) != 1 {
+		t.Errorf("history has %d messages, %v; want the stream's only", len(ms), err)
+	}
+	a.delivered = "the **first** half"
+	if sent, err := th.Post(ctx, chat.Text("both halves")); !errors.Is(err, errPlatform) || sent.Text != "the first half" {
+		t.Errorf("Post = %v, %v; want the part the adapter says it sent", sent, err)
+	}
+	if ms, err := chat.ThreadHistory(ctx, state, th.ID(), 1); err != nil || ms[0].Text != "the first half" {
+		t.Errorf("history ends with %v, %v; want the part that was sent", ms, err)
+	}
+	a.nothingSent = true
+	for name, send := range map[string]func() (*chat.PostedMessage, error){
+		"Post":         func() (*chat.PostedMessage, error) { return th.Post(ctx, chat.Text("hi")) },
+		"Reply":        func() (*chat.PostedMessage, error) { return th.Reply(ctx, &chat.Message{ID: "m1"}, chat.Text("hi")) },
+		"Channel.Post": func() (*chat.PostedMessage, error) { return ch.Post(ctx, chat.Text("hi")) },
+		"Stream": func() (*chat.PostedMessage, error) {
+			return th.Stream(ctx, chat.TextChunks(text("hi")), chat.StreamOptions{})
+		},
+	} {
+		if sent, err := send(); !errors.Is(err, errPlatform) || sent != nil {
+			t.Errorf("%s = %v, %v; want no message and the error", name, sent, err)
+		}
+	}
+}
+
+func TestFallbackStream(t *testing.T) {
+	errModel := errors.New("model overloaded")
+	none := ""
+	tests := []struct {
+		name        string
+		chunks      []string
+		err         error
+		placeholder *string
+		posts       []string
+		final       string // the last edit; "" when there is none
+		deleted     int
+	}{
+		{name: "replaces the placeholder", chunks: []string{"Hello ", "**you**"}, posts: []string{"..."}, final: "Hello **you**"},
+		{name: "without a placeholder", chunks: []string{"\n", "Hi"}, placeholder: &none, posts: []string{"\nHi"}},
+		{name: "keeps what arrived", chunks: []string{"Half"}, err: errModel, posts: []string{"..."}, final: "Half"},
+		{name: "removes a placeholder nothing replaced", err: errModel, posts: []string{"..."}, deleted: 1},
+		{name: "posts nothing when nothing arrived", err: errModel, placeholder: &none},
+		{name: "blanks the placeholder of an empty reply", posts: []string{"..."}, final: " "},
+		{name: "posts an empty reply", placeholder: &none, posts: []string{" "}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := chattest.New("test")
+			bot, _ := newBot(t, a, chat.Concurrency{})
+			chunks := func(yield func(string, error) bool) {
+				for _, c := range tt.chunks {
+					if !yield(c, nil) {
+						return
+					}
+				}
+				if tt.err != nil {
+					yield("", tt.err)
+				}
+			}
+			sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(chunks), chat.StreamOptions{Placeholder: tt.placeholder, UpdateInterval: time.Hour})
+			if !errors.Is(err, tt.err) || (tt.err == nil) != (err == nil) {
+				t.Errorf("error = %v, want %v", err, tt.err)
+			}
+			if gone := tt.err != nil && len(tt.chunks) == 0; (sent == nil) != gone {
+				t.Errorf("message = %v", sent)
+			}
+			if got := contents(a.Posts()); !slices.Equal(got, tt.posts) {
+				t.Errorf("posts = %q, want %q", got, tt.posts)
+			}
+			final := ""
+			if e := contents(a.Edits()); len(e) > 0 {
+				final = e[len(e)-1]
+			}
+			if final != tt.final || len(a.Deletes()) != tt.deleted {
+				t.Errorf("last edit = %q, %d deletes; want %q, %d", final, len(a.Deletes()), tt.final, tt.deleted)
+			}
+		})
+	}
+}
+
+func TestFallbackStreamSurvivesFailingEdits(t *testing.T) {
+	a := newFullAdapter()
+	a.noStreaming = true
+	bot, _ := newFullBot(t, a, chat.Config{StreamingUpdateInterval: time.Millisecond})
+	edits := func() int { a.mu.Lock(); defer a.mu.Unlock(); return a.editCalls }
+	setErr := func(err error) { a.mu.Lock(); defer a.mu.Unlock(); a.editErr = err }
+	setErr(errPlatform)
+	chunks := func(yield func(string, error) bool) {
+		if !yield("One.\n\n", nil) {
+			return
+		}
+		waitFor(t, func() bool { return edits() >= 2 }) // it tries again
+		setErr(&chat.RateLimitError{RetryAfter: time.Hour})
+		n := edits()
+		waitFor(t, func() bool { return edits() > n })
+		n = edits()
+		time.Sleep(20 * time.Millisecond)
+		if got := edits(); got > n {
+			t.Errorf("%d edits while rate limited", got-n)
+		}
+		setErr(nil)
+		yield("Two.", nil)
+	}
+	sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(chunks), chat.StreamOptions{})
+	if err != nil || sent.Text != "One.\n\nTwo." && sent.Text != "One.\nTwo." {
+		t.Errorf("Stream = %+v, %v", sent, err)
+	}
+}
+
+func TestCancelledStreamKeepsWhatArrived(t *testing.T) {
+	a := chattest.New("test")
+	bot, _ := newBot(t, a, chat.Concurrency{})
+	errStop := errors.New("user pressed stop")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	// Like a model client called with ctx, chunks stops waiting when it ends.
+	chunks := func(yield func(string, error) bool) {
+		if yield("Half an ans", nil) {
+			cancel(errStop)
+			<-ctx.Done()
+			yield("", ctx.Err())
+		}
+	}
+	sent, err := thread(t, bot, "test:C1:T1").Stream(ctx, chat.TextChunks(chunks), chat.StreamOptions{})
+	if !errors.Is(err, errStop) || sent == nil || sent.Text != "Half an ans" {
+		t.Errorf("Stream = %v, %v; want the text so far and why it stopped", sent, err)
+	}
+}
+
+func TestNativeStream(t *testing.T) {
+	a := newFullAdapter()
+	bot, _ := newFullBot(t, a, chat.Config{})
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.StreamChunk{Reasoning: "hmm"}, nil) && yield(chat.TextChunk("Hi"), nil)
+	}
+	for _, reasoning := range []bool{false, true} {
+		a.TraitsValue.ReasoningChunks = reasoning
+		a.streamed = nil
+		sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chunks, chat.StreamOptions{})
+		if err != nil || sent.Text != "Hi" {
+			t.Fatalf("Stream = %v, %v", sent, err)
+		}
+		if got := len(a.streamed); got != 1 && !reasoning || got != 2 && reasoning {
+			t.Errorf("adapter that shows reasoning=%v got %v", reasoning, a.streamed)
+		}
+	}
+	if len(a.Posts()) != 0 {
+		t.Error("a streaming adapter was also asked to post")
+	}
+}
+
+func TestInvalidMessagesAreRefused(t *testing.T) {
+	ctx := t.Context()
+	a := newFullAdapter()
+	bot, _ := newFullBot(t, a, chat.Config{})
+	th := thread(t, bot, "test:C1:T1")
+	ch, _ := bot.Channel("test:C1")
+	for _, m := range []chat.PostableMessage{{}, {Text: "a", Markdown: "b"}} {
+		_, postErr := th.Post(ctx, m)
+		_, replyErr := th.Reply(ctx, &chat.Message{ID: "m1"}, m)
+		_, channelErr := ch.Post(ctx, m)
+		_, _, ephemeralErr := th.PostEphemeral(ctx, "U1", m, true)
+		_, scheduleErr := th.Schedule(ctx, m, time.Now().Add(time.Hour))
+		_, editErr := th.Posted(&chat.Message{ID: "m1"}).Edit(ctx, m)
+		for _, err := range []error{postErr, replyErr, channelErr, ephemeralErr, scheduleErr, editErr} {
+			if err == nil || !strings.Contains(err.Error(), "exactly one of") {
+				t.Errorf("%+v: error = %v", m, err)
+			}
+		}
+	}
+	if len(a.Posts()) != 0 {
+		t.Errorf("posted %v", a.Posts())
+	}
+	if _, err := th.Post(ctx, chat.PostableMessage{Files: []chat.FileUpload{{Filename: "a.txt"}}}); err != nil {
+		t.Errorf("a message of files only: %v", err)
+	}
+}
+
+func TestReply(t *testing.T) {
+	a := newFullAdapter()
+	bot, _ := newFullBot(t, a, chat.Config{})
+	th := thread(t, bot, "test:C1:T1")
+	target := &chat.Message{ID: "m1", ThreadID: "test:C1:T1"}
+	sent, err := th.Reply(t.Context(), target, chat.Text("yes"))
+	if err != nil || sent.ReplyTo != target || !slices.Equal(a.calls, []string{"reply test:C1:T1 m1"}) {
+		t.Errorf("Reply = %+v, %v; calls %q", sent, err, a.calls)
+	}
+	if _, err := th.Reply(t.Context(), &chat.Message{ID: "m1", ThreadID: "test:C2:T1"}, chat.Text("yes")); err == nil {
+		t.Error("replied to a message of another thread")
+	}
+}
+
+func TestPostedMessage(t *testing.T) {
+	ctx := t.Context()
+	a := chattest.New("test")
+	bot, _ := newBot(t, a, chat.Concurrency{})
+	sent, err := thread(t, bot, "test:C1:T1").Post(ctx, chat.Text("one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited, err := sent.Edit(ctx, chat.Markdown("**two**"))
+	if err != nil || edited.Text != "two" || edited.ID != sent.ID || !edited.Metadata.Edited || !edited.Metadata.DateSent.Equal(sent.Metadata.DateSent) {
+		t.Errorf("Edit = %+v, %v", edited, err)
+	}
+	if err := errors.Join(sent.AddReaction(ctx, chat.EmojiPizza), sent.RemoveReaction(ctx, chat.EmojiPizza), sent.Delete(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Reactions(); !slices.Equal(got, []string{"+pizza", "-pizza"}) || !slices.Equal(a.Deletes(), []string{sent.ID}) {
+		t.Errorf("reactions %q, deletes %q", got, a.Deletes())
+	}
+	if !sent.Author.IsMe || sent.Author.IsBot != chat.Bot || sent.Author.UserName != "bot" {
+		t.Errorf("author = %+v", sent.Author)
+	}
+}
+
+func TestPostEphemeral(t *testing.T) {
+	ctx := t.Context()
+	full := newFullAdapter()
+	bot, _ := newFullBot(t, full, chat.Config{})
+	ch, _ := bot.Channel("test:C1")
+	if sent, dm, err := ch.PostEphemeral(ctx, "U1", chat.Text("psst"), true); err != nil || dm || sent.ID != "eph" {
+		t.Errorf("PostEphemeral = %v, %v, %v", sent, dm, err)
+	}
+
+	a := &dmAdapter{Adapter: chattest.New("test")}
+	bot, _ = newBotWithAdapter(t, a)
+	th := thread(t, bot, "test:C1:T1")
+	if _, _, err := th.PostEphemeral(ctx, "U1", chat.Text("psst"), false); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("without a fallback: %v", err)
+	}
+	c := chat.CardMessage(&card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", CallbackURL: "https://example.com"}}}})
+	_, dm, err := th.PostEphemeral(ctx, "U1", c, true)
+	if posts := a.Posts(); err != nil || !dm || len(posts) != 1 || posts[0].ThreadID != "test:DU1:" {
+		t.Errorf("fallback: dm=%v, %v, posts %v", dm, err, posts)
+	}
+	if _, _, err := th.PostEphemeral(ctx, "nobody", c, true); !errors.Is(err, errPlatform) {
+		t.Errorf("unknown user: %v", err)
+	}
+}
+
+func TestOptionalFeatures(t *testing.T) {
+	ctx := t.Context()
+	at := time.Now().Add(time.Hour)
+	// calls uses every feature an adapter may lack.
+	calls := func(bot *chat.Chat) map[string]error {
+		th := thread(t, bot, "test:C1:T1")
+		ch, _ := bot.Channel("test:C1")
+		_, reply := th.Reply(ctx, &chat.Message{ID: "m1"}, chat.Text("x"))
+		_, _, ephemeral := th.PostEphemeral(ctx, "U1", chat.Text("x"), false)
+		_, schedule := ch.Schedule(ctx, chat.Text("x"), at)
+		_, threads := ch.ListThreads(ctx, "", 0)
+		_, dm := bot.OpenDM(ctx, "test", "U1")
+		return map[string]error{
+			"replies": reply, "ephemeral messages": ephemeral, "scheduled messages": schedule,
+			"listing threads": threads, "read receipts": th.MarkAsRead(ctx, "m1"), "direct messages": dm,
+		}
+	}
+	plain, _ := newBot(t, chattest.New("test"), chat.Concurrency{})
+	for feature, err := range calls(plain) {
+		if !errors.Is(err, chat.ErrNotSupported) || !strings.HasPrefix(err.Error(), "test: ") {
+			t.Errorf("%s: error = %v, want ErrNotSupported naming the adapter", feature, err)
+		}
+	}
+	a := newFullAdapter()
+	full, _ := newFullBot(t, a, chat.Config{})
+	for feature, err := range calls(full) {
+		if err != nil {
+			t.Errorf("%s: %v", feature, err)
+		}
+	}
+	th := thread(t, full, "test:C1:T1")
+	if err := th.MarkAsRead(ctx, ""); err == nil {
+		t.Error("MarkAsRead without a message succeeded")
+	}
+	if got := th.MentionUser("U1"); got != "@U1!" {
+		t.Errorf("MentionUser = %q", got)
+	}
+	ch, _ := plain.Channel("test:C1")
+	if got := ch.MentionUser("U1"); got != "<@U1>" {
+		t.Errorf("default MentionUser = %q", got)
+	}
+	if err := th.Subscribe(ctx); err != nil || !slices.Contains(a.calls, "subscribed test:C1:T1") {
+		t.Errorf("Subscribe = %v, calls %q", err, a.calls)
+	}
+	if on, err := th.IsSubscribed(ctx); err != nil || !on {
+		t.Errorf("IsSubscribed = %v, %v", on, err)
+	}
+	if err := th.Unsubscribe(ctx); err != nil {
+		t.Error(err)
+	}
+	if on, _ := th.IsSubscribed(ctx); on {
+		t.Error("still subscribed")
+	}
+}
+
+func TestMessagesArePagedInBothDirections(t *testing.T) {
+	ctx := t.Context()
+	a := newFullAdapter()
+	bot, _ := newFullBot(t, a, chat.Config{})
+	for i := range 5 {
+		a.log = append(a.log, &chat.Message{ID: fmt.Sprint(i), Author: chat.Author{UserID: fmt.Sprintf("U%d", i%2), IsBot: map[bool]chat.BotStatus{true: chat.Bot}[i == 4]}})
+	}
+	th := thread(t, bot, "test:C1:T1")
+	ch := th.Channel()
+	ids := func(seq iter.Seq2[*chat.Message, error]) string {
+		var out strings.Builder
+		for m, err := range seq {
+			if err != nil {
+				t.Fatal(err)
+			}
+			out.WriteString(m.ID)
+		}
+		return out.String()
+	}
+	if got := ids(th.Messages(ctx)); got != "43210" {
+		t.Errorf("Messages = %s", got)
+	}
+	if got := ids(th.AllMessages(ctx)); got != "01234" {
+		t.Errorf("AllMessages = %s", got)
+	}
+	if got := ids(ch.Messages(ctx)); got != "43210" {
+		t.Errorf("Channel.Messages = %s", got)
+	}
+	a.hidePage = true
+	if got := ids(th.AllMessages(ctx)); got != "014" {
+		t.Errorf("AllMessages past an empty page = %s", got)
+	}
+	a.hidePage = false
+	for range th.Messages(ctx) {
+		break // stopping early must not panic
+	}
+	people, err := th.Participants(ctx)
+	if err != nil || len(people) != 2 || people[0].UserID != "U0" || people[1].UserID != "U1" {
+		t.Errorf("Participants = %+v, %v", people, err)
+	}
+	if err := th.Refresh(ctx); err != nil || len(th.RecentMessages()) != 2 {
+		t.Errorf("Refresh = %v with %d messages", err, len(th.RecentMessages()))
+	}
+	var threads []string
+	for s, err := range ch.Threads(ctx) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		threads = append(threads, s.ID)
+	}
+	if !slices.Equal(threads, []string{"T1", "T2", "T3"}) {
+		t.Errorf("Threads = %q", threads)
+	}
+	info, err := ch.Info(ctx)
+	if err != nil || info.Name != "general" {
+		t.Errorf("Info = %+v, %v", info, err)
+	}
+
+	a.fetchErr = errPlatform
+	for name, seq := range map[string]iter.Seq2[*chat.Message, error]{"thread": th.Messages(ctx), "channel": ch.Messages(ctx)} {
+		n := 0
+		for _, err := range seq {
+			if n++; !errors.Is(err, errPlatform) {
+				t.Errorf("%s: error = %v", name, err)
+			}
+		}
+		if n != 1 {
+			t.Errorf("%s: %d iterations, want 1", name, n)
+		}
+	}
+	for _, err := range ch.Threads(ctx) {
+		if !errors.Is(err, errPlatform) {
+			t.Errorf("threads: %v", err)
+		}
+	}
+	_, pageErr := th.FetchMessages(ctx, chat.FetchOptions{})
+	_, channelErr := ch.FetchMessages(ctx, chat.FetchOptions{})
+	_, peopleErr := th.Participants(ctx)
+	for _, err := range []error{pageErr, channelErr, peopleErr, th.Refresh(ctx)} {
+		if !errors.Is(err, errPlatform) {
+			t.Errorf("error = %v", err)
+		}
+	}
+}
+
+func TestRecordedHistoryStandsInForThePlatforms(t *testing.T) {
+	ctx := t.Context()
+	a := newFullAdapter()
+	a.TraitsValue.PersistThreadHistory = true
+	bot, state := newFullBot(t, a, chat.Config{})
+	th := thread(t, bot, "test:C1:T1")
+	for i := range 4 {
+		if _, err := th.Post(ctx, chat.Text(fmt.Sprint(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(ms []*chat.Message) string {
+		var s string
+		for _, m := range ms {
+			s += m.Text
+		}
+		return s
+	}
+	for _, tt := range []struct {
+		opts chat.FetchOptions
+		want string
+	}{
+		{chat.FetchOptions{}, "0123"},
+		{chat.FetchOptions{Limit: 2}, "23"},
+		{chat.FetchOptions{Limit: 2, Direction: chat.Forward}, "01"},
+		{chat.FetchOptions{Cursor: "2"}, ""},
+	} {
+		page, err := th.FetchMessages(ctx, tt.opts)
+		if err != nil || read(page.Messages) != tt.want {
+			t.Errorf("%+v: %q, %v; want %q", tt.opts, read(page.Messages), err, tt.want)
+		}
+	}
+	var newest, oldest []*chat.Message
+	for m := range th.Messages(ctx) {
+		newest = append(newest, m)
+	}
+	for m := range th.AllMessages(ctx) {
+		oldest = append(oldest, m)
+	}
+	if read(newest) != "3210" || read(oldest) != "0123" {
+		t.Errorf("newest first %q, oldest first %q", read(newest), read(oldest))
+	}
+	if err := th.Refresh(ctx); err != nil || read(th.RecentMessages()) != "0123" {
+		t.Errorf("Refresh = %v, %q", err, read(th.RecentMessages()))
+	}
+	if ms, err := chat.ThreadHistory(ctx, state, th.ID(), 1); err != nil || read(ms) != "3" {
+		t.Errorf("ThreadHistory = %q, %v", read(ms), err)
+	}
+	if err := state.AppendToList(ctx, "msg-history:test:C1:T1", json.RawMessage(`"not a message"`), 100, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := th.FetchMessages(ctx, chat.FetchOptions{}); err == nil {
+		t.Error("a corrupt entry was ignored")
+	}
+	if err := th.Refresh(ctx); err == nil {
+		t.Error("Refresh ignored a corrupt entry")
+	}
+}
+
+func TestMergeStateKeepsConcurrentChanges(t *testing.T) {
+	ctx := t.Context()
+	bot, _ := newBot(t, chattest.New("test"), chat.Concurrency{})
+	th := thread(t, bot, "test:C1:T1")
+	ch := th.Channel()
+	var wg sync.WaitGroup
+	for i := range 10 {
+		wg.Go(func() {
+			if err := errors.Join(
+				th.MergeState(ctx, map[string]any{fmt.Sprint(i): i}),
+				ch.MergeState(ctx, map[string]any{fmt.Sprint(i): i}),
+			); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	var ofThread, ofChannel map[string]int
+	if _, err := th.State(ctx, &ofThread); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ch.State(ctx, &ofChannel); err != nil {
+		t.Fatal(err)
+	}
+	if len(ofThread) != 10 || len(ofChannel) != 10 {
+		t.Errorf("%d fields in the thread and %d in the channel, want 10 each", len(ofThread), len(ofChannel))
+	}
+}
+
+func TestStateErrors(t *testing.T) {
+	ctx := t.Context()
+	bot, state := newBot(t, chattest.New("test"), chat.Concurrency{})
+	th := thread(t, bot, "test:C1:T1")
+	if err := th.MergeState(ctx, map[string]any{"f": func() {}}); err == nil {
+		t.Error("MergeState stored a function")
+	}
+	if err := th.SetState(ctx, func() {}); err == nil {
+		t.Error("SetState stored a function")
+	}
+	if err := th.Channel().SetState(ctx, "not an object"); err != nil {
+		t.Fatal(err)
+	}
+	if err := th.Channel().MergeState(ctx, map[string]any{"a": 1}); err == nil {
+		t.Error("MergeState merged into a string")
+	}
+	if lock, err := state.AcquireLock(ctx, "merge:thread-state:test:C1:T1", time.Minute); err != nil || lock == nil {
+		t.Fatal("no lock", err)
+	}
+	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if err := th.MergeState(short, map[string]any{"a": 1}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("MergeState while locked = %v", err)
+	}
+}
+
+func TestChannelJSONRoundTrip(t *testing.T) {
+	bot, _ := newBot(t, chattest.New("test"), chat.Concurrency{})
+	ch, err := bot.Channel("test:D1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(ch)
+	if want := `{"_type":"chat:Channel","adapterName":"test","id":"test:D1","isDM":true}`; err != nil || string(data) != want {
+		t.Fatalf("JSON = %s, %v\nwant %s", data, err, want)
+	}
+	back, err := bot.ChannelFromJSON(data)
+	if err != nil || back.ID() != ch.ID() || !back.IsDM() || back.Adapter() != ch.Adapter() {
+		t.Errorf("restored %+v, %v", back, err)
+	}
+	for _, bad := range []string{`{`, `{"adapterName":"other"}`} {
+		if _, err := bot.ChannelFromJSON([]byte(bad)); err == nil {
+			t.Errorf("ChannelFromJSON(%s) succeeded", bad)
+		}
+		if _, err := bot.ThreadFromJSON([]byte(bad)); err == nil {
+			t.Errorf("ThreadFromJSON(%s) succeeded", bad)
+		}
+	}
+}
+
+func TestLookups(t *testing.T) {
+	ctx := t.Context()
+	a := newFullAdapter()
+	bot, state := newFullBot(t, a, chat.Config{})
+	if bot.Adapter("test") != chat.Adapter(a) || bot.Adapter("other") != nil || bot.State() != state || bot.Logger() == nil {
+		t.Error("accessors do not return what the Chat was made with")
+	}
+	for _, id := range []string{"other:C1", "nonsense", ""} {
+		if _, err := bot.Thread(id); err == nil {
+			t.Errorf("Thread(%q) succeeded", id)
+		}
+		if _, err := bot.Channel(id); err == nil {
+			t.Errorf("Channel(%q) succeeded", id)
+		}
+	}
+	dm, err := bot.OpenDM(ctx, "test", "U1")
+	if err != nil || dm.ID() != "test:DU1:" || !dm.IsDM() {
+		t.Errorf("OpenDM = %v, %v", dm, err)
+	}
+	if _, err := bot.OpenDM(ctx, "other", "U1"); !errors.Is(err, chat.ErrUnknownAdapter) {
+		t.Errorf("OpenDM on an unknown adapter = %v", err)
+	}
+	if _, err := bot.OpenDM(ctx, "test", "nobody"); !errors.Is(err, errPlatform) {
+		t.Errorf("OpenDM of an unknown user = %v", err)
+	}
+	ch, _ := bot.Channel("test:C1")
+	if th := ch.Thread("test:C1:T5"); th.ID() != "test:C1:T5" || th.Adapter() != chat.Adapter(a) {
+		t.Errorf("Channel.Thread = %v", th.ID())
+	}
+	if err := ch.StartTyping(ctx, "Working"); err != nil {
+		t.Error(err)
+	}
+	if info, err := thread(t, bot, "test:C1:T1").Channel().Info(ctx); err != nil || info.ID != "test:C1" {
+		t.Errorf("Info = %v, %v", info, err)
+	}
+}
+
+func thread(t *testing.T, bot *chat.Chat, id string) *chat.Thread {
+	t.Helper()
+	th, err := bot.Thread(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return th
+}
+
+// text returns a stream of the given pieces.
+func text(pieces ...string) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		for _, p := range pieces {
+			if !yield(p, nil) {
+				return
+			}
+		}
+	}
+}
+
+func contents(posts []chattest.Post) []string {
+	var out []string
+	for _, p := range posts {
+		out = append(out, p.Message.Text+p.Message.Markdown)
+	}
+	return out
+}
+
+func newFullBot(t *testing.T, a *fullAdapter, cfg chat.Config) (*chat.Chat, chat.StateStore) {
+	t.Helper()
+	if cfg.State == nil {
+		cfg.State = memory.New()
+	}
+	if cfg.OnError == nil {
+		cfg.OnError = func(_ context.Context, err error) { t.Errorf("handler error: %v", err) }
+	}
+	cfg.UserName, cfg.Adapters = "bot", []chat.Adapter{a}
+	bot, err := chat.New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bot, cfg.State
+}
+
+var errPlatform = errors.New("platform is down")
+
+// fullAdapter has every optional feature the Chat asks adapters for.
+type fullAdapter struct {
+	*chattest.Adapter
+	log []*chat.Message // what the platform has, oldest first
+
+	mu            sync.Mutex
+	calls         []string
+	modals        []openedModal
+	streamed      []chat.StreamChunk
+	editCalls     int
+	noStreaming   bool   // Stream leaves streams to the Chat
+	sendErr       error  // from everything that sends
+	delivered     string // with sendErr, what was sent
+	nothingSent   bool   // sendErr came before anything was sent
+	editErr       error
+	fetchErr      error
+	receiver      string // where a test's callbacks go
+	hidePage      bool   // the second page of messages comes back empty
+	stopTypingErr error
+}
+
+type openedModal struct {
+	triggerID, contextID string
+	modal                *card.Modal
+}
+
+var (
+	_ chat.Streamer             = (*fullAdapter)(nil)
+	_ chat.Replier              = (*fullAdapter)(nil)
+	_ chat.MessageFetcher       = (*fullAdapter)(nil)
+	_ chat.ChannelPoster        = (*fullAdapter)(nil)
+	_ chat.ChannelFetcher       = (*fullAdapter)(nil)
+	_ chat.ThreadLister         = (*fullAdapter)(nil)
+	_ chat.DMOpener             = (*fullAdapter)(nil)
+	_ chat.EphemeralPoster      = (*fullAdapter)(nil)
+	_ chat.Scheduler            = (*fullAdapter)(nil)
+	_ chat.ModalOpener          = (*fullAdapter)(nil)
+	_ chat.ReadMarker           = (*fullAdapter)(nil)
+	_ chat.TypingStopper        = (*fullAdapter)(nil)
+	_ chat.Mentioner            = (*fullAdapter)(nil)
+	_ chat.SubscriptionObserver = (*fullAdapter)(nil)
+)
+
+func newFullAdapter() *fullAdapter { return &fullAdapter{Adapter: chattest.New("test")} }
+
+func (a *fullAdapter) call(format string, args ...any) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls = append(a.calls, fmt.Sprintf(format, args...))
+}
+
+func (a *fullAdapter) sent(id string) (*chat.SentMessage, error) {
+	if a.nothingSent {
+		return nil, a.sendErr
+	}
+	return &chat.SentMessage{ID: id, Delivered: a.delivered}, a.sendErr
+}
+
+func (a *fullAdapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	if a.sendErr != nil {
+		return a.sent("part")
+	}
+	return a.Adapter.PostMessage(ctx, threadID, m)
+}
+
+func (a *fullAdapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	a.mu.Lock()
+	a.editCalls++
+	err := a.editErr
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return a.Adapter.EditMessage(ctx, threadID, messageID, m)
+}
+
+func (a *fullAdapter) Stream(_ context.Context, _ string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
+	if a.noStreaming {
+		return nil, nil
+	}
+	for c, err := range chunks {
+		if err != nil {
+			return nil, err
+		}
+		a.streamed = append(a.streamed, c)
+	}
+	return a.sent("streamed")
+}
+
+func (a *fullAdapter) Reply(_ context.Context, threadID, messageID string, _ chat.PostableMessage) (*chat.SentMessage, error) {
+	a.call("reply %s %s", threadID, messageID)
+	return a.sent("reply")
+}
+
+func (a *fullAdapter) FetchMessage(_ context.Context, threadID, messageID string) (*chat.Message, error) {
+	return &chat.Message{ID: messageID, ThreadID: threadID, Text: "fetched"}, nil
+}
+
+func (a *fullAdapter) PostChannelMessage(_ context.Context, channelID string, _ chat.PostableMessage) (*chat.SentMessage, error) {
+	a.call("channel post %s", channelID)
+	return a.sent("top")
+}
+
+func (a *fullAdapter) FetchChannelInfo(_ context.Context, channelID string) (*chat.ChannelInfo, error) {
+	return &chat.ChannelInfo{ID: channelID, Name: "general"}, nil
+}
+
+func (a *fullAdapter) FetchChannelMessages(ctx context.Context, channelID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
+	return a.FetchMessages(ctx, channelID, opts)
+}
+
+// FetchMessages pages through log, two messages at a time.
+func (a *fullAdapter) FetchMessages(_ context.Context, _ string, opts chat.FetchOptions) (*chat.MessagePage, error) {
+	if a.fetchErr != nil {
+		return nil, a.fetchErr
+	}
+	done := 0
+	if opts.Cursor != "" {
+		fmt.Sscan(opts.Cursor, &done)
+	}
+	n := min(2, len(a.log)-done)
+	if n <= 0 {
+		return &chat.MessagePage{}, nil
+	}
+	page := &chat.MessagePage{Messages: a.log[done : done+n]}
+	if opts.Direction == chat.Backward {
+		page.Messages = a.log[len(a.log)-done-n : len(a.log)-done]
+	}
+	if done+n < len(a.log) {
+		page.NextCursor = fmt.Sprint(done + n)
+	}
+	if done == 2 && a.hidePage {
+		page.Messages = nil
+	}
+	return page, nil
+}
+
+func (a *fullAdapter) ListThreads(_ context.Context, _, cursor string, _ int) (*chat.ThreadPage, error) {
+	if a.fetchErr != nil {
+		return nil, a.fetchErr
+	}
+	if cursor == "" {
+		return &chat.ThreadPage{Threads: []chat.ThreadSummary{{ID: "T1"}, {ID: "T2"}}, NextCursor: "2"}, nil
+	}
+	return &chat.ThreadPage{Threads: []chat.ThreadSummary{{ID: "T1"}, {ID: "T3"}}}, nil
+}
+
+func (a *fullAdapter) OpenDM(_ context.Context, userID string) (string, error) { return openDM(userID) }
+
+func (a *fullAdapter) PostEphemeral(_ context.Context, threadID, userID string, _ chat.PostableMessage) (*chat.SentMessage, error) {
+	a.call("ephemeral %s %s", threadID, userID)
+	return a.sent("eph")
+}
+
+func (a *fullAdapter) ScheduleMessage(_ context.Context, threadID string, _ chat.PostableMessage, at time.Time) (*chat.ScheduledMessage, error) {
+	return &chat.ScheduledMessage{ID: "s1", ChannelID: threadID, PostAt: at}, nil
+}
+
+func (a *fullAdapter) CancelScheduledMessage(context.Context, *chat.ScheduledMessage) error {
+	return nil
+}
+
+func (a *fullAdapter) OpenModal(_ context.Context, triggerID string, m *card.Modal, contextID string) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.modals = append(a.modals, openedModal{triggerID, contextID, m})
+	return "view1", nil
+}
+
+func (a *fullAdapter) MarkAsRead(_ context.Context, threadID, messageID string) error {
+	a.call("read %s %s", threadID, messageID)
+	return nil
+}
+
+func (a *fullAdapter) StopTyping(_ context.Context, threadID string, status chat.SessionStatus) error {
+	a.call("stop typing %s %s", threadID, status)
+	return a.stopTypingErr
+}
+
+func (a *fullAdapter) MentionUser(userID string) string { return "@" + userID + "!" }
+
+func (a *fullAdapter) OnThreadSubscribe(_ context.Context, threadID string) error {
+	a.call("subscribed %s", threadID)
+	return nil
+}
+
+// dmAdapter can only open direct conversations.
+type dmAdapter struct{ *chattest.Adapter }
+
+func (a *dmAdapter) OpenDM(_ context.Context, userID string) (string, error) { return openDM(userID) }
+
+func openDM(userID string) (string, error) {
+	if userID == "nobody" {
+		return "", errPlatform
+	}
+	return "test:D" + userID + ":", nil
+}
+
+// brokenHistory is a state store that cannot append to lists.
+type brokenHistory struct{ chat.StateStore }
+
+func (brokenHistory) AppendToList(context.Context, string, json.RawMessage, int, time.Duration) error {
+	return errStore
+}

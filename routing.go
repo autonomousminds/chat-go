@@ -22,10 +22,9 @@ func (c *Chat) ProcessMessage(ctx context.Context, a Adapter, threadID string, m
 // not deduplicate: a request-response platform never redelivers, so a
 // message sent again is the user asking again.
 func (c *Chat) HandleMessage(ctx context.Context, a Adapter, threadID string, m *Message) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer context.AfterFunc(c.ctx, cancel)()
-	return c.processMessage(ctx, a, threadID, m, false)
+	return c.foreground(ctx, func(ctx context.Context) error {
+		return c.processMessage(ctx, a, threadID, m, false)
+	})
 }
 
 func (c *Chat) processMessage(ctx context.Context, a Adapter, threadID string, m *Message, dedupe bool) error {
@@ -75,6 +74,20 @@ func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message
 	default:
 		return c.handleDrop(ctx, a, threadID, lockKey, m)
 	}
+}
+
+// eventSeen records the delivery of an event other than a message and
+// reports whether it had been delivered before. An event without an ID is
+// always new.
+func (c *Chat) eventSeen(ctx context.Context, a Adapter, kind, deliveryID string) (bool, error) {
+	if deliveryID == "" {
+		return false, nil
+	}
+	first, err := c.state.SetIfNotExists(ctx, "dedupe:"+adapterName(a)+":"+kind+":"+deliveryID, json.RawMessage("true"), c.cfg.DedupeTTL)
+	if err != nil {
+		return false, fmt.Errorf("chat: deduplicating %s %s: %w", kind, deliveryID, err)
+	}
+	return !first, nil
 }
 
 // seen records m as delivered and reports whether it had been already.
@@ -134,7 +147,7 @@ func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey stri
 		return fmt.Errorf("%w: %s", ErrLocked, threadID)
 	}
 	return c.withLock(ctx, lock, func(hb *heartbeat) error {
-		return c.dispatch(ctx, a, threadID, m, nil)
+		return c.dispatchLocked(ctx, hb, a, threadID, m, nil)
 	})
 }
 
@@ -189,7 +202,7 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 			}
 			return c.drainQueue(ctx, hb, a, lockKey)
 		default:
-			if err := c.dispatch(ctx, a, threadID, m, nil); err != nil {
+			if err := c.dispatchLocked(ctx, hb, a, threadID, m, nil); err != nil {
 				c.reportError(ctx, err)
 			}
 			return c.drainQueue(ctx, hb, a, lockKey)
@@ -232,7 +245,7 @@ func (c *Chat) drainQueue(ctx context.Context, hb *heartbeat, a Adapter, lockKey
 		}
 		latest := pending[len(pending)-1]
 		skipped := sameThread(pending[:len(pending)-1], latest.ThreadID)
-		if err := c.dispatch(ctx, a, latest.ThreadID, latest, skipped); err != nil {
+		if err := c.dispatchLocked(ctx, hb, a, latest.ThreadID, latest, skipped); err != nil {
 			c.reportError(ctx, err)
 		}
 	}
@@ -267,7 +280,7 @@ func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockK
 			skipped = append(skipped, latest)
 			continue
 		}
-		if err := c.dispatch(ctx, a, latest.ThreadID, latest, sameThread(skipped, latest.ThreadID)); err != nil {
+		if err := c.dispatchLocked(ctx, hb, a, latest.ThreadID, latest, sameThread(skipped, latest.ThreadID)); err != nil {
 			c.reportError(ctx, err)
 		}
 		skipped = nil
@@ -306,12 +319,27 @@ func (c *Chat) handleConcurrent(ctx context.Context, a Adapter, threadID string,
 	return c.dispatch(ctx, a, threadID, m, nil)
 }
 
+// dispatchLocked is dispatch under a lock, which it keeps for no longer than
+// Concurrency.MaxLockLifetime.
+func (c *Chat) dispatchLocked(ctx context.Context, hb *heartbeat, a Adapter, threadID string, m *Message, skipped []*Message) error {
+	hb.startTurn()
+	defer hb.endTurn()
+	return c.dispatch(ctx, a, threadID, m, skipped)
+}
+
 // dispatch runs the message handlers for one turn, with a context that
-// AbortTurn can cancel.
+// AbortTurn can cancel. A handler that panics fails its own turn only: the
+// messages queued behind it are still handled.
 func (c *Chat) dispatch(ctx context.Context, a Adapter, threadID string, m *Message, skipped []*Message) error {
+	return guard(ctx, func(ctx context.Context) error {
+		return c.runTurn(ctx, a, threadID, m, skipped)
+	})
+}
+
+func (c *Chat) runTurn(ctx context.Context, a Adapter, threadID string, m *Message, skipped []*Message) error {
 	t := c.startTurn(ctx, threadID)
 	defer c.endTurn(t)
-	ctx = t.ctx
+	ctx = context.WithValue(t.ctx, messageKey{}, m)
 
 	cancellable := c.traits(a).TurnCancellation
 	if cancellable {
@@ -360,6 +388,10 @@ func (c *Chat) dispatch(ctx context.Context, a Adapter, threadID string, m *Mess
 		matched, err = c.runRoutes(ctx, "onNewMention", h.mention, th, m)
 	default:
 		matched, err = c.runRoutes(ctx, "onNewMessage", h.pattern, th, m)
+	}
+	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), ErrTurnAborted) {
+		// Let the caller tell a turn that was stopped from one that failed.
+		err = fmt.Errorf("%w: %w", ErrTurnAborted, err)
 	}
 	if matched || err != nil {
 		outcome := "success"
