@@ -86,6 +86,9 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	if t.Kind == KindDM {
 		return nil, chat.NotSupported("x", "editing DMs")
 	}
+	if len(m.Files) > 0 || len(m.Attachments) > 0 {
+		return nil, chat.NotSupported("x", "files and attachments in edits")
+	}
 	text, err := a.render(m)
 	if err != nil {
 		return nil, err

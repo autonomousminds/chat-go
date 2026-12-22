@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -123,6 +124,28 @@ func TestFailures(t *testing.T) {
 	}
 }
 
+// A rotated refresh token that could not be saved is still the one to use
+// when its access token expires: the stored one is spent.
+func TestAnUnsavedTokenRefreshesItself(t *testing.T) {
+	state := &failingSet{StateStore: memory.New()}
+	state.ok = true
+	save(t, state, `{"accessToken":"old","expiresAt":0,"refreshToken":"stored"}`)
+	state.ok = false
+	r := &refresher{}
+	s := newStore(state, r)
+	if _, err := s.AccessToken(t.Context()); err == nil {
+		t.Fatal("an unsaved rotation succeeded")
+	}
+	state.ok = true
+	s.Invalidate("access-1")
+	if _, err := s.AccessToken(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"stored", "refresh-1"}; !slices.Equal(r.seen, want) {
+		t.Errorf("refreshed with %q, want %q", r.seen, want)
+	}
+}
+
 // A caller that gives up must not cost the bot the rotated refresh token.
 func TestACancelledCallerKeepsTheRotatedToken(t *testing.T) {
 	state := memory.New()
@@ -139,11 +162,68 @@ func TestACancelledCallerKeepsTheRotatedToken(t *testing.T) {
 		}
 		return r.refresh(refreshCtx, current)
 	}
-	if got, err := s.AccessToken(ctx); got != "access-1" || err != nil {
-		t.Errorf("AccessToken = %q, %v", got, err)
+	if _, err := s.AccessToken(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		t.Errorf("the cancelled caller got %v", err)
+	}
+	if got, err := s.AccessToken(t.Context()); got != "access-1" || err != nil || r.calls != 1 {
+		t.Errorf("AccessToken = %q, %v after %d refreshes", got, err, r.calls)
 	}
 	if raw, _ := state.Get(t.Context(), "key"); !strings.Contains(string(raw), "refresh-1") {
 		t.Errorf("saved %s", raw)
+	}
+}
+
+func TestCallersWaitNoLongerThanTheirContext(t *testing.T) {
+	r := &refresher{}
+	s := newStore(memory.New(), r)
+	started, release := make(chan struct{}), make(chan struct{})
+	s.Refresh = func(ctx context.Context, current Token) (Token, error) {
+		close(started) // panics if a second refresh starts
+		<-release
+		return r.refresh(ctx, current)
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := s.AccessToken(t.Context())
+		first <- err
+	}()
+	<-started
+
+	returned := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+		s.Invalidate("another token")
+		_, err := s.AccessToken(ctx)
+		returned <- err
+	}()
+	select {
+	case err := <-returned:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a caller out of time got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("a caller out of time still waits for the refresh")
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Errorf("the caller that waited: %v", err)
+	}
+	if got, err := s.AccessToken(t.Context()); got != "access-1" || err != nil {
+		t.Errorf("AccessToken = %q, %v", got, err)
+	}
+}
+
+func TestAPanicInARefreshIsAnError(t *testing.T) {
+	r := &refresher{}
+	s := newStore(memory.New(), r)
+	s.Refresh = func(context.Context, Token) (Token, error) { panic("broken client") }
+	if _, err := s.AccessToken(t.Context()); err == nil || !strings.Contains(err.Error(), "broken client") {
+		t.Errorf("error %v", err)
+	}
+	s.Refresh = r.refresh
+	if got, err := s.AccessToken(t.Context()); got != "access-1" || err != nil {
+		t.Errorf("after the panic: %q, %v", got, err)
 	}
 }
 

@@ -378,10 +378,18 @@ func (a *Adapter) state() (chat.StateStore, error) {
 	return host.State(), nil
 }
 
+// background runs a task that the Chat waits for when it shuts down.
+func (a *Adapter) background(ctx context.Context, task func(context.Context) error) {
+	if host, err := a.hostOf(); err == nil {
+		host.Go(ctx, task)
+	}
+}
+
 func (a *Adapter) newAppTokenStore() *tokenstore.Store {
 	return &tokenstore.Store{
 		Key:   "twitch:app-token:" + a.cfg.ClientID,
 		State: a.state,
+		Go:    a.background,
 		Refresh: func(ctx context.Context, _ tokenstore.Token) (tokenstore.Token, error) {
 			return a.requestToken(ctx, "app access token", map[string]string{"grant_type": "client_credentials"}, time.Hour)
 		},
@@ -407,6 +415,7 @@ func (a *Adapter) newUserTokenStore() *tokenstore.Store {
 	return &tokenstore.Store{
 		Key:   "twitch:oauth:" + a.cfg.ClientID + ":" + botID,
 		State: a.state,
+		Go:    a.background,
 		Refresh: func(ctx context.Context, current tokenstore.Token) (tokenstore.Token, error) {
 			return a.requestToken(ctx, "user access token", map[string]string{
 				"grant_type":    "refresh_token",

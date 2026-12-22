@@ -187,11 +187,19 @@ func (a *Adapter) callbackQuery(ctx context.Context, host chat.Host, q *Callback
 		return
 	}
 	threadID := threadOf(q.Message, &ThreadID{BusinessConnectionID: q.Message.BusinessConnectionID}).String()
+	msgID := messageID(strconv.FormatInt(q.Message.Chat.ID, 10), q.Message.MessageID)
+	if q.Message.Date == 0 {
+		// Telegram no longer shows bots this message, and names only its
+		// chat: its topic is known when the adapter has seen it.
+		if m := a.cache.get(threadID, msgID); m != nil {
+			threadID = m.ThreadID
+		}
+	}
 	actionID, value := DecodeCallbackData(q.Data)
 	host.ProcessAction(ctx, chat.ActionEvent{
 		Adapter:    a,
 		ThreadID:   threadID,
-		MessageID:  messageID(strconv.FormatInt(q.Message.Chat.ID, 10), q.Message.MessageID),
+		MessageID:  msgID,
 		ActionID:   actionID,
 		Value:      value,
 		User:       a.author(&q.From),

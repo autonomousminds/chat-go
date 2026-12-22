@@ -2,6 +2,7 @@ package discord
 
 import (
 	"regexp"
+	"strings"
 
 	"github.com/autonomousminds/chat-go/internal/mention"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -64,24 +65,36 @@ func renderMarkdownSource(src string) string {
 type renderer struct {
 	suppressed       map[string]bool
 	suppressedMasked map[string]bool
+
+	// bold, italic and strike are set inside such text: Discord reads a
+	// second pair of the same marks as the end of the first.
+	bold, italic, strike bool
 }
 
 func (r renderer) node(n markdown.Node) string {
 	switch n := n.(type) {
 	case *markdown.Text:
-		return mention.ReplaceBare(n.Value, func(_, name string) string { return "<@" + name + ">" })
+		return escapeMarks(mention.ReplaceBare(n.Value, func(_, name string) string { return "<@" + name + ">" }))
 	case *markdown.Strong:
-		return "**" + markdown.RenderChildren(n, r.node) + "**"
+		return r.wrap("**", n, &r.bold)
 	case *markdown.Emphasis:
-		return "*" + markdown.RenderChildren(n, r.node) + "*"
+		return r.wrap("*", n, &r.italic)
 	case *markdown.Delete:
-		return "~~" + markdown.RenderChildren(n, r.node) + "~~"
+		return r.wrap("~~", n, &r.strike)
 	case *markdown.InlineCode:
-		return "`" + n.Value + "`"
+		return strings.TrimSuffix(markdown.String(n), "\n")
 	case *markdown.Code:
-		return "```" + n.Lang + "\n" + n.Value + "\n```"
+		return codeBlock(n.Lang, n.Value)
+	case *markdown.Image:
+		if n.Alt == "" {
+			return n.URL
+		}
+		return "[" + n.Alt + "](" + n.URL + ")"
 	case *markdown.Link:
 		text := markdown.RenderChildren(n, r.node)
+		if strings.TrimSpace(text) == "" {
+			text = n.URL
+		}
 		switch {
 		case r.suppressedMasked[n.URL]:
 			return "[" + text + "](<" + n.URL + ">)"
@@ -105,9 +118,78 @@ func (r renderer) node(n markdown.Node) string {
 	case *markdown.ThematicBreak:
 		return "---"
 	case *markdown.Table:
-		return "```\n" + markdown.TableASCII(n) + "\n```"
+		return codeBlock("", markdown.TableASCII(n))
 	}
 	return markdown.RenderChildren(n, r.node)
+}
+
+// wrap renders n's children between marks, once: inside is the field of r
+// that says whether they are inside such marks already.
+func (r *renderer) wrap(marks string, n markdown.Node, inside *bool) string {
+	if *inside {
+		return markdown.RenderChildren(n, r.node)
+	}
+	*inside = true
+	return marks + markdown.RenderChildren(n, r.node) + marks
+}
+
+// escapeMarks escapes the characters of plain text that Discord would read
+// as emphasis, strikethrough or code: Markdown already read those that mark
+// something. Discord's own syntax, such as <@id> and ||spoilers||, is kept.
+func escapeMarks(text string) string {
+	if !strings.ContainsAny(text, "*_~`\\") {
+		return text
+	}
+	at := func(i int) byte { // the byte at i, or a space outside text
+		if i < 0 || i >= len(text) {
+			return ' '
+		}
+		return text[i]
+	}
+	var b strings.Builder
+	for i := 0; i < len(text); i++ {
+		c, before, after := text[i], at(i-1), at(i+1)
+		escape := false
+		switch c {
+		case '<':
+			token := discordToken.FindString(text[i:])
+			if token != "" {
+				b.WriteString(token)
+				i += len(token) - 1
+				continue
+			}
+		case '*':
+			escape = before != ' ' || after != ' ' // "2 * 3" marks nothing
+		case '`':
+			escape = true
+		case '~':
+			escape = before == '~' || after == '~'
+		case '_':
+			escape = !isWord(before) || !isWord(after) || before == '_' || after == '_'
+		case '\\':
+			escape = strings.IndexByte("*_~`\\|<>#-", after) >= 0
+		}
+		if escape {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// isWord reports whether c is a letter, a digit or part of a character
+// outside ASCII, next to which "_" does not mark emphasis.
+func isWord(c byte) bool {
+	return c >= 0x80 || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// codeBlock writes a code block. Discord ends one at the first ```, however
+// long the opening fence, so a zero-width space splits those in the code.
+func codeBlock(lang, code string) string {
+	if strings.Contains(lang, "`") {
+		lang = ""
+	}
+	return "```" + lang + "\n" + strings.ReplaceAll(code, "```", "``\u200b`") + "\n```"
 }
 
 // Go's regular expressions run in linear time, so these are safe on any
@@ -118,6 +200,7 @@ var (
 	roleMention          = regexp.MustCompile(`<@&(\w+)>`)
 	customEmoji          = regexp.MustCompile(`<a?:(\w+):\d+>`)
 	customEmojiID        = regexp.MustCompile(`^<a?:(\w+:\d+)>$`)
+	discordToken         = regexp.MustCompile(`^<(?:[@#:/]|a:|t:|https?:)[^<>\n]*>`)
 	spoiler              = regexp.MustCompile(`\|\|([^|]+)\|\|`)
 	suppressedAutolink   = regexp.MustCompile(`(?i)(?:^|[^(])<(https?://[^<>\s]+)>`)
 	suppressedMaskedLink = regexp.MustCompile(`(?i)\]\(<(https?://[^<>\s]+)>\)`)

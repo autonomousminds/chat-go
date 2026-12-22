@@ -407,6 +407,11 @@ func TestChannelPostsEditsAndDeletes(t *testing.T) {
 	if got := b.api.callsTo("POST /2/tweets")[1].body(); got != `{"edit_options":{"previous_post_id":"601"},"text":"fixed"}` {
 		t.Errorf("edit %s", got)
 	}
+	withFile := chat.Text("x")
+	withFile.Files = []chat.FileUpload{{Filename: "a.png", Data: []byte("png")}}
+	if _, err := b.adapter.EditMessage(t.Context(), "x:post:500", "601", withFile); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("edit with a file: %v", err)
+	}
 	if _, err := b.adapter.EditMessage(t.Context(), "x:dm:111", "1", chat.Text("x")); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("DM edit: %v", err)
 	}
@@ -908,6 +913,53 @@ func TestANewRefreshTokenReplacesARefusedOne(t *testing.T) {
 	}
 }
 
+// X has rotated the refresh token when the handler's time runs out, so a
+// graceful shutdown must wait until the new one is saved.
+func TestShutdownWaitsForAnAbandonedRefresh(t *testing.T) {
+	b := newTestBot(t, Config{AccessToken: "-", ClientID: "client-1", RefreshToken: "configured"})
+	b.api.refreshing, b.api.release = make(chan struct{}), make(chan struct{})
+	bot, err := chat.New(t.Context(), chat.Config{
+		UserName: "testbot",
+		Adapters: []chat.Adapter{b.adapter},
+		State:    memory.New(),
+		Logger:   slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.chat = bot
+	handled := make(chan error, 1)
+	bot.OnMention(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		ctx, cancel := context.WithCancel(ctx)
+		go func() {
+			<-b.api.refreshing
+			cancel()
+		}()
+		_, err := th.Post(ctx, chat.Text("hi"))
+		handled <- err
+		return nil
+	})
+	b.mustServe(mentionEvent("600", "@testbot hi"))
+	if err := <-handled; !errors.Is(err, context.Canceled) {
+		t.Errorf("the handler's post: %v", err)
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- bot.Shutdown(context.Background()) }()
+	select {
+	case err := <-stopped:
+		t.Error("Shutdown did not wait for the refresh")
+		stopped <- err
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(b.api.release)
+	if err := <-stopped; err != nil {
+		t.Error(err)
+	}
+	if got := b.stored("x:oauth:client-1")["refreshToken"]; got != "rotated-1" {
+		t.Errorf("saved refresh token %v", got)
+	}
+}
+
 // testBot is a Chat with the X adapter, talking to a fake X API.
 type testBot struct {
 	t       *testing.T
@@ -1048,6 +1100,9 @@ type fakeAPI struct {
 	refuseRefresh bool
 	deadRefresh   string // a refresh token that is refused
 	rejectToken   string // answered with 401
+	// When set, refreshing is closed as a refresh arrives, which is then
+	// answered once release is closed.
+	refreshing, release chan struct{}
 
 	mu      sync.Mutex
 	calls   []apiCall
@@ -1071,6 +1126,10 @@ func (c apiCall) body() string { return mustJSON(c.Body) }
 func newFakeAPI(t *testing.T) *fakeAPI {
 	f := &fakeAPI{}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.release != nil && r.URL.Path == "/2/oauth2/token" {
+			close(f.refreshing)
+			<-f.release
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		call := apiCall{Route: r.Method + " " + r.URL.Path, Auth: r.Header.Get("Authorization"), Query: r.URL.Query()}
@@ -1105,6 +1164,11 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		route := call.Route
 		if strings.HasPrefix(route, "POST /2/dm_conversations/with/") && strings.HasSuffix(route, "/messages") {
 			route = "POST DM"
+		}
+		if why := refusal(route, call); why != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			reply(mustJSON(map[string]any{"title": "Invalid Request", "detail": why, "type": "https://api.twitter.com/2/problems/invalid-request"}))
+			return
 		}
 		switch route {
 		case "POST /2/oauth2/token":
@@ -1162,6 +1226,36 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// refusal returns why X would refuse a call, or "".
+//
+// See https://docs.x.com/x-api
+func refusal(route string, call apiCall) string {
+	text, _ := call.Body["text"].(string)
+	media, _ := call.Body["media"].(map[string]any)
+	ids, _ := media["media_ids"].([]any)
+	attachments, _ := call.Body["attachments"].([]any)
+	size, _ := call.Body["total_bytes"].(float64)
+	switch route {
+	case "POST /2/tweets":
+		if strings.TrimSpace(text) == "" && len(ids) == 0 || len(ids) > 4 {
+			return "a post needs text or 1 to 4 media"
+		}
+	case "POST DM":
+		if strings.TrimSpace(text) == "" && len(attachments) == 0 {
+			return "a DM needs text or an attachment"
+		}
+	case "POST /2/media/upload/initialize":
+		if size < 1 || call.Body["media_type"] == nil {
+			return "total_bytes and media_type are required"
+		}
+	case "GET /2/dm_conversations/with/111/dm_events":
+		if n, err := strconv.Atoi(call.Query.Get("max_results")); err != nil || n < 1 || n > 100 {
+			return "max_results must be 1 to 100"
+		}
+	}
+	return ""
 }
 
 func (f *fakeAPI) callsTo(route string) []apiCall {

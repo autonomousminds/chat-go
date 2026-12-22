@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -271,7 +272,8 @@ func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
 	return ThreadID{Guild: dmGuild, Channel: dm.ID}.String(), nil
 }
 
-// SetThreadTitle renames the Discord thread of a conversation. It does
+// SetThreadTitle renames the Discord thread of a conversation, cutting the
+// title to the 100 characters Discord allows. It does
 // nothing for a conversation that is not a thread.
 func (a *Adapter) SetThreadTitle(ctx context.Context, threadID, title string) error {
 	t, err := DecodeThreadID(threadID)
@@ -282,7 +284,7 @@ func (a *Adapter) SetThreadTitle(ctx context.Context, threadID, title string) er
 	if err != nil {
 		return err
 	}
-	return a.call(ctx, "PATCH /channels/{id}", http.MethodPatch, "/channels/"+target, map[string]string{"name": title}, nil)
+	return a.call(ctx, "PATCH /channels/{id}", http.MethodPatch, "/channels/"+target, map[string]string{"name": utf16.Truncate(title, maxThreadName)}, nil)
 }
 
 // target returns the channel that holds a conversation's messages, after
@@ -365,7 +367,9 @@ func (a *Adapter) payload(m chat.PostableMessage) (*MessagePayload, []upload, er
 	}
 	files := make([]upload, len(m.Files))
 	for i, f := range m.Files {
-		files[i] = upload{name: f.Filename, mimeType: f.MIMEType, data: f.Data}
+		// Without a name, Discord takes the part for a field, not a file.
+		name := firstNonEmpty(f.Filename, "file-"+strconv.Itoa(i+1))
+		files[i] = upload{name: name, mimeType: f.MIMEType, data: f.Data}
 	}
 	if err := attachFilesV2(p, files); err != nil {
 		return nil, nil, err
@@ -381,10 +385,27 @@ func attachFilesV2(p *MessagePayload, files []upload) error {
 		return nil
 	}
 	var refs []Component
+	// The first file of a name keeps it, as a native message's own
+	// components may refer to it.
+	taken := map[string]bool{}
 	for _, f := range files {
+		taken[attachmentName(f.name)] = true
+	}
+	used := map[string]bool{}
+	for i := range files {
+		f := &files[i]
+		title := f.name
+		f.name = attachmentName(f.name)
+		if used[f.name] {
+			for base, n := f.name, 2; taken[f.name]; n++ {
+				f.name = strconv.Itoa(n) + "-" + base
+			}
+			taken[f.name] = true
+		}
+		used[f.name] = true
 		ref := Media{URL: "attachment://" + f.name}
 		if strings.HasPrefix(f.mimeType, "image/") || strings.HasPrefix(f.mimeType, "video/") {
-			refs = append(refs, Component{Type: ComponentMediaGallery, Items: []MediaItem{{Media: ref, Description: f.name}}})
+			refs = append(refs, Component{Type: ComponentMediaGallery, Items: []MediaItem{{Media: ref, Description: utf16.Truncate(title, maxAltLength)}}})
 		} else {
 			refs = append(refs, Component{Type: ComponentFile, File: &ref})
 		}
@@ -397,6 +418,17 @@ func attachFilesV2(p *MessagePayload, files []upload) error {
 	}
 	p.Components = append(p.Components, refs...)
 	return checkComponentsV2(p.Components)
+}
+
+// attachmentName makes a file name one that an attachment:// URL can refer
+// to: letters, digits, dots, dashes and underscores. Discord rewrites others.
+func attachmentName(name string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x80 && (r == '.' || r == '-' || r == '_' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			return r
+		}
+		return '_'
+	}, name)
 }
 
 // truncate cuts content to Discord's 2,000 characters, ending in "...".
