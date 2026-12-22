@@ -646,6 +646,9 @@ Gmail, not yet ported or different on purpose:
 - Drafts, spam and trash are left out of a thread's history, and a post
   outside a handler never replies to spam or trash. A `Reply` to an email the
   mailbox sent goes to its recipients, not back to the mailbox.
+- The older emails of a conversation are marked as delivered before the newest,
+  and each mark gets three tries, so a run that stops halfway leaves none of
+  them for the next run to answer.
 - Emoji placeholders become emoji.
 
 X, not yet ported or different on purpose:

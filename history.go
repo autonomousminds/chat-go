@@ -137,7 +137,11 @@ func (c *Chat) appendHistory(ctx context.Context, id string, m *Message) error {
 			if err != nil {
 				return err
 			}
-			if slices.ContainsFunc(recorded, func(r *Message) bool { return r.ID == m.ID }) {
+			// The ID alone may be of an earlier time: on the web, a user can
+			// send a message again.
+			if slices.ContainsFunc(recorded, func(r *Message) bool {
+				return r.ID == m.ID && r.Metadata.DateSent.Equal(m.Metadata.DateSent)
+			}) {
 				return nil
 			}
 		}
