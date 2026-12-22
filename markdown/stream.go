@@ -26,7 +26,7 @@ type StreamRenderer struct {
 	block int
 	// quotes is how many block quotes are around the text at block.
 	quotes int
-	// items is the columns of the list items around the last complete line.
+	// items is the list items around the last complete line.
 	items itemColumns
 	// inline has read the complete lines from inlineBlock, which is block at
 	// the time.

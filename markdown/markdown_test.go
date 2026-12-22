@@ -368,6 +368,8 @@ func TestFinishLeavesCompleteTextAlone(t *testing.T) {
 		"a\n\n    `a\n    b",
 		"- a\n\n      `b\n",
 		"- a\n\n>     # **b\n",
+		"- a\n  1. b `c\n    ___\n",
+		"- - a `b\n   ___\n",
 		"`a\n    ---\nb` c",
 		"`a\n    ===\nb` c",
 		"> `a\n>     ---\n> b` c",

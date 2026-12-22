@@ -1,6 +1,7 @@
 package markdown
 
 import (
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -105,7 +106,7 @@ func scanBlocks(s string, partial bool, items itemColumns) blockEnd {
 		}
 
 		cutOff := !strings.HasSuffix(line, "\n")
-		end.underline = cutOff && para && c.quotes == quotes && startsUnderline(line) && indentation(line) >= items.at(c.quotes)
+		end.underline = cutOff && para && c.quotes == quotes && startsUnderline(line) && indentation(line) >= items.around(c.quotes, maxColumn)
 		if !end.underline {
 			items = items.next(line, c, para && c.quotes <= quotes)
 		}
@@ -207,28 +208,45 @@ func saysNothing(line string) bool {
 	}
 }
 
-// itemColumns holds the columns at which the text of the innermost list items
-// starts. The first is outside of block quotes, the next inside one, and so on,
-// each counted as indentation does. 0 stands for no list item.
-type itemColumns []int
+// itemColumns holds the columns at which the text of the open list items
+// starts, the outer items first. The first list is for the items outside of
+// block quotes, the next for those inside one, and so on, each column counted
+// as indentation does.
+type itemColumns [][]int
 
-// at returns the column inside the given number of quotes.
-func (cols itemColumns) at(quotes int) int {
-	if quotes < len(cols) {
-		return cols[quotes]
+const maxColumn = math.MaxInt
+
+// around returns the column of the innermost item, inside the given number of
+// quotes, that text at column col can belong to, or 0 if there is none.
+func (items itemColumns) around(quotes, col int) int {
+	if open := items.open(quotes, col); len(open) > 0 {
+		return open[len(open)-1]
 	}
 	return 0
 }
 
+// open returns the columns of all items that text at column col can belong to.
+func (items itemColumns) open(quotes, col int) []int {
+	if quotes >= len(items) {
+		return nil
+	}
+	cols := items[quotes]
+	n := len(cols)
+	for n > 0 && cols[n-1] > col {
+		n--
+	}
+	return cols[:n:n]
+}
+
 // next returns the columns after line, whose containers are c. para is whether
-// line may go on with a paragraph. It leaves cols as it is.
-func (cols itemColumns) next(line string, c containers, para bool) itemColumns {
+// line may go on with a paragraph. It leaves items as it is.
+func (items itemColumns) next(line string, c containers, para bool) itemColumns {
 	if !c.item {
 		if para {
-			return cols
+			return items
 		}
 		if strings.TrimSpace(line[c.width:]) == "" {
-			return cols[:min(len(cols), c.quotes+1)] // the inner quotes end
+			return items[:min(len(items), c.quotes+1)] // the inner quotes end
 		}
 	}
 	var out itemColumns
@@ -236,24 +254,26 @@ func (cols itemColumns) next(line string, c containers, para bool) itemColumns {
 		if quotes > 0 {
 			lead = strings.TrimPrefix(lead, " ")
 		}
-		col := columns(lead)
-		if strings.TrimSpace(lead) == "" { // no new item
-			col = min(col, cols.at(quotes))
+		at := len(lead) - len(strings.TrimLeft(lead, " \t"))
+		col := columns(lead[:at])
+		open := items.open(quotes, col)
+		for at < len(lead) { // each marker starts an item
+			text := at + listMarkerLen(lead[at:])
+			text += len(lead[text:]) - len(strings.TrimLeft(lead[text:], " \t"))
+			col = columnAfter(col, lead[at:text])
+			open = append(open, col)
+			at = text
 		}
-		out = append(out, col)
+		out = append(out, open)
 	}
 	return out
 }
 
 // indented reports whether line is too far to the right for a rule or a
-// heading: it is code, or goes on with a paragraph. A line to the left of the
-// text of its list item belongs to what is around the item.
+// heading: it is code, or goes on with a paragraph.
 func (c containers) indented(line string, items itemColumns) bool {
-	col, item := indentation(line), items.at(c.quotes)
-	if col >= item {
-		col -= item
-	}
-	return !c.item && col >= 4
+	col := indentation(line)
+	return !c.item && col-items.around(c.quotes, col) >= 4
 }
 
 // isRuleLine reports whether text, a line without the marks of its containers,
@@ -286,8 +306,10 @@ func indentation(line string) int {
 
 // columns returns how wide s, the start of a line, is. A tab reaches to the
 // next multiple of four.
-func columns(s string) int {
-	n := 0
+func columns(s string) int { return columnAfter(0, s) }
+
+// columnAfter returns the column behind s, which starts at column n.
+func columnAfter(n int, s string) int {
 	for i := range len(s) {
 		if s[i] == '\t' {
 			n += 4 - n%4
