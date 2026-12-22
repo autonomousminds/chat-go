@@ -272,49 +272,50 @@ func TestSyncRepeatsAnEmailTheChatRefused(t *testing.T) {
 // neither repeats the email nor answers the older one that it stands for.
 func TestSyncHandsOffOnceWhenTheReceiptFails(t *testing.T) {
 	for _, tt := range []struct {
+		id       string
 		failures int
 		next     time.Duration // from one run to the next
 	}{
-		{failures: 1, next: time.Hour}, // when the Chat has forgotten the email
-		{failures: 3, next: time.Second},
+		{id: "m1", failures: 1, next: time.Hour}, // when the Chat has forgotten the email
+		{id: "m1", failures: 3, next: time.Hour},
+		{id: "m2", failures: 1, next: time.Hour},
+		{id: "m2", failures: 3, next: time.Second},
 	} {
-		for _, id := range []string{"m1", "m2"} {
-			for _, lost := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s fails %d times, answer lost %t", id, tt.failures, lost), func(t *testing.T) {
-					synctest.Test(t, func(t *testing.T) {
-						api := fakeGmailWithoutServer(t)
-						for _, id := range []string{"m1", "m2"} {
-							api.addEmail(id, "t1", []string{"Label_1"}, "Message-ID: <"+id+"@example.com>", "From: a@example.com", "", id)
-						}
-						api.history = []History{{History: []HistoryRecord{{ID: "101", MessagesAdded: []MessageChange{{Message: Reference{ID: "m1", ThreadID: "t1"}}, {Message: Reference{ID: "m2", ThreadID: "t1"}}}}}, HistoryID: "105"}}
-						cfg := testConfig("https://gmail.example.com/gmail/v1")
-						cfg.HTTPClient = &http.Client{Transport: api}
-						a := New(cfg)
-						store := &receiptStore{Store: memory.New(), key: a.syncKey("delivered:" + id), failures: tt.failures, lost: lost}
-						bot, err := chat.New(t.Context(), chat.Config{UserName: "agent", Adapters: []chat.Adapter{a}, State: store, Logger: slog.New(slog.DiscardHandler)})
-						if err != nil {
-							t.Fatal(err)
-						}
-						var got []string
-						bot.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
-							got = append(got, strings.TrimSpace(m.Text))
-							return nil
-						})
-						if err := store.Set(t.Context(), a.syncKey("cursor"), jsonString("100"), 0); err != nil {
-							t.Fatal(err)
-						}
-						for a.Sync(t.Context()) != nil {
-							time.Sleep(tt.next)
-						}
-						if err := bot.Shutdown(t.Context()); err != nil {
-							t.Error(err)
-						}
-						if store.failures != 0 || !slices.Equal(got, []string{"m2"}) {
-							t.Errorf("handed off %q, want m2 once; %d failures left", got, store.failures)
-						}
+		for _, lost := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s fails %d times, answer lost %t", tt.id, tt.failures, lost), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					api := fakeGmailWithoutServer(t)
+					for _, id := range []string{"m1", "m2"} {
+						api.addEmail(id, "t1", []string{"Label_1"}, "Message-ID: <"+id+"@example.com>", "From: a@example.com", "", id)
+					}
+					api.history = []History{{History: []HistoryRecord{{ID: "101", MessagesAdded: []MessageChange{{Message: Reference{ID: "m1", ThreadID: "t1"}}, {Message: Reference{ID: "m2", ThreadID: "t1"}}}}}, HistoryID: "105"}}
+					cfg := testConfig("https://gmail.example.com/gmail/v1")
+					cfg.HTTPClient = &http.Client{Transport: api}
+					a := New(cfg)
+					store := &receiptStore{Store: memory.New(), key: a.syncKey("delivered:" + tt.id), failures: tt.failures, lost: lost}
+					bot, err := chat.New(t.Context(), chat.Config{UserName: "agent", Adapters: []chat.Adapter{a}, State: store, Logger: slog.New(slog.DiscardHandler)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					var got []string
+					bot.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+						got = append(got, strings.TrimSpace(m.Text))
+						return nil
 					})
+					if err := store.Set(t.Context(), a.syncKey("cursor"), jsonString("100"), 0); err != nil {
+						t.Fatal(err)
+					}
+					for a.Sync(t.Context()) != nil {
+						time.Sleep(tt.next)
+					}
+					if err := bot.Shutdown(t.Context()); err != nil {
+						t.Error(err)
+					}
+					if store.failures != 0 || !slices.Equal(got, []string{"m2"}) {
+						t.Errorf("handed off %q, want m2 once; %d failures left", got, store.failures)
+					}
 				})
-			}
+			})
 		}
 	}
 }

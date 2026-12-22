@@ -289,6 +289,9 @@ func (a *Adapter) deliver(ctx context.Context, ref Reference, older []string) (b
 	case err != nil:
 		return false, err
 	}
+	if err := a.pass(ctx, older); err != nil {
+		return false, err
+	}
 	if err := a.guard(ctx); err != nil {
 		return false, err
 	}
@@ -301,7 +304,7 @@ func (a *Adapter) deliver(ctx context.Context, ref Reference, older []string) (b
 	if err := host.ProcessMessage(ctx, a, msg.ThreadID, msg); err != nil {
 		return false, err
 	}
-	return true, a.record(ctx, older, "delivered:"+ref.ID, json.RawMessage("true"))
+	return true, a.record(ctx, "delivered:"+ref.ID, json.RawMessage("true"))
 }
 
 // fail records that a message cannot be handed off, and logs its IDs and
@@ -311,7 +314,10 @@ func (a *Adapter) fail(ctx context.Context, ref Reference, older []string, reaso
 	if err != nil {
 		return err
 	}
-	if err := a.record(ctx, older, "failed:"+ref.ID, jsonString(reason)); err != nil {
+	if err := a.pass(ctx, older); err != nil {
+		return err
+	}
+	if err := a.record(ctx, "failed:"+ref.ID, jsonString(reason)); err != nil {
 		return err
 	}
 	host.Logger().ErrorContext(ctx, "gmail: message not handed off; it will not be retried",
@@ -319,34 +325,35 @@ func (a *Adapter) fail(ctx context.Context, ref Reference, older []string, reaso
 	return nil
 }
 
-// record saves the receipt of a message that a run is done with, after marking
-// the older ones of its thread as delivered. In the other order, a run that
-// stops halfway would leave an older one for the next run to hand off.
-//
-// Each write gets several tries. The next run may start long after this one,
-// when the Chat has forgotten the message and would handle it again.
-func (a *Adapter) record(ctx context.Context, older []string, receipt string, value json.RawMessage) error {
+// pass marks the messages ids as delivered, for a newer one of their thread
+// that stands for them. It comes before the newer one is handed off: a run that
+// stops in between has done nothing that the next one would repeat, and leaves
+// none of ids for it to hand off instead.
+func (a *Adapter) pass(ctx context.Context, ids []string) error {
+	for _, id := range ids {
+		if err := a.record(ctx, "delivered:"+id, json.RawMessage("true")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// record saves a receipt, with several tries. The next run may start long after
+// this one, when the Chat has forgotten the message and would handle it again.
+func (a *Adapter) record(ctx context.Context, receipt string, value json.RawMessage) error {
 	host, err := a.hostOf()
 	if err != nil {
 		return err
 	}
-	save := func(suffix string, value json.RawMessage) error {
-		_, err := insist.On(ctx, func(err error) {
-			host.Logger().WarnContext(ctx, "gmail: trying to save a receipt again", "error", err)
-		}, func() (struct{}, error) {
-			if err := a.guard(ctx); err != nil {
-				return struct{}{}, err
-			}
-			return struct{}{}, host.State().Set(ctx, a.syncKey(suffix), value, 0)
-		})
-		return err
-	}
-	for _, id := range older {
-		if err := save("delivered:"+id, json.RawMessage("true")); err != nil {
-			return err
+	_, err = insist.On(ctx, func(err error) {
+		host.Logger().WarnContext(ctx, "gmail: trying to save a receipt again", "error", err)
+	}, func() (struct{}, error) {
+		if err := a.guard(ctx); err != nil {
+			return struct{}{}, err
 		}
-	}
-	return save(receipt, value)
+		return struct{}{}, host.State().Set(ctx, a.syncKey(receipt), value, 0)
+	})
+	return err
 }
 
 func (a *Adapter) handled(ctx context.Context, id string) (bool, error) {
