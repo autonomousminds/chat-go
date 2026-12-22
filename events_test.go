@@ -993,6 +993,13 @@ func (l *callLog) add(s string) error {
 	return nil
 }
 
+// all returns the calls in order.
+func (l *callLog) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.calls)
+}
+
 func (l *callLog) sorted() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
