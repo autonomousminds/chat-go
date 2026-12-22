@@ -16,21 +16,15 @@ func (a *Adapter) PostPlan(ctx context.Context, threadID string, p chat.PlanMode
 	if err != nil {
 		return nil, err
 	}
-	args := planArgs(p)
-	args["channel"] = t.Channel
-	if t.ThreadTS != "" {
-		args["thread_ts"] = t.ThreadTS
-	}
-	args["unfurl_links"], args["unfurl_media"] = false, false
-	var resp postResponse
-	if err := a.client.Call(ctx, "chat.postMessage", args, &resp); err != nil {
+	sent, err := a.post(ctx, t, planArgs(p))
+	if err != nil {
 		return nil, err
 	}
 	if t.ThreadTS == "" {
 		// A plan posted in a channel starts a thread of its own.
-		threadID = ThreadID{Channel: t.Channel, ThreadTS: resp.TS}.String()
+		sent.ThreadID = ThreadID{Channel: t.Channel, ThreadTS: sent.ID}.String()
 	}
-	return &chat.SentMessage{ID: resp.TS, ThreadID: threadID, Raw: resp.raw()}, nil
+	return sent, nil
 }
 
 // EditPlan implements chat.PlanPoster.
@@ -39,13 +33,7 @@ func (a *Adapter) EditPlan(ctx context.Context, threadID, messageID string, p ch
 	if err != nil {
 		return nil, err
 	}
-	args := planArgs(p)
-	args["channel"], args["ts"] = t.Channel, messageID
-	var resp postResponse
-	if err := a.client.Call(ctx, "chat.update", args, &resp); err != nil {
-		return nil, err
-	}
-	return &chat.SentMessage{ID: firstNonEmpty(resp.TS, messageID), ThreadID: threadID, Raw: resp.raw()}, nil
+	return a.update(ctx, t, messageID, planArgs(p))
 }
 
 // planArgs returns a plan's blocks and its notification text.
@@ -79,7 +67,7 @@ func planRichText(c chat.PlanContent) Block {
 	textElement := func(s string) Block {
 		return Block{"type": "rich_text_section", "elements": []Block{{"type": "text", "text": s}}}
 	}
-	if c.Items != nil {
+	if len(c.Items) > 0 {
 		items := make([]Block, len(c.Items))
 		for i, item := range c.Items {
 			items[i] = textElement(item)

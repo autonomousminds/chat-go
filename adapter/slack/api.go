@@ -28,6 +28,7 @@ const DefaultAPIURL = "https://slack.com/api/"
 // A Client is safe for concurrent use.
 type Client struct {
 	httpClient *http.Client
+	fileClient *http.Client // for uploads and downloads, which may take long
 	apiURL     string
 	token      func(context.Context) (string, error)
 
@@ -220,11 +221,11 @@ func (c *Client) uploadFiles(ctx context.Context, files []uploadFile, channelID,
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/octet-stream")
-		resp, err := c.httpClient.Do(req)
+		resp, err := c.fileClient.Do(req)
 		if err != nil {
 			return nil, "", &chat.PlatformError{Adapter: "slack", Op: "files.upload", Err: err}
 		}
-		io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseSize))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseSize))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			return nil, "", &chat.PlatformError{Adapter: "slack", Op: "files.upload", StatusCode: resp.StatusCode}
@@ -327,7 +328,7 @@ func (c *Client) fetchFile(ctx context.Context, fileURL string, isHTML bool) (io
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.fileClient.Do(req)
 	if err != nil {
 		return nil, &chat.PlatformError{Adapter: "slack", Op: "files.fetch", Err: err}
 	}
@@ -365,7 +366,7 @@ func (c *Client) postResponseURL(ctx context.Context, responseURL string, payloa
 		return &chat.PlatformError{Adapter: "slack", Op: "response_url", Err: err}
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseSize))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseSize))
 	if resp.StatusCode != http.StatusOK {
 		return &chat.PlatformError{Adapter: "slack", Op: "response_url", StatusCode: resp.StatusCode}
 	}

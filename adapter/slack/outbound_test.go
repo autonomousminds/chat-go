@@ -264,6 +264,13 @@ func TestPlansAreDrawnAsPlanBlocks(t *testing.T) {
 	}
 }
 
+func TestPlanTaskWithoutItemsHasNoDetails(t *testing.T) {
+	// Slack rejects a list without items.
+	if b := planRichText(chat.PlanItems([]string{}...)); b != nil {
+		t.Errorf("block = %v, want none", b)
+	}
+}
+
 func TestFetchUserHasTimeZone(t *testing.T) {
 	b := newTestBot(t, Config{})
 	u, err := b.adapter.FetchUser(t.Context(), "U1")

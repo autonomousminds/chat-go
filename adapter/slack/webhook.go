@@ -121,7 +121,7 @@ func verifySignature(signingSecret string, h http.Header, body []byte, now time.
 		return fmt.Errorf("%w: malformed signature", chat.ErrUnauthorized)
 	}
 	mac := hmac.New(sha256.New, []byte(signingSecret))
-	fmt.Fprintf(mac, "v0:%s:", ts)
+	_, _ = fmt.Fprintf(mac, "v0:%s:", ts)
 	mac.Write(body)
 	if !hmac.Equal(got, mac.Sum(nil)) {
 		return fmt.Errorf("%w: signature mismatch", chat.ErrUnauthorized)
@@ -235,8 +235,13 @@ func deliveredKey(eventID string) string { return "slack:event-delivered:" + eve
 func (a *Adapter) serveSlashCommand(ctx context.Context, w http.ResponseWriter, host chat.Host, form url.Values) {
 	enterprise := form.Get("is_enterprise_install") == "true"
 	ctx, ok, err := a.resolveWorkspace(ctx, form.Get("team_id"), form.Get("enterprise_id"), enterprise)
-	if err != nil || !ok {
-		host.Logger().WarnContext(ctx, "slack: no installation for slash command", "team", form.Get("team_id"), "error", err)
+	if err != nil {
+		host.Logger().ErrorContext(ctx, "slack: handling slash command", "team", form.Get("team_id"), "error", err)
+		http.Error(w, "internal error", http.StatusInternalServerError) // Slack tells the user
+		return
+	}
+	if !ok {
+		host.Logger().WarnContext(ctx, "slack: no installation for slash command", "team", form.Get("team_id"))
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -274,7 +279,7 @@ func writeJSON(w http.ResponseWriter, v any) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Write(b)
+	_, _ = w.Write(b)
 }
 
 var errNoPayload = errors.New("slack: interaction has no payload")

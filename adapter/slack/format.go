@@ -192,7 +192,7 @@ func applyEmphasis(text string) string {
 			i += len(codeFence)
 			continue
 		}
-		end := -1
+		var end int
 		if c == '<' {
 			end = angleTokenEnd(text, i)
 		} else {

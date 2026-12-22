@@ -39,7 +39,7 @@ func CardToBlocks(c *card.Card, emoji *chat.EmojiResolver) ([]Block, error) {
 	if c.ImageURL != "" {
 		alt := "Card image"
 		if c.Title != "" {
-			alt = truncate(c.Title, imageAltMax)
+			alt = truncate(r.convertEmoji(c.Title), imageAltMax)
 		}
 		blocks = append(blocks, Block{"type": "image", "image_url": c.ImageURL, "alt_text": alt})
 	}
@@ -68,7 +68,7 @@ func (r *blockRenderer) child(child card.Child) ([]Block, error) {
 	case card.Image:
 		alt := "Image"
 		if c.Alt != "" {
-			alt = truncate(c.Alt, imageAltMax)
+			alt = truncate(r.convertEmoji(c.Alt), imageAltMax)
 		}
 		return []Block{{"type": "image", "image_url": c.URL, "alt_text": alt}}, nil
 	case card.Divider:
@@ -101,7 +101,7 @@ func (r *blockRenderer) child(child card.Child) ([]Block, error) {
 		return r.modalChild(c)
 	}
 	if text := card.ChildFallbackText(child); text != "" {
-		return []Block{section(truncateMrkdwn(text, sectionTextMax))}, nil
+		return []Block{section(truncateMrkdwn(r.convertEmoji(text), sectionTextMax))}, nil
 	}
 	return nil, nil
 }
@@ -305,7 +305,7 @@ func (r *blockRenderer) table(t card.Table) Block {
 		}
 	}
 	if r.usedTable || len(t.Rows) > tableRowsMax || len(t.Headers) > tableColumnsMax || chars > tableCharsMax {
-		return asciiBlock(markdown.GridASCII(t.Headers, t.Rows))
+		return asciiBlock(r.convertEmoji(markdown.GridASCII(t.Headers, t.Rows)))
 	}
 	r.usedTable = true
 	cell := func(s string) Block {
@@ -352,7 +352,7 @@ func (r *blockRenderer) chart(c card.Chart) Block {
 			return b
 		}
 	}
-	return asciiBlock(card.ChartFallbackText(c))
+	return asciiBlock(r.convertEmoji(card.ChartFallbackText(c)))
 }
 
 func (r *blockRenderer) dataVisualization(c card.Chart) Block {

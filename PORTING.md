@@ -117,6 +117,13 @@ Slack differs from the TypeScript adapter in these ways:
 - An upload whose message Slack does not report is sent, with an ID that
   starts with `file-`; only a failure before the files are shared is an error.
 - Streaming that one workspace rejects stays on for the others.
+- A native stream sends its text as chunks only, as Slack rejects a stream
+  that mixes them with `markdown_text`, and goes on in a new message before it
+  reaches Slack's 12,000 characters.
+- The time, date-time, user, channel and conversation pickers of native
+  blocks have their values in actions and modal submissions.
+- An installation store that fails is a 500 to Slack, also for interactions
+  and slash commands.
 - `MemberJoinedChannelEvent.ChannelID` is a channel ID, `slack:C1`.
 
 WhatsApp differs from the TypeScript adapter in these ways:

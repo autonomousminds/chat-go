@@ -585,7 +585,6 @@ func (f *fakeSlack) streamedSegments() []string {
 		default:
 			continue
 		}
-		segments[len(segments)-1] += c.Args.Get("markdown_text")
 		var chunks []map[string]any
 		_ = json.Unmarshal([]byte(c.Args.Get("chunks")), &chunks)
 		for _, ch := range chunks {

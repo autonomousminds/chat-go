@@ -74,7 +74,7 @@ type Config struct {
 	APIURL string
 
 	// HTTPClient makes the adapter's HTTP requests. Nil means a client with a
-	// 30 second timeout.
+	// 30 second timeout, and ten minutes for uploading or downloading a file.
 	HTTPClient *http.Client
 
 	// Emoji translates reactions and :shortcodes:. Nil means the well-known
@@ -150,9 +150,10 @@ var (
 
 // New returns a Slack adapter.
 func New(cfg Config) *Adapter {
-	httpClient := cfg.HTTPClient
+	httpClient, fileClient := cfg.HTTPClient, cfg.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
+		fileClient = &http.Client{Timeout: 10 * time.Minute}
 	}
 	apiURL := cfg.APIURL
 	if apiURL == "" {
@@ -176,6 +177,7 @@ func New(cfg Config) *Adapter {
 	}
 	a.client = &Client{
 		httpClient: httpClient,
+		fileClient: fileClient,
 		apiURL:     apiURL,
 		token:      a.defaultToken,
 		shareWaits: []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second},

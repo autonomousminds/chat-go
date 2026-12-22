@@ -2,6 +2,7 @@ package slack
 
 import (
 	"context"
+	"encoding/json"
 	"net/url"
 	"slices"
 	"strconv"
@@ -12,6 +13,125 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 )
+
+// Slack rejects a call in another form than the one the stream started with.
+func TestStreamKeepsOneModeForTextAndTasks(t *testing.T) {
+	b := newTestBot(t, Config{})
+	long := strings.Repeat("Some text. ", 40) + "\n\n"
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk(long), nil) &&
+			yield(chat.StreamChunk{Task: &chat.TaskUpdate{ID: "1", Title: "Search", Status: chat.TaskInProgress}}, nil) &&
+			yield(chat.TextChunk(long), nil) &&
+			yield(chat.StreamChunk{Task: &chat.TaskUpdate{ID: "1", Title: "Search", Status: chat.TaskComplete}}, nil) &&
+			yield(chat.TextChunk("Done."), nil)
+	}
+	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"chat.startStream", "chat.appendStream", "chat.stopStream"} {
+		calls := b.api.callsTo(method)
+		if len(calls) == 0 {
+			t.Errorf("no %s", method)
+		}
+		for _, c := range calls {
+			if c.Args.Has("markdown_text") {
+				t.Errorf("%s has markdown_text beside the chunks of other calls", method)
+			}
+		}
+	}
+	if got := b.api.streamedText(); got != long+long+"Done." {
+		t.Errorf("streamed %q", got)
+	}
+}
+
+func TestStreamGoesOnInANewMessageWhenTooLong(t *testing.T) {
+	line := strings.Repeat("word ", 19) + "end.\n"
+	paragraphs := strings.Repeat(strings.Repeat(line, 5)+"\n", 60)
+	code := "```go\n" + strings.Repeat("x := 1 // ünïcode 🎉\n", 1500) + "```\n"
+	tests := []struct {
+		name   string
+		text   string
+		chunk  int // bytes per chunk; 0 means all at once
+		limit  int // what the fake Slack takes
+		strict bool
+	}{
+		{"in small chunks", paragraphs, 50, maxMarkdownText, true},
+		{"all at once", paragraphs, 0, maxMarkdownText, true},
+		{"code", code, 500, maxMarkdownText, false},
+		{"code all at once", code, 0, maxMarkdownText, false},
+		{"one line", strings.Repeat("x", 30_000), 0, maxMarkdownText, true},
+		{"Slack takes less", paragraphs, 50, 5000, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			size, accepted, open := 0, "", 0
+			take := func(v url.Values) map[string]any {
+				var chunks []struct{ Text string }
+				_ = json.Unmarshal([]byte(v.Get("chunks")), &chunks)
+				text := ""
+				for _, c := range chunks {
+					text += c.Text
+				}
+				if size+utf16.Len(text) > tt.limit {
+					return map[string]any{"ok": false, "error": "msg_too_long"}
+				}
+				size += utf16.Len(text)
+				accepted += text
+				return map[string]any{"ok": true, "ts": "1.1"}
+			}
+			b.api.respond("chat.startStream", func(v url.Values) any {
+				size = 0
+				res := take(v)
+				if res["ok"] == true {
+					open++
+				}
+				return res
+			})
+			b.api.respond("chat.appendStream", func(v url.Values) any { return take(v) })
+			b.api.respond("chat.stopStream", func(v url.Values) any {
+				res := take(v)
+				if res["ok"] == true {
+					open--
+				}
+				return res
+			})
+			n := tt.chunk
+			if n == 0 {
+				n = len(tt.text)
+			}
+			chunks := func(yield func(chat.StreamChunk, error) bool) {
+				for text := tt.text; text != ""; {
+					head := truncateBytes(text, n)
+					if !yield(chat.TextChunk(head), nil) {
+						return
+					}
+					text = text[len(head):]
+				}
+			}
+			sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := len(sent.Raw.(*StreamResult).MessageIDs); n < 3 {
+				t.Errorf("%d messages, want at least 3", n)
+			}
+			if open != 0 {
+				t.Errorf("%d streams left open", open)
+			}
+			if !tt.strict {
+				// Each message closes and reopens the code block.
+				accepted = "```go\n" + strings.ReplaceAll(strings.ReplaceAll(accepted, "```go\n", ""), "```", "") + "```\n"
+				if strings.HasSuffix(accepted, "\n\n```\n") {
+					accepted = strings.TrimSuffix(accepted, "\n```\n") + "```\n"
+				}
+			}
+			if accepted != tt.text {
+				t.Errorf("Slack has %d bytes, want the reply's %d", len(accepted), len(tt.text))
+			}
+		})
+	}
+}
 
 func TestFallbackStreamSplitsALongReply(t *testing.T) {
 	b := newTestBot(t, Config{})

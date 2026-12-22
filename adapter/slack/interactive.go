@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -48,10 +49,8 @@ type interaction struct {
 		ThreadTS string `json:"thread_ts"`
 	} `json:"message"`
 	Actions []struct {
-		ActionID        string           `json:"action_id"`
-		Value           string           `json:"value"`
-		SelectedOption  *selectedOption  `json:"selected_option"`
-		SelectedOptions []selectedOption `json:"selected_options"`
+		ActionID string `json:"action_id"`
+		input
 	} `json:"actions"`
 	State *struct {
 		Values stateValues `json:"values"`
@@ -70,18 +69,67 @@ type interaction struct {
 	} `json:"view"`
 }
 
+// input is what a user entered in an interactive element. Which field is set
+// depends on the kind of element.
+type input struct {
+	Value                *string         `json:"value"`
+	SelectedOption       *selectedOption `json:"selected_option"`
+	SelectedDate         *string         `json:"selected_date"`
+	SelectedTime         *string         `json:"selected_time"`
+	SelectedDateTime     *json.Number    `json:"selected_date_time"`
+	SelectedUser         *string         `json:"selected_user"`
+	SelectedChannel      *string         `json:"selected_channel"`
+	SelectedConversation *string         `json:"selected_conversation"`
+
+	// These are nil for an element that takes one value.
+	SelectedOptions       []selectedOption `json:"selected_options"`
+	SelectedUsers         []string         `json:"selected_users"`
+	SelectedChannels      []string         `json:"selected_channels"`
+	SelectedConversations []string         `json:"selected_conversations"`
+}
+
 type selectedOption struct {
 	Value string `json:"value"`
 }
 
+// single returns the value of an element that takes one, or nil when it has
+// none.
+func (in *input) single() *string {
+	if in.SelectedOption != nil {
+		return &in.SelectedOption.Value
+	}
+	if in.SelectedDateTime != nil {
+		return new(in.SelectedDateTime.String())
+	}
+	for _, v := range []*string{in.Value, in.SelectedDate, in.SelectedTime, in.SelectedUser, in.SelectedChannel, in.SelectedConversation} {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+// multiple returns the values of an element that takes several, and whether
+// it is one.
+func (in *input) multiple() ([]string, bool) {
+	if in.SelectedOptions != nil {
+		values := make([]string, len(in.SelectedOptions))
+		for i, o := range in.SelectedOptions {
+			values[i] = o.Value
+		}
+		return values, true
+	}
+	for _, values := range [][]string{in.SelectedUsers, in.SelectedChannels, in.SelectedConversations} {
+		if values != nil {
+			return values, true
+		}
+	}
+	return nil, false
+}
+
 // stateValues are the values of a message's or view's inputs, by block ID
 // and then action ID.
-type stateValues map[string]map[string]struct {
-	Value           *string           `json:"value"`
-	SelectedDate    *string           `json:"selected_date"`
-	SelectedOption  *selectedOption   `json:"selected_option"`
-	SelectedOptions *[]selectedOption `json:"selected_options"`
-}
+type stateValues map[string]map[string]input
 
 // serveInteraction handles an interactivity request.
 func (a *Adapter) serveInteraction(ctx context.Context, w http.ResponseWriter, host chat.Host, payload string) {
@@ -95,8 +143,13 @@ func (a *Adapter) serveInteraction(ctx context.Context, w http.ResponseWriter, h
 		return
 	}
 	ctx, ok, err := a.interactionWorkspace(ctx, &p)
-	if err != nil || !ok {
-		host.Logger().WarnContext(ctx, "slack: no installation for interaction", "type", p.Type, "error", err)
+	if err != nil {
+		host.Logger().ErrorContext(ctx, "slack: handling interaction", "type", p.Type, "error", err)
+		http.Error(w, "internal error", http.StatusInternalServerError) // Slack tells the user
+		return
+	}
+	if !ok {
+		host.Logger().WarnContext(ctx, "slack: no installation for interaction", "type", p.Type)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -191,17 +244,15 @@ func (a *Adapter) blockActions(ctx context.Context, host chat.Host, p *interacti
 	}
 	single, multi, ambiguous := values.extract(true)
 	for _, action := range p.Actions {
-		value := action.Value
-		if action.SelectedOption != nil {
-			value = action.SelectedOption.Value
+		value := ""
+		if v := action.single(); v != nil {
+			value = *v
 		}
 		multiValues := multi
-		if action.SelectedOptions != nil && !ambiguous[action.ActionID] {
+		if values, ok := action.multiple(); ok && !ambiguous[action.ActionID] {
 			multiValues = make(map[string][]string, len(multi)+1)
-			for k, v := range multi {
-				multiValues[k] = v
-			}
-			multiValues[action.ActionID] = optionValues(action.SelectedOptions)
+			maps.Copy(multiValues, multi)
+			multiValues[action.ActionID] = values
 		}
 		host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: messageID, ActionID: action.ActionID,
@@ -326,16 +377,9 @@ func (v stateValues) extract(forAction bool) (single map[string]string, multi ma
 	seen := map[string]bool{}
 	for _, block := range v {
 		for actionID, input := range block {
-			var value *string
-			switch {
-			case input.Value != nil:
-				value = input.Value
-			case input.SelectedDate != nil:
-				value = input.SelectedDate
-			case input.SelectedOption != nil:
-				value = &input.SelectedOption.Value
-			}
-			if forAction && input.SelectedOptions == nil && value == nil {
+			value := input.single()
+			values, isMulti := input.multiple()
+			if forAction && !isMulti && value == nil {
 				continue
 			}
 			if forAction && seen[actionID] {
@@ -345,11 +389,12 @@ func (v stateValues) extract(forAction bool) (single map[string]string, multi ma
 				continue
 			}
 			seen[actionID] = true
-			if input.SelectedOptions != nil {
-				multi[actionID] = optionValues(*input.SelectedOptions)
-			} else if value != nil {
+			switch {
+			case isMulti:
+				multi[actionID] = values
+			case value != nil:
 				single[actionID] = *value
-			} else {
+			default:
 				single[actionID] = ""
 			}
 		}
@@ -358,14 +403,6 @@ func (v stateValues) extract(forAction bool) (single map[string]string, multi ma
 		single = nil
 	}
 	return single, multi, ambiguous
-}
-
-func optionValues(opts []selectedOption) []string {
-	values := make([]string, len(opts))
-	for i, o := range opts {
-		values[i] = o.Value
-	}
-	return values
 }
 
 // An ephemeral message has no ID Slack can edit it by; it is changed
