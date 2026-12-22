@@ -22,6 +22,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/pause"
 )
 
 // DefaultPrefix is the key prefix used when Options.Prefix is empty. It is
@@ -404,24 +405,37 @@ func (s *Store) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error
 	// FOR UPDATE makes a concurrent Dequeue that chose the same entry move
 	// on to the next one, instead of finding its entry gone and reporting an
 	// empty queue. Expired entries are left to Enqueue and Cleanup.
+	//
+	// The transaction puts the entry back when the connection breaks before
+	// it has arrived. Shutdown cancels ctx, and may do so while PostgreSQL
+	// commits: give the entry the time to arrive, as nobody else has it.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, stop := pause.Linger(ctx, time.Second)
+	defer stop()
 	var data []byte
-	err := s.db.QueryRowContext(ctx, `
-		DELETE FROM chat_state_queues
-		WHERE key_prefix = $1 AND thread_id = $2
-		  AND seq = (
-		    SELECT seq FROM chat_state_queues
-		    WHERE key_prefix = $1 AND thread_id = $2 AND expires_at > now()
-		    ORDER BY seq
-		    LIMIT 1
-		    FOR UPDATE
-		  )
-		RETURNING value`, s.prefix, id).Scan(&data)
+	err := s.inTx(ctx, "", func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `
+			DELETE FROM chat_state_queues
+			WHERE key_prefix = $1 AND thread_id = $2
+			  AND seq = (
+			    SELECT seq FROM chat_state_queues
+			    WHERE key_prefix = $1 AND thread_id = $2 AND expires_at > now()
+			    ORDER BY seq
+			    LIMIT 1
+			    FOR UPDATE
+			  )
+			RETURNING value`, s.prefix, id).Scan(&data)
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	if err != nil {
+	if err != nil && (data == nil || !unanswered(err)) {
 		return nil, err
 	}
+	// If the answer to the commit was lost, the entry is most likely out of the
+	// queue. To handle it twice is better than not at all.
 	var entry chat.QueueEntry
 	if err := json.Unmarshal(data, &entry); err != nil {
 		return nil, fmt.Errorf("pg: decoding queue entry for %s: %w", id, err)
@@ -532,6 +546,16 @@ func millis(ttl time.Duration) int64 {
 
 // lockMillis is millis for a lock, which always expires.
 func lockMillis(ttl time.Duration) int64 { return max(millis(ttl), 1) }
+
+// unanswered reports whether err, of a commit, leaves open what became of it.
+// PostgreSQL's own errors do not.
+func unanswered(err error) bool {
+	_, answered := errors.AsType[interface {
+		error
+		SQLState() string
+	}](err)
+	return !answered
+}
 
 // isLockContention reports whether err is PostgreSQL's lock_not_available
 // or deadlock_detected, whichever driver returned it.

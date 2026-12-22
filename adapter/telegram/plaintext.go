@@ -37,6 +37,7 @@ func replaceLinks(n markdown.Node) markdown.Node {
 
 var (
 	absoluteURL = regexp.MustCompile(`(?i)^(?:[a-z][a-z\d+.-]*:|//)`)
+	hostPort    = regexp.MustCompile(`(?i)^[a-z\d-]+(?:\.[a-z\d-]+)+:\d`) // which absoluteURL matches too
 	dataURL     = regexp.MustCompile(`(?i)^data:`)
 	wwwPrefix   = regexp.MustCompile(`(?i)^www\.`)
 	urlStart    = regexp.MustCompile(`(?i)(?:[a-z][a-z\d+.-]*://|www\.)`)

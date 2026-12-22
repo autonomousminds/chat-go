@@ -18,6 +18,7 @@ func TestRenderMarkdown(t *testing.T) {
 		{"hello@example.com", "hello@example.com"},
 		{"[contact](mailto:hello@example.com)", "<mailto:hello@example.com|contact>"},
 		{"+1555123456", "+1555123456"},
+		{"42.", "42."},
 		{"[+1555123456](tel:+1555123456)", "+1555123456"},
 		{"line1  \nline2", "line1\nline2"},
 		{"**one  \ntwo** _a\nb_", "*one*\n*two* _a_\n_b_"},

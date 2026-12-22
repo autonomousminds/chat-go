@@ -36,6 +36,9 @@ func TestRenderedMarkdownShowsAsWritten(t *testing.T) {
 		{"email address", "Write to <hi@x.com>", "Write to hi@x.com", nil},
 		{"phone link", "[Call](tel:+4912)", "Call (tel:+4912)", nil},
 		{"Telegram link", "[us](tg://user?id=1)", "us", []v2Entity{{"link", "us"}}},
+		{"link to a port", "[a](x.dev:80/a)", "a", []v2Entity{{"link", "a"}}},
+		{"link with a blank label", "[ ](https://x.com)", "https://x.com", []v2Entity{{"link", "https://x.com"}}},
+		{"italics around nothing", "**b** *![](data:x)* c", "b  c", []v2Entity{bold("b")}},
 		{"task list", "- [x] a\n- [ ] b", "- [x] a\n- [ ] b", nil},
 		{"backtick in a language", "~~~a`b\nx\n~~~", "x\n", []v2Entity{{"pre", "x\n"}}},
 	}
