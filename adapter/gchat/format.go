@@ -33,22 +33,35 @@ func ParseMessage(text string) *markdown.Root {
 // dashes, which are only text there. Italic and inline code are the same in
 // both.
 func ToMarkdown(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
 	return codefence.EscapeRules(codefence.Normalize(text, doubleMarkers))
 }
 
 // doubleMarkers doubles the markers of *bold* and ~strike~ in text, except
-// in inline code.
+// in inline code and in the fences that Normalize leaves alone, those in a
+// quote.
 func doubleMarkers(text string) string {
 	masked := []byte(text)
-	for i := 0; i < len(text); i++ {
-		if text[i] != '`' || strings.HasPrefix(text[i:], codeFence) {
+	for i := 0; i < len(text); {
+		if text[i] != '`' {
+			i++
 			continue
 		}
-		if end := codefence.InlineCodeEnd(text, i); end >= 0 {
-			for j := i; j < end; j++ {
-				masked[j] = 'x'
+		skip, end := 1, -1
+		if strings.HasPrefix(text[i:], codeFence) {
+			skip = len(codeFence)
+			if n := strings.Index(text[i+skip:], codeFence); n >= 0 {
+				end = i + skip + n + len(codeFence)
 			}
-			i = end - 1
+		} else {
+			end = codefence.InlineCodeEnd(text, i)
+		}
+		if end < 0 {
+			i += skip
+			continue
+		}
+		for ; i < end; i++ {
+			masked[i] = 'x'
 		}
 	}
 	markers := map[int]bool{}

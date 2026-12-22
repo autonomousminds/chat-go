@@ -950,6 +950,20 @@ func TestSubscriptionLifecycleEvents(t *testing.T) {
 			t.Errorf("a suspended subscription is still on record: %+v", r)
 		}
 	})
+	t.Run("sent again after a failure", func(t *testing.T) {
+		for status, want := range map[int]int{http.StatusBadGateway: http.StatusServiceUnavailable, http.StatusNotFound: http.StatusOK} {
+			for _, event := range []string{"expirationReminder", "suspended"} {
+				b := setup(t, "//chat.googleapis.com/spaces/S1")
+				b.api.answer = func(w http.ResponseWriter, _ apiCall) bool {
+					w.WriteHeader(status)
+					return true
+				}
+				if got := b.serve(push(event), b.oidcToken(claims{"aud": testPushAudience, "email": testPushAccount})).Code; got != want {
+					t.Errorf("%s answered %d when Google answered %d, want %d", event, got, status, want)
+				}
+			}
+		}
+	})
 	t.Run("not a space", func(t *testing.T) {
 		b := setup(t, "//cloudidentity.googleapis.com/users/1")
 		b.mustServe(push("expirationReminder"))

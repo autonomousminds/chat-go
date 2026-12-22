@@ -73,6 +73,8 @@ func TestParseMessageKeepsAllText(t *testing.T) {
 		{"Status\n---", "Status\n---"},
 		{"Status\n===\nok", "Status\n===\nok"},
 		{"```\n---\n```", "---"},
+		{"> ```\n> *ptr*\n> ```\n*b*", "*ptr*\n\nb"},
+		{"```\r\nx\r\n```", "x"},
 	}
 	for _, tt := range tests {
 		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {

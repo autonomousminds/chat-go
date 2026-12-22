@@ -86,14 +86,25 @@ func (a *Adapter) EnsureSpaceSubscription(ctx context.Context, space string) err
 // It renews one about to expire, which nothing else does in a space where
 // nobody has written for a while. One that is suspended it forgets, so that
 // the next EnsureSpaceSubscription looks at it and reactivates it. The event
-// has only the subscription's name, so its space is asked for.
+// has only the subscription's name, so its space is asked for. An error means
+// that the event should be sent again; what trying again won't help is logged.
 func (a *Adapter) handleLifecycle(ctx context.Context, host chat.Host, eventType, name string) error {
 	if a.cfg.PubSubTopic == "" {
 		return nil
 	}
 	if !subscriptionNamePattern.MatchString(name) {
-		return fmt.Errorf("gchat: %s for %q, which is not a subscription name", eventType, name)
+		host.Logger().WarnContext(ctx, "gchat: a lifecycle event names no subscription", "event", eventType, "name", name)
+		return nil
 	}
+	err := a.actOnLifecycle(ctx, host, eventType, name)
+	if apiErr := (*APIError)(nil); errors.As(err, &apiErr) && apiErr.StatusCode/100 == 4 && apiErr.StatusCode != http.StatusTooManyRequests {
+		host.Logger().ErrorContext(ctx, "gchat: a subscription can't be kept", "event", eventType, "subscription", name, "error", err)
+		return nil
+	}
+	return err
+}
+
+func (a *Adapter) actOnLifecycle(ctx context.Context, host chat.Host, eventType, name string) error {
 	var sub struct {
 		TargetResource string `json:"targetResource"`
 	}

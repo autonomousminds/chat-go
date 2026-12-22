@@ -15,7 +15,7 @@ import (
 // entities are decoded. A line of only dashes, which Markdown would draw as
 // a rule, stays text.
 func MessageToMarkdown(html string) string {
-	return codefence.EscapeRules(htmlToMarkdown(html))
+	return codefence.EscapeRules(htmlToMarkdown(strings.ReplaceAll(html, "\r\n", "\n")))
 }
 
 // ParseMessage parses the text of an incoming Teams message as Markdown.

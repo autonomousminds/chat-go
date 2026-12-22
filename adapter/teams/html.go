@@ -40,7 +40,7 @@ func htmlToMarkdown(html string) string {
 			continue
 		}
 		c.write("\n")
-		html = strings.TrimPrefix(strings.TrimPrefix(html, "\r"), "\n")
+		html = strings.TrimPrefix(html, "\n")
 	}
 	for len(c.open) > 1 {
 		c.write(c.pop().content())
@@ -132,11 +132,13 @@ func (c *htmlConverter) end(kind, rest string) {
 	}
 }
 
+// codeBlock writes a code block. As in HTML, a line break right after the
+// opening tag is not part of the code.
 func (c *htmlConverter) codeBlock(code string) {
 	if before := c.before(); before != 0 && before != '\n' {
 		c.write("\n")
 	}
-	c.write(strings.TrimSuffix(markdown.String(&markdown.Code{Value: strings.Trim(code, "\r\n")}), "\n") + "\n")
+	c.write(strings.TrimSuffix(markdown.String(&markdown.Code{Value: strings.TrimPrefix(code, "\n")}), "\n") + "\n")
 }
 
 func (c *htmlConverter) link(label, url string) {

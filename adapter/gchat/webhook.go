@@ -265,8 +265,7 @@ var pushEventTypes = map[string]string{
 func (a *Adapter) handlePush(ctx context.Context, host chat.Host, push *PubSubPush) error {
 	if t := push.Message.Attributes["ce-type"]; t == subscriptionReminder || t == subscriptionSuspended {
 		name := strings.TrimPrefix(push.Message.Attributes["ce-subject"], "//workspaceevents.googleapis.com/")
-		host.Go(ctx, func(ctx context.Context) error { return a.handleLifecycle(ctx, host, t, name) })
-		return nil
+		return a.handleLifecycle(ctx, host, t, name)
 	}
 	if t := push.Message.Attributes["ce-type"]; t != "" && pushEventTypes[t] == "" {
 		return nil

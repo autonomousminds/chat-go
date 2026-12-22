@@ -60,6 +60,7 @@ func TestMessageToMarkdownOfRichText(t *testing.T) {
 		{"never closed", "<b>a <i>b</i>", "a _b_"},
 		{"code block", `<pre class="go"><code>if x {<br>&nbsp;&nbsp;y &lt; 1<br>}</code></pre>`, "```\nif x {\n  y < 1\n}\n```"},
 		{"code block in a line", "a<pre>b</pre>c", "a\n```\nb\n```\nc"},
+		{"code block with blank lines", "<pre>\r\n\r\na\r\n\r\n</pre>b", "```\n\na\n\n\n```\nb"},
 		{"code of two lines", "<code>a<br>b</code>", "```\na\nb\n```"},
 		{"code in a line", "run <code>ls</code> now", "run `ls` now"},
 		{"code next to code", "<code>a</code><code>b</code>", "`a` `b`"},
