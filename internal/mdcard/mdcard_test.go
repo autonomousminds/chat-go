@@ -113,6 +113,11 @@ func TestRender(t *testing.T) {
 			`**\[<https://a.b/c_(d)>\]**` + "  \n" + `\*(see <https://a.b/c>)\*`,
 		},
 		{
+			"punctuation at either end of an address",
+			&card.Card{Title: "[https://_a.b]", Subtitle: "https://a.b([c]) [http://...]"},
+			`**\[<https://_a.b>\]**` + "  \n" + `<https://a.b>(\[c\]) \[http://...\]`,
+		},
+		{
 			// GitHub does not show "**~ 5 min**" in bold.
 			"tilde at the start of a label",
 			&card.Card{Title: "~ 5 min", Children: []card.Child{card.Text{Content: "~ 5 min", Style: card.Muted}}},

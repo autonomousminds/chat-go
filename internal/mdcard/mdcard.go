@@ -447,10 +447,10 @@ func appendText(nodes []markdown.Node, s string) []markdown.Node {
 }
 
 // trimAddress cuts off what ends the sentence around an address rather than
-// the address: punctuation, and a parenthesis opened before it.
+// the address: punctuation, and a parenthesis opened before or closed after it.
 func trimAddress(url string) string {
 	for {
-		trimmed := strings.TrimRight(url, `?!.,:;_~'"`)
+		trimmed := strings.TrimRight(url, `?!.,:;_~'"(`)
 		if strings.HasSuffix(trimmed, ")") && strings.Count(trimmed, ")") > strings.Count(trimmed, "(") {
 			trimmed = strings.TrimSuffix(trimmed, ")")
 		}
@@ -462,9 +462,9 @@ func trimAddress(url string) string {
 }
 
 var (
-	// address ends in what may not be part of it, for trimAddress to cut off,
-	// but does not start with that.
-	address     = regexp.MustCompile("(?i)(?:(?:https?|ftp)://|www\\.)[^\\s<>*`\\[\\]\\\\?!.,:;_~'\")(][^\\s<>*`\\[\\]\\\\]*")
+	// address may end in what is not part of it, for trimAddress to cut off,
+	// but has more than that after its prefix.
+	address     = regexp.MustCompile("(?i)(?:(?:https?|ftp)://|www\\.)[^\\s<>*`\\[\\]\\\\]*[^\\s<>*`\\[\\]\\\\?!.,:;_~'\")(][^\\s<>*`\\[\\]\\\\]*")
 	placeholder = regexp.MustCompile(`\{\{emoji:[^{}]+\}\}`)
 	quickAction = regexp.MustCompile(`(?m)^/`)
 	// tilde matches a "~" that the writer left alone, and what to pass over: an
