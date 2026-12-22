@@ -108,7 +108,10 @@ func TestCodeBlocksEndWhereDiscordEndsThem(t *testing.T) {
 		{"- ```\n  a\n  ``` ok", "- \n```\n  a\n  ```\n ok"},
 		{"```a```", "```a```"},
 		{"```py\nx_y\n>>> 2\n<b>", "\\`\\`\\`py\nx_y\n> 2\n> \\<b>"}, // never closed
-		{"\\```py\nx", "\\`\\`\\`py\nx"},
+		{"> 1. ```py\n> x", "> 1. \\`\\`\\`py\n> x"},
+		{"\\```py\nx", "\\```py\nx"},
+		{"see <https://x.dev/?q=```go>", "see <https://x.dev/?q=```go>"},
+		{"https://x.dev/?q=```go", "https://x.dev/?q=```go"},
 		{"```py\n>>> 2 + 2\n```\n>>> a\nb", "```py\n>>> 2 + 2\n```\n> a\n> b"},
 		{">>> a\n>>> b", "> a\n> \\>>> b"},
 		{"```go\r\na()\r\n```\r\n>>> b\r\nc", "```go\na()\n```\n> b\n> c"},

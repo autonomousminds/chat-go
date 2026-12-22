@@ -115,7 +115,7 @@ func escapeUnread(text string) string {
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
 		if !indented.MatchString(line) {
-			lines[i] = escapeFences(escapeUnreadLine(line))
+			lines[i] = escapeFence(escapeUnreadLine(line))
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -146,20 +146,15 @@ func escapeUnreadLine(line string) string {
 // lineEndings turns every line ending into "\n".
 var lineEndings = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 
-// escapeFences escapes the runs of backticks that cutCode left, which close no
-// code: Markdown would read all that follows as code, and Discord shows them.
-func escapeFences(line string) string {
-	var b strings.Builder
-	last := 0
-	for _, at := range fence.FindAllStringIndex(line, -1) {
-		before := line[:at[0]]
-		if (len(before)-len(strings.TrimRight(before, `\`)))%2 == 1 {
-			at[0]++ // the first is escaped already
-		}
-		b.WriteString(line[last:at[0]] + strings.Repeat("\\`", at[1]-at[0]))
-		last = at[1]
+// escapeFence escapes the backticks that start line, if cutCode left any: they
+// close no code. Markdown would read all that follows as code, and Discord shows
+// them.
+func escapeFence(line string) string {
+	at := fence.FindStringSubmatchIndex(line)
+	if at == nil {
+		return line
 	}
-	return b.String() + line[last:]
+	return line[:at[2]] + strings.Repeat("\\`", at[3]-at[2]) + line[at[3]:]
 }
 
 // codeMark stands for code that cutCode took out of a text.
@@ -396,7 +391,7 @@ var (
 	listMarker           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-*]|\d+\.)[ \t]+$`)
 	language             = regexp.MustCompile(`^[\w+\-.#]*$`)
 	quoteRest            = regexp.MustCompile(`(?m)^>>> `) // quotes the rest of the message
-	fence                = regexp.MustCompile("`{3,}")
+	fence                = regexp.MustCompile("^(?:[ \\t>]|[-+*][ \\t]|\\d{1,9}[.)][ \\t])*(`{3,})")
 	indented             = regexp.MustCompile(`^(?:> )?(?: {4}| {0,3}\t)`)
 	markerLine           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-+*]|\d{1,9}[.)]|#{1,6}|=+|-+|(?:[-*_][ \t]*){3,}|~{3,}.*)[ \t]*$`)
 	marker               = regexp.MustCompile(`[-+*.)#=_~]`)
