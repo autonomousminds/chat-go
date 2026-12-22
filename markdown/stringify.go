@@ -1,7 +1,9 @@
 package markdown
 
 import (
+	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -133,7 +135,7 @@ func (w *Writer) blocks(nodes []Node, spread bool) string {
 		list, isList := n.(*List)
 		last, wasList := previous.(*List)
 		alternate = isList && wasList && list.Ordered == last.Ordered && !alternate
-		if _, custom := w.opts.Handlers[n.Kind()]; alternate && !custom {
+		if alternate && !w.custom(n) {
 			b.WriteString(w.list(list, true))
 		} else {
 			b.WriteString(w.Node(n))
@@ -170,6 +172,13 @@ func canFollow(previous, next Node) bool {
 // start a line of the document, where a character such as "-" could begin a
 // block.
 func (w *Writer) inline(nodes []Node, lineStart bool) string {
+	nodes = w.joinEmphasis(nodes)
+	written := make([]string, len(nodes)) // text needs to know what is around it
+	for i, n := range nodes {
+		if _, isText := n.(*Text); !isText || w.custom(n) {
+			written[i] = w.Node(n)
+		}
+	}
 	var b strings.Builder
 	last := ""    // the previous node as written
 	bang := false // whether a "!" is held back
@@ -180,15 +189,18 @@ func (w *Writer) inline(nodes []Node, lineStart bool) string {
 		}
 	}
 	for i, n := range nodes {
-		var s string
-		_, custom := w.opts.Handlers[n.Kind()]
+		s := written[i]
 		switch t, isText := n.(*Text); {
-		case isText && !custom:
+		case isText && !w.custom(n):
 			s = escapeText(t.Value, lineStart && b.Len() == 0 || strings.HasSuffix(last, "\n"), tildes > 1)
+			if i > 0 && w.emphasises(nodes[i-1]) {
+				s = encodeFirst(s, written[i-1])
+			}
+			if i+1 < len(nodes) && w.emphasises(nodes[i+1]) {
+				s = encodeLast(s, written[i+1])
+			}
 		case n.Kind() == "break" && i == len(nodes)-1:
-			// A break with nothing after it would read as a backslash.
-		default:
-			s = w.Node(n)
+			s = "" // with nothing after it, a break would read as a backslash
 		}
 		if bang && s != "" {
 			// Keep "!" and a link from reading as an image.
@@ -210,6 +222,55 @@ func (w *Writer) inline(nodes []Node, lineStart bool) string {
 		b.WriteByte('!')
 	}
 	return b.String()
+}
+
+// joinEmphasis makes one node of neighbours that are formatted alike, since
+// the markers between them, as in "**a****b**", would read as text. It leaves
+// the tree as it is.
+func (w *Writer) joinEmphasis(nodes []Node) []Node {
+	out := make([]Node, 0, len(nodes))
+	for _, n := range nodes {
+		last := len(out) - 1
+		if last < 0 || !w.emphasises(n) || out[last].Kind() != n.Kind() || codeMeets(out[last], n) {
+			out = append(out, n)
+			continue
+		}
+		children := slices.Concat(Children(out[last]), Children(n))
+		switch n.(type) {
+		case *Strong:
+			out[last] = B(children...)
+		case *Emphasis:
+			out[last] = I(children...)
+		case *Delete:
+			out[last] = S(children...)
+		}
+	}
+	return out
+}
+
+// codeMeets reports whether a ends and b starts in inline code. Without the
+// markers between them their backticks would run together and the two read as one.
+func codeMeets(a, b Node) bool {
+	end, start := Children(a), Children(b)
+	if len(end) == 0 || len(start) == 0 {
+		return false
+	}
+	return end[len(end)-1].Kind() == "inlineCode" && start[0].Kind() == "inlineCode"
+}
+
+// emphasises reports whether the Writer puts emphasis markers around n.
+func (w *Writer) emphasises(n Node) bool {
+	switch n.(type) {
+	case *Strong, *Emphasis, *Delete:
+		return !w.custom(n)
+	}
+	return false
+}
+
+// custom reports whether a handler replaces the Writer for nodes like n.
+func (w *Writer) custom(n Node) bool {
+	_, ok := w.opts.Handlers[n.Kind()]
+	return ok
 }
 
 // heading writes the content of a heading, which must stay on one line.
@@ -252,7 +313,9 @@ func (w *Writer) list(n *List, alternate bool) string {
 				// "* ***" would be a rule outside the list.
 				content = "___" + strings.TrimPrefix(content, "***")
 			}
-			if li.Checked != nil {
+			if li.Checked != nil && (len(li.Children) == 0 || li.Children[0].Kind() == "paragraph") {
+				// Before any other block, the checkbox would keep the
+				// block's own markup from starting a line.
 				content = map[bool]string{true: "[x] ", false: "[ ] "}[*li.Checked] + content
 			}
 		} else {
@@ -352,6 +415,46 @@ func wrap(s, marker string) string {
 	}
 	start := strings.Index(s, content)
 	return s[:start] + marker + content + marker + s[start+len(content):]
+}
+
+// encodeFirst writes the first letter of text as a character reference if it
+// would keep the markers that end emphasis, the node before it as written,
+// from closing: "**a:**b" is not bold.
+func encodeFirst(text, emphasis string) string {
+	if text == "" || emphasis == "" {
+		return text
+	}
+	marker := emphasis[len(emphasis)-1:]
+	inside, _ := utf8.DecodeLastRuneInString(strings.TrimRight(emphasis, marker))
+	r, size := utf8.DecodeRuneInString(text)
+	if !blocksMarker(r, marker, inside) {
+		return text
+	}
+	return fmt.Sprintf("&#x%X;", r) + text[size:]
+}
+
+// encodeLast is encodeFirst for the last letter of text and the markers that
+// start the emphasis after it, as in "a**(b)**".
+func encodeLast(text, emphasis string) string {
+	if text == "" || emphasis == "" {
+		return text
+	}
+	marker := emphasis[:1]
+	inside, _ := utf8.DecodeRuneInString(strings.TrimLeft(emphasis, marker))
+	r, size := utf8.DecodeLastRuneInString(text)
+	if !blocksMarker(r, marker, inside) {
+		return text
+	}
+	return text[:len(text)-size] + fmt.Sprintf("&#x%X;", r)
+}
+
+// blocksMarker reports whether an emphasis marker has no effect between outside
+// and the character on its inner side.
+func blocksMarker(outside rune, marker string, inside rune) bool {
+	if !strings.ContainsAny(marker, "*_~") || outside == utf8.RuneError || unicode.IsSpace(outside) || isPunct(outside) {
+		return false
+	}
+	return marker == "_" || isPunct(inside)
 }
 
 // oneLine joins the lines of written inline content with spaces.

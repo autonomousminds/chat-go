@@ -86,18 +86,28 @@ func (c *converter) text(first *gast.Text) ([]Node, gast.Node) {
 	stop := last.Segment.Stop
 	run := first.Segment.WithStop(stop)
 	v := string(run.Value(c.source))
-	if last.SoftLineBreak() || last.HardLineBreak() && c.source[stop] == ' ' {
+	hard := last.HardLineBreak()
+	if last.SoftLineBreak() && c.source[stop] == '\n' && endsInEscape(v) {
+		// goldmark misses the "\\" that breaks the line after an escaped one.
+		v, hard = v[:len(v)-1], true
+	} else if last.SoftLineBreak() || last.HardLineBreak() && c.source[stop] == ' ' {
 		// White space before a line ending is not text; goldmark keeps some.
 		v = strings.TrimRight(v, " \t")
 	}
 	out := []Node{T(unescape(v))}
 	switch {
-	case last.HardLineBreak():
+	case hard:
 		out = append(out, &Break{})
 	case last.SoftLineBreak():
 		out = append(out, T("\n"))
 	}
 	return out, last
+}
+
+// endsInEscape reports whether s ends in a backslash that is not itself
+// escaped.
+func endsInEscape(s string) bool {
+	return strings.HasSuffix(s, `\`) && !escapedAt(s, len(s)-1)
 }
 
 // convertNested is convert, one level further down the tree.

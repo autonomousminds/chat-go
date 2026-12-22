@@ -61,6 +61,8 @@ func TestStringKeepsTrees(t *testing.T) {
 		"# a \\#",
 		"+1 is fine, 1986\\. was not, \\- nor this",
 		"[a\\]b](<c d> \"e\\\"f\")",
+		"a\\\\\\\nb",
+		"_*Tip* `foo`_*`bar`*",
 	}
 	for _, tt := range mdastCases(t) {
 		if strings.Contains(tt.Markdown, "| 3\n") {
@@ -103,6 +105,33 @@ func TestString(t *testing.T) {
 			name: "email address",
 			in:   markdown.Parse("mail a@b.co"),
 			want: "mail <a@b.co>\n",
+		},
+		{
+			name: "letter after bold that ends in punctuation",
+			in:   markdown.Doc(markdown.P(markdown.B(markdown.T("Status:")), markdown.T("done"))),
+			want: "**Status:**&#x64;one\n",
+		},
+		{
+			name: "letter before bold that starts with punctuation",
+			in:   markdown.Doc(markdown.P(markdown.T("f"), markdown.B(markdown.T("(x)")), markdown.T(" is"))),
+			want: "&#x66;**(x)** is\n",
+		},
+		{
+			name: "letters around bold",
+			in:   markdown.Doc(markdown.P(markdown.T("a"), markdown.B(markdown.T("b")), markdown.T("c"))),
+			want: "a**b**c\n",
+		},
+		{
+			name: "neighbours formatted alike",
+			in:   markdown.Doc(markdown.P(markdown.B(markdown.T("a")), markdown.B(markdown.T("b")), markdown.I(markdown.T("c")))),
+			want: "**ab***c*\n",
+		},
+		{
+			name: "checkbox before a code block",
+			in: markdown.Doc(&markdown.List{Container: markdown.Container{Children: []markdown.Node{&markdown.ListItem{
+				Checked: new(true), Container: markdown.Container{Children: []markdown.Node{markdown.CodeBlock("x", "")}},
+			}}}}),
+			want: "* ```\n  x\n  ```\n",
 		},
 		{
 			name: "footnote",

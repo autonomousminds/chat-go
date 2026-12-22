@@ -50,6 +50,8 @@ func TestCommittable(t *testing.T) {
 		{"HTML tag with an asterisk", "a <b title='*'>c\n", "a <b title='*'>c\n"},
 		{"marker left open in a link", "[a *b](https://c.d) e\n", "[a *b](https://c.d) e\n"},
 		{"marker closed in a link", "*a [b*](https://c.d)\n", ""},
+		{"bold that ends next to a letter", "**Note:**see\n", "**Note:**see\n"},
+		{"bold that starts next to a letter", "a**(b)** c\n", "a**(b)** c\n"},
 		{"longer fence", "````\n```\n| a |\n", "````\n```\n| a |\n"},
 	}
 	for _, tt := range tests {

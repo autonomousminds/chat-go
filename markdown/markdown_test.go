@@ -30,6 +30,16 @@ func TestParse(t *testing.T) {
 			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"one\ntwo"},{"type":"break"},{"type":"text","value":"three"}]}]}`,
 		},
 		{
+			name: "hard break after an escaped backslash",
+			in:   "one\\\\\\\ntwo",
+			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"one\\"},{"type":"break"},{"type":"text","value":"two"}]}]}`,
+		},
+		{
+			name: "no hard break after a backslash and a space",
+			in:   "one\\ \ntwo",
+			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"one\\\ntwo"}]}]}`,
+		},
+		{
 			name: "bare URL autolink",
 			in:   "see www.example.com",
 			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"see "},{"type":"link","children":[{"type":"text","value":"www.example.com"}],"url":"http://www.example.com"}]}]}`,
@@ -260,10 +270,50 @@ func TestHeal(t *testing.T) {
 		{"*a [b](https://c.d) e", "*a [b](https://c.d) e*"},
 		{"see [a](<https://b.c/d e", "see a"},
 		{"[a](<https://b.c/d e>) *f", "[a](<https://b.c/d e>) *f*"},
+
+		// A pair next to a letter that is not emphasis by the rules leaves
+		// nothing open.
+		{"**Note:**see this", "**Note:**see this"},
+		{"**「重要」**です", "**「重要」**です"},
+		{"call f**(x)** now", "call f**(x)** now"},
+		{"**Note:**see *thi", "**Note:**see *thi*"},
+		{"**a *(b)*c", "**a *(b)*c**"},
+		// Nor does a pair whose lengths do not go together.
+		{"*~~**(a v1.2**~~*, yes", "*~~**(a v1.2**~~*, yes"},
+		{"_**snake_case is**_ ok", "_**snake_case is**_ ok"},
+
+		// The start of bold italic text is not shown as a rule.
+		{"Intro\n\n***", "Intro\n\n"},
+		{"Intro\n\n***\n", "Intro\n\n***\n"},
+		{"Intro\n\n---", "Intro\n\n---"},
+
+		// A code block ends with the list item it starts.
+		{"- ```\n  x\nafter *it", "- ```\n  x\nafter *it*"},
+		{"- ```\n  x\n\n  y", "- ```\n  x\n\n  y\n  ```"},
 	}
 	for _, tt := range tests {
 		if got := markdown.Heal(tt.in); got != tt.want {
 			t.Errorf("Heal(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+// Text that is complete is finished as it is.
+func TestFinishLeavesCompleteTextAlone(t *testing.T) {
+	for _, in := range []string{
+		"**Note:**see the docs",
+		"**「重要」**です。次へ",
+		"a**(b)**c",
+		"*~~**(see a/b v1.2**~~*, yes",
+		"***",
+		"- ```\n  x\nafter",
+		"-\t```\n    x\n    ```\n",
+		"> -\t```\n>   x\n>   ```\n",
+	} {
+		var r markdown.StreamRenderer
+		r.Push(in)
+		if got := r.Finish(); got != in {
+			t.Errorf("Finish after %q = %q", in, got)
 		}
 	}
 }
