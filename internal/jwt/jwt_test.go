@@ -125,7 +125,7 @@ func TestKeySetRefetching(t *testing.T) {
 		}
 	}
 	unavailable := &chat.PlatformError{}
-	if _, err := func() (*Key, error) { srv.down.Store(true); return set.Key(t.Context(), "k1") }(); !errors.As(err, &unavailable) || unavailable.StatusCode != 503 {
+	if _, err := func() (*Key, error) { srv.down.Store(true); return set.Key(t.Context(), "k1") }(); !errors.As(err, &unavailable) || unavailable.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("no keys yet: %v", err)
 	}
 	if _, err := set.Key(t.Context(), "k1"); err == nil || srv.requests.Load() != 1 {

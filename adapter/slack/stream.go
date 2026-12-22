@@ -189,7 +189,11 @@ func (s *nativeStream) run(ctx context.Context, chunks iter.Seq2[chat.StreamChun
 	if s.opts.FeedbackButtons {
 		blocks = append(blocks, feedbackButtons())
 	}
-	return s.finish(ctx, blocks)
+	sent, err := s.finish(ctx, blocks)
+	if sent == nil {
+		sent = s.shown()
+	}
+	return sent, err
 }
 
 func (s *nativeStream) consume(ctx context.Context, chunks iter.Seq2[chat.StreamChunk, error]) error {
@@ -233,17 +237,27 @@ func (s *nativeStream) abandon(ctx context.Context, cause error) (*chat.SentMess
 		}
 		sent, err := s.finish(ctx, nil)
 		if platformCode(err) != errStreamStopped {
-			if sent == nil && s.seg.ts != "" {
-				sent = s.result(s.seg.ts, nil)
+			if sent == nil {
+				sent = s.shown()
 			}
 			return sent, errors.Join(cause, err)
 		}
 	}
 	// The user stopped the reply, which ended the stream too.
-	if s.seg.ts == "" {
-		return nil, cause
+	return s.shown(), cause
+}
+
+// shown returns the last message of the reply that Slack has, or nil.
+func (s *nativeStream) shown() *chat.SentMessage {
+	switch {
+	case s.fallbackMsg != nil:
+		return s.fallbackMsg
+	case s.seg.ts != "":
+		return s.result(s.seg.ts, nil)
+	case len(s.finalized) > 0:
+		return s.result(s.finalized[len(s.finalized)-1], nil)
 	}
-	return s.result(s.seg.ts, nil), cause
+	return nil
 }
 
 // finish stops the last segment, with blocks under it.
