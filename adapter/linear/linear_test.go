@@ -838,6 +838,21 @@ func TestMultiTenant(t *testing.T) {
 	}
 }
 
+func TestRefusedTokenRequestNamesItsOperation(t *testing.T) {
+	refuses := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+	}))
+	defer refuses.Close()
+	a := New(Config{ClientID: "cid", ClientSecret: "csecret", WebhookSecret: "s", TokenURL: refuses.URL})
+	_, err := a.HandleOAuthCallback(t.Context(), httptest.NewRequest(http.MethodGet, "/oauth?code=expired", nil), "https://app.example/oauth")
+	if api, ok := errors.AsType[*APIError](err); !ok || api.StatusCode != http.StatusBadRequest {
+		t.Errorf("err = %v, want an APIError with status 400", err)
+	}
+	if platform, ok := errors.AsType[*chat.PlatformError](err); !ok || platform.Op != "token" || platform.StatusCode != http.StatusBadRequest {
+		t.Errorf("err = %v, want a PlatformError of the token request", err)
+	}
+}
+
 func TestTokenSource(t *testing.T) {
 	var fail bool
 	src := func(context.Context) (string, error) {

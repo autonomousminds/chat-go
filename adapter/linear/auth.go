@@ -353,10 +353,10 @@ func (a *Adapter) fetchToken(ctx context.Context, form url.Values) (*tokenRespon
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
 	if err != nil {
-		return nil, err
+		return nil, &chat.PlatformError{Adapter: "linear", Op: "token", StatusCode: resp.StatusCode, Err: err}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body))}
+		return nil, &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body)), op: "token"}
 	}
 	var tok tokenResponse
 	if err := json.Unmarshal(body, &tok); err != nil {

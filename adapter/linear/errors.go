@@ -36,6 +36,8 @@ type APIError struct {
 	Code string
 	// Message is the error message.
 	Message string
+
+	op string // the PlatformError.Op, "" for "graphql"
 }
 
 func (e *APIError) Error() string {
@@ -50,7 +52,7 @@ func (e *APIError) Error() string {
 
 // As lets errors.As read e as a *chat.PlatformError.
 func (e *APIError) As(target any) bool {
-	return apierr.As(target, chat.PlatformError{Adapter: "linear", Op: "graphql", Code: cmp.Or(e.Code, e.Type), StatusCode: e.StatusCode}, e.Message)
+	return apierr.As(target, chat.PlatformError{Adapter: "linear", Op: cmp.Or(e.op, "graphql"), Code: cmp.Or(e.Code, e.Type), StatusCode: e.StatusCode}, e.Message)
 }
 
 // unansweredError means that Linear's own answer to a request is missing or
