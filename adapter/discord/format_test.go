@@ -107,14 +107,9 @@ func TestCodeBlocksEndWhereDiscordEndsThem(t *testing.T) {
 		{"- ```\n  a\n  ```", "- ```\n  a\n  ```"},
 		{"- ```\n  a\n  ``` ok", "- \n```\n  a\n  ```\n ok"},
 		{"```a```", "```a```"},
-		{"```py\nx\n---\n&amp;", "```py\nx\n---\n&amp;"}, // never closed
-		{"```py\n>>> 2 + 2\n4", "```py\n>>> 2 + 2\n4"},
-		{">>> ```py\n>>> 2 + 2\n4", "> ```py\n> >>> 2 + 2\n> 4"},
+		{"```py\nx_y\n>>> 2\n<b>", "\\`\\`\\`py\nx_y\n> 2\n> \\<b>"}, // never closed
+		{"\\```py\nx", "\\`\\`\\`py\nx"},
 		{"```py\n>>> 2 + 2\n```\n>>> a\nb", "```py\n>>> 2 + 2\n```\n> a\n> b"},
-		{"> ```go\n> a()\n\n>>> b\n\n---", "> ```go\n> a()\n\n> b\n> \n> \\-\\-\\-"},
-		{"> ```go\n> ---\n---", "> ```go\n> ---\n\\-\\-\\-"},
-		{"> ```html\n > <div>\n<b>", "> ```html\n > <div>\n\\<b>"},
-		{" >```html\n><div>", " >```html\n><div>"},
 		{">>> a\n>>> b", "> a\n> \\>>> b"},
 		{"```go\r\na()\r\n```\r\n>>> b\r\nc", "```go\na()\n```\n> b\n> c"},
 	}
@@ -141,6 +136,19 @@ func TestMessagesReadAsShown(t *testing.T) {
 			l := lines[r.IntN(len(lines))]
 			in = append(in, l.in)
 			want = append(want, strings.Fields(l.shown)...)
+		}
+		if r.IntN(2) == 0 { // code that is never closed
+			i := r.IntN(len(in) + 1)
+			in = slices.Insert(in, i, "````py")
+			at := 0
+			for _, l := range in[:i] {
+				for _, known := range lines {
+					if known.in == l {
+						at += len(strings.Fields(known.shown))
+					}
+				}
+			}
+			want = slices.Insert(want, at, "````py")
 		}
 		src := strings.Join(in, "\n")
 		if got := strings.Fields(markdown.PlainText(ParseMessage(src))); !slices.Equal(got, want) {

@@ -39,27 +39,16 @@ func ToMarkdown(text string) string {
 	return toMarkdown(text, code, false)
 }
 
-// quoteRest starts a line that quotes the rest of the message.
-const quoteRest = ">>> "
-
 // toMarkdown converts text and the code that cutCode took out of it. quoted
 // says that text is in a quote already, where Discord starts no other.
 func toMarkdown(text string, code []string, quoted bool) string {
-	lines := strings.Split(text, "\n")
-	at := 0
-	for i, inCode := range unclosedCode(lines) {
-		line := lines[i]
-		if rest, ok := strings.CutPrefix(text[at:], quoteRest); ok && !inCode {
-			if !quoted {
-				before := strings.Count(text[:at], codeMark)
-				return toMarkdown(text[:at], code[:before], false) + "> " +
-					strings.ReplaceAll(toMarkdown(rest, code[before:], true), "\n", "\n> ")
-			}
-			lines[i] = `\` + line
-		}
-		at += len(line) + 1
+	if quoted {
+		text = quoteRest.ReplaceAllString(text, `\$0`)
+	} else if at := quoteRest.FindStringIndex(text); at != nil {
+		before := strings.Count(text[:at[0]], codeMark)
+		return toMarkdown(text[:at[0]], code[:before], false) + "> " +
+			strings.ReplaceAll(toMarkdown(text[at[1]:], code[before:], true), "\n", "\n> ")
 	}
-	text = strings.Join(lines, "\n")
 	text = userMention.ReplaceAllString(text, "@$1")
 	text = channelMention.ReplaceAllString(text, "#$1")
 	text = roleMention.ReplaceAllString(text, "@&$1")
@@ -90,7 +79,7 @@ func fenceLines(code, line string, ends bool) string {
 	if size < 3 || !block {
 		return code
 	}
-	fence := code[:size]
+	ticks := code[:size]
 	last := content[strings.LastIndexByte(content, '\n')+1:]
 	closes := strings.Trim(last, "> \t") == "" // the closing fence has its own line
 	if ends && closes && last != "" && language.MatchString(first) && listMarker.MatchString(line) {
@@ -104,7 +93,7 @@ func fenceLines(code, line string, ends bool) string {
 	if strings.Trim(line, "> \t") != "" {
 		b.WriteString("\n" + quote)
 	}
-	b.WriteString(fence)
+	b.WriteString(ticks)
 	if !language.MatchString(first) {
 		b.WriteString("\n" + quote) // the code starts beside the fence
 	}
@@ -112,7 +101,7 @@ func fenceLines(code, line string, ends bool) string {
 	if !closes {
 		b.WriteString("\n" + quote)
 	}
-	b.WriteString(fence)
+	b.WriteString(ticks)
 	if !ends {
 		b.WriteString("\n" + quote)
 	}
@@ -120,33 +109,16 @@ func fenceLines(code, line string, ends bool) string {
 }
 
 // escapeUnread escapes what Markdown reads as markup and Discord shows as
-// text, line by line. It leaves indented lines and code that is never closed as
-// they are, which Markdown reads as code.
+// text, line by line. It leaves indented lines as they are, which Markdown
+// reads as code.
 func escapeUnread(text string) string {
 	lines := strings.Split(text, "\n")
-	for i, inCode := range unclosedCode(lines) {
-		if !inCode && !indented.MatchString(lines[i]) {
-			lines[i] = escapeUnreadLine(lines[i])
+	for i, line := range lines {
+		if !indented.MatchString(line) {
+			lines[i] = escapeFences(escapeUnreadLine(line))
 		}
 	}
 	return strings.Join(lines, "\n")
-}
-
-// unclosedCode reports which lines are in a code block that is never closed.
-// Markdown ends one with the quote it is in, or else with the text.
-func unclosedCode(lines []string) []bool {
-	inCode := make([]bool, len(lines))
-	open, quoted := false, false
-	for i, line := range lines {
-		if quoted && !quoteMarker.MatchString(line) {
-			open, quoted = false, false
-		}
-		if !open && openFence.MatchString(line) {
-			open, quoted = true, quoteMarker.MatchString(line)
-		}
-		inCode[i] = open
-	}
-	return inCode
 }
 
 // escapeUnreadLine escapes list markers and "#" with nothing after them,
@@ -173,6 +145,22 @@ func escapeUnreadLine(line string) string {
 
 // lineEndings turns every line ending into "\n".
 var lineEndings = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
+// escapeFences escapes the runs of backticks that cutCode left, which close no
+// code: Markdown would read all that follows as code, and Discord shows them.
+func escapeFences(line string) string {
+	var b strings.Builder
+	last := 0
+	for _, at := range fence.FindAllStringIndex(line, -1) {
+		before := line[:at[0]]
+		if (len(before)-len(strings.TrimRight(before, `\`)))%2 == 1 {
+			at[0]++ // the first is escaped already
+		}
+		b.WriteString(line[last:at[0]] + strings.Repeat("\\`", at[1]-at[0]))
+		last = at[1]
+	}
+	return b.String() + line[last:]
+}
 
 // codeMark stands for code that cutCode took out of a text.
 const codeMark = "\x00"
@@ -407,8 +395,8 @@ var (
 	backticks            = regexp.MustCompile("`+")
 	listMarker           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-*]|\d+\.)[ \t]+$`)
 	language             = regexp.MustCompile(`^[\w+\-.#]*$`)
-	quoteMarker          = regexp.MustCompile(`^ {0,3}>`) // as Markdown reads it
-	openFence            = regexp.MustCompile("^(?: {0,3}> ?)?[ \t]*```[^`\x00]*$")
+	quoteRest            = regexp.MustCompile(`(?m)^>>> `) // quotes the rest of the message
+	fence                = regexp.MustCompile("`{3,}")
 	indented             = regexp.MustCompile(`^(?:> )?(?: {4}| {0,3}\t)`)
 	markerLine           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-+*]|\d{1,9}[.)]|#{1,6}|=+|-+|(?:[-*_][ \t]*){3,}|~{3,}.*)[ \t]*$`)
 	marker               = regexp.MustCompile(`[-+*.)#=_~]`)

@@ -402,7 +402,8 @@ Discord, not yet ported or different on purpose:
   spoiler, and `<@id>` no mention. A code block ends where Discord ends it, also
   in the middle of a line.
 - What Markdown would read in an incoming message and Discord does not, such as
-  `2.` alone, `---`, `1) x` or `&amp;`, stays text.
+  `2.` alone, `---`, `1) x`, `&amp;` or a code fence that is never closed, stays
+  text.
 - A select that the user cleared has an empty `Value`, not its action ID.
 - Neither `@name` nor an image in a link's label becomes a mention or a link.
 - A reply sets `ReplyTo` to the message Discord sends with it.
