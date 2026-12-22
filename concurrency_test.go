@@ -263,7 +263,7 @@ func TestShutdownPutsDequeuedMessagesBack(t *testing.T) {
 				if err := bot.Shutdown(ctx); err == nil {
 					t.Error("Shutdown did not give up")
 				}
-				time.Sleep(time.Minute)
+				time.Sleep(15 * time.Second) // too short for the lock to lapse
 				var queued []string
 				for {
 					e, err := state.Dequeue(t.Context(), "test:C1")
