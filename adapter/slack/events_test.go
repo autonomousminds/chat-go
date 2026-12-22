@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strings"
@@ -272,6 +273,94 @@ func TestModalFromAnotherWorkspaceUsesTheInstalledOne(t *testing.T) {
 func TestSSLCheckIsAnswered(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.mustServe(b.signedForm(url.Values{"ssl_check": {"1"}, "token": {"x"}}))
+}
+
+func TestSignInPageIsNotAFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/moved" {
+			http.Redirect(w, r, strings.Replace("http://"+r.Host, "127.0.0.1", "localhost", 1)+"/login", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, "<html></html>")
+	}))
+	defer srv.Close()
+	b := newTestBot(t, Config{})
+	tests := []struct {
+		name, path, mimeType string
+		ok                   bool
+	}{
+		{"instead of an image", "/page", "image/png", false},
+		{"an HTML file", "/page", "text/html", true},
+		{"instead of an HTML file", "/moved", "text/html", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			att := b.adapter.RehydrateAttachment(chat.Attachment{URL: srv.URL + tt.path, MIMEType: tt.mimeType})
+			r, err := att.Fetch(t.Context())
+			if (err == nil) != tt.ok {
+				t.Errorf("Fetch: err = %v, want ok %v", err, tt.ok)
+			}
+			if err == nil {
+				r.Close()
+			}
+		})
+	}
+}
+
+func TestSharedChannelFilesBelongToTheAppsWorkspace(t *testing.T) {
+	b := newMultiWorkspaceBot(t, installations{"T0": {BotToken: "xoxb-t0", BotUserID: "UBOT"}})
+	var got *chat.Message
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		got = m
+		return nil
+	})
+	b.mustServe(b.signedJSON(eventJSON("Ev1", `{"type":"app_mention","user":"U9","team":"T9","channel":"C1","ts":"1.1",
+		"text":"<@UBOT> see","files":[{"id":"F1","url_private":"https://files.slack.com/F1"}]}`)))
+	if got == nil || len(got.Attachments) != 1 {
+		t.Fatalf("message = %+v", got)
+	}
+	if team := got.Attachments[0].FetchMetadata["teamId"]; team != "T0" {
+		t.Errorf("teamId = %q, want the app's T0", team)
+	}
+}
+
+func TestCallsNameTheEventsWorkspace(t *testing.T) {
+	b := newMultiWorkspaceBot(t, installations{"E1": {BotToken: "xoxb-e1", BotUserID: "UBOT"}})
+	b.chat.OnMention(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		if _, err := th.Post(ctx, chat.Text("here")); err != nil {
+			return err
+		}
+		_, err := b.adapter.PostMessage(ctx, "slack:C2:", chat.Text("elsewhere"))
+		return err
+	})
+	b.mustServe(b.signedJSON(`{"type":"event_callback","team_id":"T1","enterprise_id":"E1","is_enterprise_install":true,"context_team_id":"T5","event_id":"Ev1",
+		"event":{"type":"app_mention","user":"U1","channel":"C1","ts":"1.1","text":"<@UBOT> hi"}}`))
+	posts := b.api.callsTo("chat.postMessage")
+	if len(posts) != 2 {
+		t.Fatalf("%d posts, want 2", len(posts))
+	}
+	for i, want := range []string{"T5", ""} {
+		if got := posts[i].Args.Get("client_context_team_id"); got != want {
+			t.Errorf("post %d: client_context_team_id = %q, want %q", i, got, want)
+		}
+		if got := posts[i].Args.Get("team_id"); got != "T1" {
+			t.Errorf("post %d: team_id = %q, want T1", i, got)
+		}
+	}
+}
+
+func TestReactionIsDeliveredOnce(t *testing.T) {
+	b := newTestBot(t, Config{})
+	n := 0
+	b.chat.OnReaction("", func(context.Context, *chat.ReactionEvent) error { n++; return nil })
+	// Without a retry number, as when a proxy repeats the request.
+	for range 2 {
+		b.mustServe(b.signedJSON(eventJSON("Ev1", `{"type":"reaction_added","user":"U1","reaction":"wave","item":{"type":"message","channel":"C1","ts":"1.1"}}`)))
+	}
+	if n != 1 {
+		t.Errorf("handled %d times, want once", n)
+	}
 }
 
 // eventJSON wraps an event in an Events API request from workspace T0.

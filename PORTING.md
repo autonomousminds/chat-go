@@ -111,8 +111,12 @@ Slack differs from the TypeScript adapter in these ways:
   the next one, and paging a channel forward starts at its beginning.
 - Cards split fields and actions over as many blocks as Slack's limits need,
   leave out empty texts, and refuse a menu with too many options.
-- An edit, ephemeral or scheduled message with more Markdown than Slack
-  takes is `ErrTooLong`; a new message is split.
+- An edit, ephemeral or scheduled message with more text than Slack takes is
+  `ErrTooLong`; a new message, and a streamed reply that is posted and
+  edited, is split.
+- An upload whose message Slack does not report is sent, with an ID that
+  starts with `file-`; only a failure before the files are shared is an error.
+- Streaming that one workspace rejects stays on for the others.
 - `MemberJoinedChannelEvent.ChannelID` is a channel ID, `slack:C1`.
 
 WhatsApp differs from the TypeScript adapter in these ways:

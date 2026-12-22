@@ -236,7 +236,7 @@ func TestStreamFallsBackWhenStreamingIsUnavailable(t *testing.T) {
 	if len(posts) != 1 || posts[0].Args.Get("markdown_text") != "Hello there" {
 		t.Errorf("postMessage calls = %v", posts)
 	}
-	if !b.adapter.nativeStreamingBroken.Load() {
+	if _, ok := b.adapter.noNativeStreaming.Load(""); !ok {
 		t.Error("native streaming not marked broken")
 	}
 	if sent, _ := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words("again"), chat.StreamOptions{}); sent != nil {

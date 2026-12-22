@@ -76,26 +76,6 @@ func TestFileShareIsAwaited(t *testing.T) {
 	}
 }
 
-func TestFileShareWithoutFilesReadScope(t *testing.T) {
-	b := newTestBot(t, Config{})
-	b.adapter.client.shareWaits = []time.Duration{0}
-	b.api.respond("files.getUploadURLExternal", func(url.Values) any {
-		return map[string]any{"ok": true, "upload_url": b.api.srv.URL + "/upload/F1", "file_id": "F1"}
-	})
-	b.api.respond("files.info", func(url.Values) any {
-		return map[string]any{"ok": false, "error": "missing_scope"}
-	})
-	sent, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.PostableMessage{
-		Files: []chat.FileUpload{{Filename: "a.csv", Data: []byte("a,b")}},
-	})
-	if err != nil {
-		t.Fatalf("a shared file was reported as failed: %v", err)
-	}
-	if sent.ID != "file-F1" {
-		t.Errorf("ID = %q, want the file-ID fallback", sent.ID)
-	}
-}
-
 func TestLongMarkdownIsSplit(t *testing.T) {
 	b := newTestBot(t, Config{})
 	para := strings.Repeat("word ", 1000) // 5,000 characters
@@ -386,6 +366,64 @@ func TestSuggestedPromptsForAConversation(t *testing.T) {
 	}
 	if args := b.api.callsTo("assistant.threads.setSuggestedPrompts")[0].Args; args.Has("thread_ts") {
 		t.Errorf("args = %v, want no thread_ts", args)
+	}
+}
+
+func TestUploadIsNotAnErrorOnceTheFileIsShared(t *testing.T) {
+	for name, info := range map[string]map[string]any{
+		"no files:read scope": {"ok": false, "error": "missing_scope"},
+		"Slack fails":         {"ok": false, "error": "internal_error"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			b.adapter.client.shareWaits = []time.Duration{0}
+			b.api.respond("files.getUploadURLExternal", func(url.Values) any {
+				return map[string]any{"ok": true, "upload_url": b.api.srv.URL + "/upload", "file_id": "F1"}
+			})
+			b.api.respond("files.info", func(url.Values) any { return info })
+			m := chat.PostableMessage{Text: "report", Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}
+			sent, err := b.adapter.PostMessage(t.Context(), "slack:C1:1.1", m)
+			if err != nil || sent.ID != "file-F1" {
+				t.Errorf("sent %+v, %v; want file-F1", sent, err)
+			}
+		})
+	}
+}
+
+func TestLongPostThatFailsHalfwayReturnsWhatWasSent(t *testing.T) {
+	b := newTestBot(t, Config{})
+	n := 0
+	b.api.respond("chat.postMessage", func(url.Values) any {
+		if n++; n == 2 {
+			return map[string]any{"ok": false, "error": "is_archived"}
+		}
+		return map[string]any{"ok": true, "ts": "1.1"}
+	})
+	m := chat.PostableMessage{Markdown: strings.Repeat("line\n", 3000)}
+	sent, err := b.adapter.PostChannelMessage(t.Context(), "slack:C1", m)
+	if sent == nil || sent.ID != "1.1" || sent.ThreadID != "slack:C1:1.1" {
+		t.Errorf("sent = %+v, want the first message", sent)
+	}
+	if perr, ok := errors.AsType[*chat.PlatformError](err); !ok || perr.Code != "is_archived" {
+		t.Errorf("err = %v, want is_archived", err)
+	}
+}
+
+func TestLongPlainTextIsSplit(t *testing.T) {
+	b := newTestBot(t, Config{})
+	text := strings.Repeat("a line of a log\n", 3000) // 48,000 characters
+	if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:1.1", chat.Text(text)); err != nil {
+		t.Fatal(err)
+	}
+	posts := b.api.callsTo("chat.postMessage")
+	if len(posts) != 2 {
+		t.Fatalf("%d messages, want 2", len(posts))
+	}
+	if got := strings.Count(posts[0].Args.Get("text")+"\n"+posts[1].Args.Get("text"), "a line of a log"); got != 3000 {
+		t.Errorf("messages hold %d lines, want 3000", got)
+	}
+	if _, err := b.adapter.EditMessage(t.Context(), "slack:C1:1.1", "1.2", chat.Text(text)); !errors.Is(err, ErrTooLong) {
+		t.Errorf("edit: err = %v, want ErrTooLong", err)
 	}
 }
 

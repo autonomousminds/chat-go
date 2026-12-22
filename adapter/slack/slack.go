@@ -22,7 +22,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -122,10 +121,10 @@ type Adapter struct {
 	botID     string
 	userName  string
 
-	// nativeStreamingBroken is set once the workspace rejects Slack's
-	// streaming API as unavailable, so later streams skip straight to the
-	// Chat's post-and-edit fallback.
-	nativeStreamingBroken atomic.Bool
+	// noNativeStreaming holds the cacheScope of every workspace that rejected
+	// Slack's streaming API as unavailable, so later streams there skip
+	// straight to the Chat's post-and-edit fallback.
+	noNativeStreaming sync.Map
 
 	// now is the clock for signature checks and stream segments; tests
 	// replace it.

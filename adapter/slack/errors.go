@@ -12,7 +12,8 @@ var (
 	ErrNoInstallation = errors.New("slack: no installation")
 
 	// ErrTooLong means the text of an edit, or of an ephemeral or scheduled
-	// message, is longer than Slack takes in one message, 12,000 characters
-	// of Markdown. Other new messages that long are split instead.
+	// message, is longer than Slack takes in one message: 12,000 characters of
+	// Markdown or 40,000 of plain text. Other new messages that long are split
+	// instead.
 	ErrTooLong = errors.New("slack: message too long")
 )

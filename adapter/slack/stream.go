@@ -37,7 +37,7 @@ type StreamResult struct {
 //
 // Slack streams only into a thread, and outside direct messages only to a
 // recipient: opts.RecipientUserID, and opts.RecipientTeamID or else the
-// workspace of the event being handled. Without them, or with
+// workspace of the message being handled. Without them, or with
 // Config.DisableNativeStreaming, Stream returns a nil message and leaves
 // streaming to the Chat. If the workspace rejects the first streaming call,
 // the rest of the reply is posted and edited instead.
@@ -54,12 +54,11 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 		return nil, fmt.Errorf("slack: StreamOptions.EndWith is %T, not []slack.Block: %w", opts.EndWith, chat.ErrNotSupported)
 	}
 	if opts.RecipientTeamID == "" {
-		if w, ok := workspaceFrom(ctx); ok {
-			opts.RecipientTeamID = w.teamID
-		}
+		opts.RecipientTeamID = recipientTeam(ctx, opts.RecipientUserID)
 	}
 	addressed := strings.HasPrefix(id.Channel, "D") || opts.RecipientUserID != "" && opts.RecipientTeamID != ""
-	if id.ThreadTS == "" || !addressed || a.cfg.DisableNativeStreaming || a.nativeStreamingBroken.Load() {
+	_, unavailable := a.noNativeStreaming.Load(cacheScope(ctx))
+	if id.ThreadTS == "" || !addressed || a.cfg.DisableNativeStreaming || unavailable {
 		return nil, nil
 	}
 	host, err := a.hostOf()
@@ -138,11 +137,10 @@ type nativeStream struct {
 
 	// rendered is set once Slack accepted a streaming call. Until then a
 	// failure switches the reply to posting and editing.
-	rendered    bool
-	fallback    bool
-	fallbackMsg *chat.SentMessage
-	fallbackOut string
-	lastEdit    time.Time
+	rendered     bool
+	fallback     bool
+	fallbackMsgs []fallbackMessage
+	lastEdit     time.Time
 
 	// structured is cleared when Slack rejects task or plan chunks. The open
 	// tasks and the plan title are replayed into every new segment.
@@ -150,6 +148,13 @@ type nativeStream struct {
 	plan       map[string]any
 	tasks      map[string]map[string]any
 	taskOrder  []string
+}
+
+// fallbackMessage is one message of a reply that is posted and edited, which
+// is several messages once it is too long for one.
+type fallbackMessage struct {
+	sent *chat.SentMessage
+	text string // what sent shows
 }
 
 // segment is one Slack message of a streamed reply.
@@ -520,7 +525,7 @@ func (s *nativeStream) resolveCommitted(ctx context.Context, committed string) e
 			if err != nil {
 				return err
 			}
-			s.resolved += m.Markdown
+			s.resolved += finalize(m.Markdown, s.a.emoji)
 		}
 		if complete {
 			s.fences.feed(line)
@@ -621,47 +626,59 @@ func (s *nativeStream) content(chunks []map[string]any) Args {
 // once per update interval unless force is set.
 func (s *nativeStream) flushFallback(ctx context.Context, force bool) error {
 	text := s.renderer.Committable()
-	if text == "" || text == s.fallbackOut {
-		return nil
-	}
 	now := s.a.now()
-	if !force && now.Sub(s.lastEdit) < s.interval {
+	if text == "" || !force && now.Sub(s.lastEdit) < s.interval {
 		return nil
 	}
-	m := chat.PostableMessage{Markdown: text}
-	var err error
-	if s.fallbackMsg != nil {
-		_, err = s.a.EditMessage(ctx, s.threadID, s.fallbackMsg.ID, m)
-	} else {
-		s.fallbackMsg, err = s.a.PostMessage(ctx, s.threadID, m)
-	}
+	m, err := s.a.resolveMentions(ctx, s.threadID, chat.PostableMessage{Markdown: text})
 	if err != nil {
 		return err
 	}
-	s.fallbackOut, s.lastEdit = text, now
+	args, err := s.a.messageArgs(m)
+	if err != nil {
+		return err
+	}
+	for i, args := range splitArgs(args) {
+		text := args["markdown_text"].(string)
+		switch {
+		case i == len(s.fallbackMsgs):
+			sent, err := s.a.post(ctx, s.thread, args)
+			if err != nil {
+				return err
+			}
+			s.fallbackMsgs = append(s.fallbackMsgs, fallbackMessage{sent, text})
+		case s.fallbackMsgs[i].text != text:
+			if _, err := s.a.update(ctx, s.thread, s.fallbackMsgs[i].sent.ID, args); err != nil {
+				return err
+			}
+			s.fallbackMsgs[i].text = text
+		}
+	}
+	s.lastEdit = now
 	return nil
 }
 
 // fallbackResult returns the posted-and-edited reply. A reply with no text
 // returns nil, so the Chat posts its own fallback.
 func (s *nativeStream) fallbackResult(ctx context.Context) (*chat.SentMessage, error) {
-	if s.fallbackMsg == nil {
+	if len(s.fallbackMsgs) == 0 {
 		return nil, nil
 	}
 	if s.opts.FeedbackButtons || s.opts.EndWith != nil {
 		s.log.WarnContext(ctx, "slack: stream-end blocks skipped; the stream fell back to post-and-edit", "channel", s.thread.Channel)
 	}
-	return &chat.SentMessage{
-		ID:       s.fallbackMsg.ID,
-		ThreadID: s.threadID,
-		Raw:      &StreamResult{MessageIDs: []string{s.fallbackMsg.ID}, Raw: s.fallbackMsg.Raw},
-	}, nil
+	ids := make([]string, len(s.fallbackMsgs))
+	for i, m := range s.fallbackMsgs {
+		ids[i] = m.sent.ID
+	}
+	last := s.fallbackMsgs[len(s.fallbackMsgs)-1].sent
+	return &chat.SentMessage{ID: last.ID, ThreadID: s.threadID, Raw: &StreamResult{MessageIDs: ids, Raw: last.Raw}}, nil
 }
 
 func (s *nativeStream) switchToFallback(ctx context.Context, err error) {
 	s.fallback = true
 	if slices.Contains(streamingUnavailable, platformCode(err)) {
-		s.a.nativeStreamingBroken.Store(true)
+		s.a.noNativeStreaming.Store(cacheScope(ctx), true)
 	}
 	s.log.WarnContext(ctx, "slack: native streaming unavailable; falling back to post-and-edit", "channel", s.thread.Channel, "error", err)
 }
@@ -699,6 +716,27 @@ func (s *nativeStream) result(ts string, raw any) *chat.SentMessage {
 		ThreadID: s.threadID,
 		Raw:      &StreamResult{MessageIDs: append(slices.Clone(s.finalized), ts), Raw: raw},
 	}
+}
+
+// recipientTeam returns the workspace of userID, whom a stream is for: the
+// one their message names, which in a channel shared between organisations
+// may not be the app's, or else the one ctx acts for.
+func recipientTeam(ctx context.Context, userID string) string {
+	m := chat.MessageFrom(ctx)
+	if m != nil && m.Author.UserID == userID {
+		if raw, ok := m.Raw.(json.RawMessage); ok {
+			var ev struct {
+				Team   string `json:"team"`
+				TeamID string `json:"team_id"`
+			}
+			// Without a team in this form, ctx's is the best guess.
+			if json.Unmarshal(raw, &ev) == nil && firstNonEmpty(ev.TeamID, ev.Team) != "" {
+				return firstNonEmpty(ev.TeamID, ev.Team)
+			}
+		}
+	}
+	team, _ := TeamFrom(ctx)
+	return team
 }
 
 // taskChunk returns a task_update chunk for t with the given status.

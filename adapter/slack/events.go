@@ -87,7 +87,8 @@ type event struct {
 	Title              string   `json:"title"`
 	PreviousTitle      string   `json:"previous_title"`
 
-	raw json.RawMessage // the event as Slack sent it
+	raw        json.RawMessage // the event as Slack sent it
+	deliveryID string          // the ID of the request that brought it
 }
 
 // UnmarshalJSON implements json.Unmarshaler. It keeps the event's JSON, which
@@ -308,14 +309,15 @@ func (a *Adapter) reactionEvent(ctx context.Context, host chat.Host, ev *event) 
 		}
 	}
 	host.ProcessReaction(ctx, chat.ReactionEvent{
-		Adapter:   a,
-		ThreadID:  ThreadID{Channel: ev.Item.Channel, ThreadTS: parent}.String(),
-		MessageID: ev.Item.TS,
-		Emoji:     a.emoji.FromSlack(ev.Reaction),
-		RawEmoji:  ev.Reaction,
-		Added:     ev.Type == "reaction_added",
-		User:      user,
-		Raw:       ev.raw,
+		Adapter:    a,
+		ThreadID:   ThreadID{Channel: ev.Item.Channel, ThreadTS: parent}.String(),
+		MessageID:  ev.Item.TS,
+		Emoji:      a.emoji.FromSlack(ev.Reaction),
+		RawEmoji:   ev.Reaction,
+		Added:      ev.Type == "reaction_added",
+		User:       user,
+		Raw:        ev.raw,
+		DeliveryID: ev.deliveryID,
 	})
 	return nil
 }
@@ -431,14 +433,14 @@ func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID stri
 	}
 	m.IsMention, m.MentionChecked = mentionsBot(ev, botUserID)
 	for _, f := range ev.Files {
-		m.Attachments = append(m.Attachments, a.attachment(ctx, f, firstNonEmpty(ev.TeamID, ev.Team)))
+		m.Attachments = append(m.Attachments, a.attachment(ctx, f, ev))
 	}
 	return m
 }
 
 // attachment describes a file shared in a message. Fetch downloads it with
 // the token of the workspace the message came from.
-func (a *Adapter) attachment(ctx context.Context, f file, teamID string) chat.Attachment {
+func (a *Adapter) attachment(ctx context.Context, f file, ev *event) chat.Attachment {
 	att := chat.Attachment{
 		Type: chat.AttachmentFile, URL: f.URLPrivate, Name: f.Name, MIMEType: f.Mimetype,
 		Size: f.Size, Width: f.OriginalW, Height: f.OriginalH,
@@ -455,8 +457,11 @@ func (a *Adapter) attachment(ctx context.Context, f file, teamID string) chat.At
 	if f.URLPrivate != "" {
 		meta["url"] = f.URLPrivate
 	}
-	if teamID != "" {
-		meta["teamId"] = teamID
+	// The app reads the file as the workspace it is installed in. The sender's
+	// may be another, in a channel shared between organisations.
+	team, _ := TeamFrom(ctx)
+	if team = firstNonEmpty(team, ev.TeamID, ev.Team); team != "" {
+		meta["teamId"] = team
 	}
 	if w, ok := workspaceFrom(ctx); ok && w.enterpriseID != "" {
 		meta["enterpriseId"] = w.enterpriseID
@@ -467,7 +472,7 @@ func (a *Adapter) attachment(ctx context.Context, f file, teamID string) chat.At
 	att.FetchMetadata = nilIfEmpty(meta)
 	if f.URLPrivate != "" {
 		token, hasToken := TokenFrom(ctx)
-		att.Fetch = a.fetcher(f.URLPrivate, func(ctx context.Context) (context.Context, error) {
+		att.Fetch = a.fetcher(f.URLPrivate, f.Mimetype, func(ctx context.Context) (context.Context, error) {
 			if hasToken {
 				ctx = WithToken(ctx, token)
 			}
@@ -486,7 +491,7 @@ func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
 		return att
 	}
 	enterprise := meta["isEnterpriseInstall"] == "true"
-	att.Fetch = a.fetcher(fileURL, func(ctx context.Context) (context.Context, error) {
+	att.Fetch = a.fetcher(fileURL, att.MIMEType, func(ctx context.Context) (context.Context, error) {
 		if meta["teamId"] == "" && !enterprise {
 			return ctx, nil
 		}
@@ -495,15 +500,15 @@ func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
 	return att
 }
 
-// fetcher returns an Attachment.Fetch that downloads fileURL with the token
-// of the context authorize returns.
-func (a *Adapter) fetcher(fileURL string, authorize func(context.Context) (context.Context, error)) func(context.Context) (io.ReadCloser, error) {
+// fetcher returns an Attachment.Fetch that downloads the file of type mimeType
+// at fileURL with the token of the context authorize returns.
+func (a *Adapter) fetcher(fileURL, mimeType string, authorize func(context.Context) (context.Context, error)) func(context.Context) (io.ReadCloser, error) {
 	return func(ctx context.Context) (io.ReadCloser, error) {
 		ctx, err := authorize(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return a.client.fetchFile(ctx, fileURL)
+		return a.client.fetchFile(ctx, fileURL, mimeType == "text/html")
 	}
 }
 

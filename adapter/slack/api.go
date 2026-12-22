@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -69,7 +70,30 @@ func (c *Client) Call(ctx context.Context, method string, args Args, out any) er
 	if err != nil {
 		return err
 	}
-	return c.call(ctx, method, args, out, token)
+	return c.call(ctx, method, withWorkspaceArgs(ctx, args), out, token)
+}
+
+// withWorkspaceArgs adds to args what Slack needs to know about the
+// workspace of the event being handled: team_id, since an org-wide token
+// names no workspace, and for the event's own channel, when another
+// organisation hosts it, client_context_team_id. Arguments the caller set stay.
+func withWorkspaceArgs(ctx context.Context, args Args) Args {
+	w, ok := workspaceFrom(ctx)
+	if !ok || w.installationID == "" {
+		return args
+	}
+	extra := Args{}
+	if w.enterprise && w.teamID != "" {
+		extra["team_id"] = w.teamID
+	}
+	if w.contextTeamID != "" && w.contextChannel != "" && args["channel"] == w.contextChannel {
+		extra["client_context_team_id"] = w.contextTeamID
+	}
+	if len(extra) == 0 {
+		return args
+	}
+	maps.Copy(extra, args)
+	return extra
 }
 
 // call is Call with an explicit token; an empty token sends no
@@ -232,8 +256,7 @@ func (c *Client) uploadFiles(ctx context.Context, files []uploadFile, channelID,
 			return ids, ts, nil
 		}
 	}
-	ts, err := c.awaitShare(ctx, ids[0], channelID)
-	return ids, ts, err
+	return ids, c.awaitShare(ctx, ids[0], channelID), nil
 }
 
 // sharedFile is a file as files.completeUploadExternal and files.info
@@ -262,12 +285,14 @@ func (f *sharedFile) shareTS(channelID string) string {
 }
 
 // awaitShare polls files.info until fileID is shared in channelID and
-// returns the sharing message's ts, or "" if that takes too long.
-func (c *Client) awaitShare(ctx context.Context, fileID, channelID string) (string, error) {
+// returns the sharing message's ts. It returns "" if that takes too long or
+// fails, as it does without the files:read scope: the file is shared
+// already, and an error would have the caller share it again.
+func (c *Client) awaitShare(ctx context.Context, fileID, channelID string) string {
 	for _, wait := range c.shareWaits {
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return ""
 		case <-time.After(wait):
 		}
 		var info struct {
@@ -275,24 +300,22 @@ func (c *Client) awaitShare(ctx context.Context, fileID, channelID string) (stri
 			File sharedFile `json:"file"`
 		}
 		if err := c.Call(ctx, "files.info", Args{"file": fileID}, &info); err != nil {
-			// files.info needs files:read, which a bot that only uploads
-			// may lack. The file is shared already, so its ts is just
-			// unknown.
-			if perr, ok := errors.AsType[*chat.PlatformError](err); ok && perr.Code == "missing_scope" {
-				return "", nil
-			}
-			return "", err
+			return ""
 		}
 		if ts := info.File.shareTS(channelID); ts != "" {
-			return ts, nil
+			return ts
 		}
 	}
-	return "", nil
+	return ""
 }
 
 // fetchFile opens a file Slack hosts for reading; the caller closes it. It
 // sends the token only to Slack's own file hosts.
-func (c *Client) fetchFile(ctx context.Context, fileURL string) (io.ReadCloser, error) {
+//
+// To a token that may not read the file, Slack answers 200 with its sign-in
+// page, which is an error here. Only a file that is itself HTML (isHTML) may
+// arrive as HTML, and then not through a redirect to another host.
+func (c *Client) fetchFile(ctx context.Context, fileURL string, isHTML bool) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
 	if err != nil {
 		return nil, err
@@ -312,8 +335,15 @@ func (c *Client) fetchFile(ctx context.Context, fileURL string) (io.ReadCloser, 
 		resp.Body.Close()
 		return nil, &chat.PlatformError{Adapter: "slack", Op: "files.fetch", StatusCode: resp.StatusCode}
 	}
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaType == "text/html" && (!isHTML || resp.Request.URL.Host != req.URL.Host) {
+		resp.Body.Close()
+		return nil, &chat.PlatformError{Adapter: "slack", Op: "files.fetch", StatusCode: resp.StatusCode, Err: errSignInPage}
+	}
 	return resp.Body, nil
 }
+
+var errSignInPage = errors.New("got a sign-in page instead of the file; the app may lack the files:read scope")
 
 // postResponseURL posts payload to an interaction's response_url, which
 // must be one of Slack's hosts.

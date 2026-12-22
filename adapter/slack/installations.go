@@ -203,6 +203,11 @@ type workspace struct {
 	enterpriseID   string
 	enterprise     bool // the installation is org-wide
 	botUserID      string
+
+	// contextTeamID is the workspace through which the app sees
+	// contextChannel, the event's channel, when Slack named one.
+	contextTeamID  string
+	contextChannel string
 }
 
 type workspaceKey struct{}

@@ -131,14 +131,17 @@ func verifySignature(signingSecret string, h http.Header, body []byte, now time.
 
 // eventEnvelope is an Events API request.
 type eventEnvelope struct {
-	Type                string          `json:"type"`
-	Challenge           string          `json:"challenge"`
-	TeamID              string          `json:"team_id"`
-	EnterpriseID        string          `json:"enterprise_id"`
-	IsEnterpriseInstall bool            `json:"is_enterprise_install"`
-	EventID             string          `json:"event_id"`
-	Event               json.RawMessage `json:"event"`
-	Authorizations      []struct {
+	Type                string `json:"type"`
+	Challenge           string `json:"challenge"`
+	TeamID              string `json:"team_id"`
+	EnterpriseID        string `json:"enterprise_id"`
+	IsEnterpriseInstall bool   `json:"is_enterprise_install"`
+	EventID             string `json:"event_id"`
+	// ContextTeamID is the workspace through which the app sees the event's
+	// channel, when another organisation hosts it.
+	ContextTeamID  string          `json:"context_team_id"`
+	Event          json.RawMessage `json:"event"`
+	Authorizations []struct {
 		TeamID              string `json:"team_id"`
 		EnterpriseID        string `json:"enterprise_id"`
 		IsEnterpriseInstall bool   `json:"is_enterprise_install"`
@@ -201,6 +204,11 @@ func (a *Adapter) serveEvent(ctx context.Context, host chat.Host, env *eventEnve
 	var ev event
 	if err := json.Unmarshal(env.Event, &ev); err != nil {
 		return fmt.Errorf("slack: decoding event: %w", err)
+	}
+	ev.deliveryID = env.EventID
+	if w, ok := workspaceFrom(ctx); ok && env.ContextTeamID != "" {
+		w.contextTeamID, w.contextChannel = env.ContextTeamID, ev.Channel
+		ctx = context.WithValue(ctx, workspaceKey{}, w)
 	}
 	if ev.TeamID == "" && ev.Team == "" {
 		ev.TeamID = env.TeamID
