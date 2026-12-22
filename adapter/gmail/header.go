@@ -355,8 +355,7 @@ func joinWords(s string) string {
 			}
 			data = nil
 		}
-		for _, word := range strings.Fields(run) {
-			parts := strings.Split(word, "?") // "=", charset, encoding, text, "="
+		for _, parts := range encodedWord.FindAllStringSubmatch(run, -1) { // word, charset, encoding, text
 			text, ok := []byte(nil), false
 			if strings.EqualFold(parts[2], "Q") {
 				text, ok = decodeEscapes(strings.ReplaceAll(parts[3], "_", " "), '='), true
@@ -367,7 +366,7 @@ func joinWords(s string) string {
 				flush()
 			}
 			if !ok {
-				out = append(out, word)
+				out = append(out, parts[0])
 				continue
 			}
 			charset, data = parts[1], append(data, text...)
@@ -378,8 +377,9 @@ func joinWords(s string) string {
 }
 
 var (
+	encodedWord = regexp.MustCompile(`=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=`)
 	// wordRun matches encoded words with only white space between them.
-	wordRun     = regexp.MustCompile(`=\?[^?\s]+\?[bBqQ]\?[^?\s]*\?=(?:\s+=\?[^?\s]+\?[bBqQ]\?[^?\s]*\?=)+`)
+	wordRun     = regexp.MustCompile(encodedWord.String() + `(?:\s+` + encodedWord.String() + `)+`)
 	lineBreaks  = regexp.MustCompile(`[\r\n\x00]+`)
 	wordDecoder = mime.WordDecoder{CharsetReader: func(charset string, r io.Reader) (io.Reader, error) {
 		data, err := io.ReadAll(r)

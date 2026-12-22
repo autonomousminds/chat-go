@@ -690,6 +690,18 @@ func TestFetchMessages(t *testing.T) {
 	}
 }
 
+// Notion shows the backslash of a hard line break. One in Text is meant.
+func TestHardLineBreaks(t *testing.T) {
+	a := New(Config{})
+	if got := a.RenderMarkdown(markdown.Parse("one  \ntwo\\\nthree\n```\na \\\nb\n```")); got != "one\ntwo\nthree\n\na \\\\\nb" {
+		t.Errorf("Markdown %q", got)
+	}
+	const text = "C:\\Users\\\nOpen it"
+	if got, _, err := a.render(t.Context(), chat.Text(text), true); got != text || err != nil {
+		t.Errorf("Text %q, %v", got, err)
+	}
+}
+
 func TestFlattenMarkdown(t *testing.T) {
 	tests := map[string]string{
 		"# Title\n\nBody":                  "**Title**\n\nBody",
@@ -725,7 +737,6 @@ func TestFlattenMarkdown(t *testing.T) {
 		"a\n\n***\n\nb":                   "a\n\n\nb",
 		"# A\r\n| x | y |\r\n":            "**A**\nx — y",
 		"- # h\n- > q\n- - a\n- > - b":    "**h**\nq\na\nb",
-		"a\\\nb\\\\\nc\\":                 "a\nb\\\\\nc\\",
 		// markdown.String keeps two lists apart with an empty comment.
 	}
 	for in, want := range tests {
@@ -794,6 +805,21 @@ func TestSplitComment(t *testing.T) {
 	}
 	if got := splitComment(strings.Repeat("😀", 150), 200); len(got) != 2 || got[0] != strings.Repeat("😀", 100) {
 		t.Errorf("emoji split %d", len(got))
+	}
+}
+
+// A link or styled text works only in one piece.
+func TestSplitLineKeepsMarkdownWhole(t *testing.T) {
+	words := strings.Repeat("word ", 36) // 180 characters
+	for _, unit := range []string{"[read the docs](https://example.com)", "**very bold text of some length**", "`some code that has spaces in it`", "$a + b + c + d + e + f + g + h$"} {
+		want := []string{strings.TrimSpace(words), unit + ". More"}
+		if got := splitComment(words+want[1], 200); !slices.Equal(got, want) {
+			t.Errorf("%q", got)
+		}
+	}
+	long := "**" + strings.Repeat("word ", 60) + "end**"
+	if got := splitComment("a "+long, 200); len(got) != 3 || got[0] != "a" || strings.Join(got[1:], " ") != long {
+		t.Errorf("one long unit %q", got)
 	}
 }
 

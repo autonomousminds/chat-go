@@ -152,8 +152,9 @@ func TestCharactersSplitOverEncodedWords(t *testing.T) {
 		}
 	}
 	for in, want := range map[string]string{
-		"=?gb2312?B?!!?= =?gb2312?B?57rD?=": "=?gb2312?B?!!?= 绾\uFFFD",
-		"=?utf-8?Q?a?= b =?utf-8?Q?c?=":     "a b c",
+		"=?gb2312?B?!!?= =?gb2312?B?57rD?=":  "=?gb2312?B?!!?= 绾\uFFFD",
+		"=?utf-8?Q?a?= b =?utf-8?Q?c?=":      "a b c",
+		"=?utf-8?Q?a\u00a0b?= =?utf-8?Q?c?=": "a\u00a0bc",
 	} {
 		if got := decodeWords(in); got != want {
 			t.Errorf("decodeWords(%q) = %q, want %q", in, got, want)

@@ -35,7 +35,12 @@ var (
 // thematic breaks are dropped, and table rows become their cells joined by
 // " — ". A short one-line code block becomes inline code; any other becomes its
 // lines, as indented code does, escaped so that Notion shows them as they are.
-func flattenMarkdown(md string) string {
+func flattenMarkdown(md string) string { return flatten(md, false) }
+
+// flatten is flattenMarkdown. With written set, md was written by package
+// markdown, where a backslash at the end of a line is a hard line break.
+// Elsewhere it may be meant, as in "C:\\".
+func flatten(md string, written bool) string {
 	var out []string
 	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
 	// A line indented like code is code after a blank line or other code,
@@ -62,7 +67,7 @@ func flattenMarkdown(md string) string {
 		if thematicBreak.MatchString(line) {
 			continue
 		}
-		if i < len(lines)-1 {
+		if written && i < len(lines)-1 {
 			line = withoutHardBreak(line)
 		}
 		out = append(out, flattenLine(line))
@@ -231,7 +236,7 @@ func splitLines(text string, limit int) []string {
 	for _, line := range strings.Split(text, "\n") {
 		if utf16.Len(line) > limit {
 			flush()
-			out = append(out, textsplit.UTF16(line, limit)...)
+			out = append(out, splitLine(line, limit)...)
 			continue
 		}
 		candidate := line
@@ -248,3 +253,41 @@ func splitLines(text string, limit int) []string {
 	flush()
 	return out
 }
+
+// splitLine splits an over-long line between words, and outside links, code
+// and styled text, which end with their comment. Only one of those that is
+// too long itself is cut inside.
+func splitLine(line string, limit int) []string {
+	var out []string
+	for utf16.Len(line) > limit {
+		end := len(utf16.Prefix(line, limit))
+		cut, from := 0, 0 // the last good place, and the end of the last unit
+		for _, unit := range append(inlineUnit.FindAllStringIndex(line, -1), []int{len(line), len(line)}) {
+			if from > end {
+				break
+			}
+			if i := strings.LastIndexAny(line[from:min(unit[0], end+1)], " \t"); i >= 0 {
+				cut = from + i
+			}
+			from = unit[1]
+		}
+		piece := strings.TrimSpace(line[:cut])
+		if piece == "" {
+			line = strings.TrimSpace(line)
+			piece = textsplit.UTF16(line, limit)[0]
+			cut = len(piece)
+		}
+		out = append(out, piece)
+		line = strings.TrimSpace(line[cut:])
+	}
+	if line != "" {
+		out = append(out, line)
+	}
+	return out
+}
+
+// inlineUnit matches the inline Markdown that works only in one piece, and
+// escaped characters, which start none.
+var inlineUnit = regexp.MustCompile("\\\\.|`+[^`]*`+" +
+	`|\[(?:\\.|[^\]\\])*\]\((?:<[^>]*>|\([^()\s]*\)|[^()\s])*(?:\s+"[^"]*")?\)|<[^>]+>` +
+	`|\*\*(?:\\.|\*[^*]+\*|[^*\\])+\*\*|\*(?:\\.|[^*\s\\])(?:\\.|[^*\\])*\*|~~(?:\\.|[^~\\])+~~|\$(?:\\.|[^$\\])+\$`)
