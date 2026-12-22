@@ -234,6 +234,10 @@ func responseError(op string, resp *http.Response, data []byte) error {
 	return e
 }
 
+// codeInvalidContentSID is Twilio's error code for a ContentSid that names
+// no template.
+const codeInvalidContentSID = 21655
+
 // errEmptyMessage means a message had neither text nor media.
 var errEmptyMessage = errors.New("twilio: message text cannot be empty")
 

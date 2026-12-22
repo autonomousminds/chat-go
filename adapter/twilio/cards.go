@@ -2,6 +2,8 @@ package twilio
 
 import (
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/callback"
@@ -21,7 +23,8 @@ const (
 const emptyCardText = "Message from bot"
 
 // CardText renders a card as plain text, for SMS and senders without RCS:
-// its title, subtitle and text, without formatting or buttons.
+// its title, subtitle and text, without formatting, and the URLs of its link
+// buttons. Other buttons cannot be pressed in a text and are left out.
 func CardText(c *card.Card) string {
 	var parts []string
 	if c.Title != "" {
@@ -37,12 +40,20 @@ func CardText(c *card.Card) string {
 			parts = append(parts, t)
 		}
 	}
-	return strings.ReplaceAll(strings.Join(parts, "\n"), "*", "")
+	text := stripStars(strings.Join(parts, "\n"))
+	for _, l := range links(actions(c.Children)) {
+		if text != "" {
+			text += "\n"
+		}
+		text += l.Label + ": " + l.URL
+	}
+	return text
 }
 
 // Content is a Twilio Content API template body, with the rich type and a
-// "twilio/text" fallback for devices without RCS. Its JSON matches the
-// TypeScript SDK's, so both find the same template by name.
+// "twilio/text" fallback for devices without RCS. Its JSON has the form of
+// the TypeScript SDK's, so both find the same template by name when they
+// render a card alike.
 //
 // See https://www.twilio.com/docs/content/content-types-overview
 type Content struct {
@@ -88,20 +99,12 @@ type (
 // buttons; link buttons alone become a call-to-action ("twilio/call-to-
 // action") with at most two links, the rest listed in the body.
 func RenderRichCard(c *card.Card) *Content {
-	actions, ok := firstActions(c.Children)
-	if !ok {
-		return nil
-	}
+	all := actions(c.Children)
+	links := links(all)
 	var buttons []card.Button
-	var links []card.LinkButton
-	for _, a := range actions {
-		switch a := a.(type) {
-		case card.Button:
-			if a.ID != "" {
-				buttons = append(buttons, a)
-			}
-		case card.LinkButton:
-			links = append(links, a)
+	for _, a := range all {
+		if b, ok := a.(card.Button); ok && b.ID != "" {
+			buttons = append(buttons, b)
 		}
 	}
 	buttons = buttons[:min(len(buttons), maxQuickReplies)]
@@ -166,45 +169,76 @@ func bodyText(c *card.Card) string {
 		parts = append(parts, c.Subtitle)
 	}
 	for _, child := range c.Children {
-		if t := plainText(child); t != "" {
+		if t := card.ChildFallbackText(child); t != "" {
 			parts = append(parts, t)
 		}
 	}
 	return strings.Join(parts, "\n")
 }
 
-func plainText(child card.Child) string {
-	switch c := child.(type) {
-	case card.Text:
-		return c.Content
-	case card.Fields:
-		lines := make([]string, len(c))
-		for i, f := range c {
-			lines[i] = f.Label + ": " + f.Value
-		}
-		return strings.Join(lines, "\n")
-	case card.Section:
-		var lines []string
-		for _, sc := range c {
-			if t := plainText(sc); t != "" {
-				lines = append(lines, t)
-			}
-		}
-		return strings.Join(lines, "\n")
-	}
-	return ""
-}
-
-func firstActions(children []card.Child) (card.Actions, bool) {
+// actions returns the actions of all rows, in order.
+func actions(children []card.Child) []card.Action {
+	var all []card.Action
 	for _, child := range children {
 		switch c := child.(type) {
 		case card.Actions:
-			return c, true
+			all = append(all, c...)
 		case card.Section:
-			if a, ok := firstActions(c); ok {
-				return a, true
-			}
+			all = append(all, actions(c)...)
 		}
 	}
-	return nil, false
+	return all
 }
+
+func links(actions []card.Action) []card.LinkButton {
+	var out []card.LinkButton
+	for _, a := range actions {
+		if l, ok := a.(card.LinkButton); ok {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// stripStars removes the "*" markers around bold and italic text. Stars that
+// stand for themselves, as in "2*3*4", "5 * 3" or a list, are kept.
+func stripStars(s string) string {
+	var b strings.Builder
+	open, openLen := -1, 0 // the last unmatched opening run, as an offset in b
+	for i := 0; i < len(s); {
+		if s[i] != '*' {
+			if s[i] == '\n' {
+				open = -1
+			}
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		end := i
+		for end < len(s) && s[end] == '*' {
+			end++
+		}
+		before, _ := utf8.DecodeLastRuneInString(s[:i])
+		after, _ := utf8.DecodeRuneInString(s[end:])
+		switch {
+		case open >= 0 && openLen == end-i && !isBlank(before) && !isWord(after):
+			text := b.String()
+			b.Reset()
+			b.WriteString(text[:open] + text[open+openLen:])
+			open = -1
+		case !isWord(before) && !isBlank(after):
+			open, openLen = b.Len(), end-i
+			b.WriteString(s[i:end])
+		default:
+			b.WriteString(s[i:end])
+		}
+		i = end
+	}
+	return b.String()
+}
+
+// isBlank reports whether r is white space or, as RuneError, a missing
+// neighbour at an end of the text.
+func isBlank(r rune) bool { return r == utf8.RuneError || unicode.IsSpace(r) }
+
+func isWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }

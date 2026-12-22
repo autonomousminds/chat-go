@@ -1,4 +1,4 @@
-package whatsapp
+package wamarkup
 
 import (
 	"strings"
@@ -7,7 +7,7 @@ import (
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
-func TestRenderMarkdownKeepsLiteralTextAndFormatting(t *testing.T) {
+func TestRenderKeepsLiteralTextAndFormatting(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"(~80 % easy)", "(~80 % easy)"},
 		{"~45 min, Pace ~6:29/km", "~45 min, Pace ~6:29/km"},
@@ -42,20 +42,20 @@ func TestRenderMarkdownKeepsLiteralTextAndFormatting(t *testing.T) {
 		{"above\n\n---\n\nbelow", "above\n\n━━━\n\nbelow"},
 	}
 	for _, tt := range tests {
-		if got := RenderMarkdown(markdown.Parse(tt.in)); got != tt.want {
-			t.Errorf("RenderMarkdown(%q)\n got: %q\nwant: %q", tt.in, got, tt.want)
+		if got := Render(markdown.Parse(tt.in)); got != tt.want {
+			t.Errorf("Render(%q)\n got: %q\nwant: %q", tt.in, got, tt.want)
 		}
 	}
 }
 
-func TestRenderMarkdownTablesBecomeCodeBlocks(t *testing.T) {
-	got := RenderMarkdown(markdown.Parse("| A | B |\n| --- | --- |\n| 1 | 2 |"))
+func TestRenderTablesBecomeCodeBlocks(t *testing.T) {
+	got := Render(markdown.Parse("| A | B |\n| --- | --- |\n| 1 | 2 |"))
 	if !strings.HasPrefix(got, "```\n") || strings.Contains(got, "| --- |") {
 		t.Errorf("table rendered as %q", got)
 	}
 }
 
-func TestRenderMarkdownDeepNestingIsLinear(t *testing.T) {
+func TestRenderDeepNestingIsLinear(t *testing.T) {
 	md, want := "end", "end"
 	for depth := range 23 {
 		m := "*"
@@ -65,12 +65,12 @@ func TestRenderMarkdownDeepNestingIsLinear(t *testing.T) {
 		md = "text " + m + m + md + " end" + m + m
 		want = "text " + m + want + " end" + m
 	}
-	if got := RenderMarkdown(markdown.Parse(md)); got != want {
+	if got := Render(markdown.Parse(md)); got != want {
 		t.Errorf("got %q\nwant %q", got, want)
 	}
 }
 
-func TestRenderMarkdownAIResponse(t *testing.T) {
+func TestRenderAIResponse(t *testing.T) {
 	in := strings.Join([]string{
 		"# The Answer: **It Depends!**",
 		"",
@@ -110,12 +110,12 @@ There's no universal _better_ choice.
 *Real Talk:*
 
 *All three are excellent.* Learn _React_ first!`
-	if got := RenderMarkdown(markdown.Parse(in)); got != want {
+	if got := Render(markdown.Parse(in)); got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
-func TestParseMessage(t *testing.T) {
+func TestParse(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"Hello world", "Hello world\n"},
 		{"*bold*", "**bold**\n"},
@@ -128,15 +128,15 @@ func TestParseMessage(t *testing.T) {
 		{"- one\n- two", "* one\n* two\n"},
 	}
 	for _, tt := range tests {
-		if got := markdown.String(ParseMessage(tt.in)); got != tt.want {
-			t.Errorf("ParseMessage(%q) = %q, want %q", tt.in, got, tt.want)
+		if got := markdown.String(Parse(tt.in)); got != tt.want {
+			t.Errorf("Parse(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
 
-func TestParseMessageKeepsLongTextPlain(t *testing.T) {
+func TestParseKeepsLongTextPlain(t *testing.T) {
 	long := strings.Repeat("_a", maxParseLength)
-	root := ParseMessage(long)
+	root := Parse(long)
 	if got := markdown.PlainText(root); got != long {
 		t.Errorf("long text was changed")
 	}

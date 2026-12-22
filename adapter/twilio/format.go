@@ -3,11 +3,12 @@ package twilio
 import (
 	"strings"
 
+	"github.com/autonomousminds/chat-go/internal/wamarkup"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
 // MaxTextLength is the longest message body Twilio sends, in UTF-16 code
-// units; longer text is cut.
+// units; longer text is sent as several messages.
 const MaxTextLength = 1600
 
 // maxParseLength is the longest incoming text read as Markdown; longer text
@@ -32,4 +33,21 @@ func RenderMarkdown(root *markdown.Root) string {
 			},
 		},
 	}))
+}
+
+// parseBody reads the body of a message of thread t, which on WhatsApp has
+// WhatsApp's own markup.
+func parseBody(t ThreadID, body string) *markdown.Root {
+	if t.isWhatsApp() {
+		return wamarkup.Parse(body)
+	}
+	return ParseMessage(body)
+}
+
+// renderBody renders a Markdown tree for thread t.
+func renderBody(t ThreadID, root *markdown.Root) string {
+	if t.isWhatsApp() {
+		return wamarkup.Render(root)
+	}
+	return RenderMarkdown(root)
 }

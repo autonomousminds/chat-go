@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -174,4 +175,17 @@ func (c *contentCache) put(hash, sid string) {
 		delete(c.sids, c.order[0])
 		c.order = c.order[1:]
 	}
+}
+
+// forget drops a template that no longer exists.
+func (c *contentCache) forget(sid string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.order = slices.DeleteFunc(c.order, func(hash string) bool {
+		if c.sids[hash] != sid {
+			return false
+		}
+		delete(c.sids, hash)
+		return true
+	})
 }

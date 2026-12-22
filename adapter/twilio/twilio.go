@@ -35,6 +35,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/streambuf"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -117,6 +118,7 @@ var (
 	_ chat.MessageFetcher       = (*Adapter)(nil)
 	_ chat.UserFetcher          = (*Adapter)(nil)
 	_ chat.AttachmentRehydrater = (*Adapter)(nil)
+	_ chat.Streamer             = (*Adapter)(nil)
 )
 
 // New returns a Twilio adapter. Errors in cfg are reported by Initialize.
@@ -186,7 +188,8 @@ func (a *Adapter) ChannelID(threadID string) (string, error) {
 func (a *Adapter) IsDM(threadID string) bool { return strings.HasPrefix(threadID, "twilio:") }
 
 // RenderMarkdown renders Markdown as message text: standard Markdown, with
-// tables as monospace blocks.
+// tables as monospace blocks. PostMessage uses WhatsApp's markup instead on
+// WhatsApp threads.
 func (a *Adapter) RenderMarkdown(root *markdown.Root) string { return RenderMarkdown(root) }
 
 // OpenDM returns the thread ID of a conversation with a user, an E.164
@@ -229,19 +232,10 @@ func (a *Adapter) FetchUser(_ context.Context, userID string) (*chat.UserInfo, e
 
 // Stream implements chat.Streamer. It sends a streamed reply once it is
 // complete, as one or more messages: sent messages cannot be edited as text
-// arrives.
+// arrives. When the stream fails, the text that had arrived is sent and the
+// SentMessage is returned with the error.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
-	var text strings.Builder
-	for c, err := range chunks {
-		if err != nil {
-			return nil, err
-		}
-		text.WriteString(c.Markdown)
-	}
-	if strings.TrimSpace(text.String()) == "" {
-		return &chat.SentMessage{ThreadID: threadID}, nil
-	}
-	return a.PostMessage(ctx, threadID, chat.Markdown(text.String()))
+	return streambuf.Post(ctx, threadID, chunks, a.PostMessage)
 }
 
 // EditMessage returns an error wrapping chat.ErrNotSupported: sent
@@ -274,6 +268,11 @@ type ThreadID struct {
 // String encodes the thread ID.
 func (t ThreadID) String() string {
 	return "twilio:" + encodeURIComponent(t.Sender) + ":" + encodeURIComponent(t.Recipient)
+}
+
+// isWhatsApp reports whether the conversation is on WhatsApp.
+func (t ThreadID) isWhatsApp() bool {
+	return IsWhatsAppAddress(t.Sender) || IsWhatsAppAddress(t.Recipient)
 }
 
 // DecodeThreadID decodes a thread ID made by ThreadID.String.
