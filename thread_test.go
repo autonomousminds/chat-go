@@ -211,6 +211,93 @@ func TestCancelledStreamKeepsWhatArrived(t *testing.T) {
 	}
 }
 
+// The message a stopped stream returns has the text the adapter was given,
+// not what the model produced after the stop.
+func TestStoppedStreamLeavesOutWhatWasNotShown(t *testing.T) {
+	for _, native := range []bool{true, false} {
+		a := newFullAdapter()
+		a.noStreaming, a.partial = !native, true
+		bot, _ := newFullBot(t, a, chat.Config{})
+		ctx, cancel := context.WithCancel(t.Context())
+		chunks := func(yield func(string, error) bool) {
+			if yield("Shown.", nil) {
+				cancel()
+				yield(" Unseen.", nil)
+			}
+		}
+		sent, err := thread(t, bot, "test:C1:T1").Stream(ctx, chat.TextChunks(chunks), chat.StreamOptions{})
+		if !errors.Is(err, context.Canceled) || sent == nil || sent.Text != "Shown." {
+			t.Errorf("native %v: Stream = %+v, %v; want the text that was shown", native, sent, err)
+		}
+	}
+}
+
+func TestStreamDoesNotRepeatAPostThatWasCutShort(t *testing.T) {
+	a := newFullAdapter()
+	a.noStreaming, a.sendErr, a.delivered = true, errPlatform, "One."
+	bot, _ := newFullBot(t, a, chat.Config{})
+	none := ""
+	sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(oneChunk("One. Two.")), chat.StreamOptions{Placeholder: &none})
+	if !errors.Is(err, errPlatform) || sent == nil || sent.Text != "One." || a.postCalls != 1 {
+		t.Errorf("Stream = %+v, %v after %d posts; want one post, and what it sent", sent, err, a.postCalls)
+	}
+}
+
+func TestMissingFeedbackButtonsDoNotFailTheStream(t *testing.T) {
+	a := newFullAdapter()
+	a.noStreaming, a.editErr = true, errPlatform
+	errs := &errorLog{}
+	bot, _ := newFullBot(t, a, chat.Config{OnError: errs.add})
+	none := ""
+	sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(oneChunk("Done.")), chat.StreamOptions{Placeholder: &none, FeedbackButtons: true})
+	if err != nil || sent == nil || sent.Text != "Done." || !errors.Is(errors.Join(errs.all()...), errPlatform) {
+		t.Errorf("Stream = %+v, %v, reported %v; want success, and the failure reported", sent, err, errs.all())
+	}
+}
+
+func TestUnsubscribeTakesEffectInTheHandler(t *testing.T) {
+	a := chattest.New("test")
+	bot, state := newBot(t, a, chat.Concurrency{})
+	if err := state.Subscribe(t.Context(), "test:C1:T1"); err != nil {
+		t.Fatal(err)
+	}
+	bot.OnSubscribedMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		before, err1 := th.IsSubscribed(ctx)
+		err2 := th.Unsubscribe(ctx)
+		after, err3 := th.IsSubscribed(ctx)
+		if err := errors.Join(err1, err2, err3); err != nil || !before || after {
+			t.Errorf("subscribed %v, then %v (%v)", before, after, err)
+		}
+		return nil
+	})
+	a.Receive(t.Context(), "test:C1:T1", "stop")
+	shutdown(t, bot)
+}
+
+func TestEveryKindOfPostClearsTheTypingIndicator(t *testing.T) {
+	a := newFullAdapter()
+	bot, _ := newFullBot(t, a, chat.Config{})
+	for name, post := range map[string]func(*chat.Thread) error{
+		"reply": func(th *chat.Thread) error {
+			_, err := th.Reply(t.Context(), &chat.Message{ID: "m1"}, chat.Text("hi"))
+			return err
+		},
+		"ephemeral": func(th *chat.Thread) error {
+			_, _, err := th.PostEphemeral(t.Context(), "U1", chat.Text("hi"), false)
+			return err
+		},
+	} {
+		a.calls = nil
+		th := thread(t, bot, "test:C1:T1")
+		if err := errors.Join(th.StartTyping(t.Context(), ""), post(th)); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(a.calls, "stop typing test:C1:T1 active") {
+			t.Errorf("%s: calls = %q, want the indicator cleared", name, a.calls)
+		}
+	}
+}
+
 func TestNativeStream(t *testing.T) {
 	a := newFullAdapter()
 	bot, _ := newFullBot(t, a, chat.Config{})
@@ -702,6 +789,8 @@ type fullAdapter struct {
 	receiver      string // where a test's callbacks go
 	hidePage      bool   // the second page of messages comes back empty
 	stopTypingErr error
+	partial       bool // a failed Stream returns what it sent
+	postCalls     int
 }
 
 type openedModal struct {
@@ -726,6 +815,11 @@ var (
 	_ chat.SubscriptionObserver = (*fullAdapter)(nil)
 )
 
+// oneChunk is a model that says all of text at once.
+func oneChunk(text string) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) { yield(text, nil) }
+}
+
 func newFullAdapter() *fullAdapter { return &fullAdapter{Adapter: chattest.New("test")} }
 
 func (a *fullAdapter) call(format string, args ...any) {
@@ -742,6 +836,7 @@ func (a *fullAdapter) sent(id string) (*chat.SentMessage, error) {
 }
 
 func (a *fullAdapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	a.postCalls++
 	if a.sendErr != nil {
 		return a.sent("part")
 	}
@@ -764,6 +859,9 @@ func (a *fullAdapter) Stream(_ context.Context, _ string, chunks iter.Seq2[chat.
 		return nil, nil
 	}
 	for c, err := range chunks {
+		if err != nil && a.partial {
+			return &chat.SentMessage{ID: "streamed"}, err
+		}
 		if err != nil {
 			return nil, err
 		}

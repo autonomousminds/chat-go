@@ -178,10 +178,11 @@ func (c *Chat) beat(ctx context.Context, lock *Lock, hb *heartbeat) {
 			}
 			continue // the next handler may still start in time
 		}
+		asked := time.Now() // the store may be slow to answer
 		ok, err := c.state.ExtendLock(context.WithoutCancel(ctx), lock, lockTTL)
 		switch {
 		case err == nil && ok:
-			hb.until.Store(time.Now().Add(lockTTL).UnixNano())
+			hb.until.Store(asked.Add(lockTTL).UnixNano())
 		case err == nil:
 			c.log.WarnContext(ctx, "chat: lost the lock while a handler was running", "lock", lock.ID)
 			close(hb.lostFlag)

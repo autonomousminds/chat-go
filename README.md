@@ -155,8 +155,8 @@ chat.Config{
 ```
 
 `Queue` calls the handler once more afterwards, with the newest message and the
-earlier ones in `Thread.Skipped`. `Debounce` and `Burst` wait for a run of
-messages to finish, and `Concurrent` runs handlers in parallel.
+earlier ones in `Thread.Skipped`. `Debounce` and `Burst` first wait a moment to
+collect messages sent in a row, and `Concurrent` runs handlers in parallel.
 
 ### State
 

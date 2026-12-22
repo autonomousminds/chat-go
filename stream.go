@@ -150,6 +150,7 @@ type editedStream struct {
 
 	msg     *SentMessage // nil until something is posted
 	shown   string       // what msg shows; the edit loop's while it runs
+	cut     bool         // msg is the last part of a post that failed half-way
 	stop    chan struct{}
 	stopped chan struct{}
 }
@@ -181,6 +182,7 @@ func (s *editedStream) consume(ctx context.Context, chunks iter.Seq2[StreamChunk
 func (s *editedStream) post(ctx context.Context, m PostableMessage) error {
 	sent, err := s.thread.adapter.PostMessage(ctx, s.thread.id, m)
 	if err != nil {
+		s.msg, s.cut = sent, sent != nil
 		return err
 	}
 	s.msg, s.stop, s.stopped = sent, make(chan struct{}), make(chan struct{})
@@ -238,6 +240,8 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 	m.FeedbackButtons = s.opts.FeedbackButtons
 	empty := strings.TrimSpace(m.Markdown) == ""
 	switch {
+	case s.cut:
+		return s.msg, m, streamErr // sending the text again would repeat what arrived
 	case empty && streamErr != nil:
 		// Nothing arrived. A placeholder left behind would look like a
 		// reply that never comes.
@@ -258,6 +262,11 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 		return s.msg, m, streamErr // some platforms refuse an edit that changes nothing
 	}
 	if err := s.edit(ctx, m); err != nil {
+		if m.Markdown == s.shown {
+			// Only the buttons are missing, which is no reason to answer again.
+			t.chat.reportError(ctx, fmt.Errorf("chat: adding feedback buttons in %s: %w", t.id, err))
+			return s.msg, m, streamErr
+		}
 		sent := *s.msg
 		sent.Delivered = s.shown
 		return &sent, m, errors.Join(streamErr, err)
