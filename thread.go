@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +32,7 @@ type Thread struct {
 	current           *Message   // the message being handled, if any
 	skipped           []*Message // queued messages folded into this turn
 	subscribedContext bool
+	wholeChannel      bool // see Channel.asThread
 	typing            atomic.Bool
 
 	mu     sync.Mutex
@@ -73,6 +76,12 @@ func (t *Thread) Channel() *Channel { return t.chat.newChannel(t.adapter, t.chan
 func (t *Thread) Skipped() []*Message { return t.skipped }
 
 // Post posts m in the thread.
+//
+// Some platforms split a long message or its files into several. When a
+// later part fails, Post returns the last message that was sent together
+// with the error; otherwise the message is nil when there is an error. The
+// returned message has the part that was sent as its content if the adapter
+// says which that is, and otherwise all of m.
 func (t *Thread) Post(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
 	return traced(ctx, t.chat, "chat.thread.post", t.adapter, func(ctx context.Context) (*PostedMessage, error) {
 		return t.post(ctx, m)
@@ -80,23 +89,26 @@ func (t *Thread) Post(ctx context.Context, m PostableMessage) (*PostedMessage, e
 }
 
 func (t *Thread) post(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
-	if err := m.validate(); err != nil {
-		return nil, err
-	}
-	sent, err := t.adapter.PostMessage(ctx, t.id, m)
-	if terr := t.finishTyping(ctx, SessionActive); err == nil {
-		err = terr
-	}
+	m, err := t.prepare(ctx, m)
 	if err != nil {
 		return nil, err
 	}
-	return t.posted(ctx, sent, m, nil)
+	sent, err := t.adapter.PostMessage(ctx, t.id, m)
+	t.finishTyping(ctx, SessionActive)
+	return t.sent(ctx, sent, m, nil, err)
 }
 
 // Stream posts a reply whose text arrives in chunks, such as tokens from a
 // language model. Adapters with native streaming (Slack) stream it; others
-// post a placeholder and edit it as text arrives. The stream ends when
-// chunks ends, yields an error, or ctx is cancelled.
+// post a placeholder and edit it as text arrives.
+//
+// The stream ends when chunks ends or yields an error. Cancelling ctx, which
+// AbortTurn does to a handler's context, ends it at the next chunk; chunks
+// must itself stop waiting when ctx is done, as a model client called with
+// ctx does.
+//
+// When a stream fails after some of it was posted, what arrived stays in the
+// thread and Stream returns that message together with the error.
 func (t *Thread) Stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error], opts StreamOptions) (*PostedMessage, error) {
 	return traced(ctx, t.chat, "chat.thread.post", t.adapter, func(ctx context.Context) (*PostedMessage, error) {
 		return t.stream(ctx, chunks, opts)
@@ -104,7 +116,7 @@ func (t *Thread) Stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 }
 
 func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error], opts StreamOptions) (*PostedMessage, error) {
-	if opts.UpdateInterval == 0 {
+	if opts.UpdateInterval <= 0 {
 		opts.UpdateInterval = t.chat.cfg.StreamingUpdateInterval
 	}
 	if opts.Placeholder == nil {
@@ -116,10 +128,10 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 	if !t.chat.traits(t.adapter).ReasoningChunks {
 		chunks = withoutReasoning(chunks)
 	}
-	var text string
+	var text strings.Builder
 	tapped := func(yield func(StreamChunk, error) bool) {
 		for c, err := range chunks {
-			text += c.Markdown
+			text.WriteString(c.Markdown)
 			if !yield(c, err) {
 				return
 			}
@@ -127,24 +139,21 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 	}
 	if s, ok := t.adapter.(Streamer); ok {
 		sent, err := s.Stream(ctx, t.id, untilDone(ctx, tapped), opts)
-		if terr := t.finishTyping(ctx, opts.SessionStatus); err == nil {
-			err = terr
+		if sent != nil {
+			t.finishTyping(ctx, opts.SessionStatus)
+			return t.posted(ctx, sent, PostableMessage{Markdown: text.String(), AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons}, nil), err
 		}
 		if err != nil {
+			t.finishTyping(ctx, opts.SessionStatus)
 			return nil, err
-		}
-		if sent != nil {
-			return t.posted(ctx, sent, PostableMessage{Markdown: text, AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons}, nil)
 		}
 	}
 	sent, m, err := t.fallbackStream(ctx, untilDone(ctx, tapped), opts)
-	if terr := t.finishTyping(context.WithoutCancel(ctx), opts.SessionStatus); err == nil {
-		err = terr
-	}
-	if err != nil {
+	t.finishTyping(ctx, opts.SessionStatus)
+	if sent == nil {
 		return nil, err
 	}
-	return t.posted(ctx, sent, m, nil)
+	return t.posted(ctx, sent, m, nil), err
 }
 
 // Reply posts m as a native reply to target, such as a quote reply. It
@@ -157,14 +166,12 @@ func (t *Thread) Reply(ctx context.Context, target *Message, m PostableMessage) 
 	if target.ThreadID != "" && target.ThreadID != t.id {
 		return nil, fmt.Errorf("chat: cannot reply in %s to a message from %s", t.id, target.ThreadID)
 	}
-	if err := m.validate(); err != nil {
-		return nil, err
-	}
-	sent, err := r.Reply(ctx, t.id, target.ID, m)
+	m, err := t.prepare(ctx, m)
 	if err != nil {
 		return nil, err
 	}
-	return t.posted(ctx, sent, m, target)
+	sent, err := r.Reply(ctx, t.id, target.ID, m)
+	return t.sent(ctx, sent, m, target, err)
 }
 
 // PostEphemeral posts m so that only the user sees it. Where the platform
@@ -176,6 +183,9 @@ func (t *Thread) PostEphemeral(ctx context.Context, userID string, m PostableMes
 		return nil, false, err
 	}
 	if p, ok := t.adapter.(EphemeralPoster); ok {
+		if m, err = t.prepare(ctx, m); err != nil {
+			return nil, false, err
+		}
 		sent, err := p.PostEphemeral(ctx, t.id, userID, m)
 		return sent, false, err
 	}
@@ -185,6 +195,14 @@ func (t *Thread) PostEphemeral(ctx context.Context, userID string, m PostableMes
 	}
 	dm, err := opener.OpenDM(ctx, userID)
 	if err != nil {
+		return nil, false, err
+	}
+	// A press in the new conversation may come from any thread in it.
+	scope := callbackScope{ID: dm, Type: "channel"}
+	if scope.ID, err = t.adapter.ChannelID(dm); err != nil {
+		return nil, false, err
+	}
+	if m, err = t.chat.withCallbacks(ctx, m, scope, 0); err != nil {
 		return nil, false, err
 	}
 	sent, err = t.adapter.PostMessage(ctx, dm, m)
@@ -199,6 +217,10 @@ func (t *Thread) Schedule(ctx context.Context, m PostableMessage, at time.Time) 
 		return nil, NotSupported(t.adapter.Name(), "scheduled messages")
 	}
 	if err := m.validate(); err != nil {
+		return nil, err
+	}
+	m, err := t.chat.withCallbacks(ctx, m, t.callbackScope(), time.Until(at))
+	if err != nil {
 		return nil, err
 	}
 	return s.ScheduleMessage(ctx, t.id, m, at)
@@ -242,7 +264,7 @@ func (t *Thread) SetState(ctx context.Context, v any) error {
 }
 
 // MergeState sets the given top-level fields of the thread's state and
-// keeps the others.
+// keeps the others. Concurrent calls do not lose each other's fields.
 func (t *Thread) MergeState(ctx context.Context, fields map[string]any) error {
 	return mergeState(ctx, t.chat.state, threadStateKey(t.id), fields)
 }
@@ -289,12 +311,12 @@ func (t *Thread) MentionUser(userID string) string {
 // Messages iterates over the thread's messages, newest first, fetching pages
 // as the loop goes.
 func (t *Thread) Messages(ctx context.Context) iter.Seq2[*Message, error] {
-	return t.iterate(ctx, Backward, 0)
+	return t.chat.messages(ctx, t.adapter, t.id, FetchOptions{Direction: Backward}, t.adapter.FetchMessages)
 }
 
 // AllMessages iterates over the thread's messages, oldest first.
 func (t *Thread) AllMessages(ctx context.Context) iter.Seq2[*Message, error] {
-	return t.iterate(ctx, Forward, 100)
+	return t.chat.messages(ctx, t.adapter, t.id, FetchOptions{Direction: Forward, Limit: 100}, t.adapter.FetchMessages)
 }
 
 // FetchMessages returns one page of the thread's messages, oldest first
@@ -407,7 +429,8 @@ type PostedMessage struct {
 
 // Edit replaces the message's content.
 func (p *PostedMessage) Edit(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
-	if err := m.validate(); err != nil {
+	m, err := p.thread.prepare(ctx, m)
+	if err != nil {
 		return nil, err
 	}
 	if _, err := p.thread.adapter.EditMessage(ctx, p.ThreadID, p.ID, m); err != nil {
@@ -437,22 +460,57 @@ func (p *PostedMessage) RemoveReaction(ctx context.Context, e Emoji) error {
 // such as one restored from JSON.
 func (t *Thread) Posted(m *Message) *PostedMessage { return &PostedMessage{Message: *m, thread: t} }
 
+// prepare checks m and makes the callbacks of its buttons work.
+func (t *Thread) prepare(ctx context.Context, m PostableMessage) (PostableMessage, error) {
+	if err := m.validate(); err != nil {
+		return m, err
+	}
+	return t.chat.withCallbacks(ctx, m, t.callbackScope(), 0)
+}
+
+func (t *Thread) callbackScope() callbackScope {
+	if t.wholeChannel || t.isDM {
+		// Pressing the button names the thread the message is in or starts,
+		// which the ID of a channel or an opened direct conversation lacks.
+		return callbackScope{ID: t.channelID, Type: "channel"}
+	}
+	return callbackScope{ID: t.id, Type: "thread"}
+}
+
+// sent returns what the adapter's send of m came to. What a failed send
+// delivered is recorded in the history only when the adapter knows it.
+func (t *Thread) sent(ctx context.Context, sent *SentMessage, m PostableMessage, replyTo *Message, err error) (*PostedMessage, error) {
+	switch {
+	case sent == nil:
+		return nil, err
+	case err != nil && sent.Delivered == "":
+		return &PostedMessage{Message: *t.sentMessage(sent, m, replyTo), thread: t}, err
+	}
+	return t.posted(ctx, sent, m, replyTo), err
+}
+
 // posted builds the PostedMessage for a sent message and records it in the
-// thread's history when the Chat keeps one.
-func (t *Thread) posted(ctx context.Context, sent *SentMessage, m PostableMessage, replyTo *Message) (*PostedMessage, error) {
+// thread's history when the Chat keeps one. The message is out by then, so a
+// history that cannot be written goes to Config.OnError: returning it would
+// invite the caller to post again.
+func (t *Thread) posted(ctx context.Context, sent *SentMessage, m PostableMessage, replyTo *Message) *PostedMessage {
 	msg := t.sentMessage(sent, m, replyTo)
 	if t.chat.traits(t.adapter).PersistThreadHistory {
-		if err := appendHistory(ctx, t.chat.state, t.id, msg); err != nil {
-			return nil, err
+		// The caller's deadline was for the post, not for this.
+		if err := appendHistory(context.WithoutCancel(ctx), t.chat.state, t.id, msg); err != nil {
+			t.chat.reportError(ctx, err)
 		}
 	}
-	return &PostedMessage{Message: *msg, thread: t}, nil
+	return &PostedMessage{Message: *msg, thread: t}
 }
 
 func (t *Thread) sentMessage(sent *SentMessage, m PostableMessage, replyTo *Message) *Message {
 	threadID := sent.ThreadID
 	if threadID == "" {
 		threadID = t.id
+	}
+	if sent.Delivered != "" {
+		m = PostableMessage{Markdown: sent.Delivered}
 	}
 	text, formatted := m.content()
 	name := t.adapter.UserName()
@@ -469,63 +527,21 @@ func (t *Thread) sentMessage(sent *SentMessage, m PostableMessage, replyTo *Mess
 	}
 }
 
-func (t *Thread) finishTyping(ctx context.Context, status SessionStatus) error {
+// finishTyping clears the typing indicator that StartTyping showed. A
+// failure goes to Config.OnError, as for posted.
+func (t *Thread) finishTyping(ctx context.Context, status SessionStatus) {
 	if !t.typing.Swap(false) {
-		return nil
+		return
 	}
-	if s, ok := t.adapter.(TypingStopper); ok {
-		if status == "" {
-			status = SessionActive
-		}
-		return s.StopTyping(ctx, t.id, status)
+	s, ok := t.adapter.(TypingStopper)
+	if !ok {
+		return
 	}
-	return nil
-}
-
-func (t *Thread) iterate(ctx context.Context, dir FetchDirection, limit int) iter.Seq2[*Message, error] {
-	return func(yield func(*Message, error) bool) {
-		cursor := ""
-		any := false
-		for {
-			page, err := t.adapter.FetchMessages(ctx, t.id, FetchOptions{Cursor: cursor, Limit: limit, Direction: dir})
-			if err != nil {
-				yield(nil, err)
-				return
-			}
-			msgs := page.Messages
-			for i := range msgs {
-				m := msgs[i]
-				if dir == Backward {
-					// Pages are oldest first; walk each from its end.
-					m = msgs[len(msgs)-1-i]
-				}
-				any = true
-				if !yield(m, nil) {
-					return
-				}
-			}
-			if len(msgs) == 0 || page.NextCursor == "" || page.NextCursor == cursor {
-				break
-			}
-			cursor = page.NextCursor
-		}
-		if any || !t.chat.traits(t.adapter).PersistThreadHistory {
-			return
-		}
-		cached, err := t.chat.storedHistory(ctx, t.adapter, t.id, 0)
-		if err != nil {
-			yield(nil, err)
-			return
-		}
-		for i := range cached {
-			m := cached[i]
-			if dir == Backward {
-				m = cached[len(cached)-1-i]
-			}
-			if !yield(m, nil) {
-				return
-			}
-		}
+	if status == "" {
+		status = SessionActive
+	}
+	if err := s.StopTyping(context.WithoutCancel(ctx), t.id, status); err != nil {
+		t.chat.reportError(ctx, fmt.Errorf("chat: clearing the typing indicator of %s: %w", t.id, err))
 	}
 }
 
@@ -563,6 +579,12 @@ func (m PostableMessage) content() (string, *markdown.Root) {
 	return m.Text, markdown.Doc(markdown.P(markdown.T(m.Text)))
 }
 
+// How MergeState locks the state it changes.
+const (
+	mergeLockTTL     = 5 * time.Second
+	mergeRetryPeriod = 10 * time.Millisecond
+)
+
 func threadStateKey(id string) string  { return "thread-state:" + id }
 func channelStateKey(id string) string { return "channel-state:" + id }
 
@@ -585,17 +607,35 @@ func setState(ctx context.Context, s StateStore, key string, v any) error {
 	return s.Set(ctx, key, data, threadStateTTL)
 }
 
-func mergeState(ctx context.Context, s StateStore, key string, fields map[string]any) error {
-	merged := map[string]json.RawMessage{}
-	if _, err := getState(ctx, s, key, &merged); err != nil {
-		return err
-	}
+// mergeState changes fields of the object stored under key. A short lock in
+// the state store keeps two callers, in this process or another, from
+// overwriting each other's fields.
+func mergeState(ctx context.Context, s StateStore, key string, fields map[string]any) (err error) {
+	encoded := make(map[string]json.RawMessage, len(fields))
 	for k, v := range fields {
 		b, err := json.Marshal(v)
 		if err != nil {
 			return fmt.Errorf("chat: encoding state field %q: %w", k, err)
 		}
-		merged[k] = b
+		encoded[k] = b
 	}
+	var lock *Lock
+	for {
+		if lock, err = s.AcquireLock(ctx, "merge:"+key, mergeLockTTL); err != nil {
+			return err
+		}
+		if lock != nil {
+			break
+		}
+		if err := sleep(ctx, mergeRetryPeriod); err != nil {
+			return err
+		}
+	}
+	defer func() { err = errors.Join(err, s.ReleaseLock(context.WithoutCancel(ctx), lock)) }()
+	merged := map[string]json.RawMessage{}
+	if _, err := getState(ctx, s, key, &merged); err != nil {
+		return err
+	}
+	maps.Copy(merged, encoded)
 	return setState(ctx, s, key, merged)
 }

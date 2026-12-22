@@ -91,8 +91,8 @@ func (a *Adapter) Redeliver(ctx context.Context, m *chat.Message) {
 	a.mu.Lock()
 	host := a.host
 	a.mu.Unlock()
-	copy := *m
-	host.ProcessMessage(ctx, a, m.ThreadID, &copy)
+	delivered := *m
+	host.ProcessMessage(ctx, a, m.ThreadID, &delivered)
 }
 
 // Host returns the Host the adapter was initialised with, to deliver other
@@ -115,6 +115,13 @@ func (a *Adapter) Edits() []Post {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]Post(nil), a.edits...)
+}
+
+// Deletes returns the IDs of the messages the bot deleted, in order.
+func (a *Adapter) Deletes() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.deletes...)
 }
 
 // Reactions returns the reactions the bot added and removed, as "+emoji" and

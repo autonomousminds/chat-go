@@ -224,7 +224,7 @@ func (p *Plan) edit(ctx context.Context) error {
 
 // post sends the plan with send, natively when the adapter has plans, and
 // binds it to the message.
-func (p *Plan) post(ctx context.Context, a Adapter, threadID string, native func(PlanPoster, PlanModel) (*SentMessage, error), fallback func(PostableMessage) (*SentMessage, error)) error {
+func (p *Plan) post(a Adapter, threadID string, native func(PlanPoster, PlanModel) (*SentMessage, error), fallback func(PostableMessage) (*SentMessage, error)) error {
 	p.editMu.Lock()
 	defer p.editMu.Unlock()
 	model := p.Model()
@@ -235,7 +235,7 @@ func (p *Plan) post(ctx context.Context, a Adapter, threadID string, native func
 	} else {
 		sent, err = fallback(Text(model.fallbackText()))
 	}
-	if err != nil {
+	if sent == nil {
 		return err
 	}
 	at := &postedPlan{adapter: a, threadID: threadID, messageID: sent.ID}
@@ -245,7 +245,7 @@ func (p *Plan) post(ctx context.Context, a Adapter, threadID string, native func
 	p.mu.Lock()
 	p.posted = at
 	p.mu.Unlock()
-	return nil
+	return err // not nil when only part of a long plan was sent
 }
 
 // postedPlan is where a plan was posted.
@@ -259,18 +259,16 @@ type postedPlan struct {
 // later changes edit it. Adapters that implement PlanPoster draw it
 // natively; others post its FallbackText.
 func (t *Thread) PostPlan(ctx context.Context, p *Plan) error {
-	err := p.post(ctx, t.adapter, t.id,
+	err := p.post(t.adapter, t.id,
 		func(pp PlanPoster, m PlanModel) (*SentMessage, error) { return pp.PostPlan(ctx, t.id, m) },
 		func(m PostableMessage) (*SentMessage, error) { return t.adapter.PostMessage(ctx, t.id, m) })
-	if terr := t.finishTyping(ctx, SessionActive); err == nil {
-		err = terr
-	}
+	t.finishTyping(ctx, SessionActive)
 	return err
 }
 
 // PostPlan posts p at the top level of the channel; see Thread.PostPlan.
 func (ch *Channel) PostPlan(ctx context.Context, p *Plan) error {
-	return p.post(ctx, ch.adapter, ch.id,
+	return p.post(ch.adapter, ch.id,
 		func(pp PlanPoster, m PlanModel) (*SentMessage, error) { return pp.PostPlan(ctx, ch.id, m) },
 		func(m PostableMessage) (*SentMessage, error) {
 			if cp, ok := ch.adapter.(ChannelPoster); ok {

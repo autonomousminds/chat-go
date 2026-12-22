@@ -25,7 +25,7 @@ func main() {
 	}
 }
 
-func run(ctx context.Context) error {
+func run(ctx context.Context) (err error) {
 	tg := telegram.New(telegram.Config{BotToken: os.Getenv("TELEGRAM_BOT_TOKEN")})
 	bot, err := chat.New(ctx, chat.Config{
 		UserName: "echo",
@@ -35,7 +35,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer bot.Shutdown(context.WithoutCancel(ctx))
+	defer func() { err = errors.Join(err, bot.Shutdown(context.WithoutCancel(ctx))) }()
 
 	echo := func(ctx context.Context, t *chat.Thread, m *chat.Message) error {
 		_, err := t.Post(ctx, chat.Markdown("You said: **"+m.Text+"**"))

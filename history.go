@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
+	"slices"
 	"time"
 )
 
@@ -25,11 +27,66 @@ func ThreadHistory(ctx context.Context, s StateStore, threadID string, limit int
 	return history(ctx, s, threadID, limit)
 }
 
+// fetchFunc fetches a page of a thread's or channel's messages.
+type fetchFunc func(ctx context.Context, id string, opts FetchOptions) (*MessagePage, error)
+
+// messages iterates over the messages of id in the direction opts asks for,
+// fetching pages as the loop goes. When the platform has none and a has its
+// history in the state store, it iterates over that.
+func (c *Chat) messages(ctx context.Context, a Adapter, id string, opts FetchOptions, fetch fetchFunc) iter.Seq2[*Message, error] {
+	ordered := func(msgs []*Message) []*Message {
+		if opts.Direction == Forward {
+			return msgs
+		}
+		msgs = slices.Clone(msgs) // pages are oldest first
+		slices.Reverse(msgs)
+		return msgs
+	}
+	return paginate(func(cursor string) ([]*Message, string, error) {
+		opts := opts
+		opts.Cursor = cursor
+		page, err := fetch(ctx, id, opts)
+		if err != nil {
+			return nil, "", err
+		}
+		if page, err = c.historyPage(ctx, a, id, page, FetchOptions{Cursor: cursor}); err != nil {
+			return nil, "", err
+		}
+		return ordered(page.Messages), page.NextCursor, nil
+	})
+}
+
+// paginate iterates over the items of all pages. It stops at an error or a
+// page that leads nowhere new. An empty page does not stop it: an adapter
+// may have left out everything the page held.
+func paginate[T any](fetch func(cursor string) (items []T, next string, err error)) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		cursor := ""
+		for {
+			items, next, err := fetch(cursor)
+			if err != nil {
+				var zero T
+				yield(zero, err)
+				return
+			}
+			for _, item := range items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			if next == "" || next == cursor {
+				return
+			}
+			cursor = next
+		}
+	}
+}
+
 // historyPage returns page, or when it is empty and a has its history in
 // the state store, a page of that history for id: the newest opts.Limit
 // messages going backward, the oldest going forward.
 func (c *Chat) historyPage(ctx context.Context, a Adapter, id string, page *MessagePage, opts FetchOptions) (*MessagePage, error) {
-	if len(page.Messages) > 0 || opts.Cursor != "" || !c.traits(a).PersistThreadHistory {
+	if len(page.Messages) > 0 || page.NextCursor != "" || opts.Cursor != "" || !c.traits(a).PersistThreadHistory {
 		return page, nil
 	}
 	cached, err := c.storedHistory(ctx, a, id, 0)
