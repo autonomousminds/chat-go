@@ -821,8 +821,11 @@ the newest version. The differences:
   at a different character.
 - `markdown.String` joins neighbours that are formatted alike, as in
   `**ab**`. TypeScript writes `**a****b**`, which shows the asterisks. It also
-  leaves out bold inside bold and blank lines inside formatting, which would
-  break the markup, and writes an address that needs escaping as `<url>`.
+  leaves out bold inside bold, italic inside italic and blank lines inside
+  formatting, which would break the markup, and writes an address that needs
+  escaping as `<url>`.
+- `markdown.GridASCII` and `TableASCII` put a cell with line breaks on one line.
+  In TypeScript the breaks tear the table apart.
 - `Parse` has no separate mode for incoming text. It always keeps to limits
   that make hostile text safe: at most 128 levels of nesting, and beyond
   2,048 emphasis markers or 1,024 link brackets in one block they are text.
@@ -832,8 +835,8 @@ instead of its regular expressions. Unlike `remend` it closes code fences,
 shows an unfinished link as its label, leaves an unfinished HTML tag alone
 (`remend` cuts it, and with it text such as "a <b"), and looks only at the
 last block. It leaves out a marker with nothing after it yet, and brackets that
-may still become a link, and a last line of only `***` or `___`, which more
-often starts bold italic text than makes a rule. After a paragraph it also
+may still become a link, and a last line such as `***` or `* **`, which more
+often starts bold text or a list item with it than makes a rule. After a paragraph it also
 leaves out a last line that does not tell yet whether the paragraph goes on,
 such as a lone `*` or `#`. `StreamRenderer.Finish` keeps all of them as written.
 

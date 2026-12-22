@@ -164,6 +164,13 @@ func TestTableASCII(t *testing.T) {
 	}
 }
 
+func TestGridASCIIKeepsRowsOnOneLine(t *testing.T) {
+	got := markdown.GridASCII([]string{"Name", "Note"}, [][]string{{"Al\r\nice", "a\nb"}})
+	if want := "Name   | Note\n-------|-----\nAl ice | a b"; got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
 func TestAllAndTransform(t *testing.T) {
 	root := markdown.Parse("a [x](u1) b [y](u2)")
 	var urls []string
@@ -260,6 +267,7 @@ func TestHeal(t *testing.T) {
 		{"1. *a*\n   -", "1. *a*\n   -\u200b"},
 		{"1. a\n   - [", "1. a\n   - \u200b"},
 		{"a [^1]", "a [^1]"},
+		{"a [^1", "a "},
 		{"- [x]", "- [x]"},
 		{"see [a](b \"c\n-", "see a"},
 		{"x\nsee *[a](b \"c\n-", "x\nsee *a*"},
@@ -306,6 +314,11 @@ func TestHeal(t *testing.T) {
 		{"Intro\n\n***", "Intro\n\n"},
 		{"Intro\n\n***\n", "Intro\n\n***\n"},
 		{"Intro\n\n---", "Intro\n\n---"},
+		{"* a\n* **", "* a\n"},
+		{"> * ***", "> "},
+		{"* a\n* **b", "* a\n* **b**"},
+		{"1. [***", "1. "},
+		{"> a\n> ***", "> a\n"},
 
 		// A code block ends with the list item it starts.
 		{"- ```\n  x\nafter *it", "- ```\n  x\nafter *it*"},

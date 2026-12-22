@@ -1,6 +1,7 @@
 package markdown
 
 import (
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -26,9 +27,17 @@ func TableASCII(t *Table) string {
 	return GridASCII(rows[0], rows[1:])
 }
 
-// GridASCII renders a header row and data rows as padded plain text.
+// GridASCII renders a header row and data rows as padded plain text, each on
+// one line.
 func GridASCII(headers []string, rows [][]string) string {
-	all := append([][]string{headers}, rows...)
+	all := make([][]string, 0, 1+len(rows))
+	for _, r := range append([][]string{headers}, rows...) {
+		cells := make([]string, len(r))
+		for i, c := range r {
+			cells[i] = lineBreaks.ReplaceAllString(c, " ")
+		}
+		all = append(all, cells)
+	}
 	cols := 0
 	for _, r := range all {
 		cols = max(cols, len(r))
@@ -57,9 +66,11 @@ func GridASCII(headers []string, rows [][]string) string {
 	for i, w := range widths {
 		dashes[i] = strings.Repeat("-", w)
 	}
-	out := []string{line(headers), strings.Join(dashes, "-|-")}
-	for _, r := range rows {
+	out := []string{line(all[0]), strings.Join(dashes, "-|-")}
+	for _, r := range all[1:] {
 		out = append(out, line(r))
 	}
 	return strings.Join(out, "\n")
 }
+
+var lineBreaks = regexp.MustCompile(`\r\n|\r|\n`)
