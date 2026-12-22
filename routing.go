@@ -1,14 +1,13 @@
 package chat
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
+	"github.com/autonomousminds/chat-go/internal/once"
 	"github.com/autonomousminds/chat-go/internal/pause"
 )
 
@@ -82,7 +81,7 @@ func (c *Chat) isNewEvent(ctx context.Context, a Adapter, kind, deliveryID strin
 	if deliveryID == "" {
 		return true, nil
 	}
-	first, err := c.recordOnce(ctx, "dedupe:"+adapterName(a)+":"+kind+":"+deliveryID)
+	first, err := once.Record(ctx, c.state, "dedupe:"+adapterName(a)+":"+kind+":"+deliveryID, c.cfg.DedupeTTL)
 	if err != nil {
 		return false, fmt.Errorf("chat: deduplicating %s %s: %w", kind, deliveryID, err)
 	}
@@ -100,7 +99,7 @@ func (c *Chat) isNewMessage(ctx context.Context, a Adapter, threadID string, m *
 	var first bool
 	err = c.trace(ctx, "chat.deduplicate", platformAttrs(a), func(ctx context.Context) error {
 		var err error
-		first, err = c.recordOnce(ctx, "dedupe:"+channelID+":"+m.ID)
+		first, err = once.Record(ctx, c.state, "dedupe:"+channelID+":"+m.ID, c.cfg.DedupeTTL)
 		return err
 	}, func(err error) []slog.Attr {
 		if err != nil {
@@ -116,31 +115,6 @@ func (c *Chat) isNewMessage(ctx context.Context, a Adapter, threadID string, m *
 	}
 	return first, nil
 }
-
-// recordOnce writes key, which expires after Config.DedupeTTL, and reports
-// whether it was absent.
-//
-// A write can fail after the store has made it, when the connection drops or
-// the store answers too late. The event would then count as handled on the
-// platform's next try, so recordOnce looks whether the key is its own. It does
-// so for a duplicate too: the store's client may have tried again by itself,
-// and found the key it had just written.
-func (c *Chat) recordOnce(ctx context.Context, key string) (bool, error) {
-	own := mustJSON(rand.Text())
-	first, err := c.state.SetIfNotExists(ctx, key, own, c.cfg.DedupeTTL)
-	if first && err == nil {
-		return true, nil
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), confirmTimeout)
-	defer cancel()
-	if written, rerr := c.state.Get(ctx, key); rerr == nil && bytes.Equal(written, own) {
-		return true, nil
-	}
-	return false, err
-}
-
-// confirmTimeout is how long recordOnce looks for what it wrote.
-const confirmTimeout = 5 * time.Second
 
 func (c *Chat) lockKey(ctx context.Context, a Adapter, threadID string, traits Traits) (string, error) {
 	channelID, err := a.ChannelID(threadID)

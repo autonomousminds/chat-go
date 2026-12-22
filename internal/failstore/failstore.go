@@ -23,12 +23,17 @@ type Store struct {
 
 	mu     sync.Mutex
 	fail   int
+	lose   bool
 	calls  int
 	failed string
 }
 
 // New returns a store whose nth call fails. With an n of 0 none does.
 func New(n int) *Store { return &Store{StateStore: memory.New(), fail: n} }
+
+// NewLosing returns a store whose nth SetIfNotExists writes the value, and then
+// fails as if the answer was lost.
+func NewLosing(n int) *Store { return &Store{StateStore: memory.New(), fail: n, lose: true} }
 
 // Failed describes the call that failed, or is empty when there were too few.
 func (s *Store) Failed() string {
@@ -80,6 +85,9 @@ func (s *Store) Set(ctx context.Context, key string, value json.RawMessage, ttl 
 // SetIfNotExists implements chat.ValueStore.
 func (s *Store) SetIfNotExists(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) (bool, error) {
 	if err := s.call("SetIfNotExists", key); err != nil {
+		if s.lose {
+			_, _ = s.StateStore.SetIfNotExists(ctx, key, value, ttl)
+		}
 		return false, err
 	}
 	return s.StateStore.SetIfNotExists(ctx, key, value, ttl)
@@ -96,6 +104,9 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 func (s *Store) call(op, key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lose && op != "SetIfNotExists" {
+		return nil
+	}
 	s.calls++
 	if s.calls != s.fail {
 		return nil

@@ -60,35 +60,37 @@ func TestEventSurvivesAFailureOfTheStateStore(t *testing.T) {
 		{name: "home", event: `{"type":"app_home_opened","user":"U1","channel":"D1","tab":"home"}`},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			for n := 1; ; n++ {
-				store := failstore.New(n)
-				b := newTestBotWith(t, tt.cfg, func(c *chat.Config) {
-					c.State = store
-					c.OnError = func(_ context.Context, err error) {
-						if !errors.Is(err, failstore.ErrDown) {
-							t.Errorf("chat error: %v", err)
+		for how, newStore := range map[string]func(n int) *failstore.Store{"refused": failstore.New, "answer lost": failstore.NewLosing} {
+			t.Run(tt.name+"/"+how, func(t *testing.T) {
+				for n := 1; ; n++ {
+					store := newStore(n)
+					b := newTestBotWith(t, tt.cfg, func(c *chat.Config) {
+						c.State = store
+						c.OnError = func(_ context.Context, err error) {
+							if !errors.Is(err, failstore.ErrDown) {
+								t.Errorf("chat error: %v", err)
+							}
 						}
+					})
+					handled := 0
+					countEvents(b.chat, &handled)
+					status := 0
+					for try := 0; try < 4 && status != http.StatusOK; try++ {
+						r := b.signedJSON(eventJSON("Ev1", tt.event))
+						if try > 0 {
+							r.Header.Set("X-Slack-Retry-Num", strconv.Itoa(try))
+						}
+						status = b.serve(r).Code
 					}
-				})
-				handled := 0
-				countEvents(b.chat, &handled)
-				status := 0
-				for try := 0; try < 4 && status != http.StatusOK; try++ {
-					r := b.signedJSON(eventJSON("Ev1", tt.event))
-					if try > 0 {
-						r.Header.Set("X-Slack-Retry-Num", strconv.Itoa(try))
+					if handled != 1 || status != http.StatusOK {
+						t.Errorf("when %q failed: handled %d times, last status %d", store.Failed(), handled, status)
 					}
-					status = b.serve(r).Code
+					if store.Failed() == "" {
+						return
+					}
 				}
-				if handled != 1 || status != http.StatusOK {
-					t.Errorf("when %q failed: handled %d times, last status %d", store.Failed(), handled, status)
-				}
-				if store.Failed() == "" {
-					return
-				}
-			}
-		})
+			})
+		}
 	}
 }
 
