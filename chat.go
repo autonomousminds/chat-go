@@ -68,7 +68,8 @@ type Config struct {
 	OnError func(ctx context.Context, err error)
 	// Go runs background work, such as handlers started by a webhook. Nil
 	// starts a goroutine that Shutdown waits for. Serverless hosts pass their
-	// own, such as one that extends the request's lifetime.
+	// own, such as one that extends the request's lifetime. Tasks start other
+	// tasks, so Go must not wait until one of them has finished.
 	Go func(task func())
 }
 
