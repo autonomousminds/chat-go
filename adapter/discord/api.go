@@ -16,6 +16,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // maxResponseSize caps how much of an API response is read.
@@ -56,29 +57,35 @@ func hasCode(err error, code int) bool {
 	return errors.As(err, &e) && e.Code == code
 }
 
+// hasStatus reports whether err is an APIError with HTTP status status.
+func hasStatus(err error, status int) bool {
+	var e *APIError
+	return errors.As(err, &e) && e.StatusCode == status
+}
+
 // call makes a JSON API call as the bot and decodes the response into out,
 // when out is not nil. op names the call in errors.
 func (a *Adapter) call(ctx context.Context, op, method, path string, body, out any) error {
-	var reader io.Reader
+	return a.callJSON(ctx, op, method, path, true, body, out)
+}
+
+// callInteraction makes a call on an interaction's webhook, which the
+// interaction token authorises instead of the bot token.
+func (a *Adapter) callInteraction(ctx context.Context, op, method, path string, body, out any) error {
+	return a.callJSON(ctx, op, method, path, false, body, out)
+}
+
+func (a *Adapter) callJSON(ctx context.Context, op, method, path string, asBot bool, body, out any) error {
+	var data []byte
 	contentType := ""
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("discord: %s: %w", op, err)
 		}
-		reader, contentType = bytes.NewReader(b), "application/json"
+		data, contentType = b, "application/json"
 	}
-	return a.do(ctx, op, method, path, true, reader, contentType, out)
-}
-
-// callInteraction makes a call on an interaction's webhook, which the
-// interaction token authorises instead of the bot token.
-func (a *Adapter) callInteraction(ctx context.Context, op, method, path string, body, out any) error {
-	b, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("discord: %s: %w", op, err)
-	}
-	return a.do(ctx, op, method, path, false, bytes.NewReader(b), "application/json", out)
+	return a.do(ctx, op, method, path, asBot, data, contentType, out)
 }
 
 // upload is a file sent with a message.
@@ -119,12 +126,20 @@ func (a *Adapter) callWithFiles(ctx context.Context, op, method, path string, as
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return a.do(ctx, op, method, path, asBot, &buf, w.FormDataContentType(), out)
+	return a.do(ctx, op, method, path, asBot, buf.Bytes(), w.FormDataContentType(), out)
 }
 
-// do sends a request to the API and decodes a JSON response into out.
-func (a *Adapter) do(ctx context.Context, op, method, path string, asBot bool, body io.Reader, contentType string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, method, a.api+path, body)
+// do sends a request to the API and decodes a JSON response into out. A
+// request refused because of a rate limit is sent again after the wait
+// Discord asks for.
+func (a *Adapter) do(ctx context.Context, op, method, path string, asBot bool, body []byte, contentType string, out any) error {
+	return retry.Do(ctx, func(ctx context.Context) error {
+		return a.doOnce(ctx, op, method, path, asBot, body, contentType, out)
+	})
+}
+
+func (a *Adapter) doOnce(ctx context.Context, op, method, path string, asBot bool, body []byte, contentType string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, method, a.api+path, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("discord: %s: %w", op, withoutURL(err))
 	}

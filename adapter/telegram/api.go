@@ -17,6 +17,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // maxResponseSize caps how much of an API response is read.
@@ -30,11 +31,16 @@ func (a *Adapter) call(ctx context.Context, method string, payload, out any) err
 	if payload == nil {
 		payload = struct{}{}
 	}
+	return a.callWith(ctx, a.http, method, payload, out)
+}
+
+// callWith is call with another HTTP client than the adapter's.
+func (a *Adapter) callWith(ctx context.Context, client *http.Client, method string, payload, out any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("telegram: %s: %w", method, err)
 	}
-	return a.do(ctx, method, bytes.NewReader(body), "application/json", out)
+	return a.do(ctx, client, method, body, "application/json", out)
 }
 
 // formFile is a file uploaded with a multipart request.
@@ -77,21 +83,29 @@ func (a *Adapter) callForm(ctx context.Context, method string, fields map[string
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return a.do(ctx, method, &buf, w.FormDataContentType(), out)
+	return a.do(ctx, a.http, method, buf.Bytes(), w.FormDataContentType(), out)
 }
 
-// do posts a request to the Bot API and unwraps its response envelope.
-func (a *Adapter) do(ctx context.Context, method string, body io.Reader, contentType string, out any) error {
+// do posts a request to the Bot API and unwraps its response envelope. A
+// request refused because of a rate limit is sent again after the wait
+// Telegram asks for.
+func (a *Adapter) do(ctx context.Context, client *http.Client, method string, body []byte, contentType string, out any) error {
+	return retry.Do(ctx, func(ctx context.Context) error {
+		return a.doOnce(ctx, client, method, body, contentType, out)
+	})
+}
+
+func (a *Adapter) doOnce(ctx context.Context, client *http.Client, method string, body []byte, contentType string, out any) error {
 	token, err := a.token(ctx)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.api+"/bot"+token+"/"+method, body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.api+"/bot"+token+"/"+method, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("telegram: %s: %w", method, err)
+		return fmt.Errorf("telegram: %s: %w", method, unwrapURLError(err))
 	}
 	req.Header.Set("Content-Type", contentType)
-	resp, err := a.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return &chat.PlatformError{Adapter: "telegram", Op: method, Err: unwrapURLError(err)}
 	}

@@ -478,11 +478,11 @@ func TestErrorsAndUsers(t *testing.T) {
 	b := newTestBot(t, Config{})
 	ctx := t.Context()
 	b.api.status = func(w http.ResponseWriter) {
-		w.Header().Set("Ratelimit-Reset", fmt.Sprint(time.Now().Add(30*time.Second).Unix()))
+		w.Header().Set("Ratelimit-Reset", fmt.Sprint(time.Now().Add(10*time.Minute).Unix()))
 		w.WriteHeader(http.StatusTooManyRequests)
 	}
 	var rl *chat.RateLimitError
-	if _, err := b.adapter.PostMessage(ctx, "twitch:1234", chat.Text("hi")); !errors.As(err, &rl) || rl.RetryAfter < 25*time.Second {
+	if _, err := b.adapter.PostMessage(ctx, "twitch:1234", chat.Text("hi")); !errors.As(err, &rl) || rl.RetryAfter < 9*time.Minute {
 		t.Errorf("rate limit: %v", err)
 	}
 	b.api.status = func(w http.ResponseWriter) {

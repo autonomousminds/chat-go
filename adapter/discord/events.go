@@ -21,6 +21,9 @@ func (a *Adapter) handleForwarded(ctx context.Context, host chat.Host, ev *Forwa
 		if err := json.Unmarshal(ev.Data, &m); err != nil {
 			return fmt.Errorf("discord: forwarded message: %w", err)
 		}
+		if !m.isWritten() {
+			return nil
+		}
 		a.handleMessage(ctx, host, &m)
 	case "GATEWAY_MESSAGE_REACTION_ADD", "GATEWAY_MESSAGE_REACTION_REMOVE":
 		var r Reaction
@@ -79,8 +82,14 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, r *Reactio
 	}
 	name := firstNonEmpty(r.Emoji.Name, "unknown")
 	raw := name
+	emoji := a.emoji.FromUnicode(name)
 	if r.Emoji.ID != "" {
 		raw = "<:" + name + ":" + r.Emoji.ID + ">"
+		// A custom emoji may be configured as AddReaction takes it.
+		custom := name + ":" + r.Emoji.ID
+		if e := a.emoji.FromUnicode(custom); e != chat.Emoji(custom) {
+			emoji = e
+		}
 	}
 	who := a.author(user)
 	who.FullName = user.Username
@@ -88,7 +97,7 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, r *Reactio
 		Adapter:   a,
 		ThreadID:  ThreadID{Guild: guild, Channel: parent, Thread: thread}.String(),
 		MessageID: r.MessageID,
-		Emoji:     a.emoji.FromUnicode(name),
+		Emoji:     emoji,
 		RawEmoji:  raw,
 		Added:     added,
 		User:      who,
@@ -211,7 +220,7 @@ func (a *Adapter) download(ctx context.Context, url string) (io.ReadCloser, erro
 	}
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return nil, &chat.PlatformError{Adapter: "discord", Op: "download", Err: err}
+		return nil, &chat.PlatformError{Adapter: "discord", Op: "download", Err: withoutURL(err)}
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()

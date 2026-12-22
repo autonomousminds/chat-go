@@ -31,6 +31,10 @@ var (
 	// other than PublicChannel.
 	ErrNotPublicChannel = errors.New("x: top-level posts go to the x:public channel only")
 
+	// ErrNotDeleted is returned by DeleteMessage when X answers without
+	// deleting the post or DM.
+	ErrNotDeleted = errors.New("x: X did not delete the message")
+
 	// ErrInvalidRaw is returned by ParseMessage for a RawMessage that holds
 	// neither a post nor a DM.
 	ErrInvalidRaw = errors.New("x: raw message has neither a post nor a DM")

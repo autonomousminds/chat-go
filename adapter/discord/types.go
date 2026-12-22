@@ -46,6 +46,16 @@ func (m *Message) sent() time.Time {
 	return t
 }
 
+// isWritten reports whether a person or app wrote the message, rather than
+// Discord to say that someone joined, pinned a message or renamed a thread.
+func (m *Message) isWritten() bool {
+	switch m.Type {
+	case messageTypeDefault, messageTypeReply, messageTypeSlashCommand, messageTypeContextMenuCommand:
+		return true
+	}
+	return false
+}
+
 // User is a Discord user or bot.
 type User struct {
 	ID         string `json:"id"`
@@ -188,16 +198,26 @@ const (
 // API error codes the adapter recovers from.
 const (
 	errUnknownMessage       = 10008
+	errUnknownWebhook       = 10015
+	errInvalidWebhookToken  = 50027
 	errThreadAlreadyCreated = 160004
 )
 
+// Message types.
+//
+// See https://discord.com/developers/docs/resources/message#message-object-message-types
 const (
+	messageTypeDefault      = 0
+	messageTypeReply        = 19
+	messageTypeSlashCommand = 20
 	// messageTypeThreadStarter is the first message of a thread made from
 	// a channel message: it refers to that message.
-	messageTypeThreadStarter = 21
-	// maxContentLength is the most characters a message's content holds.
-	maxContentLength = 2000
+	messageTypeThreadStarter      = 21
+	messageTypeContextMenuCommand = 23
 )
+
+// maxContentLength is the most characters a message's content holds.
+const maxContentLength = 2000
 
 // CommandData is the data of an application command interaction.
 type CommandData struct {

@@ -2,7 +2,6 @@ package discord
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -76,6 +75,9 @@ func (a *Adapter) messagePage(ctx context.Context, channel, threadID string, opt
 	}
 	slices.Reverse(list)
 	for i := range list {
+		if !list[i].isWritten() && list[i].Type != messageTypeThreadStarter {
+			continue // Discord's own notice; events leave it out too
+		}
 		page.Messages = append(page.Messages, a.parseMessage(&list[i], threadID))
 	}
 	return page, nil
@@ -121,8 +123,8 @@ func (a *Adapter) FetchChannelInfo(ctx context.Context, channelID string) (*chat
 
 // ListThreads implements chat.ThreadLister: the channel's active threads,
 // then its archived public ones, each with its first message. The cursor
-// is an offset into that list. Archived threads the bot may not read are
-// left out.
+// is an offset into that list. Archived threads are left out when the bot
+// may not list them, and a first message when it may not read it.
 func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, limit int) (*chat.ThreadPage, error) {
 	t, err := DecodeThreadID(channelID)
 	if err != nil {
@@ -152,18 +154,7 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 			threads = append(threads, th)
 		}
 	}
-	var archived struct {
-		Threads []Channel `json:"threads"`
-	}
-	err = a.call(ctx, "GET /channels/{id}/threads/archived/public", http.MethodGet, "/channels/"+t.Channel+"/threads/archived/public?limit=100", nil, &archived)
-	switch {
-	case err == nil:
-		for _, th := range archived.Threads {
-			if !slices.ContainsFunc(threads, func(c Channel) bool { return c.ID == th.ID }) {
-				threads = append(threads, th)
-			}
-		}
-	case !isForbidden(err):
+	if threads, err = a.appendArchived(ctx, t.Channel, threads, offset+limit+1); err != nil {
 		return nil, err
 	}
 	page := &chat.ThreadPage{}
@@ -184,6 +175,39 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 	return page, nil
 }
 
+// appendArchived adds a channel's archived public threads to threads, the
+// newest first, until it holds want threads or there are no more.
+func (a *Adapter) appendArchived(ctx context.Context, channel string, threads []Channel, want int) ([]Channel, error) {
+	query := url.Values{"limit": {"100"}}
+	for len(threads) < want {
+		var page struct {
+			Threads []Channel `json:"threads"`
+			HasMore bool      `json:"has_more"`
+		}
+		err := a.call(ctx, "GET /channels/{id}/threads/archived/public", http.MethodGet, "/channels/"+channel+"/threads/archived/public?"+query.Encode(), nil, &page)
+		if hasStatus(err, http.StatusForbidden) {
+			return threads, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, th := range page.Threads {
+			if !slices.ContainsFunc(threads, func(c Channel) bool { return c.ID == th.ID }) {
+				threads = append(threads, th)
+			}
+		}
+		if !page.HasMore || len(page.Threads) == 0 {
+			break
+		}
+		last := page.Threads[len(page.Threads)-1].ThreadMetadata
+		if last == nil || last.ArchiveTimestamp == "" || last.ArchiveTimestamp == query.Get("before") {
+			break
+		}
+		query.Set("before", last.ArchiveTimestamp)
+	}
+	return threads, nil
+}
+
 // threadSummary describes a thread by its first message.
 func (a *Adapter) threadSummary(ctx context.Context, channel ThreadID, th Channel) (chat.ThreadSummary, error) {
 	id := ThreadID{Guild: channel.Guild, Channel: channel.Channel, Thread: th.ID}.String()
@@ -192,7 +216,7 @@ func (a *Adapter) threadSummary(ctx context.Context, channel ThreadID, th Channe
 		s.LastReplyAt, _ = time.Parse(time.RFC3339Nano, th.ThreadMetadata.ArchiveTimestamp)
 	}
 	var first []Message
-	if err := a.call(ctx, "GET /channels/{id}/messages", http.MethodGet, "/channels/"+th.ID+"/messages?limit=1&after=0", nil, &first); err != nil {
+	if err := a.call(ctx, "GET /channels/{id}/messages", http.MethodGet, "/channels/"+th.ID+"/messages?limit=1&after=0", nil, &first); err != nil && !hasStatus(err, http.StatusForbidden) {
 		return s, err
 	}
 	if len(first) > 0 {
@@ -201,10 +225,14 @@ func (a *Adapter) threadSummary(ctx context.Context, channel ThreadID, th Channe
 	return s, nil
 }
 
-// FetchUser implements chat.UserFetcher. Discord does not share users'
+// FetchUser implements chat.UserFetcher. It returns nil and no error when
+// there is no such user. Discord does not share users'
 // email addresses with bots.
 func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo, error) {
 	u, err := a.fetchUser(ctx, userID)
+	if hasStatus(err, http.StatusNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -232,10 +260,4 @@ func (a *Adapter) fetchChannel(ctx context.Context, id string) (*Channel, error)
 		return nil, err
 	}
 	return &c, nil
-}
-
-// isForbidden reports whether err is an HTTP 403 from the API.
-func isForbidden(err error) bool {
-	var e *APIError
-	return errors.As(err, &e) && e.StatusCode == http.StatusForbidden
 }
