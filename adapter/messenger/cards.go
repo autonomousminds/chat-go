@@ -1,6 +1,7 @@
 package messenger
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -261,7 +262,8 @@ func allActions(children []card.Child) card.Actions {
 }
 
 // templateButtons returns the first three buttons of actions as template
-// buttons.
+// buttons. When there are more, link buttons go last: a URL still works in
+// the card's text.
 func templateButtons(actions card.Actions) []TemplateButton {
 	var buttons []TemplateButton
 	for _, a := range actions {
@@ -274,9 +276,12 @@ func templateButtons(actions card.Actions) []TemplateButton {
 		case card.LinkButton:
 			buttons = append(buttons, TemplateButton{Type: "web_url", Title: utf16.Truncate(b.Label, maxButtonTitle), URL: b.URL})
 		}
-		if len(buttons) == maxTemplateButtons {
-			break
-		}
+	}
+	if len(buttons) > maxTemplateButtons {
+		slices.SortStableFunc(buttons, func(x, y TemplateButton) int {
+			return cmp.Compare(x.Type, y.Type) // "postback" before "web_url"
+		})
+		buttons = buttons[:maxTemplateButtons]
 	}
 	return buttons
 }

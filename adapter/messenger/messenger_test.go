@@ -202,6 +202,20 @@ func TestCardsBecomeTemplates(t *testing.T) {
 	}
 }
 
+func TestLinksDoNotPushOutReplies(t *testing.T) {
+	var titles []string
+	tmpl, _ := CardToTemplate(&card.Card{Title: "T", Children: []card.Child{card.Actions{
+		card.LinkButton{Label: "L1", URL: "https://x.dev/longer"}, card.LinkButton{Label: "L2", URL: "https://x.dev"},
+		card.Button{ID: "a", Label: "A"}, card.Button{ID: "b", Label: "B"},
+	}}})
+	for _, b := range tmpl.Elements[0].Buttons {
+		titles = append(titles, b.Title)
+	}
+	if got := strings.Join(titles, " "); got != "A B L1" {
+		t.Errorf("buttons = %s, want A B L1", got)
+	}
+}
+
 func TestCardLimits(t *testing.T) {
 	var buttons card.Actions
 	for _, id := range []string{"a", "b", "c", "d"} {

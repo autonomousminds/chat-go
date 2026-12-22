@@ -237,6 +237,8 @@ Messenger, not yet ported or different on purpose:
 
 - Text over the limit is split instead of cut, and the text of a card goes
   first when a template would leave some of it out.
+- A template with too many buttons drops link buttons first; their URLs are
+  in the text.
 - Attachments can be downloaded after a message was queued.
 - Configuration is explicit: no `FACEBOOK_*` environment variables.
   `Initialize` fails when it cannot learn the Page's ID and name, unless
@@ -253,6 +255,8 @@ Instagram, not yet ported or different on purpose:
 
 - Text over the limit is split instead of cut, and the text of a card goes
   first when a template would leave some of it out.
+- Link buttons go into the text when a template would otherwise drop reply
+  buttons, which then become quick replies.
 - A deleted message reaches `OnMessageDeleted` instead of arriving as an
   empty message.
 - Configuration is explicit: no `INSTAGRAM_*` environment variables.

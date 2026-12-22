@@ -84,10 +84,12 @@ func Split(text string, limit int) []string {
 	}
 	const opening, closing = fence + "\n", "\n" + fence
 	var out []string
+	total, seen := strings.Count(text, fence), 0
 	open := false // whether the cut before the piece falls in a code block
 	for _, piece := range textsplit.UTF16(text, limit-len(opening)-len(closing)) {
 		inBlock := open
-		open = open != (strings.Count(piece, fence)%2 == 1)
+		seen += strings.Count(piece, fence)
+		open = seen%2 == 1 && seen < total // a fence that is never closed opens nothing
 		if inBlock {
 			if rest, ok := strings.CutPrefix(piece, fence); ok {
 				piece = strings.TrimSpace(rest) // the block ended at the cut
@@ -318,6 +320,12 @@ func closingMarker(s string, i int, marker byte) int {
 		return -1
 	}
 	for j := i + 1; j < len(s) && s[j] != '\n'; j++ {
+		if s[j] == '`' {
+			if end := codefence.InlineCodeEnd(s, j); end != -1 {
+				j = end - 1 // markers in code format nothing
+			}
+			continue
+		}
 		if s[j] != marker {
 			continue
 		}

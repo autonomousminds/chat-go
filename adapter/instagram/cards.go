@@ -70,8 +70,9 @@ type TemplateButton struct {
 }
 
 // CardToMessage renders c for Instagram. When every action of the card is a
-// button, and there are at most 13, they become quick replies under the
-// card's text. Otherwise its first three buttons and link buttons go on a
+// button, or it has more buttons than a template can hold, and there are at
+// most 13, they become quick replies under the card's text and the URLs of
+// its link buttons. Otherwise its first three buttons and link buttons go on a
 // template: a generic template when the card has a title or image, else a
 // button template. A card with no buttons becomes text.
 //
@@ -80,10 +81,21 @@ type TemplateButton struct {
 func CardToMessage(c *card.Card) CardMessage {
 	text := CardToText(c)
 	actions := allActions(c.Children)
-	if replies := quickReplies(actions); len(replies) > 0 && len(replies) == len(actions) && len(replies) <= maxQuickReplies {
+	replies, buttons := quickReplies(actions), templateButtons(actions)
+	fit := 0 // the buttons that a template would show
+	for _, b := range buttons {
+		if b.Type == "postback" {
+			fit++
+		}
+	}
+	if n := len(replies); n > 0 && n <= maxQuickReplies && (n == len(actions) || n > fit) {
+		for _, a := range actions {
+			if l, ok := a.(card.LinkButton); ok {
+				text = joinNonEmpty([]string{text, markdown.LinkText(plain(l.Label), l.URL)})
+			}
+		}
 		return CardMessage{Text: cmp.Or(text, emptyCardText), QuickReplies: replies}
 	}
-	buttons := templateButtons(actions)
 	switch {
 	case len(buttons) == 0:
 	case c.Title != "" || c.ImageURL != "":
@@ -180,8 +192,7 @@ func imageLines(children []card.Child) []string {
 	return lines
 }
 
-// quickReplies returns the buttons of actions as quick replies, at most
-// maxQuickReplies.
+// quickReplies returns the buttons of actions as quick replies.
 func quickReplies(actions card.Actions) []QuickReply {
 	var replies []QuickReply
 	for _, a := range actions {
@@ -193,7 +204,7 @@ func quickReplies(actions card.Actions) []QuickReply {
 			})
 		}
 	}
-	return replies[:min(len(replies), maxQuickReplies)]
+	return replies
 }
 
 // templateButtons returns the first three buttons and link buttons of

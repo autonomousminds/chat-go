@@ -128,6 +128,7 @@ func TestPlainText(t *testing.T) {
 		{"1. one\n2. two\n# three\n---", "1. one\n2. two\n# three\n---"},
 		{"[a](https://x.dev/a_b_c) &amp;", "[a](https://x.dev/a_b_c) &amp;"},
 		{"run `*go* test` now", "run *go* test now"},
+		{"*Use `*` here*", "Use * here"},
 		{"```*a* `b```` ok", "*a* `b` ok"},
 		{"*a* ``` *b*", "a ``` b"},
 	}
@@ -149,6 +150,7 @@ func TestSplitKeepsCodeBlocks(t *testing.T) {
 		{"cut in a block", "```\n| 1 |\n| 2 |\n| 3 |\n```\nend", 24, []string{"```\n| 1 |\n| 2 |\n```", "```\n| 3 |\n```\nend"}},
 		{"cut before the end of a block", "```\n123456789012\n```\nend", 23, []string{"```\n123456789012\n```", "end"}},
 		{"cut after the start of a block", "some text here\n```\n1234567890\n```", 26, []string{"some text here", "```\n1234567890\n```"}},
+		{"a fence that is never closed", "type ``` to start, then some more text", 24, []string{"type ``` to", "start, then some", "more text"}},
 	}
 	for _, tt := range tests {
 		if got := Split(tt.in, tt.limit); !slices.Equal(got, tt.want) {
@@ -168,6 +170,7 @@ func TestParse(t *testing.T) {
 		{"```*a* ~b~```", "```\n*a* ~b~\n```\n"},
 		{"use ``` alone", "use \\`\\`\\` alone\n"},
 		{"2*3*4 and 1~2~3", "2\\*3\\*4 and 1~2~3\n"},
+		{"*Use `*` here*", "**Use `*` here**\n"},
 		{"*2*3*", "**2\\*3**\n"},
 		{"5 * 3 * 2", "5 \\* 3 \\* 2\n"},
 		{"`*a* 2*3`", "`*a* 2*3`\n"},

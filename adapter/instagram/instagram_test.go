@@ -208,6 +208,18 @@ func TestCards(t *testing.T) {
 	}
 }
 
+func TestLinksDoNotPushOutReplies(t *testing.T) {
+	sizes := card.Actions{card.Button{ID: "s", Label: "S"}, card.Button{ID: "m", Label: "M"}, card.Button{ID: "l", Label: "L"}, card.Button{ID: "c", Label: "Custom"}}
+	guide := card.Actions{card.LinkButton{Label: "Guide", URL: "https://x.dev"}}
+	cm := CardToMessage(&card.Card{Title: "Size", Children: []card.Child{sizes, guide}})
+	if len(cm.QuickReplies) != 4 || cm.Text != "Size\nGuide (https://x.dev)" {
+		t.Errorf("four buttons and a link: %+v", cm)
+	}
+	if cm := CardToMessage(&card.Card{Title: "Size", Children: []card.Child{sizes[:2], guide}}); cm.Template == nil {
+		t.Errorf("two buttons and a link: %+v", cm)
+	}
+}
+
 func TestQuickReplyLimits(t *testing.T) {
 	var many card.Actions
 	for range 14 {
