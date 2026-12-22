@@ -1,7 +1,7 @@
 # Benchmarks
 
-Measured on 2026-12-22 with Go 1.27.5 on Linux, one call at a time, on a
-virtual Intel Xeon at 2.10 GHz. Redis 7 and PostgreSQL 16 ran on the same machine with their
+Measured on 2026-12-22 with Go 1.27.5 on Linux, on four CPUs of a virtual Intel
+Xeon at 2.10 GHz, one call at a time where nothing else is said. Redis 7 and PostgreSQL 16 ran on the same machine with their
 default settings, so the numbers for them are mostly round trips.
 
 To run them, with the stores if there are servers:
@@ -22,6 +22,15 @@ Every pull request shows how it changes them, in the summary of its CI run.
 | `Reply`: a mention answered with a post | 17 µs | 7.1 KB | 118 |
 | `StreamedReply`: a mention answered with 100 streamed words | 77 µs | 11.7 KB | 123 |
 | `MessageJSON`: reading and writing a stored message | 15 µs | 5.2 KB | 50 |
+
+### Under load
+
+`ReplyParallel` is `Reply` on all four CPUs at once, each in a thread of its own:
+8 µs a reply, or about 126,000 replies a second with the store in memory.
+
+`OpenTurns` starts 10,000 conversations whose handlers all wait for a model, then
+lets them answer. An open turn holds 17 KB, its goroutines' stacks included, so
+the 10,000 take 168 MB. Starting and finishing them takes 0.16 s.
 
 ## Webhooks
 
@@ -53,10 +62,11 @@ Teams, whose check is turned off.
 
 `Turn` is what one message in a quiet thread asks of the store: five calls.
 `Queue` puts a message in a queue and takes it out. `History` appends to a list
-of 50 and reads it.
+of 50 and reads it. `ParallelTurns` handles 64 turns at once, each in its own
+thread; its time is the average between two turns.
 
-| Store | Turn | Queue | History |
-|---|---:|---:|---:|
-| `state/memory` | 1.2 µs | 0.3 µs | 1.8 µs |
-| `state/redis` | 166 µs | 84 µs | 86 µs |
-| `state/pg` | 455 µs | 648 µs | 1.7 ms |
+| Store | Turn | Queue | History | ParallelTurns |
+|---|---:|---:|---:|---:|
+| `state/memory` | 1.4 µs | 0.3 µs | 1.7 µs | 1.8 µs |
+| `state/redis` | 174 µs | 85 µs | 90 µs | 32 µs |
+| `state/pg` | 467 µs | 647 µs | 1.1 ms | 130 µs |
