@@ -440,7 +440,10 @@ func TestStreamWithoutTextPostsNothing(t *testing.T) {
 	}
 }
 
-func newTestBot(t *testing.T, cfg Config) *testBot {
+func newTestBot(t *testing.T, cfg Config) *testBot { return newTestBotWith(t, cfg, nil) }
+
+// newTestBotWith is newTestBot with changes to the Chat's configuration.
+func newTestBotWith(t *testing.T, cfg Config, change func(*chat.Config)) *testBot {
 	t.Helper()
 	api := newFakeSlack(t)
 	cfg.BotToken = "xoxb-test"
@@ -448,14 +451,18 @@ func newTestBot(t *testing.T, cfg Config) *testBot {
 	cfg.BotUserID = "UBOT"
 	cfg.APIURL = api.srv.URL + "/api/"
 	a := New(cfg)
-	c, err := chat.New(t.Context(), chat.Config{
+	config := chat.Config{
 		UserName: "bot",
 		Adapters: []chat.Adapter{a},
 		State:    memory.New(),
 		Go:       func(task func()) { task() },
 		Logger:   slog.New(slog.DiscardHandler),
 		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
-	})
+	}
+	if change != nil {
+		change(&config)
+	}
+	c, err := chat.New(t.Context(), config)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -414,9 +414,10 @@ func (s *Store) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error
 	}
 	ctx, stop := pause.Linger(ctx, time.Second)
 	defer stop()
-	var data []byte
+	var data []byte // stays nil unless only the commit is left to fail
 	err := s.inTx(ctx, "", func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `
+		var value []byte
+		err := tx.QueryRowContext(ctx, `
 			DELETE FROM chat_state_queues
 			WHERE key_prefix = $1 AND thread_id = $2
 			  AND seq = (
@@ -426,7 +427,15 @@ func (s *Store) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error
 			    LIMIT 1
 			    FOR UPDATE
 			  )
-			RETURNING value`, s.prefix, id).Scan(&data)
+			RETURNING value`, s.prefix, id).Scan(&value)
+		if err == nil {
+			err = ctx.Err() // with which Commit would not even try
+		}
+		if err != nil {
+			return err
+		}
+		data = value
+		return nil
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

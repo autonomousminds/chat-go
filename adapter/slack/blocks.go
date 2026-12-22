@@ -590,7 +590,18 @@ var markdownLinkPattern = regexp.MustCompile("(?s)```.*?```|``(?:(?:`|`{3,})?[^`
 func linksToMrkdwn(s string) string {
 	return markdownLinkPattern.ReplaceAllStringFunc(s, func(m string) string {
 		if g := markdownLinkPattern.FindStringSubmatch(m); g[2] != "" {
-			return mrkdwnLink(g[2], g[1])
+			return mrkdwnLink(g[2], linksToLabels(g[1]))
+		}
+		return m
+	})
+}
+
+// linksToLabels replaces Markdown links and images with their labels, for a text
+// that is a link's label itself, such as the image of a badge.
+func linksToLabels(s string) string {
+	return markdownLinkPattern.ReplaceAllStringFunc(s, func(m string) string {
+		if g := markdownLinkPattern.FindStringSubmatch(m); g[2] != "" {
+			return g[1]
 		}
 		return m
 	})
