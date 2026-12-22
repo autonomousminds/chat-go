@@ -18,6 +18,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/callback"
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 )
 
 // maxRequestSize caps the size of a webhook body.
@@ -39,9 +40,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestSize))
-	if err != nil {
-		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+	body, ok := httpbody.Read(w, r, maxRequestSize)
+	if !ok {
 		return
 	}
 	ctx := r.Context()

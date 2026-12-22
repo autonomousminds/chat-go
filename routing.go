@@ -1,8 +1,10 @@
 package chat
 
 import (
+	"bytes"
+	"crypto/rand"
+
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -63,7 +65,7 @@ func (c *Chat) isNewEvent(ctx context.Context, a Adapter, kind, deliveryID strin
 	if deliveryID == "" {
 		return true, nil
 	}
-	first, err := c.state.SetIfNotExists(ctx, "dedupe:"+adapterName(a)+":"+kind+":"+deliveryID, json.RawMessage("true"), c.cfg.DedupeTTL)
+	first, err := c.recordOnce(ctx, "dedupe:"+adapterName(a)+":"+kind+":"+deliveryID)
 	if err != nil {
 		return false, fmt.Errorf("chat: deduplicating %s %s: %w", kind, deliveryID, err)
 	}
@@ -81,7 +83,7 @@ func (c *Chat) isNewMessage(ctx context.Context, a Adapter, threadID string, m *
 	var first bool
 	err = c.trace(ctx, "chat.deduplicate", platformAttrs(a), func(ctx context.Context) error {
 		var err error
-		first, err = c.state.SetIfNotExists(ctx, "dedupe:"+channelID+":"+m.ID, json.RawMessage("true"), c.cfg.DedupeTTL)
+		first, err = c.recordOnce(ctx, "dedupe:"+channelID+":"+m.ID)
 		return err
 	}, func(err error) []slog.Attr {
 		if err != nil {
@@ -97,6 +99,29 @@ func (c *Chat) isNewMessage(ctx context.Context, a Adapter, threadID string, m *
 	}
 	return first, nil
 }
+
+// recordOnce writes key, which expires after Config.DedupeTTL, and reports
+// whether it was absent.
+//
+// A write can fail after the store has made it, when the connection drops or
+// the store answers too late. The event would then count as handled on the
+// platform's next try, so recordOnce looks whether the key is its own.
+func (c *Chat) recordOnce(ctx context.Context, key string) (bool, error) {
+	own := mustJSON(rand.Text())
+	first, err := c.state.SetIfNotExists(ctx, key, own, c.cfg.DedupeTTL)
+	if err == nil {
+		return first, nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), confirmTimeout)
+	defer cancel()
+	if written, rerr := c.state.Get(ctx, key); rerr == nil && bytes.Equal(written, own) {
+		return true, nil
+	}
+	return false, err
+}
+
+// confirmTimeout is how long recordOnce looks for what it wrote.
+const confirmTimeout = 5 * time.Second
 
 func (c *Chat) lockKey(ctx context.Context, a Adapter, threadID string, traits Traits) (string, error) {
 	channelID, err := a.ChannelID(threadID)

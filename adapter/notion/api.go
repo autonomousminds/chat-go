@@ -8,27 +8,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime/multipart"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
-	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 )
 
 const (
 	// maxResponseSize caps how much of an API response is read.
 	maxResponseSize = 16 << 20
-	// maxRetries is how often a rate-limited call is retried.
-	maxRetries = 3
-	// maxRetryWait is the longest wait Notion can ask for before a retry; a
-	// longer one is the caller's to decide.
-	maxRetryWait = 2 * time.Minute
+	// statusOverloaded is Notion's status for a service that is overloaded.
+	statusOverloaded = 529
 	// maxErrorBody caps how much of an unreadable error response is kept.
 	maxErrorBody = 500
 )
@@ -78,57 +73,54 @@ func (a *Adapter) sendFile(ctx context.Context, uploadID string, f chat.FileUplo
 	})
 }
 
-// do sends a request made by body, retrying it after a rate limit.
+// do sends a request made by body, repeating it after a rate limit.
 func (a *Adapter) do(ctx context.Context, method, path string, out any, body func() (io.Reader, string)) error {
-	for attempt := 0; ; attempt++ {
-		if err := a.limiter.wait(ctx); err != nil {
-			return err
-		}
-		token, err := a.token(ctx)
-		if err != nil {
-			return err
-		}
+	return retry.Do(ctx, func(ctx context.Context) error {
 		reader, contentType := body()
-		req, err := http.NewRequestWithContext(ctx, method, a.api+path, reader)
-		if err != nil {
-			return fmt.Errorf("notion: %s %s: %w", method, path, err)
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Notion-Version", a.version)
-		req.Header.Set("User-Agent", "chat-go")
-		if contentType != "" {
-			req.Header.Set("Content-Type", contentType)
-		}
-		resp, err := a.http.Do(req)
-		if err != nil {
-			return &chat.PlatformError{Adapter: "notion", Op: method + " " + path, Err: err}
-		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
-		resp.Body.Close()
-		if err != nil {
-			return &chat.PlatformError{Adapter: "notion", Op: method + " " + path, StatusCode: resp.StatusCode, Err: fmt.Errorf("reading response: %w", err)}
-		}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 529 {
-			wait := retryAfter(resp.Header.Get("Retry-After"), a.now())
-			if attempt >= maxRetries || wait > maxRetryWait || oneshot.Is(ctx) {
-				return &chat.RateLimitError{RetryAfter: wait, Err: apiError(method, path, resp.StatusCode, data)}
-			}
-			if err := a.sleep(ctx, max(wait, time.Second)); err != nil {
-				return err
-			}
-			continue
-		}
-		if resp.StatusCode >= 300 {
-			return apiError(method, path, resp.StatusCode, data)
-		}
-		if out == nil || len(bytes.TrimSpace(data)) == 0 {
-			return nil
-		}
-		if err := json.Unmarshal(data, out); err != nil {
-			return &chat.PlatformError{Adapter: "notion", Op: method + " " + path, StatusCode: resp.StatusCode, Err: fmt.Errorf("decoding response: %w", err)}
-		}
+		return a.send(ctx, method, path, out, reader, contentType)
+	})
+}
+
+// send makes one request within the adapter's budget.
+func (a *Adapter) send(ctx context.Context, method, path string, out any, body io.Reader, contentType string) error {
+	if err := a.limiter.wait(ctx); err != nil {
+		return err
+	}
+	token, err := a.token(ctx)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, a.api+path, body)
+	if err != nil {
+		return fmt.Errorf("notion: %s %s: %w", method, path, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Notion-Version", a.version)
+	req.Header.Set("User-Agent", "chat-go")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return &chat.PlatformError{Adapter: "notion", Op: method + " " + path, Err: err}
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
+	switch {
+	case err != nil:
+		return &chat.PlatformError{Adapter: "notion", Op: method + " " + path, StatusCode: resp.StatusCode, Err: fmt.Errorf("reading response: %w", err)}
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == statusOverloaded:
+		wait := retry.After(resp.Header.Get("Retry-After"), a.now())
+		return &chat.RateLimitError{RetryAfter: wait, Err: apiError(method, path, resp.StatusCode, data)}
+	case resp.StatusCode >= 300:
+		return apiError(method, path, resp.StatusCode, data)
+	case out == nil || len(bytes.TrimSpace(data)) == 0:
 		return nil
 	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return &chat.PlatformError{Adapter: "notion", Op: method + " " + path, StatusCode: resp.StatusCode, Err: fmt.Errorf("decoding response: %w", err)}
+	}
+	return nil
 }
 
 // token returns the access token for a call.
@@ -158,19 +150,6 @@ func apiError(method, path string, status int, body []byte) *APIError {
 		e.Message = utf16.Truncate(strings.TrimSpace(string(body)), maxErrorBody)
 	}
 	return e
-}
-
-// retryAfter parses a Retry-After header, in seconds or as a date. It is a
-// second when missing or unreadable.
-func retryAfter(h string, now time.Time) time.Duration {
-	const maxSeconds = float64(math.MaxInt64 / time.Second)
-	if s, err := strconv.ParseFloat(h, 64); err == nil && s >= 0 && s < maxSeconds {
-		return time.Duration(s * float64(time.Second))
-	}
-	if t, err := http.ParseTime(h); err == nil && t.After(now) {
-		return time.Duration(math.Ceil(t.Sub(now).Seconds())) * time.Second
-	}
-	return time.Second
 }
 
 func fileHeader(f chat.FileUpload) map[string][]string {

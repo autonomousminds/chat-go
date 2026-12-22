@@ -21,10 +21,19 @@ import (
 // A message that arrives while the state store is down is not acknowledged,
 // so the platform sends it again, and then it is handled once.
 func TestStateStoreOutage(t *testing.T) {
-	outages := map[string]func(key string) bool{
-		"store_down": func(string) bool { return true },
-		// The adapter's own records are written, and the Chat's is not.
-		"record_fails": func(key string) bool { return strings.HasPrefix(key, "dedupe:") },
+	outages := map[string]func() func(key string) bool{
+		"store_down": func() func(string) bool { return func(string) bool { return true } },
+		// The store goes down between the adapter's own records and the
+		// Chat's, so the adapter cannot take its records back.
+		"store_dies": func() func(string) bool {
+			var down atomic.Bool
+			return func(key string) bool {
+				if strings.HasPrefix(key, "dedupe:") {
+					down.Store(true)
+				}
+				return down.Load()
+			}
+		},
 	}
 	for name := range signedReceivers() {
 		if name == "web" || name == "gmail" {
@@ -33,10 +42,10 @@ func TestStateStoreOutage(t *testing.T) {
 		for outage, fails := range outages {
 			t.Run(name+"/"+outage, func(t *testing.T) {
 				t.Parallel()
-				if name == "slack" && outage == "record_fails" {
+				if name == "slack" && outage == "store_dies" {
 					t.Skip("looks up the author first, so it acknowledges the event once its own record is written")
 				}
-				testOutage(t, signedReceivers()[name], fails)
+				testOutage(t, signedReceivers()[name], fails())
 			})
 		}
 	}
@@ -120,6 +129,13 @@ func (s *failingStore) SetIfNotExists(ctx context.Context, key string, value jso
 		return false, err
 	}
 	return s.StateStore.SetIfNotExists(ctx, key, value, ttl)
+}
+
+func (s *failingStore) Delete(ctx context.Context, key string) error {
+	if err := s.check(key); err != nil {
+		return err
+	}
+	return s.StateStore.Delete(ctx, key)
 }
 
 func (s *failingStore) AcquireLock(ctx context.Context, key string, ttl time.Duration) (*chat.Lock, error) {

@@ -24,6 +24,9 @@ const (
 	mediaGroupLockWait = 50 * time.Millisecond
 	maxMediaGroup      = 10
 
+	// editRecordTimeout is how long an edit waits for the state store.
+	editRecordTimeout = 10 * time.Second
+
 	// businessConnectionTTL bounds how stale a cached business connection
 	// gets if Telegram's update about a change of rights is lost.
 	businessConnectionTTL = time.Hour
@@ -44,6 +47,13 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) error
 	business := firstMessage(u.BusinessMessage, u.EditedBusinessMessage)
 	if !a.allowedUpdate(u, msg, business) {
 		return nil
+	}
+
+	if u.EditedMessage != nil || u.EditedChannelPost != nil || u.EditedBusinessMessage != nil {
+		isNew, err := a.isNewEdit(ctx, host, u.UpdateID)
+		if err != nil || !isNew {
+			return err
+		}
 	}
 
 	var failed error
@@ -68,6 +78,24 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) error
 		host.Go(ctx, func(ctx context.Context) error { return a.businessMessage(ctx, host, business, isEdit) })
 	}
 	return failed
+}
+
+// isNewEdit records the update of an edit and reports whether it is the first
+// delivery. The Chat finds duplicates of all other events, but an edit has the
+// ID of the message it changes.
+func (a *Adapter) isNewEdit(ctx context.Context, host chat.Host, updateID int64) (bool, error) {
+	if updateID == 0 {
+		return true, nil
+	}
+	// The poller waits for this, and has no deadline of its own.
+	ctx, cancel := context.WithTimeout(ctx, editRecordTimeout)
+	defer cancel()
+	key := "telegram:edit:" + a.webhookScope() + ":" + strconv.FormatInt(updateID, 10)
+	first, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), updateTTL)
+	if err != nil {
+		return false, fmt.Errorf("telegram: deduplicating the edit of update %d: %w", updateID, err)
+	}
+	return first, nil
 }
 
 func firstMessage(msgs ...*Message) *Message {

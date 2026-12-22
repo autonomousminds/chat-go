@@ -496,6 +496,46 @@ func TestEventsThatCannotBeRecordedAreRefused(t *testing.T) {
 	}
 }
 
+// A store that has written the record and then fails must not lose the event:
+// the platform's next delivery would count as a duplicate.
+func TestEventIsHandledWhenOnlyTheStoresAnswerIsLost(t *testing.T) {
+	a := chattest.New("test")
+	state := &deafStore{StateStore: memory.New()}
+	bot, _ := newBotWith(t, a, chat.Config{State: state})
+	var handled atomic.Int32
+	bot.OnMessage(nil, func(context.Context, *chat.Thread, *chat.Message) error { handled.Add(1); return nil })
+	bot.OnReaction("", func(context.Context, *chat.ReactionEvent) error { handled.Add(1); return nil })
+	host := a.Host()
+	for range 2 {
+		err := errors.Join(
+			host.ProcessMessage(t.Context(), a, "test:C1:T1", &chat.Message{ID: "1", ThreadID: "test:C1:T1", Text: "hi"}),
+			host.ProcessReaction(t.Context(), chat.ReactionEvent{Adapter: a, ThreadID: "test:C1:T1", DeliveryID: "1"}),
+		)
+		if err != nil {
+			t.Error(err)
+		}
+		state.healed.Store(true)
+	}
+	shutdown(t, bot)
+	if n := handled.Load(); n != 2 {
+		t.Errorf("%d events handled, want each of the 2 once", n)
+	}
+}
+
+// A store that hangs must not hold the platform's request for good.
+func TestRecordingAnEventHasALimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBotWith(t, a, chat.Config{State: hangingStore{memory.New()}, OnError: (&errorLog{}).add})
+		start := time.Now()
+		err := a.Host().ProcessMessage(t.Context(), a, "test:C1:T1", &chat.Message{ID: "1", ThreadID: "test:C1:T1", Text: "hi"})
+		if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > 10*time.Second {
+			t.Errorf("ProcessMessage = %v after %v, want a timeout within 10s", err, took)
+		}
+		shutdown(t, bot)
+	})
+}
+
 func TestMessageKeepsDecisionsOverJSON(t *testing.T) {
 	roundTrip := func(t *testing.T, m chat.Message) chat.Message {
 		t.Helper()
@@ -738,6 +778,29 @@ func (s *panickyState) Get(ctx context.Context, key string) (json.RawMessage, er
 }
 
 var errStoreDown = errors.New("store down")
+
+// deafStore is a store that writes a record and then loses the connection,
+// until it is healed.
+type deafStore struct {
+	chat.StateStore
+	healed atomic.Bool
+}
+
+func (s *deafStore) SetIfNotExists(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) (bool, error) {
+	first, err := s.StateStore.SetIfNotExists(ctx, key, value, ttl)
+	if err == nil && !s.healed.Load() {
+		return false, errStoreDown
+	}
+	return first, err
+}
+
+// hangingStore is a store that never answers a write.
+type hangingStore struct{ chat.StateStore }
+
+func (hangingStore) SetIfNotExists(ctx context.Context, _ string, _ json.RawMessage, _ time.Duration) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
+}
 
 // outageStore is a store that can go down for writes.
 type outageStore struct {
