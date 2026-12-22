@@ -235,7 +235,7 @@ func TestCommentOnBlock(t *testing.T) {
 		t.Errorf("walked %d blocks", n)
 	}
 	for _, key := range []string{"notion:block-page:" + blockID, "notion:block-page:" + parentBlockID, "notion:discussion-page:" + discussionID} {
-		if v, _ := b.chat.State().Get(t.Context(), key); string(v) != `"`+pageID+`"` {
+		if v, _ := b.adapter.host.State().Get(t.Context(), key); string(v) != `"`+pageID+`"` {
 			t.Errorf("state %s = %s", key, v)
 		}
 	}
@@ -427,7 +427,7 @@ func TestPostMessage(t *testing.T) {
 	if sent.ThreadID != "notion:"+pageID+":"+newDiscussionID || sent.ID != "posted-1" {
 		t.Errorf("sent %+v", sent)
 	}
-	if v, _ := b.chat.State().Get(t.Context(), "notion:discussion-page:"+newDiscussionID); string(v) != `"`+pageID+`"` {
+	if v, _ := b.adapter.host.State().Get(t.Context(), "notion:discussion-page:"+newDiscussionID); string(v) != `"`+pageID+`"` {
 		t.Errorf("new discussion not recorded: %s", v)
 	}
 
@@ -477,13 +477,13 @@ func TestPostTargets(t *testing.T) {
 	if _, err := listed.adapter.PostMessage(t.Context(), disc, chat.Text("x")); err != nil {
 		t.Errorf("discussion on a later page: %v", err)
 	}
-	if v, _ := listed.chat.State().Get(t.Context(), "notion:discussion-page:"+otherDiscussionID); v != nil {
+	if v, _ := listed.adapter.host.State().Get(t.Context(), "notion:discussion-page:"+otherDiscussionID); v != nil {
 		t.Errorf("other listed discussion written to state: %s", v)
 	}
 
 	// A discussion recorded on another page is refused without listing.
 	foreign := newTestBot(t, Config{})
-	_ = foreign.chat.State().Set(t.Context(), "notion:discussion-page:"+discussionID, json.RawMessage(`"`+otherPageID+`"`), 0)
+	_ = foreign.adapter.host.State().Set(t.Context(), "notion:discussion-page:"+discussionID, json.RawMessage(`"`+otherPageID+`"`), 0)
 	if _, err := foreign.adapter.PostMessage(t.Context(), disc, chat.PostableMessage{Text: "x", Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}); !errors.Is(err, ErrNotInThread) {
 		t.Errorf("foreign discussion: %v", err)
 	}
@@ -618,7 +618,7 @@ func TestRateLimits(t *testing.T) {
 func TestStream(t *testing.T) {
 	b := newTestBot(t, Config{})
 	th := "notion:" + pageID + ":" + discussionID
-	_ = b.chat.State().Set(t.Context(), "notion:discussion-page:"+discussionID, json.RawMessage(`"`+pageID+`"`), 0)
+	_ = b.adapter.host.State().Set(t.Context(), "notion:discussion-page:"+discussionID, json.RawMessage(`"`+pageID+`"`), 0)
 	sent, err := b.adapter.Stream(t.Context(), th, func(yield func(chat.StreamChunk, error) bool) {
 		_ = yield(chat.TextChunk("Hello"), nil) &&
 			yield(chat.TextChunk(" world"), nil) &&
@@ -874,7 +874,7 @@ func TestDiscussionPageIsNotABlock(t *testing.T) {
 // must still be released for the retry.
 func TestEventReleasedAfterCancel(t *testing.T) {
 	b := newTestBot(t, Config{MentionMode: MentionAll})
-	host := stubHost{state: ctxStore{b.chat.State()}}
+	host := stubHost{state: ctxStore{b.adapter.host.State()}}
 	ctx, cancel := context.WithCancel(t.Context())
 	b.adapter.sleep = func(ctx context.Context, _ time.Duration) error {
 		cancel()
@@ -888,7 +888,7 @@ func TestEventReleasedAfterCancel(t *testing.T) {
 	if err := b.adapter.handleEvent(ctx, host, &ev); !errors.Is(err, context.Canceled) {
 		t.Fatalf("handleEvent = %v", err)
 	}
-	if v, _ := b.chat.State().Get(t.Context(), "notion:event:evt-1"); v != nil {
+	if v, _ := b.adapter.host.State().Get(t.Context(), "notion:event:evt-1"); v != nil {
 		t.Error("the event is still claimed")
 	}
 }
@@ -1157,7 +1157,7 @@ func TestPartlyPostedMessage(t *testing.T) {
 	b.api.failPost = 2
 	first, second := strings.Repeat("a", 1500), strings.Repeat("b", 1500)
 	sent, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.Markdown(first+"\n\n"+second))
-	if err == nil || sent == nil || sent.ID != "posted-1" || sent.Delivered != first {
+	if err == nil || sent == nil || sent.ID != "posted-1" || sent.Delivered == nil || *sent.Delivered != first {
 		t.Errorf("sent %+v, error %v", sent, err)
 	}
 }

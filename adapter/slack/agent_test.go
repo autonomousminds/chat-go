@@ -93,7 +93,7 @@ func TestAgentViewSessionTitleAndStatus(t *testing.T) {
 
 func TestAgentViewRoutesToASubscribedConversation(t *testing.T) {
 	b := newTestBot(t, Config{AgentView: true})
-	if err := b.chat.State().Subscribe(t.Context(), "slack:D1:"); err != nil {
+	if err := b.adapter.host.State().Subscribe(t.Context(), "slack:D1:"); err != nil {
 		t.Fatal(err)
 	}
 	var threadID string
@@ -145,8 +145,8 @@ func TestStopCancelsTheReply(t *testing.T) {
 		stopped <- context.Cause(ctx)
 		return nil
 	})
-	events := make(chan *chat.AgentSessionStoppedEvent, 1)
-	chat.On(bot, func(_ context.Context, e *chat.AgentSessionStoppedEvent) error {
+	events := make(chan *AgentSessionStoppedEvent, 1)
+	chat.On(bot, func(_ context.Context, e *AgentSessionStoppedEvent) error {
 		events <- e
 		return nil
 	})
@@ -198,7 +198,7 @@ func TestStopIsDeliveredWhenSlackFails(t *testing.T) {
 	b.chat = bot
 	b.api.respond("agents.sessions.setStatus", func(url.Values) any { return map[string]any{"ok": false, "error": "internal_error"} })
 	delivered := false
-	chat.On(bot, func(context.Context, *chat.AgentSessionStoppedEvent) error {
+	chat.On(bot, func(context.Context, *AgentSessionStoppedEvent) error {
 		delivered = true
 		return nil
 	})
@@ -213,8 +213,8 @@ func TestStopIsDeliveredWhenSlackFails(t *testing.T) {
 
 func TestSessionRenamedByTheUser(t *testing.T) {
 	b := newTestBot(t, Config{AgentView: true})
-	var got *chat.AgentSessionTitleChangedEvent
-	chat.On(b.chat, func(_ context.Context, e *chat.AgentSessionTitleChangedEvent) error {
+	var got *AgentSessionTitleChangedEvent
+	chat.On(b.chat, func(_ context.Context, e *AgentSessionTitleChangedEvent) error {
 		got = e
 		return nil
 	})

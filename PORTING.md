@@ -73,6 +73,10 @@ non-test TypeScript at the time the port started (December 2026).
 - `new StreamingPlan(stream, opts)` → `Thread.Stream(ctx, chunks,
   StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` is
   `EndWith`, `sessionStatus` is `SessionStatus`.
+- Events only Slack has (assistant threads, agent sessions, App Home) are
+  types of `adapter/slack`, handled with `chat.On` instead of a method each.
+- What only adapters call (`processMessage`, `getState`, …) is `chat.Host`,
+  which `Initialize` receives, and not part of `Chat`.
 - `null | undefined` → zero values, or pointers where "unset" differs from zero.
 
 ## Deferred
@@ -82,7 +86,7 @@ Known gaps, to close before calling the core complete:
 - `chat/workflow` (durable workflows) and the approvals built on it.
 - Per-installation isolation of state and locks, for one bot installed in
   many workspaces.
-- Cancellation scopes beyond a single turn.
+- Cancellation scopes beyond a single thread.
 - `ai.decide` (it needs the AI SDK's decision model). `history.channel.listThreadsWithMessages`
   is not ported (`Channel.Threads` then `Thread.Messages` does the same).
 - `state/pg` does not yet check table grants at start-up, as the TypeScript
@@ -629,6 +633,9 @@ Go additions beyond the TypeScript SDK:
   A send refused for a rate limit is repeated, and a button press or
   reaction whose webhook is delivered again reaches handlers once.
 - `UserInfo.TimeZone`, filled by Slack.
+- What adapters call (`ProcessMessage` and the rest of `Host`) is not part
+  of `Chat`: an adapter gets its `Host` in `Initialize`, and a test gets it
+  from `chattest.Adapter.Host`.
 - `Host.HandleMessage` and `Host.HandleAction` run handlers in the
   caller's goroutine and return their error, for platforms whose reply is
   the response to the request (the web adapter). TypeScript's
@@ -663,8 +670,12 @@ Go additions beyond the TypeScript SDK:
   made again after the wait the platform asks for, up to two minutes
   (`internal/retry`). Typing indicators and drafts are not.
 
-Markdown trees are the TypeScript SDK's (`markdown/testdata/mdast.json` holds
-trees it made, and the tests compare with them), except that:
+Markdown trees are the TypeScript SDK's, except as listed below.
+`markdown/testdata/mdast.json` holds trees it made, for the tests to compare
+with, and `internal/tscompare` compares the trees of the CommonMark examples
+and some 450 other texts, stored messages, cards and emoji with the published
+`chat` package, on every pull request that touches them and every week with
+the newest version. The differences:
 
 - Reference links and images are resolved to plain ones, when parsing and
   when decoding JSON, and their definitions are dropped.
@@ -673,6 +684,8 @@ trees it made, and the tests compare with them), except that:
 - A line break inside inline code or a heading becomes a space, line endings
   become `\n`. Short table rows get their missing cells; the cells a row has
   beyond the header's are kept, as in TypeScript.
+- A table that follows a list item or a quote without a blank line is a table.
+  In TypeScript it stays text of the item or quote.
 - `_it_😀` is emphasis, as CommonMark asks.
 - Bare addresses that contain odd punctuation, such as `www.x.co<b`, may end
   at a different character.

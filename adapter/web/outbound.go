@@ -258,9 +258,11 @@ func (s *stream) finish(err error) (*chat.SentMessage, error) {
 	s.end()
 	sent := &chat.SentMessage{ID: s.id, ThreadID: s.threadID, Raw: &Message{ID: s.id, Role: "assistant", Parts: s.result()}}
 	if err != nil {
-		if sent.Delivered = s.text(); sent.Delivered == "" {
+		text := s.text()
+		if text == "" {
 			return nil, err
 		}
+		sent.Delivered = &text
 	}
 	return sent, err
 }
