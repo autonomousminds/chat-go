@@ -269,8 +269,8 @@ func (s *nativeStream) abandon(ctx context.Context, cause error) (*chat.SentMess
 // shown returns the last message of the reply that Slack has, or nil.
 func (s *nativeStream) shown() *chat.SentMessage {
 	switch {
-	case s.fallbackMsg != nil:
-		return s.fallbackMsg
+	case s.fallback:
+		return s.fallbackReply()
 	case s.seg.ts != "":
 		return s.result(s.seg.ts, nil)
 	case len(s.finalized) > 0:
@@ -738,18 +738,22 @@ func (s *nativeStream) flushFallback(ctx context.Context, force bool) error {
 // fallbackResult returns the posted-and-edited reply. A reply with no text
 // returns nil, so the Chat posts its own fallback.
 func (s *nativeStream) fallbackResult(ctx context.Context) (*chat.SentMessage, error) {
-	if len(s.fallbackMsgs) == 0 {
-		return nil, nil
-	}
-	if s.opts.FeedbackButtons || s.opts.EndWith != nil {
+	if len(s.fallbackMsgs) > 0 && (s.opts.FeedbackButtons || s.opts.EndWith != nil) {
 		s.log.WarnContext(ctx, "slack: stream-end blocks skipped; the stream fell back to post-and-edit", "channel", s.thread.Channel)
+	}
+	return s.fallbackReply(), nil
+}
+
+func (s *nativeStream) fallbackReply() *chat.SentMessage {
+	if len(s.fallbackMsgs) == 0 {
+		return nil
 	}
 	ids := make([]string, len(s.fallbackMsgs))
 	for i, m := range s.fallbackMsgs {
 		ids[i] = m.sent.ID
 	}
 	last := s.fallbackMsgs[len(s.fallbackMsgs)-1].sent
-	return &chat.SentMessage{ID: last.ID, ThreadID: s.threadID, Raw: &StreamResult{MessageIDs: ids, Raw: last.Raw}}, nil
+	return &chat.SentMessage{ID: last.ID, ThreadID: s.threadID, Raw: &StreamResult{MessageIDs: ids, Raw: last.Raw}}
 }
 
 // switchToFallback goes on with posting and editing, as Slack refused the
