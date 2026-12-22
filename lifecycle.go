@@ -19,9 +19,11 @@ import (
 // adapters.
 //
 // When ctx ends first, Shutdown cancels the running handlers' contexts, with
-// ErrShutdown as the cause, and
-// returns ctx's error without waiting for them. Calling Shutdown again
-// waits again; adapters are closed once.
+// ErrShutdown as the cause, and returns ctx's error. Before that it waits up
+// to two seconds longer for what the cancelled work leaves behind: a reply
+// that was being streamed gets the text that arrived, and messages that had no
+// turn go back to the queue. Calling Shutdown again waits again; adapters are
+// closed once.
 func (c *Chat) Shutdown(ctx context.Context) error {
 	var err error
 	idle := c.work.close()
@@ -32,12 +34,21 @@ func (c *Chat) Shutdown(ctx context.Context) error {
 		case <-idle: // there was nothing to give up on
 		default:
 			err = context.Cause(ctx)
+			c.cancel()
+			select {
+			case <-idle:
+			case <-time.After(shutdownGrace):
+			}
 		}
 	}
 	c.cancel()
 	c.closeOnce.Do(func() { err = errors.Join(err, closeAll(ctx, c.order)) })
 	return err
 }
+
+// shutdownGrace is how long Shutdown waits for work that it has cancelled. The
+// process may exit as soon as Shutdown returns.
+const shutdownGrace = 2 * time.Second
 
 // closeAll closes the adapters that hold connections.
 func closeAll(ctx context.Context, adapters []Adapter) error {

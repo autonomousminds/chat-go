@@ -599,6 +599,175 @@ func TestQueueKeepsTheOrderOfArrival(t *testing.T) {
 	})
 }
 
+// A platform delivers two messages at once, such as after a pause. The
+// goroutines that handle them must not swap them.
+func TestMessagesInARowKeepTheirOrder(t *testing.T) {
+	want := map[chat.Strategy][]string{
+		chat.Drop:     {"T1: one"},
+		chat.Queue:    {"T1: one", "T1: two three"},
+		chat.Debounce: {"T1: one two three"},
+		chat.Burst:    {"T1: one two three"},
+	}
+	for strategy, want := range want {
+		t.Run(string(strategy), func(t *testing.T) {
+			for range 20 { // the scheduler might get it right by chance
+				synctest.Test(t, func(t *testing.T) {
+					a := chattest.New("test")
+					a.TraitsValue.PersistThreadHistory = true
+					bot, state := newBotWith(t, a, chat.Config{OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: strategy}})
+					turns := recordTurns(bot)
+					sent := []string{"one", "two", "three"}
+					for _, text := range sent {
+						a.Receive(t.Context(), "test:C1:T1", text)
+					}
+					time.Sleep(time.Minute)
+					shutdown(t, bot)
+					if got := turns.all(); !slices.Equal(got, want) {
+						t.Errorf("turns = %q, want %q", got, want)
+					}
+					history, err := chat.ThreadHistory(t.Context(), state, "test:C1:T1", 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var recorded []string
+					for _, m := range history {
+						recorded = append(recorded, m.Text)
+					}
+					if !slices.Equal(recorded, sent) {
+						t.Errorf("history = %q, want %q", recorded, sent)
+					}
+				})
+			}
+		})
+	}
+}
+
+// A message that is stuck on its way to the lock holds up the next one in its
+// channel for a while only.
+func TestStuckMessageDoesNotBlockItsChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBotWith(t, a, chat.Config{LockScope: func(_ context.Context, _ chat.Adapter, threadID, _ string, _ bool) (chat.LockScope, error) {
+			if threadID == "test:C1:T1" {
+				time.Sleep(time.Hour)
+			}
+			return chat.LockThread, nil
+		}})
+		turns := recordTurns(bot)
+		a.Receive(t.Context(), "test:C1:T1", "stuck")
+		a.Receive(t.Context(), "test:C1:T2", "next")
+		time.Sleep(time.Minute)
+		if got := turns.all(); !slices.Equal(got, []string{"T2: next"}) {
+			t.Errorf("turns = %q after a minute", got)
+		}
+		time.Sleep(time.Hour)
+		shutdown(t, bot)
+	})
+}
+
+// A message that never gets its lock lets the next one go at once.
+func TestFailedMessageDoesNotHoldUpItsChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		errs := &errorLog{}
+		bot, _ := newBotWith(t, a, chat.Config{OnError: errs.add, LockScope: func(_ context.Context, _ chat.Adapter, threadID, _ string, _ bool) (chat.LockScope, error) {
+			switch threadID {
+			case "test:C1:T1":
+				panic("no scope")
+			case "test:C1:T2":
+				return "", errors.New("no scope")
+			}
+			return chat.LockThread, nil
+		}})
+		turns := recordTurns(bot)
+		start := time.Now()
+		for _, thread := range []string{"T1", "T2", "T3"} {
+			a.Receive(t.Context(), "test:C1:"+thread, "hi")
+		}
+		shutdown(t, bot)
+		if got := turns.all(); !slices.Equal(got, []string{"T3: hi"}) {
+			t.Errorf("turns = %q", got)
+		}
+		if waited := time.Since(start); waited >= time.Second {
+			t.Errorf("the third message waited %v", waited)
+		}
+	})
+}
+
+// One process puts messages back while another is asking for the lock, for a
+// message that came in later.
+func TestMessagesPutBackGoBeforeOneThatWaitsForTheLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		state := memory.New()
+		a := chattest.New("test")
+		a.TraitsValue.LockScope = chat.LockChannel
+		old, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		old.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		queue(t, state, "test:C1", "test:C1:T1", "one")
+		queue(t, state, "test:C1", "test:C1:T2", "two")
+		time.Sleep(time.Second)
+		a.Receive(t.Context(), "test:C1:T1", "three")
+		synctest.Wait()
+
+		b := chattest.New("test")
+		b.TraitsValue.LockScope = chat.LockChannel
+		next, _ := newBotWith(t, b, chat.Config{State: &lateAcquire{state}, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		turns := recordTurns(next)
+		if err := b.Host().ProcessMessage(t.Context(), b, "test:C1:T2", &chat.Message{ID: "four", ThreadID: "test:C1:T2", Text: "four"}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		time.Sleep(100 * time.Millisecond)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		old.Shutdown(ctx)
+		time.Sleep(time.Minute)
+		shutdown(t, next)
+		if got, want := turns.all(), []string{"T2: two", "T1: three", "T2: four"}; !slices.Equal(got, want) {
+			t.Errorf("turns = %q, want %q", got, want)
+		}
+	})
+}
+
+// Messages that Shutdown put back have their whole time to live again.
+func TestMessagesPutBackLiveAsLongAsOthers(t *testing.T) {
+	for wait, want := range map[time.Duration][]string{
+		89 * time.Second: {"T2: two three", "T2: new"},
+		91 * time.Second: {"T2: new"},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			state := memory.New()
+			a := chattest.New("test")
+			a.TraitsValue.LockScope = chat.LockChannel
+			cfg := chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: chat.Queue}}
+			old, _ := newBotWith(t, a, cfg)
+			old.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			queue(t, state, "test:C1", "test:C1:T1", "one")
+			queue(t, state, "test:C1", "test:C1:T2", "two")
+			time.Sleep(time.Second)
+			a.Receive(t.Context(), "test:C1:T2", "three")
+			synctest.Wait()
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			old.Shutdown(ctx)
+			time.Sleep(wait)
+			next, _ := newBotWith(t, a, cfg)
+			turns := recordTurns(next)
+			a.Receive(t.Context(), "test:C1:T2", "new")
+			shutdown(t, next)
+			if got := turns.all(); !slices.Equal(got, want) {
+				t.Errorf("turns after %v = %q, want %q", wait, got, want)
+			}
+		})
+	}
+}
+
 // The handler that Shutdown stops has a message waiting behind it. Handling
 // that with a cancelled context would lose it.
 func TestShutdownLeavesTheQueueToOthers(t *testing.T) {
@@ -760,6 +929,15 @@ func (s *slowLock) AcquireLock(ctx context.Context, id string, ttl time.Duration
 		s.after()
 	}
 	return lock, err
+}
+
+// lateAcquire is a state store that a request for a lock takes a second to
+// reach.
+type lateAcquire struct{ *memory.Store }
+
+func (s *lateAcquire) AcquireLock(ctx context.Context, id string, ttl time.Duration) (*chat.Lock, error) {
+	time.Sleep(time.Second)
+	return s.Store.AcquireLock(ctx, id, ttl)
 }
 
 // hookedRestore is a state store that calls before when messages are put back.

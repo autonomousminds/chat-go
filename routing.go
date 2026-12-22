@@ -32,15 +32,20 @@ func (c *Chat) messageSpan(a Adapter, d *delivery) spanOf {
 type delivery struct {
 	// dropped reports that the concurrency strategy turned it away.
 	dropped bool
+	// arrival is its place among the messages of its channel.
+	arrival *arrival
 }
 
 // route handles one incoming message, which is not the bot's own and not a
 // duplicate, synchronously.
 func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message, d *delivery) error {
+	defer d.arrival.settle()
+	d.arrival.wait(ctx)
 	traits := c.traits(a)
 	if traits.PersistThreadHistory {
 		if err := c.recordHistory(ctx, a, threadID, m); err != nil {
-			return err
+			// The platform does not send m again, so it must still be answered.
+			c.reportError(ctx, err)
 		}
 	}
 	lockKey, err := c.lockKey(ctx, a, threadID, traits)
@@ -49,11 +54,12 @@ func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message
 	}
 	switch s := c.strategy(a); {
 	case s == Concurrent:
+		d.arrival.settle()
 		return c.handleConcurrent(ctx, a, threadID, m)
 	case s.queued():
 		return (&threadQueue{c: c, a: a, strategy: s, key: lockKey}).handle(ctx, m, d)
 	default:
-		return c.handleDrop(ctx, a, threadID, lockKey, m)
+		return c.handleDrop(ctx, a, threadID, lockKey, m, d)
 	}
 }
 
@@ -138,7 +144,7 @@ func (c *Chat) lockKey(ctx context.Context, a Adapter, threadID string, traits T
 	return threadID, nil
 }
 
-func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey string, m *Message) error {
+func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey string, m *Message, d *delivery) error {
 	lock, err := c.acquireLock(ctx, a, lockKey)
 	if err != nil {
 		return fmt.Errorf("chat: locking %s: %w", lockKey, err)
@@ -155,6 +161,7 @@ func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey stri
 		c.record(ctx, TelemetryEvent{Type: EventMessageDropped, Platform: a.Name(), Strategy: Drop, Reason: "lock_conflict"})
 		return fmt.Errorf("%w: %s", ErrLocked, threadID)
 	}
+	d.arrival.settle()
 	return c.withLock(ctx, lock, func(hb *heartbeat) error {
 		return c.dispatchLocked(ctx, hb, a, threadID, m, nil)
 	})

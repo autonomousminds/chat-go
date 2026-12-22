@@ -32,6 +32,7 @@ func (q *threadQueue) handle(ctx context.Context, m *Message, d *delivery) error
 		return fmt.Errorf("chat: locking %s: %w", q.key, err)
 	}
 	if lock != nil {
+		d.arrival.settle()
 		return q.hold(ctx, lock, func(ctx context.Context, hb *heartbeat) ([]*Message, error) {
 			return q.start(ctx, hb, m, started)
 		})
@@ -49,6 +50,7 @@ func (q *threadQueue) handle(ctx context.Context, m *Message, d *delivery) error
 	if err := q.enqueue(ctx, m, time.Now(), q.c.cfg.Concurrency.MaxQueueSize); err != nil {
 		return err
 	}
+	d.arrival.settle()
 	// The holder may have found the queue empty and let go between our
 	// failed attempt and the enqueue. Take the lock again so the queue
 	// never sits unlocked with nobody to drain it.
@@ -299,13 +301,7 @@ func (q *threadQueue) waiting(ctx context.Context) bool {
 
 // enqueue puts m, which came in at the time at, at the end of the queue.
 func (q *threadQueue) enqueue(ctx context.Context, m *Message, at time.Time, maxSize int) error {
-	ttl := q.c.cfg.Concurrency.QueueEntryTTL
-	if q.strategy != Queue {
-		// The wait itself must not make a message stale. expired takes this
-		// off again for a message that had no wait.
-		ttl += q.c.cfg.Concurrency.Debounce
-	}
-	depth, err := q.c.state.Enqueue(ctx, q.key, QueueEntry{Message: m, EnqueuedAt: at, ExpiresAt: time.Now().Add(ttl)}, maxSize)
+	depth, err := q.c.state.Enqueue(ctx, q.key, QueueEntry{Message: m, EnqueuedAt: at, ExpiresAt: time.Now().Add(q.ttl())}, maxSize)
 	if err != nil {
 		return err
 	}
@@ -319,10 +315,12 @@ func (q *threadQueue) requeue(ctx context.Context, messages []*Message) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	now := time.Now()
-	cc := q.c.cfg.Concurrency
+	// A message that is asking for the lock came in later, though perhaps
+	// before now. By this time the next holder tells which goes first.
+	came := now.Add(-5 * time.Second)
 	entries := make([]QueueEntry, len(messages))
 	for i, m := range messages {
-		entries[i] = QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(cc.QueueEntryTTL + cc.Debounce)}
+		entries[i] = QueueEntry{Message: m, EnqueuedAt: came, ExpiresAt: now.Add(q.ttl())}
 	}
 	if s, ok := q.c.state.(QueueRestorer); ok {
 		if err := s.RestoreQueue(ctx, q.key, entries); err != nil {
@@ -404,12 +402,26 @@ func (q *threadQueue) dequeue(ctx context.Context, waited bool) ([]*QueueEntry, 
 // Waited says whether e had the wait of Debounce or Burst, which its time to
 // live does not count.
 func (q *threadQueue) expired(ctx context.Context, e *QueueEntry, waited bool) bool {
-	now := time.Now()
-	if !now.After(e.ExpiresAt) && (waited || now.Sub(e.EnqueuedAt) <= q.c.cfg.Concurrency.QueueEntryTTL) {
+	at := e.ExpiresAt
+	if !waited {
+		at = at.Add(q.c.cfg.Concurrency.QueueEntryTTL - q.ttl())
+	}
+	if !time.Now().After(at) {
 		return false
 	}
 	q.c.log.InfoContext(ctx, "chat: queued message expired", "thread", e.Message.ThreadID, "message", e.Message.ID)
 	return true
+}
+
+// ttl is how long an entry may stay in the queue. The wait of Debounce or
+// Burst must not make it stale; expired takes that off again for one that had
+// no wait.
+func (q *threadQueue) ttl() time.Duration {
+	cc := q.c.cfg.Concurrency
+	if q.strategy == Queue {
+		return cc.QueueEntryTTL
+	}
+	return cc.QueueEntryTTL + cc.Debounce
 }
 
 // queuedSince returns the index of the first entry that was queued at or after
