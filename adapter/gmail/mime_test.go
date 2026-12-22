@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -103,6 +104,8 @@ func TestHTMLBodies(t *testing.T) {
 		{"preformatted", "<pre>a\n  b</pre>  c  <b> d</b>", "a\n  b\n\nc d"},
 		{"mail link", `<a href="mailto:a@example.com">a@example.com</a>`, "a@example.com"},
 		{"unmatched end tags", strings.Repeat("<b>", 10) + "a</i></p>b", "ab"},
+		{"self-closing tags", `one<p/>two<script/>alert(1)</script><br/><a href=https://x.dev/>docs</a>` + strings.Repeat("<o:p/>", 300) + ".", "one\n\ntwo\ndocs [https://x.dev/]."},
+		{"centred blocks", "<center>a</center><center>b</center><main>c</main>d", "a\nb\nc\nd"},
 		{"below the depth limit", strings.Repeat("<span>", 64) + "nested" + strings.Repeat("</span>", 64), "nested"},
 	}
 	for _, tt := range tests {
@@ -153,6 +156,7 @@ func TestAddressesMailClientsAccept(t *testing.T) {
 		{"encoded word in quotes", `"=?utf-8?Q?Lee,_J=C3=B6rg?=" <a@example.com>`, []Address{{"a@example.com", "Lee, Jörg"}}},
 		{"separators in quotes", `"Lee, <x@example.com>" <a@example.com>, oops`, []Address{{"a@example.com", "Lee, <x@example.com>"}}},
 		{"unclosed quote", `"Bob <b@example.com>`, []Address{{"b@example.com", "Bob"}}},
+		{"at sign in a name", "Ann @ Acme ann@example.com", []Address{{"ann@example.com", "Ann @ Acme"}}},
 		{"comment as name", "b@example.com (Bob Lee), oops", []Address{{"b@example.com", "Bob Lee"}}},
 		{"dots phones allow", "a..b.@example.com", []Address{{Address: "a..b.@example.com"}}},
 		{"line break in a name", "=?utf-8?Q?a=0D=0ABcc:_x?= <a@example.com>", []Address{{"a@example.com", "a Bcc: x"}}},
@@ -166,6 +170,36 @@ func TestAddressesMailClientsAccept(t *testing.T) {
 	two := mustParse(t, "To: a@example.com", "To: b@example.com", "", "x")
 	if got := addresses(two.To); !reflect.DeepEqual(got, []string{"a@example.com", "b@example.com"}) {
 		t.Errorf("two To headers: %v", got)
+	}
+}
+
+func TestSenderIsNotGuessed(t *testing.T) {
+	tests := []struct {
+		name, header string
+		want         string // the sender's address, or "" for none
+	}{
+		{"address as name", "From: ceo@example.com <ann@example.org>", "ann@example.org"},
+		{"address in a comment", "From: (ceo@example.com) ann@example.org", "ann@example.org"},
+		{"address in an encoded word", "From: =?utf-8?Q?ceo=40example.com?= ann@example.org", "ann@example.org"},
+		{"address in quotes", `From: "ceo@example.com"@example.org`, `"ceo@example.com"@example.org`},
+		{"the same address twice", "From: ann@example.org, Ann <Ann@example.org>", "ann@example.org"},
+		{"two addresses", "From: ceo@example.com, Ann <ann@example.org>", ""},
+		{"no separator", "From: ceo@example.com ann@example.org", ""},
+		{"two in brackets", "From: <ceo@example.com> <ann@example.org>", ""},
+		{"text after brackets", "From: <ceo@example.com>ann@example.org", ""},
+		{"two at signs", "From: ceo@example.com@example.org", ""},
+		{"two fields", "From: ceo@example.com\r\nFrom: ann@example.org", ""},
+		{"space before the colon", "From : ceo@example.com\r\nFrom: ann@example.org", ""},
+		{"byte order mark before the name", "X: y\r\n\uFEFFFrom: ceo@example.com\r\nFrom: ann@example.org", "ann@example.org"},
+	}
+	for _, tt := range tests {
+		var got string
+		if from := mustParse(t, tt.header, "", "x").From; from != nil {
+			got = from.Address
+		}
+		if got != tt.want {
+			t.Errorf("%s: sender %q, want %q", tt.name, got, tt.want)
+		}
 	}
 }
 
@@ -339,6 +373,18 @@ func TestParseLimits(t *testing.T) {
 	bigHeader := base64.RawURLEncoding.EncodeToString([]byte("X-Big: " + strings.Repeat("a", maxHeaderSize) + "\r\n\r\nbody"))
 	if _, err := ParseMessage(&Message{Raw: bigHeader}); !errors.Is(err, ErrFormat) {
 		t.Errorf("big header: %v", err)
+	}
+	// Reading a folded header takes memory in proportion to its size.
+	folded := []byte("X-Folded: a\n" + strings.Repeat(" a\n", maxHeaderSize/3-10) + "\n")
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, _, err := readHeader(folded); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	if allocated > 100*maxHeaderSize {
+		t.Errorf("a folded header of 64 KiB allocated %d MiB", allocated>>20)
 	}
 }
 

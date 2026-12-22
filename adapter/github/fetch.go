@@ -340,9 +340,9 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 }
 
 // notFoundIsNil returns err, or nil when it says that something does not
-// exist.
+// exist, or no longer does (410, for a deleted issue).
 func notFoundIsNil(err error) error {
-	if hasStatus(err, http.StatusNotFound) {
+	if hasStatus(err, http.StatusNotFound) || hasStatus(err, http.StatusGone) {
 		return nil
 	}
 	return err

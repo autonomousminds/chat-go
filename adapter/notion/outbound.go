@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"path"
 	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -192,7 +194,7 @@ func (a *Adapter) render(ctx context.Context, m chat.PostableMessage, attach boo
 			continue
 		}
 		if attach && len(uploads) < maxAttachments {
-			id, err := a.importURL(ctx, att.URL, att.Name)
+			id, err := a.importURL(ctx, att)
 			if err != nil {
 				return "", nil, err
 			}
@@ -253,15 +255,15 @@ func (a *Adapter) uploadFile(ctx context.Context, f chat.FileUpload) (string, er
 	return created.ID, nil
 }
 
-// importURL has Notion import a file from a URL and waits for it, as
+// importURL has Notion import an attachment from its URL and waits for it, as
 // Config.ExternalURLPollDelays says. It returns "" when the import fails
 // or is not done in time, so that the URL is linked instead.
 //
 // See https://developers.notion.com/docs/importing-external-files.
-func (a *Adapter) importURL(ctx context.Context, url, name string) (string, error) {
-	req := map[string]string{"mode": "external_url", "external_url": url}
-	if name != "" {
-		req["filename"] = name
+func (a *Adapter) importURL(ctx context.Context, att chat.Attachment) (string, error) {
+	req := map[string]string{"mode": "external_url", "external_url": att.URL, "filename": importName(att)}
+	if att.MIMEType != "" {
+		req["content_type"] = att.MIMEType
 	}
 	var up fileUpload
 	if err := a.request(ctx, http.MethodPost, "/file_uploads", req, &up); err != nil || up.ID == "" {
@@ -285,6 +287,26 @@ func (a *Adapter) importURL(ctx context.Context, url, name string) (string, erro
 		return "", nil
 	}
 	return up.ID, nil
+}
+
+// importName is the filename of an attachment to import, which Notion
+// requires: its name, else the last part of the URL's path. Notion tells the
+// file's type from the extension when there is no MIME type, so a name
+// without one takes the URL's.
+func importName(att chat.Attachment) string {
+	var base string
+	if u, err := url.Parse(att.URL); err == nil {
+		base = path.Base(u.Path)
+	}
+	switch {
+	case att.Name == "" && strings.Trim(base, "./") == "":
+		return "file"
+	case att.Name == "":
+		return base
+	case att.MIMEType == "" && path.Ext(att.Name) == "":
+		return att.Name + path.Ext(base)
+	}
+	return att.Name
 }
 
 // warn logs a problem that does not stop the call it happened in.

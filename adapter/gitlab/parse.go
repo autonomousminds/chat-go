@@ -30,7 +30,7 @@ func (a *Adapter) message(raw *RawMessage, id string) *chat.Message {
 		// turns a comment into a thread, and the API has no edit time, so
 		// edits cannot be told.
 		Metadata:       chat.MessageMetadata{DateSent: raw.Note.CreatedAt.Time},
-		IsMention:      mdcard.MentionsUser(formatted, a.UserName(), ""),
+		IsMention:      mdcard.MentionsGitLabUser(formatted, a.UserName()),
 		MentionChecked: true,
 	}
 }

@@ -88,7 +88,8 @@ var void = map[atom.Atom]bool{
 // them apart: two leave a blank line.
 var blocks = map[atom.Atom]int{
 	atom.P: 2, atom.H1: 2, atom.H2: 2, atom.H3: 2, atom.H4: 2, atom.H5: 2, atom.H6: 2, atom.Blockquote: 2, atom.Pre: 2, atom.Table: 2, atom.Ul: 2, atom.Ol: 2,
-	atom.Div: 1, atom.Tr: 1, atom.Section: 1, atom.Article: 1, atom.Header: 1, atom.Footer: 1, atom.Li: 1, atom.Dt: 1, atom.Dd: 1,
+	atom.Div: 1, atom.Tr: 1, atom.Section: 1, atom.Article: 1, atom.Header: 1, atom.Footer: 1, atom.Main: 1, atom.Nav: 1, atom.Aside: 1, atom.Form: 1,
+	atom.Center: 1, atom.Address: 1, atom.Figure: 1, atom.Figcaption: 1, atom.Fieldset: 1, atom.Caption: 1, atom.Li: 1, atom.Dt: 1, atom.Dd: 1,
 }
 
 func (r *htmlRenderer) token(z *html.Tokenizer, tt html.TokenType) {
@@ -110,11 +111,17 @@ func (r *htmlRenderer) token(z *html.Tokenizer, tt html.TokenType) {
 			}
 		}
 		r.implyEnds(e.a)
-		if void[e.a] || tt == html.SelfClosingTagToken {
+		if void[e.a] {
 			r.void(e.a, alt)
 			return
 		}
 		r.start(e)
+		// HTML ignores the slash of a self-closing tag. It counts here for
+		// elements such as <p/> and <o:p/>, which would otherwise nest, but
+		// not where content follows: a script, or <a href=https://x.dev/>.
+		if tt == html.SelfClosingTagToken && !hidden[e.a] && e.href == "" {
+			r.closeTo(len(r.stack) - 1)
+		}
 	case html.EndTagToken:
 		tag, _ := z.TagName()
 		if r.open[string(tag)] == 0 {

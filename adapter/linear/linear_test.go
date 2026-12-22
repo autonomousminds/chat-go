@@ -263,6 +263,9 @@ func TestCommentLifecycle(t *testing.T) {
 		!d.DeletedAt.Equal(time.Date(2026, 4, 1, 12, 4, 5, 0, time.UTC)) || d.PreviousMessage == nil || d.PreviousMessage.Text != "The new text" {
 		t.Errorf("deletion %+v", d)
 	}
+	if raw, ok := d.Raw.(json.RawMessage); !ok || !strings.Contains(string(raw), `"reactionData"`) {
+		t.Errorf("deletion's Raw is %T, not the webhook", d.Raw)
+	}
 	if deleted[1].ThreadID != "linear:issue-123:c:root" || deleted[1].MessageID != "root" || deleted[1].PreviousMessage != nil {
 		t.Errorf("root deletion %+v", deleted[1])
 	}

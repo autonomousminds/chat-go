@@ -413,6 +413,19 @@ func TestCardsAreMarkdown(t *testing.T) {
 	}
 }
 
+// A comment is GitHub's own Markdown: rewriting it would escape an alert's
+// marker, which then shows as text, and break footnotes.
+func TestMarkdownIsPostedAsWritten(t *testing.T) {
+	b := newTestBot(t, Config{Token: "pat"})
+	const md = "> [!WARNING]\n> Breaks the API.[^1]\n\n- [ ] Fix\n\n[^1]: See #12."
+	if _, err := b.adapter.PostMessage(t.Context(), "github:acme/app:42", chat.Markdown(md+" {{emoji:eyes}}")); err != nil {
+		t.Fatal(err)
+	}
+	if body := b.api.callsTo("POST", "/repos/acme/app/issues/42/comments")[0].JSON["body"]; body != md+" 👀" {
+		t.Errorf("body %q", body)
+	}
+}
+
 func TestStreamPostsOnce(t *testing.T) {
 	b := newTestBot(t, Config{Token: "pat"})
 	th, _ := b.chat.Thread("github:acme/app:42:rc:200")
@@ -620,6 +633,20 @@ func TestFetchMessageChecksItsThread(t *testing.T) {
 	}
 	if _, err := b.adapter.FetchMessage(ctx, "github:acme/app:42", "500"); err == nil {
 		t.Error("server error not returned")
+	}
+}
+
+// GitHub answers 410 for an issue that was deleted.
+func TestFetchMessageOfADeletedIssue(t *testing.T) {
+	b := newTestBot(t, Config{Token: "pat"})
+	b.api.override = func(w http.ResponseWriter, _ *http.Request) bool {
+		w.WriteHeader(http.StatusGone)
+		_, _ = io.WriteString(w, `{"message":"This issue was deleted"}`)
+		return true
+	}
+	const id = "github:acme/app:issue:42"
+	if m, err := b.adapter.FetchMessage(t.Context(), id, id); m != nil || err != nil {
+		t.Errorf("FetchMessage = %v, %v; want nil, nil", m, err)
 	}
 }
 

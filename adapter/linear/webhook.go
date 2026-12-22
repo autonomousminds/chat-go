@@ -119,7 +119,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvel
 		if err := json.Unmarshal(body, &e); err != nil {
 			return fmt.Errorf("decoding comment event: %w", err)
 		}
-		a.onComment(ctx, host, &e)
+		a.onComment(ctx, host, &e, json.RawMessage(body))
 	case "AgentSessionEvent":
 		if a.mode != ModeAgentSessions {
 			host.Logger().WarnContext(ctx, "linear: ignoring an agent session event; set Mode to ModeAgentSessions to take part in agent sessions")
@@ -168,7 +168,7 @@ func (a *Adapter) webhookTenant(ctx context.Context, host chat.Host, orgID strin
 }
 
 // onComment delivers a comment's creation, edit or deletion.
-func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent) {
+func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent, raw json.RawMessage) {
 	switch e.Action {
 	case "create":
 		if e.Data.User == nil {
@@ -187,10 +187,10 @@ func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent
 		if m == nil {
 			return
 		}
-		raw := *m.Raw.(*RawMessage)
-		raw.Comment.Body = *before
-		raw.Comment.UpdatedAt = previousEdit(e)
-		host.ProcessMessageUpdated(ctx, a, m.ThreadID, m, a.message(ctx, &raw))
+		old := *m.Raw.(*RawMessage)
+		old.Comment.Body = *before
+		old.Comment.UpdatedAt = previousEdit(e)
+		host.ProcessMessageUpdated(ctx, a, m.ThreadID, m, a.message(ctx, &old))
 	case "remove":
 		if e.Data.IssueID == "" || e.Data.ID == "" {
 			return
@@ -203,7 +203,7 @@ func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent
 			MessageID:       e.Data.ID,
 			DeletedAt:       e.CreatedAt,
 			PreviousMessage: a.commentEventMessage(ctx, e),
-			Raw:             e,
+			Raw:             raw,
 		})
 	}
 }

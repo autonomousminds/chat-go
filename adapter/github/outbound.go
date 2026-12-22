@@ -8,7 +8,6 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/mdcard"
-	"github.com/autonomousminds/chat-go/markdown"
 )
 
 // PostMessage implements chat.Adapter: it comments on the issue or pull
@@ -128,7 +127,9 @@ func (a *Adapter) render(m chat.PostableMessage) (string, error) {
 	case m.Text != "":
 		body = m.Text
 	case m.Markdown != "":
-		body = a.RenderMarkdown(markdown.Parse(m.Markdown))
+		// Posted as written: parsing and printing it again would escape
+		// GitHub's own syntax, such as "> [!NOTE]".
+		body = m.Markdown
 	case m.AST != nil:
 		body = a.RenderMarkdown(m.AST)
 	}

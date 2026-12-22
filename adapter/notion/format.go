@@ -17,7 +17,7 @@ var (
 	headingLine    = regexp.MustCompile(`^#{1,6}\s+(.+)$`)
 	boldOrCode     = regexp.MustCompile("`[^`]*`|\\*\\*((?:[^*`]|`[^`]*`)+)\\*\\*")
 	thematicBreak  = regexp.MustCompile(`^[\t ]*(?:(?:-[\t ]*){3,}|(?:\*[\t ]*){3,}|(?:_[\t ]*){3,})$`)
-	listMarker     = regexp.MustCompile(`^[\t ]*(?:[-*+]|\d+\.)\s+`)
+	listMarker     = regexp.MustCompile(`^(?:[-*+]|\d+\.)\s+`)
 	tableSeparator = regexp.MustCompile(`^\|[-:| ]+$`)
 	tableRow       = regexp.MustCompile(`^\|(.+)\|$`)
 	// fenceOpen is the first line of a code block, after the markers of the
@@ -50,6 +50,8 @@ func flattenMarkdown(md string) string {
 
 // flattenLine reduces one line outside a code block to inline Markdown.
 func flattenLine(line string) string {
+	// Indentation only nests a line in a list, or makes it a code block.
+	line = strings.TrimLeft(line, "\t ")
 	if m := headingLine.FindStringSubmatch(line); m != nil {
 		// Bold inside a bold line would end it.
 		return "**" + boldOrCode.ReplaceAllStringFunc(m[1], func(s string) string {

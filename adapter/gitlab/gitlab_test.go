@@ -118,6 +118,25 @@ func TestWebhookVerification(t *testing.T) {
 	}
 }
 
+func TestVerifyWebhookReplacesTheTokens(t *testing.T) {
+	b := newTestBot(t, Config{SecretToken: "s3cret", VerifyWebhook: func(r *http.Request, body []byte) error {
+		if again, err := io.ReadAll(r.Body); err != nil || string(again) != string(body) {
+			t.Errorf("request body %.20q, %v", again, err)
+		}
+		if r.Header.Get("X-Proxy") != "ok" {
+			return errors.New("not from the proxy")
+		}
+		return nil
+	}})
+	body := noteHook(10, "hi", "Issue")
+	if w := b.serve(body, http.Header{"X-Proxy": {"ok"}}); w.Code != http.StatusOK {
+		t.Errorf("accepted request: status %d", w.Code)
+	}
+	if w := b.serve(body, http.Header{"X-Gitlab-Token": {"s3cret"}}); w.Code != http.StatusUnauthorized {
+		t.Errorf("refused request: status %d", w.Code)
+	}
+}
+
 func TestWebhookPayloadsOfOtherShapes(t *testing.T) {
 	b := newTestBot(t, Config{SecretToken: "s3cret"})
 	tests := []struct {
@@ -213,6 +232,8 @@ func TestMentions(t *testing.T) {
 		{"> @review-bot review", false},
 		{"mail jane@review-bot.com", false},
 		{"@review-bot-2 please", false},
+		{"@review-bot.smith please", false},
+		{"@review-bot/backend please", false},
 		{"Thanks  \n@review-bot", true},
 		{"x<br>@review-bot", true},
 		{"@review-bot " + strings.Repeat("a", maxParseLength), true},
@@ -336,6 +357,25 @@ func TestReactionEvents(t *testing.T) {
 	want := []string{"gitlab:42:mr:7:abc123 10 thumbs_up true", "gitlab:42:mr:7:abc123 10 rocket false"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("reactions %q, want %q", got, want)
+	}
+}
+
+func TestReactionsToPrivateCommentsAreNotDelivered(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
+		t.Errorf("delivered %+v", e)
+		return nil
+	})
+	for _, change := range []func(map[string]any){
+		func(p map[string]any) { p["note"].(map[string]any)["internal"] = true },
+		func(p map[string]any) { p["issue"] = map[string]any{"iid": 3, "confidential": true} },
+		func(p map[string]any) { attrs(p)["awardable_type"] = "MergeRequest" },
+	} {
+		var p map[string]any
+		_ = json.Unmarshal(emojiHook("award", "eyes", 500), &p)
+		change(p)
+		body, _ := json.Marshal(p)
+		b.mustDeliver(body)
 	}
 }
 
@@ -637,6 +677,42 @@ func TestListThreads(t *testing.T) {
 	}
 	if _, err := b.adapter.ListThreads(t.Context(), "gitlab:acme", "", 0); !errors.Is(err, chat.ErrInvalidThreadID) {
 		t.Errorf("bad channel: %v", err)
+	}
+}
+
+func TestFetchThreadProjectAndUser(t *testing.T) {
+	b := newTestBot(t, Config{}, func(f *fakeGitLab) {
+		f.handle = func(w http.ResponseWriter, r *http.Request) bool {
+			body, ok := map[string]string{
+				"/api/v4/projects/42/merge_requests/7": `{"iid":7,"title":"Dark mode","state":"opened","web_url":"https://gitlab.com/mr/7","references":{"full":"acme/app!7"}}`,
+				"/api/v4/projects/42/issues/3":         `{"iid":3,"title":"Bug","state":"closed"}`,
+				"/api/v4/projects/42":                  `{"id":42,"path_with_namespace":"acme/app","description":null}`,
+				"/api/v4/users/500":                    `{"id":500,"username":"alice","name":"","public_email":"alice@example.com","avatar_url":null}`,
+			}[r.URL.Path]
+			if ok {
+				_, _ = io.WriteString(w, body)
+			}
+			return ok
+		}
+	})
+	ctx := t.Context()
+	mr, err := b.adapter.FetchThread(ctx, "gitlab:42:mr:7:abc123")
+	if err != nil || mr.ChannelID != "gitlab:42" || mr.ChannelName != "acme/app!7" || mr.Metadata["title"] != "Dark mode" || mr.Metadata["discussionId"] != "abc123" {
+		t.Errorf("merge request %+v, %v", mr, err)
+	}
+	if issue, err := b.adapter.FetchThread(ctx, "gitlab:42:issue:3"); err != nil || issue.ChannelName != "#3" {
+		t.Errorf("issue %+v, %v", issue, err)
+	}
+	if p, err := b.adapter.FetchProject(ctx, "gitlab:42"); err != nil || p.PathWithNamespace != "acme/app" {
+		t.Errorf("project %+v, %v", p, err)
+	}
+	if u, err := b.adapter.FetchUser(ctx, "500"); err != nil || u.FullName != "alice" || u.Email != "alice@example.com" {
+		t.Errorf("user %+v, %v", u, err)
+	}
+	for _, id := range []string{"501", "../user", "-1"} {
+		if u, err := b.adapter.FetchUser(ctx, id); u != nil || err != nil {
+			t.Errorf("user %q: %+v, %v", id, u, err)
+		}
 	}
 }
 

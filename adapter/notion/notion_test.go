@@ -529,6 +529,30 @@ func TestFiles(t *testing.T) {
 	}
 }
 
+// Notion requires a filename to import a URL, and a file type from its
+// extension or the content type.
+func TestImportedFilename(t *testing.T) {
+	tests := []struct {
+		att  chat.Attachment
+		want string
+	}{
+		{chat.Attachment{Name: "cat.png"}, `{"external_url":"https://e.com/a%20b.jpg?sig=x.y","filename":"cat.png","mode":"external_url"}`},
+		{chat.Attachment{}, `{"external_url":"https://e.com/a%20b.jpg?sig=x.y","filename":"a b.jpg","mode":"external_url"}`},
+		{chat.Attachment{Name: "image"}, `{"external_url":"https://e.com/a%20b.jpg?sig=x.y","filename":"image.jpg","mode":"external_url"}`},
+		{chat.Attachment{Name: "image", MIMEType: "image/png"}, `{"content_type":"image/png","external_url":"https://e.com/a%20b.jpg?sig=x.y","filename":"image","mode":"external_url"}`},
+	}
+	for _, tt := range tests {
+		b := newTestBot(t, Config{})
+		tt.att.URL = "https://e.com/a%20b.jpg?sig=x.y"
+		if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{tt.att}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := mustString(t, b.api.calls("POST /file_uploads")[0].body); got != tt.want {
+			t.Errorf("import %s, want %s", got, tt.want)
+		}
+	}
+}
+
 func TestRateLimits(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.setComment(fixtureComment(nil))
@@ -660,13 +684,15 @@ func TestFlattenMarkdown(t *testing.T) {
 		"```\nnot closed":                    "`not closed`",
 		"use ```x``` here":                   "use ```x``` here",
 
-		"## **Title**":               "**Title**",
-		"# Use **a** in `x**y**z`":   "**Use a in `x**y**z`**",
-		"> > nested":                 "nested",
-		"> a\n>\n> b":                "a\n\nb",
-		"| a \\| b | c |\n|---|---|": "a | b — c",
-		"a\n\n***\n\nb":              "a\n\n\nb",
-		"# A\r\n| x | y |\r\n":       "**A**\nx — y",
+		"## **Title**":                    "**Title**",
+		"# Use **a** in `x**y**z`":        "**Use a in `x**y**z`**",
+		"> > nested":                      "nested",
+		"- a\n\n    **b**":                "a\n\n**b**",
+		"- a\n\n  | x | y |\n  |---|---|": "a\n\nx — y",
+		"> a\n>\n> b":                     "a\n\nb",
+		"| a \\| b | c |\n|---|---|":      "a | b — c",
+		"a\n\n***\n\nb":                   "a\n\n\nb",
+		"# A\r\n| x | y |\r\n":            "**A**\nx — y",
 	}
 	for in, want := range tests {
 		if got := flattenMarkdown(in); got != want {

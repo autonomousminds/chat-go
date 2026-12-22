@@ -15,7 +15,7 @@ func TestRender(t *testing.T) {
 		want string
 	}{
 		{"title", &card.Card{Title: "Hello World"}, "**Hello World**"},
-		{"subtitle", &card.Card{Title: "Order #1234", Subtitle: "Status update"}, "**Order #1234**\nStatus update"},
+		{"subtitle", &card.Card{Title: "Order #1234", Subtitle: "Status update"}, "**Order #1234**  \nStatus update"},
 		{"text", &card.Card{Title: "Notification", Children: []card.Child{card.Text{Content: "Your order has been shipped!"}}}, "**Notification**\n\nYour order has been shipped!"},
 		{"link", &card.Card{Children: []card.Child{card.Link{URL: "https://example.com", Label: "Click here"}}}, "[Click here](https://example.com)"},
 		{
@@ -24,7 +24,7 @@ func TestRender(t *testing.T) {
 				card.Section{card.Text{Content: "See **details**"}, card.Link{Label: "Run *1*", URL: "https://example.com/a_(b)"}},
 				card.Fields{{Label: "run_id", Value: `a\b`}},
 			}},
-			"**\\[build\\_1\\]**\n\nSee **details**\n[Run \\*1\\*](https://example.com/a_(b))\n\n**run\\_id:** a\\\\b",
+			"**\\[build\\_1\\]**\n\nSee **details**  \n[Run \\*1\\*](https://example.com/a_(b))\n\n**run\\_id:** a\\\\b",
 		},
 		{
 			"table and form input",
@@ -40,12 +40,38 @@ func TestRender(t *testing.T) {
 		{
 			"divider in a section",
 			&card.Card{Children: []card.Child{card.Section{card.Text{Content: "Above"}, card.Divider{}, card.Text{Content: "Below"}}}},
-			"Above\n\n---\nBelow",
+			"Above\n\n---\n\nBelow",
+		},
+		{
+			"each field on its own line",
+			&card.Card{Children: []card.Child{card.Fields{{Label: "Order", Value: "1"}, {Label: "Status", Value: "Shipped"}}}},
+			"**Order:** 1  \n**Status:** Shipped",
+		},
+		{
+			// A line right after a table is one more row of it.
+			"table in a section",
+			&card.Card{Children: []card.Child{card.Section{
+				card.Text{Content: "Above"},
+				card.Table{Headers: []string{"H"}, Rows: [][]string{{"r"}}},
+				card.Text{Content: "Below"},
+			}}},
+			"Above\n\n| H |\n| --- |\n| r |\n\nBelow",
+		},
+		{
+			"title over an image",
+			&card.Card{Title: "Chart", ImageURL: "https://example.com/i.png"},
+			"**Chart**\n\n![](https://example.com/i.png)\n",
+		},
+		{
+			// GitLab runs a line that starts with a quick action.
+			"quick actions in literal text",
+			&card.Card{Subtitle: "/close", Children: []card.Child{card.Fields{{Label: "Log", Value: "a/b\n/merge"}}}},
+			"\\/close\n\n**Log:** a/b\n\\/merge",
 		},
 		{
 			"URLs that would end the link",
 			&card.Card{Children: []card.Child{card.Section{card.Link{Label: "a", URL: "https://example.com/a b"}, card.Link{Label: "b", URL: "https://example.com/b)c"}}}},
-			"[a](https://example.com/a%20b)\n[b](https://example.com/b%29c)",
+			"[a](https://example.com/a%20b)  \n[b](https://example.com/b%29c)",
 		},
 		{
 			"everything else",
@@ -95,5 +121,28 @@ func TestMentionsUser(t *testing.T) {
 	}
 	if !MentionsUser(markdown.Parse("cc @12345"), "bot", "12345") {
 		t.Error("user ID not matched")
+	}
+}
+
+func TestMentionsGitLabUser(t *testing.T) {
+	for body, want := range map[string]bool{
+		"@milo":                 true,
+		"cc @Milo, please":      true,
+		"thanks @milo.":         true,
+		"@milo/@alice":          true,
+		"@milo.smith please":    false, // another user
+		"@milo/backend please":  false, // a group
+		"@milo-2":               false,
+		"@milo.smith and @milo": true,
+		"@milo @milo.smith":     true,
+		"jane@milo.com":         false,
+		"`@milo`":               false,
+	} {
+		if got := MentionsGitLabUser(markdown.Parse(body), "milo"); got != want {
+			t.Errorf("MentionsGitLabUser(%q) = %v", body, got)
+		}
+	}
+	if MentionsGitLabUser(markdown.Parse("@ x"), "") {
+		t.Error("an empty name is mentioned")
 	}
 }

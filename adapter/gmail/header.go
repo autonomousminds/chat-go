@@ -30,22 +30,24 @@ func readHeader(src []byte) (h textproto.MIMEHeader, body []byte, err error) {
 		return nil, nil, errors.New("a header is over 64 KiB")
 	}
 	h = textproto.MIMEHeader{}
-	var name, value string
+	var name string
+	var value strings.Builder
 	add := func() {
 		if name != "" {
-			h.Add(name, strings.TrimSpace(value))
+			h.Add(name, strings.TrimSpace(value.String()))
 		}
 		name = ""
+		value.Reset()
 	}
 	defer add()
 	for len(src) > 0 {
 		raw, rest, _ := bytes.Cut(src, []byte("\n"))
-		line := toUTF8(bytes.TrimSuffix(raw, []byte("\r")), "")
+		line := string(bytes.TrimSuffix(raw, []byte("\r")))
 		if line == "" {
 			return h, rest, nil
 		}
 		if line[0] == ' ' || line[0] == '\t' {
-			value += " " + strings.TrimSpace(line)
+			value.WriteString(" " + toUTF8([]byte(strings.TrimSpace(line)), ""))
 			src = rest
 			continue
 		}
@@ -54,7 +56,8 @@ func readHeader(src []byte) (h textproto.MIMEHeader, body []byte, err error) {
 		k = strings.TrimRight(k, " \t")
 		switch {
 		case ok && k != "" && !strings.ContainsAny(k, " \t"):
-			name, value = k, v
+			name = k
+			value.WriteString(toUTF8([]byte(v), ""))
 		case end < 0:
 			return h, src, nil
 		}
@@ -136,6 +139,22 @@ func parseParams(v string) (string, map[string]string) {
 	return value, params
 }
 
+// parseSender reads the address of the From header fields in values. It
+// returns nil when they name several addresses: mail servers and clients
+// differ on which one they check and show, which lets a forged sender pass.
+func parseSender(values []string) *Address {
+	from := parseAddresses(values)
+	if len(from) == 0 {
+		return nil
+	}
+	for _, a := range from[1:] {
+		if !strings.EqualFold(a.Address, from[0].Address) {
+			return nil
+		}
+	}
+	return &from[0]
+}
+
 // parseAddresses reads the addresses of the header fields in values. Group
 // names, and entries without an address, are left out.
 func parseAddresses(values []string) []Address {
@@ -147,7 +166,10 @@ func parseAddresses(values []string) []Address {
 			continue
 		}
 		for _, a := range parsed {
-			out = append(out, Address{Address: a.Address, Name: decodeWords(a.Name)})
+			// String keeps the quotes of "ann@example.com"@example.org, so
+			// that nobody takes it for an address at example.com.
+			quoted := (&mail.Address{Address: a.Address}).String()
+			out = append(out, Address{Address: quoted[1 : len(quoted)-1], Name: decodeWords(a.Name)})
 		}
 	}
 	return out
@@ -161,21 +183,27 @@ func scanAddresses(s string) []Address {
 	var out []Address
 	add := func(address, name string) bool {
 		address = strings.TrimSpace(address)
-		at := strings.LastIndexByte(address, '@')
-		if at <= 0 || at == len(address)-1 || strings.ContainsAny(address, " \t<>,;\"") {
+		if !plausibleAddress(address) {
 			return false
 		}
 		out = append(out, Address{Address: address, Name: displayName(name)})
 		return true
 	}
+	// bare reads an entry without brackets, and reports whether it held an
+	// address. One with several is not guessed at.
 	bare := func(entry string) bool {
-		fields := strings.Fields(entry)
-		i := slices.IndexFunc(fields, func(f string) bool { return strings.Contains(f, "@") })
+		text, comments := cutComments(entry)
+		fields := strings.Fields(text)
+		i := slices.IndexFunc(fields, plausibleAddress)
 		if i < 0 {
 			return false
 		}
 		address := fields[i]
-		return add(address, strings.Trim(strings.Join(slices.Delete(fields, i, i+1), " "), "()"))
+		rest := slices.Delete(fields, i, i+1)
+		if slices.ContainsFunc(rest, plausibleAddress) {
+			return true
+		}
+		return add(address, strings.Join(append(rest, comments...), " "))
 	}
 	// name is where the display name starts, entry where the text since the
 	// last separator does, and angle the offset of an open "<", or -1.
@@ -209,6 +237,34 @@ func scanAddresses(s string) []Address {
 		bare(s[entry:])
 	}
 	return out
+}
+
+// plausibleAddress reports whether s looks like an address: one "@" with
+// text around it, and no space or punctuation that only quotes allow.
+func plausibleAddress(s string) bool {
+	local, domain, _ := strings.Cut(s, "@")
+	return local != "" && domain != "" && !strings.Contains(domain, "@") &&
+		!strings.ContainsFunc(s, func(r rune) bool { return r <= ' ' || strings.ContainsRune("<>(),;:\"\x7f", r) })
+}
+
+// cutComments splits s into its text and its comments, without parentheses.
+// A comment that is not closed runs to the end.
+func cutComments(s string) (text string, comments []string) {
+	var b strings.Builder
+	for {
+		before, _, found := strings.Cut(s, "(")
+		b.WriteString(before + " ")
+		if !found {
+			return b.String(), comments
+		}
+		s = s[len(before):]
+		end := closing(s, 0)
+		if end < 0 {
+			return b.String(), append(comments, s[1:])
+		}
+		comments = append(comments, s[1:end])
+		s = s[end+1:]
+	}
 }
 
 // quoteSkipper skips quoted strings and comments. Once one is not closed,

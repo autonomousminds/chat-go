@@ -26,9 +26,12 @@ func Render(c *card.Card, escapeURL func(string) string) string {
 		lines = append(lines, "**"+escape(c.Title)+"**")
 	}
 	if c.Subtitle != "" {
+		if len(lines) > 0 {
+			lines[0] += hardBreak
+		}
 		lines = append(lines, escape(c.Subtitle))
 	}
-	if len(lines) > 0 && len(c.Children) > 0 {
+	if len(lines) > 0 && (c.ImageURL != "" || len(c.Children) > 0) {
 		lines = append(lines, "")
 	}
 	if c.ImageURL != "" {
@@ -50,24 +53,33 @@ func Render(c *card.Card, escapeURL func(string) string) string {
 // MentionsUser reports whether a Markdown document @-mentions userName or
 // userID outside code, block quotes and raw HTML.
 func MentionsUser(root *markdown.Root, userName, userID string) bool {
+	return mentions(root, `(?:$|[^\w-])`, userName, userID)
+}
+
+// MentionsGitLabUser is MentionsUser for GitLab, where a name goes on after a
+// dot or a slash: "@milo.smith" is another user and "@milo/backend" a group.
+func MentionsGitLabUser(root *markdown.Root, userName string) bool {
+	return mentions(root, `(?:$|[^\w./-]|[./](?:$|\W))`, userName)
+}
+
+// mentions reports whether root mentions one of names, followed by what the
+// regular expression end matches.
+func mentions(root *markdown.Root, end string, names ...string) bool {
 	text := mentionableText(root)
-	for _, name := range []string{userName, userID} {
+	for _, name := range names {
 		if name == "" {
 			continue
 		}
-		re := regexp.MustCompile(`(?i)@` + regexp.QuoteMeta(name))
-		for _, loc := range re.FindAllStringIndex(text, -1) {
-			if loc[0] > 0 && isWordByte(text[loc[0]-1]) {
-				continue
-			}
-			if loc[1] < len(text) && (isWordByte(text[loc[1]]) || text[loc[1]] == '-') {
-				continue
-			}
+		if regexp.MustCompile(`(?i)(?:^|\W)@` + regexp.QuoteMeta(name) + end).MatchString(text) {
 			return true
 		}
 	}
 	return false
 }
+
+// hardBreak ends a line that the next one must not run on from. GitLab, as
+// CommonMark says, shows a plain newline as a space.
+const hardBreak = "  "
 
 func renderChild(child card.Child, escapeURL func(string) string) []string {
 	switch c := child.(type) {
@@ -83,6 +95,9 @@ func renderChild(child card.Child, escapeURL func(string) string) []string {
 		lines := make([]string, len(c))
 		for i, f := range c {
 			lines[i] = "**" + escape(f.Label) + ":** " + escape(f.Value)
+			if i < len(c)-1 {
+				lines[i] += hardBreak
+			}
 		}
 		return lines
 	case card.Actions:
@@ -95,12 +110,22 @@ func renderChild(child card.Child, escapeURL func(string) string) []string {
 		return []string{strings.Join(labels, " • ")}
 	case card.Section:
 		var lines []string
+		afterBlock := false
 		for _, item := range c {
-			if _, ok := item.(card.Divider); ok && len(lines) > 0 {
-				// Right under text, a rule would make that text a heading.
-				lines = append(lines, "")
+			itemLines := renderChild(item, escapeURL)
+			if len(itemLines) == 0 {
+				continue
 			}
-			lines = append(lines, renderChild(item, escapeURL)...)
+			block := isBlock(item)
+			if len(lines) > 0 {
+				if block || afterBlock {
+					lines = append(lines, "")
+				} else {
+					lines[len(lines)-1] += hardBreak
+				}
+			}
+			lines = append(lines, itemLines...)
+			afterBlock = block
 		}
 		return lines
 	case card.Image:
@@ -116,6 +141,17 @@ func renderChild(child card.Child, escapeURL func(string) string) []string {
 		return []string{text}
 	}
 	return nil
+}
+
+// isBlock reports whether a child needs a blank line on either side: right
+// under text a rule would make that text a heading, and text right under a
+// table would be one more row of it. A chart is written as a table.
+func isBlock(child card.Child) bool {
+	switch child.(type) {
+	case card.Divider, card.Table, card.Chart:
+		return true
+	}
+	return false
 }
 
 // actionLabel is how an action reads in a comment: a link for a link
@@ -179,7 +215,8 @@ var (
 )
 
 // escape makes text literal in Markdown and leaves emoji placeholders as
-// they are, for the adapter to replace.
+// they are, for the adapter to replace. A slash that starts a line is
+// escaped too, as GitLab would run "/close" there as a quick action.
 func escape(s string) string {
 	return special.ReplaceAllStringFunc(s, func(m string) string {
 		if len(m) > 1 {
@@ -189,7 +226,7 @@ func escape(s string) string {
 	})
 }
 
-var special = regexp.MustCompile("\\{\\{emoji:[^{}]+\\}\\}|[\\\\*_\\[\\]<`]")
+var special = regexp.MustCompile("\\{\\{emoji:[^{}]+\\}\\}|[\\\\*_\\[\\]<`]|(?m:^/)")
 
 // mentionableText is a document's text without code, quotes and HTML,
 // which still separate their neighbours.
@@ -217,8 +254,4 @@ func mentionableText(n markdown.Node) string {
 		parts[i] = mentionableText(c)
 	}
 	return strings.Join(parts, sep)
-}
-
-func isWordByte(b byte) bool {
-	return b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
 }

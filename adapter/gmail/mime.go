@@ -36,6 +36,8 @@ type Email struct {
 	// Message is the API message it was parsed from.
 	Message *Message `json:"message"`
 
+	// From is the sender. It is nil when the header has no address, or
+	// several, which could pass one sender off as another.
 	From    *Address  `json:"from,omitempty"`
 	ReplyTo []Address `json:"replyTo,omitempty"`
 	To      []Address `json:"to,omitempty"`
@@ -328,15 +330,13 @@ func parseMIME(m *Message, src []byte) (*Email, error) {
 	}
 	e := &Email{
 		Message:    m,
+		From:       parseSender(h["From"]),
 		ReplyTo:    parseAddresses(h["Reply-To"]),
 		To:         parseAddresses(h["To"]),
 		Cc:         parseAddresses(h["Cc"]),
 		Subject:    decodeWords(h.Get("Subject")),
 		MessageID:  h.Get("Message-ID"),
 		References: h.Get("References"),
-	}
-	if from := parseAddresses(h["From"]); len(from) > 0 {
-		e.From = &from[0]
 	}
 	if id := referencePattern.FindString(e.MessageID); id != "" {
 		e.MessageID = id // without a comment after it

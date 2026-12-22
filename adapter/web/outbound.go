@@ -224,9 +224,7 @@ func (s *stream) finish(err error) error {
 			err = startErr
 		}
 	}
-	if s.closeOpen != nil && s.open != nil {
-		s.end()
-	}
+	s.end()
 	return err
 }
 

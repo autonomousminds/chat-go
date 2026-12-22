@@ -183,6 +183,11 @@ GitHub, not yet ported or different on purpose:
   being handled; outside a handler it returns `ErrNoInstallation`, where
   TypeScript returns null.
 - An App named `x[bot]` is also mentioned as `@x`.
+- Markdown messages are posted as written, not parsed and printed again, so
+  alerts and footnotes survive.
+- Cards, here and for GitLab and Linear, end their lines with hard breaks and
+  escape literal text further: HTML, code, and a slash that would start a
+  GitLab quick action.
 
 GitLab, not yet ported or different on purpose:
 
@@ -196,6 +201,7 @@ GitLab, not yet ported or different on purpose:
 - Discussion threads are paged, with a page number as cursor, and pages
   without public comments are skipped.
 - A message of only quick actions (`/close`) returns `ErrNoComment`.
+- `@name.other` and `@name/group` are not mentions of `name`.
 - Skin tones are dropped from a reaction's emoji; `RawEmoji` keeps them.
 
 Linear, not yet ported or different on purpose:
@@ -267,6 +273,9 @@ Gmail, not yet ported or different on purpose:
   (`header.go`, `mime.go`), because net/mail rejects malformed mail that
   people do send; charsets use `golang.org/x/text`, and HTML-only email is
   read with `golang.org/x/net/html`'s tokenizer instead of html-to-text.
+- An email whose From names several addresses has no sender (author
+  "unknown"), where TypeScript takes the first; answering it needs a
+  Reply-To.
 - Blank streams send nothing, malformed reply-all and Reply-To addresses are
   skipped, and `Email.HTML` holds only the HTML parts.
 - A sent message's `Raw` is its `*Reference`, not
