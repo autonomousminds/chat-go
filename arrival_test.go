@@ -229,6 +229,84 @@ func TestMessageQueuedTwiceIsHandledOnce(t *testing.T) {
 	})
 }
 
+// The second try to queue a message pushes no other out of a full queue.
+func TestMessageQueuedTwiceKeepsTheOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		store := &lostAnswerStore{StateStore: memory.New(), lost: true}
+		bot, _ := newBotWith(t, a, chat.Config{
+			State: store, OnError: (&errorLog{}).add,
+			Concurrency: chat.Concurrency{Strategy: chat.Queue, MaxQueueSize: 2, DropNewestWhenFull: true},
+		})
+		turns := &callLog{}
+		bot.OnMessage(nil, func(_ context.Context, th *chat.Thread, m *chat.Message) error {
+			for _, m := range append(slices.Clone(th.Skipped()), m) {
+				turns.add(m.Text)
+			}
+			time.Sleep(10 * time.Second)
+			return nil
+		})
+		a.Receive(t.Context(), "test:C1:T1", "one")
+		synctest.Wait()
+		a.Receive(t.Context(), "test:C1:T1", "two")
+		synctest.Wait()
+		store.lost = false
+		a.Receive(t.Context(), "test:C1:T1", "three")
+		time.Sleep(time.Minute)
+		shutdown(t, bot)
+		if got := turns.all(); !slices.Equal(got, []string{"one", "two", "three"}) {
+			t.Errorf("handled %q", got)
+		}
+	})
+}
+
+// While the store loses its answers, no more than one message goes with them.
+func TestFailedDequeueRisksOneMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		// It goes down during the first turn, which takes 100 ms.
+		store := &leakyStore{StateStore: memory.New(), down: time.Now().Add(50 * time.Millisecond)}
+		bot, _ := newBotWith(t, a, chat.Config{State: store, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		turns := recordTurns(bot)
+		a.Receive(t.Context(), "test:C1:T1", "one")
+		synctest.Wait()
+		for _, text := range []string{"two", "three", "four"} {
+			a.Receive(t.Context(), "test:C1:T1", text)
+		}
+		time.Sleep(time.Minute)
+		shutdown(t, bot)
+		if got := turns.all(); !slices.Equal(got, []string{"T1: one", "T1: three four"}) {
+			t.Errorf("turns = %q", got)
+		}
+	})
+}
+
+// leakyStore loses the answers to the calls about its queues for a second from down on.
+type leakyStore struct {
+	chat.StateStore
+	down time.Time
+}
+
+func (s *leakyStore) isDown() bool {
+	d := time.Since(s.down)
+	return d >= 0 && d < time.Second
+}
+
+func (s *leakyStore) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error) {
+	e, err := s.StateStore.Dequeue(ctx, id)
+	if s.isDown() {
+		return nil, errStore
+	}
+	return e, err
+}
+
+func (s *leakyStore) QueueDepth(ctx context.Context, id string) (int, error) {
+	if s.isDown() {
+		return 0, errStore
+	}
+	return s.StateStore.QueueDepth(ctx, id)
+}
+
 // lostAnswerStore reports its first Enqueue as failed, though it was made.
 type lostAnswerStore struct {
 	chat.StateStore

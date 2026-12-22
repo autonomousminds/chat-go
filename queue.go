@@ -313,7 +313,14 @@ func (q *threadQueue) waiting(ctx context.Context) bool {
 
 // enqueue puts e at the end of the queue.
 func (q *threadQueue) enqueue(ctx context.Context, e QueueEntry, maxSize int) error {
-	depth, err := insist(ctx, q.c, func() (int, error) { return q.c.state.Enqueue(ctx, q.key, e, maxSize) })
+	size := maxSize
+	depth, err := insist(ctx, q.c, func() (int, error) {
+		depth, err := q.c.state.Enqueue(ctx, q.key, e, size)
+		// The store may have queued e before the call failed. The second one
+		// must not push another message out.
+		size = min(size+1, math.MaxInt32)
+		return depth, err
+	})
 	if err != nil {
 		return err
 	}
@@ -389,7 +396,7 @@ func (q *threadQueue) take(ctx context.Context, batch []*Message, own *ownEntry,
 // entries it has.
 func (q *threadQueue) dequeue(ctx context.Context, left int, waited bool) (before, after []*QueueEntry, err error) {
 	for n := 0; ; n++ {
-		e, err := insist(ctx, q.c, func() (*QueueEntry, error) { return q.c.state.Dequeue(ctx, q.key) })
+		e, err := q.dequeueOne(ctx)
 		if err != nil {
 			err = fmt.Errorf("chat: dequeueing %s: %w", q.key, err)
 			if len(before)+len(after) == 0 {
@@ -414,6 +421,24 @@ func (q *threadQueue) dequeue(ctx context.Context, left int, waited bool) (befor
 			after = append(after, e)
 		}
 	}
+}
+
+// dequeueOne takes the first entry from the queue, or returns nil when there is
+// none.
+func (q *threadQueue) dequeueOne(ctx context.Context) (*QueueEntry, error) {
+	failed := false
+	return insist(ctx, q.c, func() (*QueueEntry, error) {
+		if failed {
+			// The store may have removed an entry before the call failed. Do
+			// not risk another before it answers again.
+			if depth, err := q.c.state.QueueDepth(ctx, q.key); err != nil || depth == 0 {
+				return nil, err
+			}
+		}
+		e, err := q.c.state.Dequeue(ctx, q.key)
+		failed = err != nil
+		return e, err
+	})
 }
 
 // expired reports whether e has waited too long to be handled, and logs it.
