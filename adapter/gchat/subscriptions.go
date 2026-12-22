@@ -296,8 +296,8 @@ func readSpaceSubscription(ctx context.Context, state chat.StateStore, key strin
 		return nil, err
 	}
 	var s spaceSubscription
-	if json.Unmarshal(raw, &s) != nil {
-		return nil, nil // unreadable: subscribe again
+	if err := json.Unmarshal(raw, &s); err != nil {
+		s = spaceSubscription{} // as good as expired: subscribe again
 	}
 	return &s, nil
 }

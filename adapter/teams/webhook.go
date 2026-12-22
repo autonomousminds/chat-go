@@ -159,6 +159,7 @@ func (a *Adapter) cardAction(ctx context.Context, host chat.Host, act *Activity,
 	actionID, _ := data["actionId"].(string)
 	if actionID != AutoSubmitActionID {
 		e.ActionID = actionID
+		e.DeliveryID = act.deliveryID("action", actionID)
 		e.Value, _ = submitValue(data["value"])
 		e.MultiValues = cardMultiValues(data)
 		e.Values = singleValues(cardInputValues(data, buttonSubmitKeys), e.MultiValues)
@@ -173,6 +174,7 @@ func (a *Adapter) cardAction(ctx context.Context, host chat.Host, act *Activity,
 		}
 		each := e
 		each.ActionID = key
+		each.DeliveryID = act.deliveryID("action", key)
 		if _, multi := e.MultiValues[key]; !multi {
 			each.Value, _ = submitValue(data[key])
 		}
@@ -203,6 +205,8 @@ func (a *Adapter) feedback(ctx context.Context, host chat.Host, act *Activity, v
 		Value:     v,
 		User:      a.author(act),
 		Raw:       act,
+
+		DeliveryID: act.deliveryID("action", FeedbackActionID),
 	}
 	if raw, ok := actionValue["feedback"].(string); ok && raw != "" {
 		var f struct {
@@ -370,6 +374,10 @@ func (a *Adapter) reactions(ctx context.Context, host chat.Host, act *Activity) 
 		_, messageID, _ = strings.Cut(act.Conversation.ID, ";messageid=")
 	}
 	deliver := func(rs []Reaction, added bool) {
+		kind := "removed"
+		if added {
+			kind = "added"
+		}
 		for _, r := range rs {
 			host.ProcessReaction(ctx, chat.ReactionEvent{
 				Adapter:   a,
@@ -380,6 +388,8 @@ func (a *Adapter) reactions(ctx context.Context, host chat.Host, act *Activity) 
 				Added:     added,
 				User:      user,
 				Raw:       act,
+
+				DeliveryID: act.deliveryID(kind, r.Type),
 			})
 		}
 	}

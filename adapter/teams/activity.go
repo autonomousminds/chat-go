@@ -2,6 +2,7 @@ package teams
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -128,6 +129,15 @@ func (act *Activity) tenantID() string {
 		return t.ID
 	}
 	return ""
+}
+
+// deliveryID identifies one of the events an activity carries, the same when
+// Teams sends the activity again, or is "" when the activity has no ID.
+func (act *Activity) deliveryID(kind, name string) string {
+	if act.ID == "" {
+		return ""
+	}
+	return strings.Join([]string{act.Conversation.ID, act.ID, act.Timestamp, kind, name}, "|")
 }
 
 // timestamp returns when the activity was sent, or now if it doesn't say.

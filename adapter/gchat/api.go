@@ -14,6 +14,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // maxResponseSize caps how much of an API response is read.
@@ -81,9 +82,17 @@ func (a *Adapter) callWith(ctx context.Context, token, op, method, base, path st
 	return nil
 }
 
-// request makes a request and returns its response body, or an error for a
-// response that is not a success.
-func (a *Adapter) request(ctx context.Context, token, op, method, base, path string, query url.Values, body any) ([]byte, error) {
+// request makes a request, waiting out rate limits, and returns its response
+// body, or an error for a response that is not a success.
+func (a *Adapter) request(ctx context.Context, token, op, method, base, path string, query url.Values, body any) (data []byte, err error) {
+	err = retry.Do(ctx, func(ctx context.Context) error {
+		data, err = a.requestOnce(ctx, token, op, method, base, path, query, body)
+		return err
+	})
+	return data, err
+}
+
+func (a *Adapter) requestOnce(ctx context.Context, token, op, method, base, path string, query url.Values, body any) ([]byte, error) {
 	target := base + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()

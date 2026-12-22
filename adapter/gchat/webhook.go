@@ -331,6 +331,8 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 		Added:     strings.HasSuffix(n.EventType, ".created"),
 		User:      who,
 		Raw:       n,
+
+		DeliveryID: n.EventID,
 	})
 	return nil
 }
@@ -354,6 +356,7 @@ func DecodePush(push *PubSubPush) (*Notification, error) {
 	return &Notification{
 		Subscription:   push.Subscription,
 		TargetResource: attrs["ce-subject"],
+		EventID:        firstNonEmpty(attrs["ce-id"], push.Message.MessageID),
 		EventType:      attrs["ce-type"],
 		EventTime:      firstNonEmpty(attrs["ce-time"], push.Message.PublishTime),
 		Message:        payload.Message,

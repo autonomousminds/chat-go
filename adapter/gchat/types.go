@@ -258,6 +258,8 @@ type Notification struct {
 	Subscription string
 	// TargetResource is the space, "//chat.googleapis.com/spaces/{space}".
 	TargetResource string
+	// EventID identifies the event, the same when it is pushed again.
+	EventID string
 	// EventType is such as "google.workspace.chat.message.v1.created".
 	EventType string
 	// EventTime is when the event happened.

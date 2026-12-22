@@ -302,7 +302,7 @@ func DecodeThreadID(threadID string) (ThreadID, error) {
 	conv, err1 := decodeBase64URL(parts[1])
 	svc, err2 := decodeBase64URL(parts[2])
 	if err := errors.Join(err1, err2); err != nil {
-		return ThreadID{}, fmt.Errorf("%w: %q: %v", chat.ErrInvalidThreadID, threadID, err)
+		return ThreadID{}, fmt.Errorf("%w: %q: %w", chat.ErrInvalidThreadID, threadID, err)
 	}
 	id := ThreadID{ConversationID: conv, ServiceURL: svc}
 	if len(parts) == 4 {

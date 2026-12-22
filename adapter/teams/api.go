@@ -13,6 +13,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // defaultServiceURL is the global Teams Bot Connector endpoint, for
@@ -78,8 +79,14 @@ func (a *Adapter) createConversation(ctx context.Context, serviceURL, userID, te
 }
 
 // connector calls the Bot Connector API at the conversation's service URL,
-// or at Config.APIURL when set.
+// or at Config.APIURL when set. It waits out rate limits.
 func (a *Adapter) connector(ctx context.Context, op, method, serviceURL, path string, body, out any) error {
+	return retry.Do(ctx, func(ctx context.Context) error {
+		return a.connectorOnce(ctx, op, method, serviceURL, path, body, out)
+	})
+}
+
+func (a *Adapter) connectorOnce(ctx context.Context, op, method, serviceURL, path string, body, out any) error {
 	base := a.cfg.APIURL
 	if base == "" {
 		base = serviceURL

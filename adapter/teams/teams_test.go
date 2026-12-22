@@ -314,6 +314,51 @@ func TestReactionsAndFeedback(t *testing.T) {
 	}
 }
 
+func TestEventsSentAgainAreDropped(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got []string
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
+		got = append(got, fmt.Sprint(e.RawEmoji, " ", e.Added))
+		return nil
+	})
+	b.chat.OnAction("", func(_ context.Context, e *chat.ActionEvent) error {
+		got = append(got, e.ActionID)
+		return nil
+	})
+	reaction := messageActivity("")
+	reaction["type"], reaction["id"] = "messageReaction", "f:1"
+	reaction["reactionsAdded"] = []any{map[string]any{"type": "like"}, map[string]any{"type": "heart"}}
+	reaction["reactionsRemoved"] = []any{map[string]any{"type": "sad"}}
+	submit := messageActivity("")
+	submit["id"], submit["value"] = "f:2", map[string]any{"actionId": AutoSubmitActionID, "size": "L", "color": "red"}
+	for _, act := range []map[string]any{reaction, reaction, submit, submit} {
+		b.mustServe(b.activity(act))
+	}
+	if want := []string{"like true", "heart true", "sad false", "color", "size"}; !slices.Equal(got, want) {
+		t.Errorf("events %q, want each once: %q", got, want)
+	}
+}
+
+func TestRateLimitIsWaitedOut(t *testing.T) {
+	b := newTestBot(t, Config{})
+	calls := 0
+	b.api.fail = func(w http.ResponseWriter, _ connectorCall) bool {
+		if calls++; calls > 1 {
+			return false
+		}
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.Text("hi")); err != nil || calls != 2 {
+		t.Errorf("posting: %v after %d calls, want it to work the second time", err, calls)
+	}
+	calls = 0
+	if err := b.adapter.StartTyping(t.Context(), b.personalThread(), chat.TypingOptions{}); !errors.Is(err, chat.ErrRateLimited) || calls != 1 {
+		t.Errorf("typing: %v after %d calls, want it given up at once", err, calls)
+	}
+}
+
 func TestStreamInAOneToOneChat(t *testing.T) {
 	b := newTestBot(t, Config{})
 	clock := time.Unix(1_700_000_000, 0)

@@ -270,17 +270,21 @@ func TestCardClickBecomesAnAction(t *testing.T) {
 func TestReactionIsDeliveredInItsThread(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var got *chat.ReactionEvent
+	delivered := 0
 	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
 		got = e
+		delivered++
 		return nil
 	})
-	b.mustServe(pushBody("google.workspace.chat.reaction.v1.created", map[string]any{"reaction": map[string]any{
+	push := pushBody("google.workspace.chat.reaction.v1.created", map[string]any{"reaction": map[string]any{
 		"name":  "spaces/S1/messages/M1/reactions/R1",
 		"user":  map[string]any{"name": "users/alice", "type": "HUMAN"},
 		"emoji": map[string]any{"unicode": "👍"},
-	}}))
-	if got == nil {
-		t.Fatal("reaction handler did not run")
+	}})
+	b.mustServe(push)
+	b.mustServe(push) // Pub/Sub delivers at least once
+	if delivered != 1 {
+		t.Fatalf("reaction delivered %d times, want once", delivered)
 	}
 	wantThread := ThreadID{Space: "spaces/S1", Thread: "spaces/S1/threads/T1"}.String()
 	if got.ThreadID != wantThread || got.MessageID != "spaces/S1/messages/M1" || got.Emoji != chat.EmojiThumbsUp || !got.Added {
@@ -572,6 +576,22 @@ func TestListingADirectMessageKeepsItsThreadID(t *testing.T) {
 	page, err := b.adapter.FetchChannelMessages(t.Context(), "gchat:spaces/A", chat.FetchOptions{Limit: 1})
 	if err != nil || len(page.Messages) != 1 || page.Messages[0].ThreadID != want {
 		t.Errorf("messages %+v, %v; want them in %s", page, err, want)
+	}
+}
+
+func TestRateLimitIsWaitedOut(t *testing.T) {
+	b := newTestBot(t, Config{})
+	calls := 0
+	b.api.answer = func(w http.ResponseWriter, _ apiCall) bool {
+		if calls++; calls > 1 {
+			return false
+		}
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), ThreadID{Space: "spaces/A"}.String(), chat.Text("hi")); err != nil || calls != 2 {
+		t.Errorf("posting: %v after %d calls, want it to work the second time", err, calls)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 )
 
 // Stream streams a reply. In a one-to-one chat it uses Teams' streaming
@@ -29,6 +30,8 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 		return nil, err
 	}
 	// Teams takes at most one request a second on a stream.
+	// A stream paces and repeats its requests itself.
+	ctx = oneshot.Context(ctx)
 	s := &teamsStream{a: a, thread: t, native: t.isPersonal(), interval: max(opts.UpdateInterval, minStreamInterval)}
 	var streamErr error
 	for c, err := range chunks {

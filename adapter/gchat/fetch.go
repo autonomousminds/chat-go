@@ -332,7 +332,7 @@ func isThreadRoot(m *Message) bool {
 	threadID := m.Thread.Name[strings.LastIndexByte(m.Thread.Name, '/')+1:]
 	msgID := m.Name[strings.LastIndexByte(m.Name, '/')+1:]
 	head, tail, dotted := strings.Cut(msgID, ".")
-	return !dotted || head == tail && head == threadID
+	return !dotted || head == threadID && tail == threadID
 }
 
 func encodeCursor(token string, skip int) string {

@@ -7,6 +7,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -105,7 +106,8 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, _ chat.Typin
 	if err != nil {
 		return err
 	}
-	_, err = a.sendActivity(ctx, t, Object{"type": "typing"})
+	// An indicator that comes late is of no use.
+	_, err = a.sendActivity(oneshot.Context(ctx), t, Object{"type": "typing"})
 	return err
 }
 
@@ -192,21 +194,22 @@ func (a *Adapter) FetchThread(_ context.Context, threadID string) (*chat.ThreadI
 func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage) (Object, error) {
 	activity := Object{"type": "message"}
 	var attachments []Object
-	if m.Native != nil {
+	switch {
+	case m.Native != nil:
 		ac, ok := m.Native.(Object)
 		if !ok {
 			return nil, fmt.Errorf("teams: a Native message is %T, not a teams.Object Adaptive Card: %w", m.Native, chat.ErrNotSupported)
 		}
 		attachments = append(attachments, Object{"contentType": adaptiveCardType, "content": ac})
 		setIf(activity, "summary", m.FallbackText)
-	} else if m.Card != nil {
+	case m.Card != nil:
 		ac, err := CardToAdaptiveCard(m.Card, a.emoji)
 		if err != nil {
 			return nil, err
 		}
 		attachments = append(attachments, Object{"contentType": adaptiveCardType, "content": ac})
 		setIf(activity, "summary", firstNonEmpty(m.FallbackText, cardSummary(m.Card, a.emoji)))
-	} else {
+	default:
 		activity["text"] = a.renderText(m)
 		activity["textFormat"] = "markdown"
 	}
