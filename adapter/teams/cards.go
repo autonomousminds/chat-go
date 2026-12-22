@@ -10,6 +10,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/markdown"
 )
 
 // Object is a JSON object of an Adaptive Card.
@@ -638,13 +639,15 @@ func unicodeEmoji(s string, emoji *chat.EmojiResolver) string {
 
 // blockText converts the text of a TextBlock or a fact, which Teams reads as
 // Markdown. Teams shows a line break as such only between the items of a
-// list, so elsewhere it becomes an empty line.
+// list, so elsewhere it becomes an empty line, except inside a link or
+// formatted text, which an empty line would break.
 //
 // See https://learn.microsoft.com/microsoftteams/platform/task-modules-and-cards/cards/cards-format
 func blockText(s string, emoji *chat.EmojiResolver) string {
 	lines := strings.Split(strings.ReplaceAll(unicodeEmoji(s, emoji), "\r\n", "\n"), "\n")
 	var b strings.Builder
 	inList := false
+	start := 0 // of the paragraph the line is in
 	for i, line := range lines {
 		blank := strings.TrimSpace(line) == ""
 		item := listItem.MatchString(line)
@@ -652,8 +655,12 @@ func blockText(s string, emoji *chat.EmojiResolver) string {
 		continues := inList && (item || strings.HasPrefix(line, "  "))
 		if i > 0 {
 			b.WriteByte('\n')
-			if !blank && !continues && strings.TrimSpace(lines[i-1]) != "" {
+			switch {
+			case strings.TrimSpace(lines[i-1]) == "":
+				start = i
+			case !blank && !continues && (item || canSplit(lines[start:], i-start)):
 				b.WriteByte('\n')
+				start = i
 			}
 		}
 		b.WriteString(line)
@@ -662,6 +669,24 @@ func blockText(s string, emoji *chat.EmojiResolver) string {
 		}
 	}
 	return b.String()
+}
+
+// canSplit reports whether the paragraph that lines start with reads the same
+// with an empty line before lines[at].
+func canSplit(lines []string, at int) bool {
+	end := slices.IndexFunc(lines, func(l string) bool { return strings.TrimSpace(l) == "" })
+	if end < 0 {
+		end = len(lines)
+	}
+	before, after := strings.Join(lines[:at], "\n"), strings.Join(lines[at:end], "\n")
+	if !strings.ContainsAny(before, "*_~`[<") {
+		return true // nothing that could go on after the line break
+	}
+	// The markers of formatting that is split show as text.
+	shown := func(s string) string {
+		return strings.Join(strings.Fields(markdown.PlainText(markdown.Parse(s))), "")
+	}
+	return shown(before)+shown(after) == shown(before+"\n"+after)
 }
 
 // listItem matches the start of a line that is an item of a Markdown list.

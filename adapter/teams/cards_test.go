@@ -216,6 +216,8 @@ func TestCardTextKeepsItsLines(t *testing.T) {
 		{"one\ntwo\r\nthree", "one\n\ntwo\n\nthree"},
 		{"one\n\ntwo\n", "one\n\ntwo\n"},
 		{"Items:\n- a\n  more\n- b\nEnd", "Items:\n\n- a\n  more\n- b\n\nEnd"},
+		{"See [Deployment\nlogs](https://x.y)\nnow", "See [Deployment\nlogs](https://x.y)\n\nnow"},
+		{"**a\nb\nc**\n**d**\ne", "**a\nb\nc**\n\n**d**\n\ne"},
 		{"1. a\n2. b\n\ntext\n  indented", "1. a\n2. b\n\ntext\n\n  indented"},
 	}
 	for _, tt := range tests {

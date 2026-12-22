@@ -191,18 +191,18 @@ func EscapeRules(text string) string {
 			i, open = open.line, openFence{}
 			continue
 		}
-		rest, quoted := cutQuote(lines[i])
-		if open.quoted && !quoted {
+		rest, depth := cutQuote(lines[i], len(lines[i]))
+		if depth < open.depth {
 			open = openFence{} // the fence ends with its quote
 		}
 		if open.marker != "" {
-			if open.closedBy(lines[i], rest) {
+			if open.closedBy(lines[i]) {
 				open = openFence{}
 			}
 			continue
 		}
 		if marker := opensFence(rest); marker != "" {
-			open = openFence{marker, i, quoted}
+			open = openFence{marker, i, depth}
 			continue
 		}
 		lines[i] = escapeLine(lines[i], rest)
@@ -214,27 +214,26 @@ func EscapeRules(text string) string {
 type openFence struct {
 	marker string // "" when there is none
 	line   int
-	quoted bool // it is in a quote
+	depth  int // of the quotes it is in
 }
 
-// closedBy reports whether line, which is rest without its quote markers,
-// closes the fence.
-func (f openFence) closedBy(line, rest string) bool {
-	if f.quoted {
-		line = rest
-	}
+// closedBy reports whether line closes the fence. Quote markers beyond those
+// of the fence's own quotes are code.
+func (f openFence) closedBy(line string) bool {
+	line, _ = cutQuote(line, f.depth)
 	end, ok := strings.CutPrefix(strings.TrimSpace(line), f.marker)
 	return ok && strings.Trim(end, f.marker[:1]) == ""
 }
 
-// cutQuote returns line without its indent and quote markers, and whether it
-// had any of the latter.
-func cutQuote(line string) (rest string, quoted bool) {
+// cutQuote returns line without its indent and up to limit quote markers, and
+// how many of those it had.
+func cutQuote(line string, limit int) (rest string, depth int) {
 	rest = strings.TrimLeft(line, " ")
-	for strings.HasPrefix(rest, ">") {
-		rest, quoted = strings.TrimLeft(rest[1:], " "), true
+	for depth < limit && strings.HasPrefix(rest, ">") {
+		rest = strings.TrimLeft(rest[1:], " ")
+		depth++
 	}
-	return rest, quoted
+	return rest, depth
 }
 
 // escapeLine escapes a line outside code fences for EscapeRules. rest is the
