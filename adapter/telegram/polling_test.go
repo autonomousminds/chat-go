@@ -1,0 +1,271 @@
+package telegram
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+)
+
+func TestPollingConfirmsTheLastUpdatesWhenStopped(t *testing.T) {
+	b := newTestBot(t, Config{})
+	ctx, cancel := context.WithCancel(t.Context())
+	b.api.updates = func(offset float64) string {
+		if offset > 0 {
+			return "[]"
+		}
+		return `[{"update_id":100,"message":` + groupMessage(1, "@test_bot one") + `}]`
+	}
+	b.chat.OnMention(func(context.Context, *chat.Thread, *chat.Message) error {
+		cancel() // the bot is stopped while it handles the update
+		return nil
+	})
+	if err := b.adapter.RunPolling(ctx, PollingConfig{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunPolling: %v", err)
+	}
+	polls := b.api.callsTo("getUpdates")
+	if last := polls[len(polls)-1].JSON; last["offset"] != float64(101) || last["timeout"] != float64(0) {
+		t.Errorf("last call %v: update 100 will be delivered again", last)
+	}
+}
+
+func TestPollingSkipsAnUpdateItCannotRead(t *testing.T) {
+	b := newTestBot(t, Config{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	b.api.updates = func(offset float64) string {
+		if offset > 100 {
+			return "[]"
+		}
+		return `[{"update_id":100,"message":{"message_id":"not a number"}},{"update_id":101,"message":` + groupMessage(2, "@test_bot two") + `}]`
+	}
+	got := ""
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		got = m.ID
+		cancel()
+		return nil
+	})
+	_ = b.adapter.RunPolling(ctx, PollingConfig{})
+	if got != "-100:2" {
+		t.Errorf("handled %q, want the update after the unreadable one", got)
+	}
+}
+
+func TestPollingRetriesDeletingTheWebhook(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failOnce("deleteWebhook", http.StatusBadGateway, "Bad Gateway")
+	b.adapter.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	ctx, cancel := context.WithCancel(t.Context())
+	b.api.updates = func(float64) string { cancel(); return "[]" }
+	if err := b.adapter.RunPolling(ctx, PollingConfig{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("RunPolling: %v", err)
+	}
+	if n := len(b.api.callsTo("deleteWebhook")); n != 2 {
+		t.Errorf("%d deleteWebhook calls, want 2", n)
+	}
+}
+
+func TestPollingWaitsOutARateLimit(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failOnce("getUpdates", http.StatusTooManyRequests, "Too Many Requests: retry after 45")
+	ctx, cancel := context.WithCancel(t.Context())
+	var waited time.Duration
+	b.adapter.sleep = func(ctx context.Context, d time.Duration) error {
+		waited = d
+		cancel()
+		return ctx.Err()
+	}
+	_ = b.adapter.RunPolling(ctx, PollingConfig{})
+	if waited != 45*time.Second {
+		t.Errorf("waited %v, want the 45s Telegram asked for", waited)
+	}
+}
+
+func TestPollingOutlastsTheHTTPClientsTimeout(t *testing.T) {
+	// A long poll may last longer than the client allows other calls.
+	b := newTestBot(t, Config{HTTPClient: &http.Client{Timeout: 50 * time.Millisecond}})
+	ctx, cancel := context.WithCancel(t.Context())
+	b.api.updates = func(float64) string {
+		time.Sleep(150 * time.Millisecond)
+		return "[]"
+	}
+	polls := 0
+	b.adapter.sleep = func(ctx context.Context, _ time.Duration) error {
+		t.Error("the poll failed")
+		cancel()
+		return ctx.Err()
+	}
+	inner := b.api.updates
+	b.api.updates = func(o float64) string {
+		if polls++; polls == 2 {
+			cancel()
+		}
+		return inner(o)
+	}
+	_ = b.adapter.RunPolling(ctx, PollingConfig{Timeout: time.Second})
+}
+
+func TestPollingDefaults(t *testing.T) {
+	a := New(Config{BotToken: "x"})
+	tests := []struct{ in, want time.Duration }{
+		{0, 30 * time.Second},
+		{200 * time.Millisecond, time.Second}, // never a busy loop
+		{time.Hour, 300 * time.Second},
+	}
+	for _, tt := range tests {
+		if got := a.pollingDefaults(PollingConfig{Timeout: tt.in}).Timeout; got != tt.want {
+			t.Errorf("Timeout %v becomes %v, want %v", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestErrorsNeverShowTheToken(t *testing.T) {
+	// A token read from a file often ends in a newline, which makes the
+	// request's URL invalid.
+	const secret = "123:secret"
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true,"result":{"file_id":"f","file_path":"a\nb"}}`)
+	}))
+	defer api.Close()
+	badToken := New(Config{BotToken: secret + "\n", APIURL: api.URL})
+	if err := badToken.call(t.Context(), "getMe", nil, nil); err == nil || strings.Contains(err.Error(), secret) {
+		t.Errorf("call: %v", err)
+	}
+	badPath := New(Config{BotToken: secret, APIURL: api.URL})
+	if _, err := badPath.DownloadFile(t.Context(), "f"); err == nil || strings.Contains(err.Error(), secret) {
+		t.Errorf("download: %v", err)
+	}
+}
+
+func TestWebhookSkipsAnUpdateItCannotRead(t *testing.T) {
+	b := newTestBot(t, Config{SecretToken: "s"})
+	if w := b.post([]byte(`{"update_id":1,"message":{"message_id":"x"}}`), "s"); w.Code != http.StatusOK {
+		t.Errorf("status %d: Telegram would send it again", w.Code)
+	}
+	if w := b.post([]byte(`{`), "s"); w.Code != http.StatusBadRequest {
+		t.Errorf("broken JSON: status %d", w.Code)
+	}
+}
+
+func TestServiceMessagesAreIgnored(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		t.Errorf("handled %q", m.ID)
+		return nil
+	})
+	b.mustPost([]byte(`{"update_id":1,"message":{"message_id":5,"date":1,"chat":{"id":500,"type":"private"},` +
+		`"from":{"id":500,"first_name":"Alice"},"pinned_message":{"message_id":4}}}`))
+	if n := len(b.api.callsTo("sendChatAction")); n != 0 {
+		t.Errorf("typed %d times", n)
+	}
+}
+
+func TestReactionsReachTheTopicAndNameTheActor(t *testing.T) {
+	b := newTestBot(t, Config{})
+	topic := strings.Replace(groupMessage(10, "hi"), `"message_id":10`, `"message_id":10,"message_thread_id":7,"is_topic_message":true`, 1)
+	b.mustPost([]byte(`{"update_id":1,"message":` + topic + `}`))
+	var got *chat.ReactionEvent
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error { got = e; return nil })
+	b.mustPost([]byte(`{"update_id":2,"message_reaction":{"chat":{"id":-100,"type":"supergroup","title":"Ops"},"message_id":10,` +
+		`"actor_chat":{"id":-200,"type":"channel","title":"News"},"date":1,"old_reaction":[],"new_reaction":[{"type":"emoji","emoji":"👍"}]}}`))
+	if got == nil {
+		t.Fatal("no reaction")
+	}
+	if got.ThreadID != "telegram:-100:7" || got.User.UserID != "chat:-200" {
+		t.Errorf("reaction in %s by %s", got.ThreadID, got.User.UserID)
+	}
+}
+
+func TestChannelHistoryKeepsBusinessChatsApart(t *testing.T) {
+	a := New(Config{BotToken: "x"})
+	for _, thread := range []string{"telegram:5", "telegram:biz:conn:5"} {
+		a.cache.put(&chat.Message{ID: "5:1", ThreadID: thread, Text: thread})
+	}
+	for _, channel := range []string{"telegram:5", "telegram:biz:conn:5"} {
+		page, err := a.FetchChannelMessages(t.Context(), channel, chat.FetchOptions{})
+		if err != nil || len(page.Messages) != 1 || page.Messages[0].Text != channel {
+			t.Errorf("%s: %d messages, %v", channel, len(page.Messages), err)
+		}
+	}
+}
+
+func TestEditThatChangesNothingSucceeds(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failOnce("editMessageText", http.StatusBadRequest, "Bad Request: message is not modified: specified new message content is the same")
+	sent, err := b.adapter.EditMessage(t.Context(), "telegram:-100", "-100:3", chat.Text("same"))
+	if err != nil || sent.ID != "-100:3" || sent.ThreadID != "telegram:-100" {
+		t.Errorf("sent %+v, %v", sent, err)
+	}
+}
+
+func TestStreamThatFailsBeforeAnyTextLeavesNoPlaceholder(t *testing.T) {
+	b := newTestBot(t, Config{})
+	failed := errors.New("model failed")
+	sent, err := b.adapter.Stream(t.Context(), "telegram:-100", func(yield func(chat.StreamChunk, error) bool) {
+		yield(chat.StreamChunk{}, failed)
+	}, chat.StreamOptions{})
+	if sent != nil || !errors.Is(err, failed) {
+		t.Errorf("got %+v, %v", sent, err)
+	}
+	if deleted := b.api.callsTo("deleteMessage"); len(deleted) != 1 {
+		t.Errorf("deleted %v, want the placeholder", deleted)
+	}
+}
+
+func TestStreamErrorKeepsTheTextThatArrived(t *testing.T) {
+	broken := errors.New("model overloaded")
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.StreamChunk{Markdown: "Partial {{emoji:rocket}} answer"}, nil) && yield(chat.StreamChunk{}, broken)
+	}
+	tests := []struct {
+		name     string
+		thread   string
+		native   bool
+		method   string
+		wantText string
+	}{
+		{"edits", "telegram:-100", false, "editMessageText", `Partial 🚀 answer`},
+		{"native draft", "telegram:500", true, "sendRichMessage", `Partial 🚀 answer`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{NativeStreaming: tt.native})
+			b.api.richOK = tt.native
+			b.adapter.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+			_, err := b.adapter.Stream(t.Context(), tt.thread, chunks, chat.StreamOptions{})
+			if !errors.Is(err, broken) {
+				t.Errorf("error %v", err)
+			}
+			calls := b.api.callsTo(tt.method)
+			if len(calls) == 0 {
+				t.Fatalf("the text was not written: %v", b.api.methods())
+			}
+			got, _ := calls[len(calls)-1].JSON["text"].(string)
+			if rich, ok := calls[len(calls)-1].JSON["rich_message"].(map[string]any); ok {
+				got = rich["markdown"].(string)
+			}
+			if got != tt.wantText {
+				t.Errorf("wrote %q, want %q", got, tt.wantText)
+			}
+		})
+	}
+}
+
+func TestOpenDMNeedsAUserID(t *testing.T) {
+	a := New(Config{BotToken: "x"})
+	if id, err := a.OpenDM(t.Context(), "500"); err != nil || id != "telegram:500" {
+		t.Errorf("%q, %v", id, err)
+	}
+	if id, err := a.OpenDM(t.Context(), "chat:-100"); err == nil {
+		t.Errorf("a channel's author ID gave %q", id)
+	}
+	if a.IsDM("telegram:@news") {
+		t.Error("a public channel counts as a direct message")
+	}
+}

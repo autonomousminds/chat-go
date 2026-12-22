@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 )
 
 // The Gateway is the WebSocket over which Discord sends a bot its messages
@@ -47,8 +49,9 @@ var ErrGatewayClosed = errors.New("discord: Gateway closed the connection")
 
 // RunGateway connects to the Discord Gateway and delivers messages,
 // reactions and interactions until ctx ends, reconnecting and resuming the
-// session when the connection drops. It returns ctx's error, or an error
-// wrapping ErrGatewayClosed when Discord refuses the bot.
+// session when the connection drops. When ctx ends it closes the session, so
+// that the bot goes offline at once, and returns ctx's error. It returns an
+// error wrapping ErrGatewayClosed when Discord refuses the bot.
 //
 // Run it in one process only: every connection receives every event.
 func (a *Adapter) RunGateway(ctx context.Context) error {
@@ -71,10 +74,14 @@ func (a *Adapter) RunGateway(ctx context.Context) error {
 		if a.now().Sub(started) > time.Minute {
 			backoff = time.Second
 		}
+		wait := backoff + rand.N(time.Second)
+		if limited, ok := errors.AsType[*chat.RateLimitError](err); ok {
+			wait = max(wait, limited.RetryAfter)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(backoff + time.Duration(rand.Int64N(int64(time.Second)))):
+		case <-time.After(wait):
 		}
 		backoff = min(backoff*2, time.Minute)
 	}
@@ -85,9 +92,12 @@ type gateway struct {
 	a    *Adapter
 	host chat.Host
 
+	// sessionID is empty until READY and after Discord ended the session.
 	sessionID string
+	// resumeURL is where to resume the session, or empty for the usual URL.
 	resumeURL string
-	seq       atomic.Int64
+	// seq is the number of the session's last event, or zero.
+	seq atomic.Int64
 
 	queues serialQueues
 }
@@ -100,53 +110,54 @@ type payload struct {
 	T  string          `json:"t,omitempty"`
 }
 
-// errReconnect ends a connection that should be replaced.
-var errReconnect = errors.New("discord: Gateway asked to reconnect")
+// Why a connection that should be replaced ended.
+var (
+	errReconnect  = errors.New("discord: Gateway asked to reconnect")
+	errUnanswered = errors.New("discord: Gateway did not acknowledge a heartbeat")
+)
+
+const (
+	// heartbeatTimeout bounds the writing of one heartbeat.
+	heartbeatTimeout = 10 * time.Second
+	// closeTimeout is how long RunGateway waits for Discord to confirm the
+	// end of the session.
+	closeTimeout = 2 * time.Second
+)
 
 // connect runs one connection: hello, identify or resume, then events
 // until the connection ends.
 func (g *gateway) connect(ctx context.Context) error {
-	url := g.resumeURL
-	if g.sessionID == "" || url == "" {
-		var err error
-		if url, err = g.a.gatewayURL(ctx); err != nil {
-			return err
-		}
-	}
-	// The WebSocket library refuses a client with a timeout: the
-	// connection lives on, so only the transport is shared.
-	opts := &websocket.DialOptions{HTTPClient: &http.Client{Transport: g.a.http.Transport}}
-	conn, _, err := websocket.Dial(ctx, url+"/?v=10&encoding=json", opts)
+	conn, interval, err := g.open(ctx)
 	if err != nil {
-		return fmt.Errorf("discord: Gateway: %w", err)
-	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(16 << 20)
-
-	var hello payload
-	if err := wsjson.Read(ctx, conn, &hello); err != nil {
 		return g.closeError(err)
 	}
-	var h struct {
-		HeartbeatInterval int64 `json:"heartbeat_interval"`
-	}
-	if hello.Op != opHello || json.Unmarshal(hello.D, &h) != nil || h.HeartbeatInterval <= 0 {
-		return fmt.Errorf("discord: Gateway: expected hello, got opcode %d", hello.Op)
-	}
-	if err := g.login(ctx, conn); err != nil {
-		return g.closeError(err)
-	}
+	defer func() { _ = conn.CloseNow() }()
 
-	connCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// The connection outlives ctx for as long as it takes to close it.
+	connCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	defer context.AfterFunc(ctx, func() {
+		defer time.AfterFunc(closeTimeout, func() { cancel(ctx.Err()) }).Stop()
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	})()
+
 	var acked atomic.Bool
 	acked.Store(true)
 	beat := make(chan struct{}, 1)
-	go g.heartbeat(connCtx, conn, time.Duration(h.HeartbeatInterval)*time.Millisecond, &acked, beat)
+	var beating sync.WaitGroup
+	defer beating.Wait()
+	defer cancel(nil)
+	beating.Go(func() {
+		if err := g.heartbeat(connCtx, conn, interval, &acked, beat); err != nil {
+			cancel(err)
+		}
+	})
 
 	for {
 		var p payload
 		if err := wsjson.Read(connCtx, conn, &p); err != nil {
+			if cause := context.Cause(connCtx); cause != nil {
+				return cause
+			}
 			return g.closeError(err)
 		}
 		if p.S != nil {
@@ -163,23 +174,70 @@ func (g *gateway) connect(ctx context.Context) error {
 		case opHeartbeatACK:
 			acked.Store(true)
 		case opReconnect:
-			conn.Close(websocket.StatusCode(4000), "reconnect")
+			_ = conn.Close(websocket.StatusCode(4000), "reconnect")
 			return errReconnect
 		case opInvalidSession:
 			var resumable bool
 			_ = json.Unmarshal(p.D, &resumable)
 			if !resumable {
-				g.sessionID, g.resumeURL = "", ""
+				g.forgetSession()
 			}
-			conn.Close(websocket.StatusCode(4000), "invalid session")
+			_ = conn.Close(websocket.StatusCode(4000), "invalid session")
 			// Discord asks for a wait of one to five seconds.
 			select {
 			case <-ctx.Done():
-			case <-time.After(time.Second + time.Duration(rand.Int64N(int64(4*time.Second)))):
+			case <-time.After(time.Second + rand.N(4*time.Second)):
 			}
 			return errReconnect
 		}
 	}
+}
+
+// open dials the Gateway, reads its hello and logs in. It returns the
+// connection and how often to send heartbeats.
+func (g *gateway) open(ctx context.Context) (_ *websocket.Conn, heartbeat time.Duration, err error) {
+	url, resuming := g.resumeURL, g.resumeURL != ""
+	if !resuming {
+		if url, err = g.gatewayURL(ctx); err != nil {
+			return nil, 0, err
+		}
+	}
+	defer func() {
+		if err != nil && resuming {
+			// The host may be gone for good. The session can be resumed
+			// at the usual URL too.
+			g.resumeURL = ""
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, g.a.handshakeTimeout)
+	defer cancel()
+	// Only the transport is shared: the client's timeout is for API calls.
+	opts := &websocket.DialOptions{HTTPClient: &http.Client{Transport: g.a.http.Transport}}
+	conn, _, err := websocket.Dial(ctx, strings.TrimRight(url, "/")+"/?v=10&encoding=json", opts) //nolint:bodyclose // Dial says never to close it
+	if err != nil {
+		return nil, 0, fmt.Errorf("discord: Gateway: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = conn.CloseNow()
+		}
+	}()
+	conn.SetReadLimit(16 << 20)
+
+	var hello payload
+	if err := wsjson.Read(ctx, conn, &hello); err != nil {
+		return nil, 0, err
+	}
+	var h struct {
+		HeartbeatInterval int64 `json:"heartbeat_interval"`
+	}
+	if hello.Op != opHello || json.Unmarshal(hello.D, &h) != nil || h.HeartbeatInterval <= 0 {
+		return nil, 0, fmt.Errorf("discord: Gateway: expected hello, got opcode %d", hello.Op)
+	}
+	if err := g.login(ctx, conn); err != nil {
+		return nil, 0, err
+	}
+	return conn, time.Duration(h.HeartbeatInterval) * time.Millisecond, nil
 }
 
 // login identifies the bot, or resumes the session when there is one.
@@ -197,30 +255,35 @@ func (g *gateway) login(ctx context.Context, conn *websocket.Conn) error {
 }
 
 // heartbeat beats every interval, the first after a random part of it, and
-// at once when Discord asks. A beat that was not acknowledged by the next
-// one means the connection is dead: it is closed, ending the read loop.
-func (g *gateway) heartbeat(ctx context.Context, conn *websocket.Conn, interval time.Duration, acked *atomic.Bool, now <-chan struct{}) {
-	timer := time.NewTimer(time.Duration(rand.Int64N(int64(interval))))
+// at once when Discord asks. It returns nil when ctx ends, and an error when
+// the connection is dead: a beat cannot be written, or was not acknowledged
+// by the time the next is due.
+func (g *gateway) heartbeat(ctx context.Context, conn *websocket.Conn, interval time.Duration, acked *atomic.Bool, now <-chan struct{}) error {
+	timer := time.NewTimer(rand.N(interval))
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-now:
 		case <-timer.C:
 			if !acked.Load() {
-				conn.Close(websocket.StatusCode(4000), "heartbeat not acknowledged")
-				return
+				return errUnanswered
 			}
-			timer.Reset(interval)
 		}
+		// A beat Discord asked for also starts a new interval: its
+		// acknowledgement has that long to arrive.
+		timer.Reset(interval)
 		acked.Store(false)
 		var seq any
 		if s := g.seq.Load(); s > 0 {
 			seq = s
 		}
-		if err := wsjson.Write(ctx, conn, map[string]any{"op": opHeartbeat, "d": seq}); err != nil {
-			return
+		writeCtx, cancel := context.WithTimeout(ctx, heartbeatTimeout)
+		err := wsjson.Write(writeCtx, conn, map[string]any{"op": opHeartbeat, "d": seq})
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			return fmt.Errorf("discord: Gateway heartbeat: %w", err)
 		}
 	}
 }
@@ -235,9 +298,15 @@ func (g *gateway) closeError(err error) error {
 	case 4004, 4010, 4011, 4012, 4013, 4014:
 		return fmt.Errorf("%w: code %d: %w", ErrGatewayClosed, code, err)
 	case 4007, 4009:
-		g.sessionID, g.resumeURL = "", ""
+		g.forgetSession()
 	}
 	return err
+}
+
+// forgetSession makes the next connection start a new session.
+func (g *gateway) forgetSession() {
+	g.sessionID, g.resumeURL = "", ""
+	g.seq.Store(0)
 }
 
 // dispatch handles one Gateway event. Events of one channel are handled in
@@ -260,7 +329,7 @@ func (g *gateway) dispatch(ctx context.Context, event string, d json.RawMessage)
 			host.Logger().WarnContext(ctx, "discord: undecodable message", "error", err)
 			return
 		}
-		if m.Author.Bot {
+		if m.Author.Bot || !m.isWritten() {
 			return
 		}
 		g.queues.run(ctx, host, m.ChannelID, func(ctx context.Context) { a.handleMessage(ctx, host, &m) })
@@ -347,21 +416,40 @@ func (a *Adapter) rememberChannels(channels []Channel) {
 }
 
 // gatewayURL returns the Gateway's address, from the configuration or the
-// API.
-func (a *Adapter) gatewayURL(ctx context.Context) (string, error) {
-	if a.cfg.GatewayURL != "" {
-		return a.cfg.GatewayURL, nil
+// API. It returns a *chat.RateLimitError when the bot has no session starts
+// left: Discord resets the token of a bot that goes on identifying.
+//
+// See https://discord.com/developers/docs/events/gateway#get-gateway-bot
+func (g *gateway) gatewayURL(ctx context.Context) (string, error) {
+	if g.a.cfg.GatewayURL != "" {
+		return g.a.cfg.GatewayURL, nil
 	}
-	var g struct {
-		URL string `json:"url"`
+	const op = "GET /gateway/bot"
+	var info struct {
+		URL    string `json:"url"`
+		Starts *struct {
+			Remaining  int   `json:"remaining"`
+			ResetAfter int64 `json:"reset_after"` // milliseconds
+		} `json:"session_start_limit"`
 	}
-	if err := a.call(ctx, "GET /gateway/bot", http.MethodGet, "/gateway/bot", nil, &g); err != nil {
+	// RunGateway waits out a rate limit itself.
+	err := g.a.call(oneshot.Context(ctx), op, http.MethodGet, "/gateway/bot", nil, &info)
+	if hasStatus(err, http.StatusUnauthorized) {
+		return "", fmt.Errorf("%w: %w", ErrGatewayClosed, err)
+	}
+	if err != nil {
 		return "", err
 	}
-	if g.URL == "" {
-		return "", errors.New("discord: GET /gateway/bot returned no URL")
+	if info.URL == "" {
+		return "", fmt.Errorf("discord: %s returned no URL", op)
 	}
-	return g.URL, nil
+	if g.sessionID == "" && info.Starts != nil && info.Starts.Remaining <= 0 {
+		return "", &chat.RateLimitError{
+			RetryAfter: time.Duration(info.Starts.ResetAfter) * time.Millisecond,
+			Err:        errors.New("discord: no Gateway session starts left"),
+		}
+	}
+	return info.URL, nil
 }
 
 // serialQueues runs tasks with the same key one after another, in the
@@ -377,25 +465,45 @@ func (q *serialQueues) run(ctx context.Context, host chat.Host, key string, task
 	if q.pending == nil {
 		q.pending = map[string][]func(context.Context){}
 	}
-	if queued, busy := q.pending[key]; busy {
-		q.pending[key] = append(queued, task)
-		q.mu.Unlock()
-		return
-	}
-	q.pending[key] = nil
+	queued, busy := q.pending[key]
+	q.pending[key] = append(queued, task)
 	q.mu.Unlock()
+	if !busy {
+		q.work(ctx, host, key)
+	}
+}
+
+// work starts the worker of key, which runs until key has no tasks.
+func (q *serialQueues) work(ctx context.Context, host chat.Host, key string) {
 	host.Go(ctx, func(ctx context.Context) error {
+		finished := false
+		defer func() {
+			if !finished {
+				// A task panicked. The host deals with the panic; a new
+				// worker takes the tasks after it.
+				q.work(ctx, host, key)
+			}
+		}()
 		for {
-			task(ctx)
-			q.mu.Lock()
-			queued := q.pending[key]
-			if len(queued) == 0 {
-				delete(q.pending, key)
-				q.mu.Unlock()
+			task := q.next(key)
+			if task == nil {
+				finished = true
 				return nil
 			}
-			task, q.pending[key] = queued[0], queued[1:]
-			q.mu.Unlock()
+			task(ctx)
 		}
 	})
+}
+
+// next takes key's next task, or returns nil and marks key idle.
+func (q *serialQueues) next(key string) func(context.Context) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	queued := q.pending[key]
+	if len(queued) == 0 {
+		delete(q.pending, key)
+		return nil
+	}
+	q.pending[key] = queued[1:]
+	return queued[0]
 }

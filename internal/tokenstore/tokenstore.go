@@ -20,6 +20,10 @@ import (
 	"github.com/autonomousminds/chat-go/internal/secret"
 )
 
+// ErrRejected is wrapped by an error of Store.Refresh that means the provider
+// refused the refresh token for good, such as one that was revoked.
+var ErrRejected = errors.New("the refresh token was refused")
+
 // Token is an access token, with the refresh token that renews it.
 type Token struct {
 	AccessToken  string
@@ -37,11 +41,13 @@ type Store struct {
 	// Store can be built before the adapter is initialized.
 	State func() (chat.StateStore, error)
 	// Refresh obtains a new token. current is the latest known token, whose
-	// RefreshToken it can use.
+	// RefreshToken it can use. Its context outlives the caller's, since a
+	// refresh that is cut off loses the refresh token the provider rotated.
 	Refresh func(ctx context.Context, current Token) (Token, error)
 
 	// Initial is the token to start from when none is stored, such as a
-	// configured refresh token.
+	// configured refresh token. Its refresh token is also tried when the
+	// provider rejects the stored one: the bot was authorized again.
 	Initial Token
 	// Seed, when set, is saved with the token, and a stored token with
 	// another seed is ignored: a token minted from an old refresh token is
@@ -66,10 +72,12 @@ type Store struct {
 // Timing of refreshes.
 const (
 	// Margin is how long before expiry a token is renewed.
-	Margin   = time.Minute
-	lockTTL  = 30 * time.Second
-	waitTime = 10 * time.Second
-	poll     = 200 * time.Millisecond
+	Margin  = time.Minute
+	lockTTL = 30 * time.Second
+	// refreshTime bounds a refresh, to end while the lock is held.
+	refreshTime = 25 * time.Second
+	waitTime    = 10 * time.Second
+	poll        = 200 * time.Millisecond
 )
 
 // AccessToken returns a usable access token, from memory, the state store
@@ -140,6 +148,11 @@ func (s *Store) Invalidate(accessToken string) {
 
 // refreshLocked refreshes the token while holding the state lock.
 func (s *Store) refreshLocked(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTime)
+	defer cancel()
 	// Another instance may have finished just before the lock.
 	stored, err := s.load(ctx)
 	if err != nil {
@@ -160,7 +173,13 @@ func (s *Store) refreshLocked(ctx context.Context) (string, error) {
 		if latest, ok, lerr := s.adoptStored(ctx); lerr == nil && ok {
 			return latest, nil
 		}
-		return "", err
+		if !errors.Is(err, ErrRejected) || s.Initial.RefreshToken == "" || s.Initial.RefreshToken == current.RefreshToken {
+			return "", err
+		}
+		current = s.Initial
+		if token, err = s.Refresh(ctx, current); err != nil {
+			return "", err
+		}
 	}
 	if token.RefreshToken == "" {
 		token.RefreshToken = current.RefreshToken
