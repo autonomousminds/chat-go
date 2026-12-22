@@ -10,14 +10,13 @@ import (
 	"unicode/utf8"
 )
 
-// richTextBody renders the rich_text blocks of a message that has a list as
-// mrkdwn with Markdown lists. Slack flattens lists in a message's text to
-// lines that start with "•", so only the blocks tell how they nest. It
-// reports false for other messages, and for blocks with elements it does not
-// know; their text is right as it is, or the best there is.
+// richTextBody renders the rich_text blocks of a message as mrkdwn with
+// Markdown lists. Only the blocks tell markup from punctuation that the author
+// typed, and how lists nest, which a message's text flattens to lines that
+// start with "•". It reports false for messages without such blocks, and for
+// blocks with elements it does not know; their text is the best there is.
 func richTextBody(ev *event) (string, bool) {
 	var bodies []string
-	hasList := false
 	for _, b := range ev.Blocks {
 		if isTable(b) {
 			continue
@@ -26,10 +25,10 @@ func richTextBody(ev *event) (string, bool) {
 		if b["type"] != "rich_text" || slices.ContainsFunc(elements, isUnknownElement) {
 			return "", false
 		}
-		hasList = hasList || slices.ContainsFunc(elements, isList)
 		bodies = append(bodies, richTextBlock(elements))
 	}
-	if !hasList {
+	all := strings.Join(bodies, "\n\n")
+	if strings.TrimSpace(all) == "" {
 		return "", false
 	}
 	// The blocks hold only IDs. The text may label them.
@@ -37,7 +36,7 @@ func richTextBody(ev *event) (string, bool) {
 	for _, m := range labelledToken.FindAllStringSubmatch(ev.Text, -1) {
 		labelled["<"+m[1]+">"] = m[0]
 	}
-	body := unlabelledToken.ReplaceAllStringFunc(strings.Join(bodies, "\n\n"), func(token string) string {
+	body := unlabelledToken.ReplaceAllStringFunc(all, func(token string) string {
 		return cmp.Or(labelled[token], token)
 	})
 	return body, true
@@ -239,6 +238,10 @@ func elementRuns(e Block) []run {
 	}
 	text, edge := elementText(e), 'a' // a mention or a link reads as a word
 	switch e["type"] {
+	case "link":
+		if label := str(e["text"]); label != "" && m&code == 0 {
+			text = "<" + str(e["url"]) + "|" + asciiPunct.ReplaceAllStringFunc(label, encodeByte) + ">"
+		}
 	case "broadcast":
 		text = wrapped("<!", str(e["range"]), ">")
 	case "emoji":

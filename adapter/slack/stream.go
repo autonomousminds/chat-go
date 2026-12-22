@@ -104,6 +104,9 @@ const (
 	// Slack takes 12,000 characters in all calls of a stream together; this
 	// leaves room for what else it may count, such as task cards.
 	segmentTextMax = 11_000
+	// segmentLineMax is how much more a segment gets to end with a whole line
+	// of code, the only text that is sent before its line is complete.
+	segmentLineMax = 500
 	// segmentTasksMax is the most tasks Slack shows in one message.
 	segmentTasksMax = 50
 
@@ -140,7 +143,7 @@ type nativeStream struct {
 	renderer   markdown.StreamRenderer
 	resolved   string
 	sourceDone int // bytes of committed renderer text resolved so far
-	code       codeTracker
+	code       fenceTracker
 	appended   int
 	flushed    int
 
@@ -184,6 +187,9 @@ type segment struct {
 	// reopenFence and tableHeader precede the segment's first text when the
 	// previous segment was cut inside a code fence or a table.
 	reopenFence *openFence
+	// lineStart is the part of the segment's first line that the message
+	// before it ends with, or "".
+	lineStart   string
 	tableHeader string
 	tasks       map[string]bool // the IDs of the tasks shown
 	// stopped is Slack's response to the call that finished the segment.
@@ -425,7 +431,7 @@ func (s *nativeStream) flushCommitted(ctx context.Context, force bool) error {
 	if !force {
 		committed = withoutPartialFence(committed)
 	}
-	if err := s.resolveCommitted(ctx, committed); err != nil {
+	if err := s.resolveCommitted(ctx, committed, force); err != nil {
 		return err
 	}
 	delta := s.resolved[s.appended:]
@@ -543,13 +549,23 @@ func (s *nativeStream) sendDelta(ctx context.Context, delta string, atBoundary b
 func (s *nativeStream) fit(text string) (cut int, ok bool) {
 	room := segmentTextMax - s.seg.size - utf16.Len(s.seg.tableHeader)
 	if f := s.seg.reopenFence; f != nil {
-		room -= utf16.Len(f.opening) + 1
+		room -= utf16.Len(f.opening()) + 1
 	}
 	if utf16.Len(text) <= room {
 		return 0, true
 	}
 	head := utf16.Prefix(text, max(room, 0))
 	cut = segmentCutIndex(head)
+	if cut == 0 && s.appended > s.seg.from && s.resolved[s.appended-1] != '\n' {
+		// The segment ends within a line of code. Finish the line there.
+		end := strings.IndexByte(text, '\n') + 1
+		if end == 0 {
+			end = len(text)
+		}
+		if utf16.Len(text[:end]) <= room+segmentLineMax {
+			return end, end == len(text)
+		}
+	}
 	if start := headerBefore(text, cut); start > 0 || s.seg.size > 0 {
 		cut = start
 	}
@@ -605,7 +621,7 @@ func (s *nativeStream) rotate(ctx context.Context, delta string, cut int) (strin
 	head, tail := delta[:cut], delta[cut:]
 	sent := s.resolved[:s.appended] + head
 	fence := openFenceIn(sent)
-	if fence != nil && strings.HasSuffix(sent, "\n") && closesFence(fence, tail) {
+	if fence != nil && strings.HasSuffix(sent, "\n") && !strings.Contains(tail, "\n") && fence.endsBefore(tail) {
 		// The pending line closes the fence: finish the block here.
 		head, sent, tail, fence = head+tail, sent+tail, "", nil
 	}
@@ -617,7 +633,7 @@ func (s *nativeStream) rotate(ctx context.Context, delta string, cut int) (strin
 		if !strings.HasSuffix(sent, "\n") {
 			final += "\n"
 		}
-		final += fence.marker
+		final += fence.closing()
 	}
 	var closing []map[string]any
 	if s.structured {
@@ -698,8 +714,8 @@ func (s *nativeStream) nextSegment(from int) {
 	if s.seg.ts != "" {
 		s.finalized, s.stopped = append(s.finalized, s.seg.ts), s.seg.stopped
 	}
-	s.seg = segment{from: from, flushNext: true}
 	sent := s.resolved[:from]
+	s.seg = segment{from: from, flushNext: true, lineStart: sent[strings.LastIndexByte(sent, '\n')+1:]}
 	if f := openFenceIn(sent); f != nil {
 		s.seg.reopenFence = f
 	} else if h := tableContinuation(sent); utf16.Len(h) <= segmentTextMax/repeatedPart {
@@ -711,17 +727,30 @@ func (s *nativeStream) nextSegment(from int) {
 // segment's first text: a reopened code fence, and a table's header when
 // text continues the table.
 //
-// A whole first line that closes the reopened fence would leave an empty code
-// block, so then the fence is neither reopened nor closed.
+// If the code block ends with or before the first line, reopening it would
+// leave an empty one, so then the fence is neither reopened nor closed.
 func (s *nativeStream) withSegmentPrefix(text string) string {
 	fence, header := s.seg.reopenFence, s.seg.tableHeader
 	s.seg.reopenFence, s.seg.tableHeader = nil, ""
 	first, rest, complete := strings.Cut(text, "\n")
+	var code string
+	var inside bool
+	if fence != nil {
+		code, _ = fence.inside(s.seg.lineStart + first)
+		// Blank lines do not tell whether the block goes on.
+		next, _, _ := strings.Cut(strings.TrimLeft(s.seg.lineStart+text, "\n"), "\n")
+		_, inside = fence.inside(next)
+	}
 	switch {
-	case fence != nil && complete && closesFence(fence, first):
+	case fence != nil && !inside:
+		return strings.TrimLeft(text, "\n")
+	case fence != nil && complete && fence.closedBy(code):
 		return strings.TrimLeft(rest, "\n")
+	case fence != nil && s.seg.lineStart != "":
+		// The rest of a line needs what stands before the lines of the block.
+		return fence.opening() + "\n" + fence.indent + text
 	case fence != nil:
-		return fence.opening + "\n" + text
+		return fence.opening() + "\n" + text
 	case tableRowPattern.MatchString(strings.TrimSpace(first)):
 		return header + text
 	}
@@ -765,9 +794,10 @@ func (s *nativeStream) markStarted() {
 
 // resolveCommitted extends resolved with newly committed text, resolving
 // @name mentions a line at a time. Fence lines and fenced code stay literal.
-// The renderer commits a partial line only inside a fence or at the end of
-// the stream, so every mention reaches the resolver whole.
-func (s *nativeStream) resolveCommitted(ctx context.Context, committed string) error {
+// A partial line of prose, which the renderer commits where it takes a line for
+// code, waits for its end or the end of the stream, so every mention reaches
+// the resolver whole.
+func (s *nativeStream) resolveCommitted(ctx context.Context, committed string, atEnd bool) error {
 	for s.sourceDone < len(committed) {
 		lineStart := strings.LastIndexByte(committed[:s.sourceDone], '\n') + 1
 		lineEnd, complete := len(committed), false
@@ -776,10 +806,13 @@ func (s *nativeStream) resolveCommitted(ctx context.Context, committed string) e
 		}
 		piece := committed[s.sourceDone:lineEnd]
 		line := strings.TrimSuffix(committed[lineStart:lineEnd], "\n")
-		if s.code.holds(line) {
+		switch {
+		case s.code.holds(line):
 			s.resolved += piece
-		} else {
-			resolved, err := s.a.resolveNames(ctx, s.threadID, piece)
+		case !complete && !atEnd:
+			return nil
+		default:
+			resolved, err := s.a.resolveNames(ctx, s.threadID, piece, mapProse)
 			if err != nil {
 				return err
 			}
@@ -1099,120 +1132,226 @@ func platformCode(err error) string {
 // Fence and table tracking, for cutting a streamed reply between messages.
 
 var (
-	fenceLinePattern      = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+	containerPattern      = regexp.MustCompile("^(?:[ \t>]|(?:[-+*]|\\d{1,9}[.)])[ \t])*")
+	itemPattern           = regexp.MustCompile("[^ \t]+[ \t]+")
+	fencePattern          = regexp.MustCompile("^(`{3,}|~{3,})(.*)$")
+	breakPattern          = regexp.MustCompile("^(?:(?:-[ \t]*){3,}|(?:\\*[ \t]*){3,})\r?$")
 	tableRowPattern       = regexp.MustCompile(`^\|.*\|$`)
 	tableSeparatorPattern = regexp.MustCompile(`^\|[\s:]*-+[\s:]*(\|[\s:]*-+[\s:]*)*\|$`)
 )
 
-// openFence is a fenced code block that has not been closed.
-type openFence struct {
-	marker  string // the fence run that opened it, such as "```"
-	opening string // the whole opening line, to reopen it
-}
-
-// fenceTracker follows fenced code blocks line by line, as CommonMark does:
-// a fence closes only on a run of its character at least as long as its
-// opener, with nothing but space after it.
+// fenceTracker follows fenced code blocks line by line wherever they are, also
+// in list items and quotes, to tell code from prose.
 type fenceTracker struct {
-	open *openFence
-}
+	open *openFence // the code block that has not been closed, or nil
 
-// feed takes one complete line, without its newline, and reports whether it
-// opened or closed a fence.
-func (t *fenceTracker) feed(line string) bool {
-	m := fenceLinePattern.FindStringSubmatch(line)
-	if m == nil {
-		return false
-	}
-	marker, info := m[1], m[2]
-	if t.open != nil {
-		if marker[0] == t.open.marker[0] && len(marker) >= len(t.open.marker) && strings.TrimSpace(info) == "" {
-			t.open = nil
-			return true
-		}
-		return false
-	}
-	if marker[0] == '`' && strings.Contains(info, "`") {
-		return false // a backtick fence's info string has no backticks
-	}
-	t.open = &openFence{marker: marker, opening: strings.TrimRight(line, " \t")}
-	return true
+	// quotes is how many block quotes the last line of prose is in, and items
+	// are the columns at which the text of the list items around it starts,
+	// counted from the innermost quote.
+	quotes int
+	items  []int
 }
-
-// codeTracker follows fenced code blocks line by line wherever they are, also
-// in list items and quotes, to tell code from prose. It sees them as the
-// markdown.StreamRenderer does, which commits partial lines of code only.
-type codeTracker struct {
-	marker string // the fence run that opened the block, or ""
-	width  int    // of the list and quote markers before it
-	quotes int    // the block quotes around it, with which it ends
-}
-
-var nestedFencePattern = regexp.MustCompile("^((?:[ \t>]|(?:[-+*]|\\d{1,9}[.)])[ \t])*)(`{3,}|~{3,})(.*)$")
 
 // holds reports whether line, the next one, is code or a fence.
-func (t *codeTracker) holds(line string) bool {
-	if _, ok := t.inside(line); ok {
-		return true
+func (t *fenceTracker) holds(line string) bool {
+	if t.open != nil {
+		if _, ok := t.open.inside(line); ok {
+			return true
+		}
 	}
-	return openedBy(line).marker != ""
+	return t.after(line).open != nil
 }
 
 // feed takes one complete line, without its newline.
-func (t *codeTracker) feed(line string) {
-	text, ok := t.inside(line)
-	switch {
-	case !ok:
-		*t = openedBy(line)
-	case t.closedBy(text):
-		*t = codeTracker{}
+func (t *fenceTracker) feed(line string) { *t = t.after(line) }
+
+// after returns the tracker for what follows line.
+func (t *fenceTracker) after(line string) fenceTracker {
+	next := *t
+	if t.open != nil {
+		if text, ok := t.open.inside(line); ok {
+			if t.open.closedBy(text) {
+				next.open = nil
+			}
+			return next
+		}
+		next.open = nil
 	}
+	if strings.TrimSpace(line) == "" {
+		return next
+	}
+	line = expandTabs(line)
+	containers := containerPattern.FindString(line)
+	quotes := strings.Count(containers, ">")
+	lists := containers[strings.LastIndexByte(containers, '>')+1:]
+	if quotes > 0 {
+		lists = strings.TrimPrefix(lists, " ")
+	}
+	if quotes != t.quotes {
+		next.quotes, next.items = quotes, nil
+	}
+	// The line is in the items whose text starts no further right, and in
+	// those it starts itself.
+	indent := indentation(lists)
+	next.items = slices.DeleteFunc(slices.Clone(next.items), func(column int) bool { return column > indent })
+	text := line[len(containers)-len(lists):]
+	for _, item := range itemPattern.FindAllStringIndex(lists, -1) {
+		if breakPattern.MatchString(text[item[0]:]) {
+			break // a horizontal rule such as "- - -" starts no items
+		}
+		next.items = append(next.items, item[1])
+	}
+
+	m := fencePattern.FindStringSubmatch(line[len(containers):])
+	if m == nil || m[1][0] == '`' && strings.Contains(m[2], "`") {
+		return next // a backtick fence's info string has no backticks
+	}
+	next.open = &openFence{
+		marker: m[1],
+		info:   strings.TrimRight(m[2], " \t\r"),
+		quotes: quotes,
+		indent: strings.Map(func(r rune) rune {
+			if r == '>' {
+				return r
+			}
+			return ' '
+		}, containers),
+	}
+	if n := len(next.items); n > 0 {
+		next.open.column = next.items[n-1]
+	}
+	next.open.maxIndent = max(3, len(lists)-next.open.column)
+	return next
 }
 
-// inside returns line without the markers of the quotes around the open
-// block, and whether there is a block and line is still in it.
-func (t *codeTracker) inside(line string) (string, bool) {
-	for range t.quotes {
+// openFence is a fenced code block that has not been closed.
+type openFence struct {
+	marker string // the fence run that opened it, such as "```"
+	info   string // what follows the marker, such as the language
+	// indent is what stands before the lines of the block, with list markers
+	// as blanks, such as "> " or "   ".
+	indent string
+	quotes int // the block quotes around it, with which it ends
+	column int // where the text of the list item around it starts, or 0
+	// maxIndent is how far from column a closing fence may be: further right
+	// it is code.
+	maxIndent int
+}
+
+// inside returns line without the markers of the quotes around f and with the
+// tabs of its indentation as blanks, and whether line is still in the quotes
+// and in the list item around f.
+func (f *openFence) inside(line string) (string, bool) {
+	line = expandTabs(line)
+	for range f.quotes {
 		rest, ok := strings.CutPrefix(strings.TrimLeft(line, " \t"), ">")
 		if !ok {
 			return "", false
 		}
-		line = rest
+		line = strings.TrimPrefix(rest, " ")
 	}
-	return line, t.marker != ""
+	if strings.TrimSpace(line) != "" && indentation(line) < f.column {
+		return "", false
+	}
+	return line, true
 }
 
-// closedBy reports whether text, a line from inside, closes the block. A
-// fence that is indented too far is code.
-func (t *codeTracker) closedBy(text string) bool {
+// closedBy reports whether text, a line from inside, closes the block.
+func (f *openFence) closedBy(text string) bool {
 	run := strings.Trim(text, " \t\r")
-	return len(text)-len(strings.TrimLeft(text, " ")) <= t.width+3 &&
-		len(run) >= len(t.marker) && strings.Trim(run, t.marker[:1]) == ""
+	return indentation(text)-f.column <= f.maxIndent &&
+		len(run) >= len(f.marker) && strings.Trim(run, f.marker[:1]) == ""
 }
 
-// openedBy returns the tracker for the block that line opens, or the zero
-// tracker if it opens none.
-func openedBy(line string) codeTracker {
-	m := nestedFencePattern.FindStringSubmatch(line)
-	if m == nil || m[2][0] == '`' && strings.Contains(m[3], "`") {
-		return codeTracker{}
+// endsBefore reports whether the block ends with or before line, which comes
+// after a line break.
+func (f *openFence) endsBefore(line string) bool {
+	text, ok := f.inside(line)
+	return !ok || f.closedBy(text)
+}
+
+// expandTabs returns line with the tabs before its text, and between the
+// markers of quotes and list items there, as blanks up to the next multiple of
+// four columns.
+func expandTabs(line string) string {
+	containers := containerPattern.FindString(line)
+	if !strings.Contains(containers, "\t") {
+		return line
 	}
-	return codeTracker{marker: m[2], width: len(m[1]), quotes: strings.Count(m[1], ">")}
+	var out strings.Builder
+	for _, r := range containers {
+		if r == '\t' {
+			out.WriteString("    "[out.Len()%4:])
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	return out.String() + line[len(containers):]
+}
+
+// indentation returns how many blanks line starts with.
+func indentation(line string) int { return len(line) - len(strings.TrimLeft(line, " ")) }
+
+// closing returns the line that closes the block.
+func (f *openFence) closing() string { return f.indent + f.marker }
+
+// opening returns the line that opens the block again in a new message. The
+// lines that follow keep their indentation.
+func (f *openFence) opening() string { return f.reopenedIndent() + f.marker + f.info }
+
+// reopenedIndent is what stands before the block's fence in a new message.
+// Without its list, a fence indented by four columns or more would be a line
+// of code, so then it starts a list item of its own.
+func (f *openFence) reopenedIndent() string {
+	const maxIndent = 3 // of a fence, and blanks after a list marker less one
+	i := strings.LastIndexByte(f.indent, '>') + 1
+	quote, blanks := f.indent[:i], f.indent[i:]
+	if quote != "" {
+		if blanks == "" {
+			return quote
+		}
+		quote, blanks = quote+" ", blanks[1:]
+	}
+	if len(blanks) <= maxIndent {
+		return quote + blanks
+	}
+	before := min(len(blanks)-len("- "), maxIndent)
+	after := min(len(blanks)-before-len("-"), maxIndent+1)
+	return quote + strings.Repeat(" ", before) + "-" + strings.Repeat(" ", after)
 }
 
 // openFenceIn returns the code fence left open at the end of text, or nil.
 func openFenceIn(text string) *openFence {
 	var t fenceTracker
-	for line := range strings.SplitSeq(text, "\n") {
-		t.feed(line)
+	for line := range strings.Lines(text) {
+		t.feed(strings.TrimSuffix(line, "\n"))
 	}
 	return t.open
 }
 
-// closesFence reports whether line, after a line break, closes f.
-func closesFence(f *openFence, line string) bool {
-	t := fenceTracker{open: f}
-	return t.feed(line)
+// mapProse returns md with f applied to each run of lines outside fenced code
+// blocks.
+func mapProse(md string, f func(string) string) string {
+	var out, prose strings.Builder
+	flush := func() {
+		if prose.Len() > 0 {
+			out.WriteString(f(prose.String()))
+			prose.Reset()
+		}
+	}
+	var t fenceTracker
+	for line := range strings.Lines(md) {
+		bare := strings.TrimSuffix(line, "\n")
+		if t.holds(bare) {
+			flush()
+			out.WriteString(line)
+		} else {
+			prose.WriteString(line)
+		}
+		t.feed(bare)
+	}
+	flush()
+	return out.String()
 }
 
 // segmentCutIndex returns where to cut text between two messages: after
