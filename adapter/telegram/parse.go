@@ -392,16 +392,19 @@ func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
 	return att
 }
 
-// maxDownload is the largest file the Bot API lets bots download.
+// maxDownload is the most the adapter downloads. Telegram's own limit for bots
+// is 20 MB: getFile refuses larger files.
 const maxDownload = 25 << 20
 
-// DownloadFile downloads a file by its file ID. Files over 25 MiB, which the
-// Bot API does not serve, return ErrFileTooLarge.
+// DownloadFile downloads a file by its file ID. Files over the 20 MB that
+// Telegram lets bots download return ErrFileTooLarge.
 //
 // See https://core.telegram.org/bots/api#getfile
 func (a *Adapter) DownloadFile(ctx context.Context, fileID string) (io.ReadCloser, error) {
 	var f File
-	if err := a.call(ctx, "getFile", map[string]any{"file_id": fileID}, &f); err != nil {
+	if err := a.call(ctx, "getFile", map[string]any{"file_id": fileID}, &f); fileTooBig(err) {
+		return nil, fmt.Errorf("%w: file %s: %w", ErrFileTooLarge, fileID, err)
+	} else if err != nil {
 		return nil, err
 	}
 	if f.FilePath == "" {

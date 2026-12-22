@@ -46,6 +46,7 @@ func TestMessagesAreReadByDiscordsRules(t *testing.T) {
 
 		// Marks need no white space around them.
 		{"bold beside a word", "**Note:**text", nodes(markdown.P(markdown.B(markdown.T("Note:")), markdown.T("text")))},
+		{"address beside a word", "看https://x.com/a", nodes(markdown.P(markdown.T("看"), markdown.A("https://x.com/a", markdown.T("https://x.com/a"))))},
 		{"bold in Chinese", "请看**（注意）**吧", nodes(markdown.P(markdown.T("请看"), markdown.B(markdown.T("（注意）")), markdown.T("吧")))},
 		{"bold italic", "***a***", nodes(markdown.P(markdown.I(markdown.B(markdown.T("a")))))},
 		{"italic in bold", "**a *b***", nodes(markdown.P(markdown.B(markdown.T("a "), markdown.I(markdown.T("b")))))},

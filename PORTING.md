@@ -455,6 +455,8 @@ Discord, not yet ported or different on purpose:
   invisible description, as Discord refuses an empty embed.
 - Characters escaped in Markdown stay escaped, code that holds backticks stays
   code, images become links, and bold in bold stays bold.
+- The lines of a list item's first block are indented, as Discord ends an item
+  at a line that is not, and a code block's language is cut to its name.
 - Incoming messages are read by a parser that follows Discord's own rules, not
   Markdown's: a quote or a list ends where Discord ends it, `**Note:**text` is
   bold, links lead to http(s) only, code is kept as written, and what Discord
@@ -736,6 +738,9 @@ Notion, not yet ported or different on purpose:
 
 Telegram, not yet ported or different on purpose:
 
+- A link to an address that a message can't link to, such as `mailto:` or
+  `tel:`, is written as "label (address)" in MarkdownV2.
+- A file that Telegram refuses to serve for its size returns `ErrFileTooLarge`.
 - Polling is a blocking `RunPolling(ctx, cfg)` in place of start/stop and
   the automatic webhook-or-polling mode; there is no serverless detection.
   Telegram keeps the update offset, so there is no local checkpoint or

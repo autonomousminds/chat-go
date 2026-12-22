@@ -191,6 +191,7 @@ func TestTruncate(t *testing.T) {
 		{"under the limit", "hello", 100, modePlain, "hello"},
 		{"unpaired markers that fit", "Hello *world* _italic and bold *bold*", 4096, modeMarkdownV2, "Hello *world* _italic and bold *bold*"},
 		{"plain", strings.Repeat("a", 200), 100, modePlain, strings.Repeat("a", 97) + "..."},
+		{"plain, inside a URL", a + " https://example.com/" + strings.Repeat("x", 100), 100, modePlain, a + "..."},
 		{"markdown", strings.Repeat("a", 200), 100, modeMarkdownV2, strings.Repeat("a", 94) + `\.\.\.`},
 		{"plain is not trimmed", "Hello *world* _unclosed", 4096, modePlain, "Hello *world* _unclosed"},
 		{"inside a link URL", a + "[link](https://example.com/" + strings.Repeat("x", 100) + ")", 100, modeMarkdownV2, a + `\.\.\.`},

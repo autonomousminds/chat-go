@@ -22,7 +22,8 @@ var (
 	// with other kinds, files are mixed with attachments, or the message
 	// also has buttons.
 	ErrMediaGroup = errors.New("telegram: files cannot be sent as one album")
-	// ErrFileTooLarge means a file to download is over the 25 MiB limit.
+	// ErrFileTooLarge means a file to download is over the 20 MB
+	// that Telegram lets bots download.
 	ErrFileTooLarge = errors.New("telegram: file is over the download limit")
 	// ErrMessageID means a message ID is not "{chatID}:{messageID}" or
 	// belongs to another chat than its thread.
@@ -83,6 +84,13 @@ func notModified(err error) bool {
 func noText(err error) bool {
 	e, ok := errors.AsType[*APIError](err)
 	return ok && badRequest(e) && strings.Contains(strings.ToLower(e.Description), "there is no text in the message to edit")
+}
+
+// fileTooBig reports whether err is Telegram refusing to serve a file for its
+// size.
+func fileTooBig(err error) bool {
+	e, ok := errors.AsType[*APIError](err)
+	return ok && badRequest(e) && strings.Contains(strings.ToLower(e.Description), "file is too big")
 }
 
 // richUnavailable reports whether err means the Bot API, or the gateway in

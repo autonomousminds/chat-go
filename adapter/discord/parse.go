@@ -201,7 +201,7 @@ func (r reader) inline(src string, i int) ([]markdown.Node, int) {
 			return one(markdown.A(url, r.read(label)...), n)
 		}
 	case 'h', 'H':
-		if n := urlLength(rest); n > 0 && !r.inLink && !isWord(byteBefore(src, i)) {
+		if n := urlLength(rest); n > 0 && !r.inLink {
 			return one(markdown.A(rest[:n], markdown.T(rest[:n])), n)
 		}
 	}
