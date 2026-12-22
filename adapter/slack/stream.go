@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"iter"
 	"log/slog"
 	"regexp"
@@ -34,13 +33,45 @@ type StreamResult struct {
 	Raw any
 }
 
+// StreamOptions are the options of Thread.Stream that only Slack has. Set them
+// as chat.StreamOptions.Platform.
+type StreamOptions struct {
+	// RecipientUserID and RecipientTeamID name the user a stream in a channel
+	// is for. Empty means the author of the message being handled, and that
+	// message's workspace.
+	RecipientUserID string
+	RecipientTeamID string
+	// EndWith are blocks, such as buttons, added to the message when the
+	// stream ends. A stream that falls back to post-and-edit leaves them out.
+	EndWith []Block
+	// SessionStatus is the state the stream leaves the thread's agent session
+	// in, under Config.AgentView. Empty means SessionActive.
+	SessionStatus SessionStatus
+}
+
+// PlatformOptions implements chat.PlatformOptions.
+func (StreamOptions) PlatformOptions() {}
+
+// streamOptions returns Slack's own options in opts.
+func streamOptions(opts chat.PlatformOptions) StreamOptions {
+	switch o := opts.(type) {
+	case StreamOptions:
+		return o
+	case *StreamOptions:
+		if o != nil {
+			return *o
+		}
+	}
+	return StreamOptions{}
+}
+
 // Stream streams a reply with Slack's streaming API (chat.startStream,
 // chat.appendStream and chat.stopStream), which renders text as it arrives
 // and draws task updates and plan titles as native task cards.
 //
 // Slack streams only into a thread, and outside direct messages only to a
-// recipient: opts.RecipientUserID, and opts.RecipientTeamID or else the
-// workspace of the message being handled. Without them, or with
+// recipient: the author of the message being handled, unless opts.Platform is a
+// StreamOptions that names another. Without one, or with
 // Config.DisableNativeStreaming, Stream returns a nil message and leaves
 // streaming to the Chat. If the workspace rejects the first streaming call,
 // the rest of the reply is posted and edited instead.
@@ -54,13 +85,14 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := opts.EndWith.([]Block); opts.EndWith != nil && !ok {
-		return nil, fmt.Errorf("slack: StreamOptions.EndWith is %T, not []slack.Block: %w", opts.EndWith, chat.ErrNotSupported)
+	own := streamOptions(opts.Platform)
+	if m := chat.MessageFrom(ctx); own.RecipientUserID == "" && m != nil && m.ThreadID == threadID {
+		own.RecipientUserID = m.Author.UserID
 	}
-	if opts.RecipientTeamID == "" {
-		opts.RecipientTeamID = recipientTeam(ctx, opts.RecipientUserID)
+	if own.RecipientTeamID == "" {
+		own.RecipientTeamID = recipientTeam(ctx, own.RecipientUserID)
 	}
-	addressed := strings.HasPrefix(id.Channel, "D") || opts.RecipientUserID != "" && opts.RecipientTeamID != ""
+	addressed := strings.HasPrefix(id.Channel, "D") || own.RecipientUserID != "" && own.RecipientTeamID != ""
 	_, unavailable := a.noNativeStreaming.Load(cacheScope(ctx))
 	if id.ThreadTS == "" || !addressed || a.cfg.DisableNativeStreaming || unavailable {
 		return nil, nil
@@ -75,6 +107,7 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 		threadID:   threadID,
 		thread:     id,
 		opts:       opts,
+		own:        own,
 		maxAge:     a.cfg.StreamSegmentMaxAge,
 		interval:   opts.UpdateInterval,
 		structured: true,
@@ -138,6 +171,7 @@ type nativeStream struct {
 	threadID string
 	thread   ThreadID
 	opts     chat.StreamOptions
+	own      StreamOptions // Slack's own of opts
 	maxAge   time.Duration
 	interval time.Duration
 
@@ -222,9 +256,7 @@ func (s *nativeStream) run(ctx context.Context, chunks iter.Seq2[chat.StreamChun
 		return s.abandon(ctx, err)
 	}
 	var blocks []Block
-	if end, ok := s.opts.EndWith.([]Block); ok {
-		blocks = append(blocks, end...)
-	}
+	blocks = append(blocks, s.own.EndWith...)
 	if len(blocks) == 0 && !s.rendered && len(s.fallbackMsgs) == 0 && strings.TrimSpace(s.renderer.Text()) == "" {
 		// There is nothing to show, but the session still ends its turn.
 		if s.a.cfg.AgentView {
@@ -426,11 +458,11 @@ func (s *nativeStream) finish(ctx context.Context, blocks []Block) (*chat.SentMe
 }
 
 // finalStatus is the agent session state a reply leaves.
-func (s *nativeStream) finalStatus() chat.SessionStatus {
-	if s.opts.SessionStatus == "" {
-		return chat.SessionActive
+func (s *nativeStream) finalStatus() SessionStatus {
+	if s.own.SessionStatus == "" {
+		return SessionActive
 	}
-	return s.opts.SessionStatus
+	return s.own.SessionStatus
 }
 
 // flushCommitted sends newly committed text: as a delta on the native
@@ -618,7 +650,7 @@ func (s *nativeStream) moveOn(ctx context.Context, chunks ...map[string]any) err
 func (s *nativeStream) stopWithoutBuffer(ctx context.Context) error {
 	buf := s.seg.buf
 	s.seg.buf = ""
-	_, err := s.stop(ctx, "", nil, nil, chat.SessionProcessing)
+	_, err := s.stop(ctx, "", nil, nil, SessionProcessing)
 	if err != nil && platformCode(err) != errStreamExpired {
 		s.seg.buf = buf
 		return err
@@ -658,11 +690,11 @@ func (s *nativeStream) rotate(ctx context.Context, delta string, cut int) (strin
 		}
 	}
 	age := s.segmentAge()
-	_, err := s.stop(ctx, final, closing, nil, chat.SessionProcessing)
+	_, err := s.stop(ctx, final, closing, nil, SessionProcessing)
 	if code := platformCode(err); err != nil && closing != nil && code != "" && code != errStreamStopped && !segmentEnded(err) && !slices.Contains(maybeApplied, code) {
 		// Slack rejected the task cards; the text is still buffered.
 		s.disableStructured(ctx, "task_update", err)
-		_, err = s.stop(ctx, "", nil, nil, chat.SessionProcessing)
+		_, err = s.stop(ctx, "", nil, nil, SessionProcessing)
 	}
 	if platformCode(err) == errStreamTooLong && s.flushed > s.seg.from {
 		// Slack counts more than we do. What it has so far stays, and the
@@ -888,7 +920,7 @@ func (s *nativeStream) noteTasks(chunks []map[string]any) {
 //
 // Under Config.AgentView, status is the state the agent session is left in:
 // processing between segments of one reply, as the reply goes on.
-func (s *nativeStream) stop(ctx context.Context, text string, chunks []map[string]any, blocks []Block, status chat.SessionStatus) (*streamResponse, error) {
+func (s *nativeStream) stop(ctx context.Context, text string, chunks []map[string]any, blocks []Block, status SessionStatus) (*streamResponse, error) {
 	s.seg.write(text)
 	if s.seg.ts == "" {
 		if err := s.start(ctx, Args{}); err != nil {
@@ -914,11 +946,11 @@ func (s *nativeStream) stop(ctx context.Context, text string, chunks []map[strin
 // start opens the segment's message with chat.startStream.
 func (s *nativeStream) start(ctx context.Context, args Args) error {
 	args["channel"], args["thread_ts"] = s.thread.Channel, s.thread.ThreadTS
-	if s.opts.RecipientUserID != "" {
-		args["recipient_user_id"] = s.opts.RecipientUserID
+	if s.own.RecipientUserID != "" {
+		args["recipient_user_id"] = s.own.RecipientUserID
 	}
-	if s.opts.RecipientTeamID != "" {
-		args["recipient_team_id"] = s.opts.RecipientTeamID
+	if s.own.RecipientTeamID != "" {
+		args["recipient_team_id"] = s.own.RecipientTeamID
 	}
 	if s.opts.TaskDisplay != "" {
 		args["task_display_mode"] = string(s.opts.TaskDisplay)
@@ -1010,7 +1042,7 @@ func (s *nativeStream) flushFallback(ctx context.Context, force bool) error {
 // fallbackResult returns the posted-and-edited reply. A reply with no text
 // returns nil, so the Chat posts its own fallback.
 func (s *nativeStream) fallbackResult(ctx context.Context) (*chat.SentMessage, error) {
-	if len(s.fallbackMsgs) > 0 && (s.opts.FeedbackButtons || s.opts.EndWith != nil) {
+	if len(s.fallbackMsgs) > 0 && (s.opts.FeedbackButtons || s.own.EndWith != nil) {
 		s.log.WarnContext(ctx, "slack: stream-end blocks skipped; the stream fell back to post-and-edit", "channel", s.thread.Channel)
 	}
 	return s.fallbackReply(), nil

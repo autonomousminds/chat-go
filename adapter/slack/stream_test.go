@@ -484,7 +484,7 @@ func TestStreamPostsNoEmptyMessageAtItsEnd(t *testing.T) {
 
 func TestStreamWithoutTextSetsTheSessionStatus(t *testing.T) {
 	b := newTestBot(t, Config{AgentView: true})
-	opts := chat.StreamOptions{SessionStatus: chat.SessionSuspended}
+	opts := chat.StreamOptions{Platform: StreamOptions{SessionStatus: SessionSuspended}}
 	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(""), opts); err != nil {
 		t.Fatal(err)
 	}
@@ -668,7 +668,7 @@ func TestShortReplySurvivesCancellationAtItsEnd(t *testing.T) {
 func TestFallbackLeavesNoEmptyStream(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.respond("chat.stopStream", func(url.Values) any { return map[string]any{"ok": false, "error": "invalid_blocks"} })
-	opts := chat.StreamOptions{EndWith: []Block{{"type": "nonsense"}}}
+	opts := chat.StreamOptions{Platform: StreamOptions{EndWith: []Block{{"type": "nonsense"}}}}
 	sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words("Hello"), opts)
 	if err != nil || sent.ID != "1700000000.000500" {
 		t.Fatalf("sent %+v, %v; want the posted message", sent, err)

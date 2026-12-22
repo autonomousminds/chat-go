@@ -268,7 +268,7 @@ func (t *Thread) PostPlan(ctx context.Context, p *Plan) error {
 	err := p.post(t.adapter, t.id,
 		func(pp PlanPoster, m PlanModel) (*SentMessage, error) { return pp.PostPlan(ctx, t.id, m) },
 		func(m PostableMessage) (*SentMessage, error) { return t.adapter.PostMessage(ctx, t.id, m) })
-	t.finishTyping(ctx, SessionActive)
+	t.finishTyping(ctx, nil)
 	return err
 }
 
