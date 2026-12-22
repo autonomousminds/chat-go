@@ -103,9 +103,11 @@ func (t *Thread) post(ctx context.Context, m PostableMessage) (*PostedMessage, e
 // post a placeholder and edit it as text arrives.
 //
 // The stream ends when chunks ends or yields an error. Cancelling ctx, which
-// AbortTurn does to a handler's context, ends it at the next chunk; chunks
-// must itself stop waiting when ctx is done, as a model client called with
-// ctx does.
+// AbortTurn does to a handler's context, ends it at once, even while chunks
+// is waiting for the next one. chunks runs in a goroutine of its own, which
+// then ends at its next yield, so after a cancelled Stream do not touch what
+// chunks writes to; a model client called with ctx stops waiting by itself.
+// A panic in chunks ends the stream with a *PanicError.
 //
 // When a stream fails after some of it was posted, what arrived stays in the
 // thread and Stream returns that message together with the error.
@@ -130,7 +132,7 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 	}
 	var text strings.Builder // what the adapter was given
 	tapped := func(yield func(StreamChunk, error) bool) {
-		for c, err := range untilDone(ctx, chunks) {
+		for c, err := range t.chat.untilDone(ctx, chunks) {
 			if err == nil {
 				text.WriteString(c.Markdown)
 			}

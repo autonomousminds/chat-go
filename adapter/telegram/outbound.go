@@ -469,10 +469,14 @@ func (a *Adapter) keyboard(m chat.PostableMessage) (*InlineKeyboard, error) {
 }
 
 // EditMessage implements chat.Adapter. Editing a card replaces its
-// buttons; editing anything else removes them.
+// buttons; editing anything else removes them. A message sent with a file has
+// its caption replaced and keeps the file.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	if m.Native != nil {
 		return nil, chat.NotSupported("telegram", "native messages")
+	}
+	if len(m.Files) > 0 || len(m.Attachments) > 0 {
+		return nil, chat.NotSupported("telegram", "files in edits")
 	}
 	thread, err := resolveThreadID(threadID)
 	if err != nil {
@@ -499,14 +503,14 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 
 	var result json.RawMessage
 	unchanged := false
-	edit := func(fields map[string]any) error {
+	edit := func(method string, fields map[string]any) error {
 		p := thread.target()
 		p["message_id"] = id
 		p["reply_markup"] = keyboard
 		for k, v := range fields {
 			p[k] = v
 		}
-		err := a.call(ctx, "editMessageText", p, &result)
+		err := a.call(ctx, method, p, &result)
 		if notModified(err) {
 			unchanged = true // as good as edited
 			return nil
@@ -519,15 +523,23 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 			if pm := mode.botAPI(); pm != "" {
 				fields["parse_mode"] = pm
 			}
-			return edit(fields)
+			return edit("editMessageText", fields)
 		})
 	}
 	if rich != nil {
 		_, err = a.withRichFallback("editMessageText", func() ([]*Message, error) {
-			return nil, edit(map[string]any{"rich_message": map[string]any{"markdown": rich.markdown}})
+			return nil, edit("editMessageText", map[string]any{"rich_message": map[string]any{"markdown": rich.markdown}})
 		}, regular)
 	} else {
 		_, err = regular()
+	}
+	if noText(err) {
+		rich = nil
+		err = withMarkdownFallback(mode, b, func(mode parseMode, text string) error {
+			fields := map[string]any{}
+			addCaption(fields, text, mode)
+			return edit("editMessageCaption", fields)
+		})
 	}
 	if err != nil {
 		return nil, err
@@ -667,7 +679,7 @@ func (a *Adapter) sendDocument(ctx context.Context, thread ThreadID, f chat.File
 		if reply != nil {
 			fields["reply_parameters"] = reply
 		}
-		return a.callForm(ctx, "sendDocument", fields, []formFile{{"document", f.Filename, f.MIMEType, f.Data}}, &out)
+		return a.callForm(ctx, "sendDocument", fields, []formFile{{"document", firstNonEmpty(f.Filename, "file"), f.MIMEType, f.Data}}, &out)
 	})
 	if err != nil {
 		return nil, err
@@ -733,7 +745,7 @@ func (a *Adapter) sendDocumentGroup(ctx context.Context, thread ThreadID, files 
 			return nil, fmt.Errorf("telegram: file %q is over the 50 MiB upload limit", f.Filename)
 		}
 		name := "media" + strconv.Itoa(i)
-		items[i] = groupItem{kind: "document", media: "attach://" + name, file: &formFile{name, f.Filename, f.MIMEType, f.Data}}
+		items[i] = groupItem{kind: "document", media: "attach://" + name, file: &formFile{name, firstNonEmpty(f.Filename, "file-"+strconv.Itoa(i)), f.MIMEType, f.Data}}
 	}
 	return a.sendGroup(ctx, thread, items, b, mode, keyboard, reply)
 }

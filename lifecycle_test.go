@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -91,6 +92,37 @@ func TestPanicsInOtherHandlersAreErrors(t *testing.T) {
 	if got := errs.all(); len(got) != 2 {
 		t.Errorf("OnError got %v, want the reaction's and the task's panic", got)
 	}
+}
+
+// Outside a handler, too, a panic must not end the process.
+func TestPanicsInTheBackgroundAreContained(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		a.TraitsValue.TurnCancellation = true
+		var logged bytes.Buffer
+		state := &panickyState{StateStore: memory.New()}
+		bot, _ := newBotWith(t, a, chat.Config{
+			State:       state,
+			Concurrency: chat.Concurrency{Strategy: chat.Queue},
+			Logger:      slog.New(slog.NewTextHandler(&logged, nil)),
+			OnError:     func(context.Context, error) { panic("OnError") },
+		})
+		bot.OnMessage(nil, func(context.Context, *chat.Thread, *chat.Message) error {
+			state.armed.Store(true)
+			defer state.armed.Store(false)
+			time.Sleep(15 * time.Second)
+			return errPlatform
+		})
+		a.Receive(t.Context(), "test:C1:T1", "hi")
+		time.Sleep(time.Minute)
+		shutdown(t, bot)
+		synctest.Wait() // for the last log line
+		for _, want := range []string{"could not poll turn cancellation", "lock heartbeat failed", "OnError panicked", errPlatform.Error()} {
+			if !strings.Contains(logged.String(), want) {
+				t.Errorf("the log lacks %q:\n%s", want, &logged)
+			}
+		}
+	})
 }
 
 func TestErrorsAreLoggedWithoutOnError(t *testing.T) {
@@ -465,3 +497,21 @@ func (a *closingAdapter) Close(context.Context) error {
 type failingAdapter struct{ *chattest.Adapter }
 
 func (failingAdapter) Initialize(context.Context, chat.Host) error { return errors.New("no token") }
+
+// panickyState is a state store that panics while armed, where a goroutine
+// other than the handler's calls it.
+type panickyState struct {
+	chat.StateStore
+	armed atomic.Bool
+}
+
+func (s *panickyState) ExtendLock(context.Context, *chat.Lock, time.Duration) (bool, error) {
+	panic("ExtendLock")
+}
+
+func (s *panickyState) Get(ctx context.Context, key string) (json.RawMessage, error) {
+	if s.armed.Load() && strings.HasPrefix(key, "abort-turn:") {
+		panic("Get")
+	}
+	return s.StateStore.Get(ctx, key)
+}

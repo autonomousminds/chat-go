@@ -679,7 +679,7 @@ func TestSelectAction(t *testing.T) {
 func TestClientLeaves(t *testing.T) {
 	b := newTestBot(t, Config{})
 	ctx, cancel := context.WithCancel(t.Context())
-	var yielded int
+	var yielded atomic.Int32 // the stream may end before its source does
 	var streamErr error
 	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
 		_, streamErr = th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
@@ -687,7 +687,7 @@ func TestClientLeaves(t *testing.T) {
 				if i == 2 {
 					cancel()
 				}
-				yielded++
+				yielded.Add(1)
 				if !yield(chat.TextChunk("x"), nil) {
 					return
 				}
@@ -699,8 +699,8 @@ func TestClientLeaves(t *testing.T) {
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	b.chat.Webhook("web").ServeHTTP(w, r)
-	if yielded > 3 || !errors.Is(streamErr, context.Canceled) {
-		t.Errorf("yielded %d, error %v", yielded, streamErr)
+	if yielded.Load() > 3 || !errors.Is(streamErr, context.Canceled) {
+		t.Errorf("yielded %d, error %v", yielded.Load(), streamErr)
 	}
 }
 

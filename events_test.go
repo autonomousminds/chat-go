@@ -905,6 +905,19 @@ func TestErrorText(t *testing.T) {
 	}
 }
 
+func TestCustomEmojiWinsASharedForm(t *testing.T) {
+	custom := map[chat.Emoji]chat.EmojiFormats{
+		"deploy": {Slack: []string{"rocket"}, Unicode: []string{"✅"}},
+		"arrive": {Slack: []string{"Rocket"}},
+	}
+	for range 50 { // map order must not matter
+		r := chat.NewEmojiResolver(custom)
+		if u, s := r.FromUnicode("✅"), r.FromSlack("rocket"); u != "deploy" || s != "deploy" {
+			t.Fatalf("resolved to %q and %q, want deploy", u, s)
+		}
+	}
+}
+
 func TestEmoji(t *testing.T) {
 	r := chat.NewEmojiResolver(map[chat.Emoji]chat.EmojiFormats{
 		"parrot":             {Slack: []string{"Party_Parrot"}, Unicode: []string{"🦜"}},

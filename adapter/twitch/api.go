@@ -261,7 +261,10 @@ func (a *Adapter) requestToken(ctx context.Context, what string, form map[string
 		if res.StatusCode == http.StatusTooManyRequests {
 			return fail("%w", &chat.RateLimitError{RetryAfter: retryAfter(res.Header, now), Err: fmt.Errorf("HTTP %d %s", res.StatusCode, e.Message)})
 		}
-		return fail("HTTP %d %s (check the client ID, client secret and refresh token)", res.StatusCode, e.Message)
+		if res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnauthorized {
+			return fail("HTTP %d %s: %w", res.StatusCode, e.Message, tokenstore.ErrRejected)
+		}
+		return fail("HTTP %d %s (check the client ID and client secret)", res.StatusCode, e.Message)
 	}
 	var tok struct {
 		AccessToken  string `json:"access_token"`

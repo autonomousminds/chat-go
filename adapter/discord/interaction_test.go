@@ -183,7 +183,9 @@ func TestListThreadsReadsEveryArchivedPage(t *testing.T) {
 		var out any
 		switch r.URL.Path {
 		case "/guilds/111/threads/active":
-			out = map[string]any{"threads": []any{}}
+			active := archived("0", "2026-12-01T00:00:00Z")
+			active["last_message_id"] = "1452000000000000000"
+			out = map[string]any{"threads": []any{active}}
 		case "/channels/222/threads/archived/public":
 			if r.URL.Query().Get("before") == "" {
 				out = map[string]any{"threads": []any{archived("1", "2026-12-02T00:00:00Z"), archived("2", "2026-12-01T00:00:00Z")}, "has_more": true}
@@ -206,12 +208,15 @@ func TestListThreadsReadsEveryArchivedPage(t *testing.T) {
 		}
 		for _, th := range page.Threads {
 			ids = append(ids, th.ID)
+			if th.ID == "discord:111:222:0" && th.LastReplyAt.UnixMilli() != 1452000000000000000>>22+1420070400000 {
+				t.Errorf("last reply at %v, want when the last message was sent", th.LastReplyAt)
+			}
 		}
 		if cursor = page.NextCursor; cursor == "" {
 			break
 		}
 	}
-	if !slices.Equal(ids, []string{"discord:111:222:1", "discord:111:222:2", "discord:111:222:3"}) {
+	if !slices.Equal(ids, []string{"discord:111:222:0", "discord:111:222:1", "discord:111:222:2", "discord:111:222:3"}) {
 		t.Errorf("threads %q", ids)
 	}
 }

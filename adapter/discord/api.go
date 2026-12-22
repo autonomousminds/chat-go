@@ -112,7 +112,7 @@ func (a *Adapter) callWithFiles(ctx context.Context, op, method, path string, as
 	}
 	for i, f := range files {
 		h := textproto.MIMEHeader{}
-		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="files[%d]"; filename=%q`, i, f.name))
+		h.Set("Content-Disposition", multipart.FileContentDisposition(fmt.Sprintf("files[%d]", i), f.name))
 		h.Set("Content-Type", firstNonEmpty(f.mimeType, "application/octet-stream"))
 		part, err := w.CreatePart(h)
 		if err != nil {

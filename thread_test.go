@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -176,23 +177,47 @@ func TestFallbackStreamSurvivesFailingEdits(t *testing.T) {
 	}
 }
 
-func TestFallbackStreamSaysWhatArrived(t *testing.T) {
-	a := newFullAdapter()
-	a.noStreaming = true
-	bot, _ := newFullBot(t, a, chat.Config{StreamingUpdateInterval: time.Millisecond})
-	chunks := func(yield func(string, error) bool) {
-		if !yield("One.\n\n", nil) {
-			return
-		}
-		waitFor(t, func() bool { return len(a.Edits()) > 0 })
-		a.mu.Lock()
-		a.editErr = errPlatform
-		a.mu.Unlock()
-		yield("Two.", nil)
-	}
-	sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(chunks), chat.StreamOptions{})
-	if !errors.Is(err, errPlatform) || sent == nil || strings.TrimSpace(sent.Text) != "One." {
-		t.Errorf("Stream = %+v, %v; want the text that was shown and the error", sent, err)
+// A platform may refuse the last edit for good, as Slack does when the reply
+// has become longer than a message. The reply is then posted instead.
+func TestStreamWhoseLastEditFails(t *testing.T) {
+	limited := &chat.RateLimitError{RetryAfter: time.Hour}
+	for name, tt := range map[string]struct {
+		editErr, postErr error
+		posts, deletes   int
+		text             string
+		partSent         bool
+	}{
+		"too long":     {errPlatform, nil, 2, 1, "One.\n\nTwo.", false},
+		"rate limited": {limited, nil, 1, 0, "One.", false},
+		"all fails":    {errPlatform, errStore, 2, 0, "One.", false},
+		"part sent":    {errPlatform, errStore, 2, 0, "One.", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newFullAdapter()
+			a.noStreaming, a.nothingSent = true, !tt.partSent
+			bot, _ := newFullBot(t, a, chat.Config{StreamingUpdateInterval: time.Millisecond})
+			chunks := func(yield func(string, error) bool) {
+				if !yield("One.\n\n", nil) {
+					return
+				}
+				waitFor(t, func() bool { return len(a.Edits()) > 0 })
+				a.mu.Lock()
+				a.editErr, a.sendErr = tt.editErr, tt.postErr
+				a.mu.Unlock()
+				yield("Two.", nil)
+			}
+			sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(chunks), chat.StreamOptions{})
+			if sent == nil || strings.TrimSpace(sent.Text) != tt.text || a.postCalls != tt.posts || len(a.Deletes()) != tt.deletes {
+				t.Fatalf("Stream = %+v after %d posts and %d deletes", sent, a.postCalls, len(a.Deletes()))
+			}
+			if tt.deletes > 0 {
+				if err != nil || a.Deletes()[0] == sent.ID {
+					t.Errorf("error %v, deleted %v; want only the first message deleted", err, a.Deletes())
+				}
+			} else if !errors.Is(err, tt.editErr) || !errors.Is(err, tt.postErr) && tt.postErr != nil {
+				t.Errorf("error = %v, want why each attempt failed", err)
+			}
+		})
 	}
 }
 
@@ -256,6 +281,65 @@ func TestMissingFeedbackButtonsDoNotFailTheStream(t *testing.T) {
 	sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(oneChunk("Done.")), chat.StreamOptions{Placeholder: &none, FeedbackButtons: true})
 	if err != nil || sent == nil || sent.Text != "Done." || !errors.Is(errors.Join(errs.all()...), errPlatform) {
 		t.Errorf("Stream = %+v, %v, reported %v; want success, and the failure reported", sent, err, errs.all())
+	}
+}
+
+func TestStreamStopsWhileTheProducerIsBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, native := range []bool{true, false} {
+			a := newFullAdapter()
+			a.noStreaming, a.partial = !native, true
+			bot, _ := newFullBot(t, a, chat.Config{})
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			ended := false
+			chunks := func(yield func(string, error) bool) {
+				defer func() { ended = true }()
+				if yield("Half", nil) {
+					time.Sleep(time.Second) // a client that does not know ctx
+					if yield(" more", nil) {
+						t.Error("the producer was asked for more")
+					}
+				}
+			}
+			start := time.Now()
+			sent, err := thread(t, bot, "test:C1:T1").Stream(ctx, chat.TextChunks(chunks), chat.StreamOptions{})
+			if d := time.Since(start); d != 50*time.Millisecond || !errors.Is(err, context.DeadlineExceeded) || sent == nil || sent.Text != "Half" {
+				t.Errorf("native %v: Stream = %+v, %v after %v; want the text so far at the deadline", native, sent, err, d)
+			}
+			shutdown(t, bot)
+			if !ended {
+				t.Errorf("native %v: Shutdown did not wait for the producer", native)
+			}
+		}
+	})
+}
+
+func TestPanicInAStreamIsItsError(t *testing.T) {
+	producer := func(yield func(string, error) bool) {
+		if yield("Half", nil) {
+			panic("producer")
+		}
+	}
+	slow := func(yield func(string, error) bool) {
+		yield("Half", nil)
+		time.Sleep(20 * time.Millisecond)
+	}
+	for name, tt := range map[string]struct {
+		chunks    iter.Seq2[string, error]
+		editPanic any
+	}{
+		"producer": {producer, nil},
+		"edit":     {slow, "edit"},
+	} {
+		a := newFullAdapter()
+		a.noStreaming, a.editPanic = true, tt.editPanic
+		bot, _ := newFullBot(t, a, chat.Config{StreamingUpdateInterval: time.Millisecond})
+		sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(tt.chunks), chat.StreamOptions{})
+		p, ok := errors.AsType[*chat.PanicError](err)
+		if !ok || p.Value != name || sent == nil {
+			t.Errorf("%s: Stream = %+v, %v; want the message and a *PanicError", name, sent, err)
+		}
 	}
 }
 
@@ -795,6 +879,7 @@ type fullAdapter struct {
 	stopTypingErr error
 	partial       bool // a failed Stream returns what it sent
 	postCalls     int
+	editPanic     any // EditMessage panics with it
 }
 
 type openedModal struct {
@@ -852,6 +937,9 @@ func (a *fullAdapter) EditMessage(ctx context.Context, threadID, messageID strin
 	a.editCalls++
 	err := a.editErr
 	a.mu.Unlock()
+	if a.editPanic != nil {
+		panic(a.editPanic)
+	}
 	if err != nil {
 		return nil, err
 	}

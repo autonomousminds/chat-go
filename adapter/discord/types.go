@@ -95,6 +95,7 @@ type Channel struct {
 	MemberCount      int    `json:"member_count,omitempty"`
 	MessageCount     int    `json:"message_count,omitempty"`
 	TotalMessageSent int    `json:"total_message_sent,omitempty"`
+	LastMessageID    string `json:"last_message_id,omitempty"`
 	ThreadMetadata   *struct {
 		ArchiveTimestamp string `json:"archive_timestamp,omitempty"`
 	} `json:"thread_metadata,omitempty"`
@@ -133,8 +134,9 @@ type Reaction struct {
 	GuildID   string  `json:"guild_id,omitempty"`
 	Member    *Member `json:"member,omitempty"`
 	Emoji     struct {
-		ID   string `json:"id,omitempty"`
-		Name string `json:"name,omitempty"`
+		ID       string `json:"id,omitempty"`
+		Name     string `json:"name,omitempty"`
+		Animated bool   `json:"animated,omitempty"`
 	} `json:"emoji"`
 
 	// User, Thread and ChannelType are added by a Gateway forwarder.
@@ -218,6 +220,9 @@ const (
 
 // maxContentLength is the most characters a message's content holds.
 const maxContentLength = 2000
+
+// maxThreadName is the most characters a thread's name holds.
+const maxThreadName = 100
 
 // CommandData is the data of an application command interaction.
 type CommandData struct {

@@ -17,6 +17,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
@@ -659,11 +660,18 @@ type fakeTelegram struct {
 	richOK  bool
 	fail    map[string]apiFailure
 	updates func(offset float64) string
+	// captioned are the IDs of messages sent with a file, which have a
+	// caption in place of text.
+	captioned map[int]bool
 }
 
+// apiCall is a call the bot made: its JSON body, or the fields of its form
+// with those that hold JSON decoded.
 type apiCall struct {
 	Method string
 	JSON   map[string]any
+	// Files are the names of the uploaded files, by form field.
+	Files map[string]string
 }
 
 type apiFailure struct {
@@ -672,7 +680,7 @@ type apiFailure struct {
 }
 
 func newFakeTelegram(t *testing.T) *fakeTelegram {
-	f := &fakeTelegram{fail: map[string]apiFailure{}}
+	f := &fakeTelegram{fail: map[string]apiFailure{}, captioned: map[int]bool{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		method, ok := strings.CutPrefix(r.URL.Path, "/botbot-token/")
 		if !ok {
@@ -680,9 +688,7 @@ func newFakeTelegram(t *testing.T) *fakeTelegram {
 			_, _ = io.WriteString(w, `{"ok":false,"error_code":404,"description":"Not Found"}`)
 			return
 		}
-		call := apiCall{Method: method}
-		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &call.JSON)
+		call := readCall(t, method, r)
 		result, failure := f.handle(call)
 		if failure != nil {
 			w.WriteHeader(failure.status)
@@ -717,6 +723,9 @@ func (f *fakeTelegram) handle(call apiCall) (string, *apiFailure) {
 			return "", &failure
 		}
 	}
+	if description := refusal(call); description != "" {
+		return "", &apiFailure{http.StatusBadRequest, "Bad Request: " + description}
+	}
 	switch call.Method {
 	case "getMe":
 		return `{"id":999,"is_bot":true,"first_name":"Bot","username":"test_bot"}`, nil
@@ -741,7 +750,22 @@ func (f *fakeTelegram) handle(call apiCall) (string, *apiFailure) {
 		return `{"id":"conn","user":{"id":7,"is_bot":false,"first_name":"Shop"},"user_chat_id":7,"date":1,"is_enabled":true,"rights":{"can_reply":true}}`, nil
 	case "sendMessage":
 		return f.sent(call, call.JSON["text"].(string)), nil
+	case "sendDocument", "sendPhoto", "sendVideo", "sendAudio":
+		f.captioned[f.nextID+1] = true
+		return f.sent(call, ""), nil
+	case "sendMediaGroup":
+		var sent []string
+		for range call.JSON["media"].([]any) {
+			f.captioned[f.nextID+1] = true
+			sent = append(sent, f.sent(call, ""))
+		}
+		return "[" + strings.Join(sent, ",") + "]", nil
+	case "editMessageCaption":
+		return f.message(call, int(call.JSON["message_id"].(float64)), ""), nil
 	case "editMessageText":
+		if f.captioned[int(call.JSON["message_id"].(float64))] {
+			return "", &apiFailure{http.StatusBadRequest, "Bad Request: there is no text in the message to edit"}
+		}
 		text, ok := call.JSON["text"].(string)
 		if !ok {
 			if !f.richOK {
@@ -753,6 +777,83 @@ func (f *fakeTelegram) handle(call apiCall) (string, *apiFailure) {
 	default:
 		return "true", nil
 	}
+}
+
+// readCall reads a call's JSON or multipart body. As the Bot API does, it
+// takes a part without a file name for a field, not a file.
+func readCall(t *testing.T, method string, r *http.Request) apiCall {
+	call := apiCall{Method: method, JSON: map[string]any{}, Files: map[string]string{}}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &call.JSON)
+		return call
+	}
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		t.Errorf("%s: %v", method, err)
+		return call
+	}
+	for name, values := range r.MultipartForm.Value {
+		call.JSON[name] = values[0]
+		var v any
+		if name != "chat_id" && name != "caption" && json.Unmarshal([]byte(values[0]), &v) == nil {
+			call.JSON[name] = v
+		}
+	}
+	for name, files := range r.MultipartForm.File {
+		call.Files[name] = files[0].Filename
+	}
+	return call
+}
+
+// refusal returns why the Bot API would refuse a call, or "": text that is
+// blank, too long or not valid MarkdownV2, or a file that is missing.
+func refusal(call apiCall) string {
+	text, limit := call.JSON["text"], MessageLimit
+	switch call.Method {
+	case "sendMessage", "sendMessageDraft":
+		if s, ok := text.(string); !ok || strings.TrimSpace(s) == "" {
+			return "message text is empty"
+		}
+	case "sendRichMessage", "sendRichMessageDraft":
+		if s := call.JSON["rich_message"].(map[string]any)["markdown"].(string); strings.TrimSpace(s) == "" {
+			return "rich message is empty"
+		}
+	case "sendDocument":
+		if call.JSON["document"] == nil && call.Files["document"] == "" {
+			return "there is no document in the request"
+		}
+	}
+	if caption, ok := call.JSON["caption"]; ok {
+		text, limit = caption, CaptionLimit
+	}
+	if media, ok := call.JSON["media"].([]any); ok {
+		for _, item := range media {
+			m := item.(map[string]any)
+			if name, ok := strings.CutPrefix(m["media"].(string), "attach://"); ok && call.Files[name] == "" {
+				return "file attached to the request is missing"
+			}
+			if d := refusal(apiCall{JSON: m}); d != "" {
+				return d
+			}
+		}
+	}
+	s, ok := text.(string)
+	if !ok {
+		return ""
+	}
+	if call.JSON["parse_mode"] == "MarkdownV2" {
+		var err error
+		if s, _, err = parseV2(s); err != nil {
+			return err.Error()
+		}
+	}
+	switch {
+	case utf16.Len(s) > limit:
+		return "message is too long"
+	case strings.TrimSpace(s) == "":
+		return "message text is empty"
+	}
+	return ""
 }
 
 // sent answers a send with the message it made.

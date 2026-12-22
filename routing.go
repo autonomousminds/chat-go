@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 )
 
@@ -185,12 +186,12 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 			if err := sleep(ctx, cc.Debounce); err != nil {
 				return err
 			}
-			return c.drainQueue(ctx, hb, a, lockKey)
+			return c.drainQueue(ctx, hb, a, lockKey, true)
 		default:
 			if err := c.dispatchLocked(ctx, hb, a, threadID, m, nil); err != nil {
 				c.reportError(ctx, err)
 			}
-			return c.drainQueue(ctx, hb, a, lockKey)
+			return c.drainQueue(ctx, hb, a, lockKey, false)
 		}
 	})
 }
@@ -198,12 +199,49 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 // withQueue is withLock for a lock whose queue fn empties. A message that is
 // queued after fn has found the queue empty, but before the lock is free,
 // has nobody to handle it, so withQueue looks again once the lock is free.
+// It also takes the lock again for messages that fn could not handle before
+// it lost the lock.
 func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock, fn func(*heartbeat) error) error {
+	lockKey := lock.ID
 	for {
-		if err := c.withLock(ctx, lock, fn); err != nil {
+		var left []*Message
+		err := c.withLock(ctx, lock, func(hb *heartbeat) error {
+			defer func() { left = hb.unhandled }()
+			return fn(hb)
+		})
+		if len(left) > 0 {
+			if err != nil {
+				c.reportError(ctx, err)
+			}
+			lock, err = c.waitForLock(ctx, lockKey)
+			if ctx.Err() != nil {
+				err = errors.Join(context.Cause(ctx), c.requeue(ctx, lockKey, left))
+				if lock != nil { // it came just before the end
+					err = errors.Join(err, c.state.ReleaseLock(context.WithoutCancel(ctx), lock))
+				}
+				return err
+			}
+			if err != nil {
+				// Better answered without the lock than not at all.
+				hb := unlocked()
+				c.dispatchBatch(ctx, hb, a, left)
+				err = fmt.Errorf("chat: locking %s again: %w", lockKey, err)
+				if len(hb.unhandled) > 0 {
+					err = errors.Join(err, c.requeue(ctx, lockKey, hb.unhandled))
+				}
+				return err
+			}
+			fn = func(hb *heartbeat) error {
+				if c.dispatchBatch(ctx, hb, a, left); len(hb.unhandled) > 0 {
+					return nil
+				}
+				return c.drain(ctx, hb, a, s, lockKey)
+			}
+			continue
+		}
+		if err != nil {
 			return err
 		}
-		lockKey := lock.ID
 		depth, err := c.state.QueueDepth(ctx, lockKey)
 		if err != nil || depth == 0 {
 			return err
@@ -215,12 +253,49 @@ func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock,
 	}
 }
 
+// requeue puts messages back in the queue when Shutdown has cancelled ctx,
+// for another process or the next start to handle. They go behind those that
+// were queued meanwhile: taking these out to restore the order could lose
+// them if the store is slow. So a thread's handler may get the older message
+// as the newest, with the newer one in Thread.Skipped.
+func (c *Chat) requeue(ctx context.Context, lockKey string, messages []*Message) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	cc := c.cfg.Concurrency
+	depth, err := c.state.QueueDepth(ctx, lockKey)
+	errs := []error{err}
+	for _, m := range messages {
+		now := time.Now()
+		e := QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(cc.QueueEntryTTL + cc.Debounce)}
+		if _, err := c.state.Enqueue(ctx, lockKey, e, max(cc.MaxQueueSize, depth)+len(messages)); err != nil {
+			errs = append(errs, fmt.Errorf("chat: queueing message %s again: %w", m.ID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// waitForLock takes the lock on lockKey as soon as it is free.
+func (c *Chat) waitForLock(ctx context.Context, lockKey string) (*Lock, error) {
+	for {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		lock, err := c.state.AcquireLock(ctx, lockKey, lockTTL)
+		if err != nil || lock != nil {
+			return lock, err
+		}
+		if err := sleep(ctx, time.Second); err != nil {
+			return nil, err
+		}
+	}
+}
+
 // drain handles the messages in the queue the way s does.
 func (c *Chat) drain(ctx context.Context, hb *heartbeat, a Adapter, s Strategy, lockKey string) error {
 	if s == Debounce {
 		return c.debounceLoop(ctx, hb, a, lockKey)
 	}
-	return c.drainQueue(ctx, hb, a, lockKey)
+	return c.drainQueue(ctx, hb, a, lockKey, false)
 }
 
 // acquireLock takes the lock on lockKey in a "chat.acquireLock" span.
@@ -243,7 +318,9 @@ func (c *Chat) enqueue(ctx context.Context, a Adapter, s Strategy, lockKey strin
 	now := time.Now()
 	ttl := c.cfg.Concurrency.QueueEntryTTL
 	if s != Queue {
-		ttl += c.cfg.Concurrency.Debounce // the wait itself must not make a message stale
+		// The wait itself must not make a message stale. dequeueAll takes
+		// this off again for a message that had no wait.
+		ttl += c.cfg.Concurrency.Debounce
 	}
 	depth, err := c.state.Enqueue(ctx, lockKey, QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(ttl)}, c.cfg.Concurrency.MaxQueueSize)
 	if err == nil {
@@ -253,14 +330,17 @@ func (c *Chat) enqueue(ctx context.Context, a Adapter, s Strategy, lockKey strin
 }
 
 // drainQueue handles queued messages until the queue is empty, a batch at a
-// time.
-func (c *Chat) drainQueue(ctx context.Context, hb *heartbeat, a Adapter, lockKey string) error {
+// time. Waited says that the first batch had the wait of Burst.
+func (c *Chat) drainQueue(ctx context.Context, hb *heartbeat, a Adapter, lockKey string, waited bool) error {
 	for !hb.lost() {
-		pending, err := c.dequeueAll(ctx, a, lockKey)
+		pending, err := c.dequeueAll(ctx, a, lockKey, waited)
 		if err != nil || len(pending) == 0 {
 			return err
 		}
-		c.dispatchBatch(ctx, hb, a, pending)
+		if c.dispatchBatch(ctx, hb, a, pending); len(hb.unhandled) > 0 {
+			return nil
+		}
+		waited = false
 	}
 	c.log.WarnContext(ctx, "chat: stopped draining the queue after losing the lock", "lock", lockKey)
 	return nil
@@ -272,13 +352,14 @@ func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockK
 	var batch []*Message
 	for {
 		if err := sleep(ctx, c.cfg.Concurrency.Debounce); err != nil {
+			hb.unhandled = batch
 			return err
 		}
 		if len(batch) == 0 && hb.lost() {
 			c.log.WarnContext(ctx, "chat: stopped debouncing after losing the lock", "lock", lockKey)
 			return nil
 		}
-		pending, err := c.dequeueAll(ctx, a, lockKey)
+		pending, err := c.dequeueAll(ctx, a, lockKey, true)
 		if err != nil {
 			if len(batch) == 0 {
 				return err
@@ -300,27 +381,41 @@ func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockK
 		}
 		c.dispatchBatch(ctx, hb, a, batch)
 		batch = nil
+		if hb.lost() || len(hb.unhandled) > 0 {
+			return nil // without another wait, so that withQueue can go on
+		}
 	}
 }
 
 // dispatchBatch runs a turn for each thread that has messages in batch,
 // which is not empty: the thread's newest message, with its others as
-// Skipped. Under LockChannel a queue holds the messages of several threads.
+// Skipped. Under LockChannel a queue holds the messages of several threads;
+// if one thread's turn outlives the lock or ctx, it leaves the others' messages
+// in hb.unhandled.
 func (c *Chat) dispatchBatch(ctx context.Context, hb *heartbeat, a Adapter, batch []*Message) {
-	for i, m := range batch {
-		if len(sameThread(batch[i+1:], m.ThreadID)) > 0 {
-			continue // not the newest of its thread
-		}
-		if err := c.dispatchLocked(ctx, hb, a, m.ThreadID, m, sameThread(batch[:i], m.ThreadID)); err != nil {
+	for len(batch) > 0 {
+		newest := slices.IndexFunc(batch, func(m *Message) bool {
+			all := sameThread(batch, m.ThreadID)
+			return m == all[len(all)-1]
+		})
+		m := batch[newest]
+		if err := c.dispatchLocked(ctx, hb, a, m.ThreadID, m, sameThread(batch[:newest], m.ThreadID)); err != nil {
 			c.reportError(ctx, err)
+		}
+		batch = slices.DeleteFunc(batch, func(o *Message) bool { return o.ThreadID == m.ThreadID })
+		if len(batch) > 0 && (hb.lost() || ctx.Err() != nil) {
+			hb.unhandled = batch
+			return
 		}
 	}
 }
 
 // dequeueAll empties the queue and returns its unexpired messages, oldest
 // first. What it took is no longer in the queue, so when the store fails
-// part-way it reports the error and returns the messages it has.
-func (c *Chat) dequeueAll(ctx context.Context, a Adapter, lockKey string) ([]*Message, error) {
+// part-way it reports the error and returns the messages it has. Waited says
+// whether the messages had the wait of Debounce or Burst, which their time to
+// live does not count.
+func (c *Chat) dequeueAll(ctx context.Context, a Adapter, lockKey string, waited bool) ([]*Message, error) {
 	var out []*Message
 	for {
 		e, err := c.state.Dequeue(ctx, lockKey)
@@ -338,7 +433,7 @@ func (c *Chat) dequeueAll(ctx context.Context, a Adapter, lockKey string) ([]*Me
 		if e.Message == nil {
 			continue
 		}
-		if time.Now().After(e.ExpiresAt) {
+		if now := time.Now(); now.After(e.ExpiresAt) || !waited && now.Sub(e.EnqueuedAt) > c.cfg.Concurrency.QueueEntryTTL {
 			c.log.InfoContext(ctx, "chat: queued message expired", "thread", e.Message.ThreadID, "message", e.Message.ID)
 			continue
 		}
@@ -364,7 +459,11 @@ func (c *Chat) handleConcurrent(ctx context.Context, a Adapter, threadID string,
 func (c *Chat) dispatchLocked(ctx context.Context, hb *heartbeat, a Adapter, threadID string, m *Message, skipped []*Message) error {
 	hb.startTurn()
 	defer hb.endTurn()
-	return c.dispatch(ctx, a, threadID, m, skipped)
+	// The handlers' panics are errors already. This is for the state store's,
+	// which must not keep the messages behind this one from being handled.
+	return guard(ctx, func(ctx context.Context) error {
+		return c.dispatch(ctx, a, threadID, m, skipped)
+	})
 }
 
 // dispatch runs the message handlers for one turn, with a context that

@@ -3,8 +3,10 @@ package chat
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"time"
 )
@@ -77,7 +79,11 @@ func (c *Chat) watchAbort(ctx context.Context, t *turn) {
 			return
 		case <-tick.C:
 		}
-		v, err := c.state.Get(ctx, abortTurnKey(t.threadID))
+		var v json.RawMessage
+		err := guard(ctx, func(ctx context.Context) (err error) {
+			v, err = c.state.Get(ctx, abortTurnKey(t.threadID))
+			return err
+		})
 		if err != nil {
 			if ctx.Err() == nil {
 				c.log.WarnContext(ctx, "chat: could not poll turn cancellation", "thread", t.threadID, "error", err)
@@ -114,6 +120,16 @@ type heartbeat struct {
 	overdue  chan struct{} // has a value when the lock should be extended at once
 	until    atomic.Int64  // when the lock lapses unless extended, in Unix nanoseconds
 	turn     atomic.Int64  // when the running handler started, or 0 when none is
+
+	unhandled []*Message // dequeued before the lock was lost or the work cancelled
+}
+
+// unlocked returns a heartbeat without a lock, for handlers that run even
+// though there is no way to get one.
+func unlocked() *heartbeat {
+	hb := &heartbeat{}
+	hb.until.Store(math.MaxInt64)
+	return hb
 }
 
 // startTurn restarts the clock of Concurrency.MaxLockLifetime, which limits
@@ -179,7 +195,11 @@ func (c *Chat) beat(ctx context.Context, lock *Lock, hb *heartbeat) {
 			continue // the next handler may still start in time
 		}
 		asked := time.Now() // the store may be slow to answer
-		ok, err := c.state.ExtendLock(context.WithoutCancel(ctx), lock, lockTTL)
+		ok := false
+		err := guard(context.WithoutCancel(ctx), func(ctx context.Context) (err error) {
+			ok, err = c.state.ExtendLock(ctx, lock, lockTTL)
+			return err
+		})
 		switch {
 		case err == nil && ok:
 			hb.until.Store(asked.Add(lockTTL).UnixNano())

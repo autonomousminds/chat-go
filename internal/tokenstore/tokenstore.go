@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -40,9 +41,13 @@ type Store struct {
 	// State returns the state store. It is called on each use, so the
 	// Store can be built before the adapter is initialized.
 	State func() (chat.StateStore, error)
+	// Go, when set, runs a background task that the Chat waits for when it
+	// shuts down, as chat.Host's Go does. A caller that gives up leaves such
+	// a task behind, so that the program does not exit before the new token
+	// is saved.
+	Go func(ctx context.Context, task func(context.Context) error)
 	// Refresh obtains a new token. current is the latest known token, whose
-	// RefreshToken it can use. Its context outlives the caller's, since a
-	// refresh that is cut off loses the refresh token the provider rotated.
+	// RefreshToken it can use. Its context outlives the caller's.
 	Refresh func(ctx context.Context, current Token) (Token, error)
 
 	// Initial is the token to start from when none is stored, such as a
@@ -58,6 +63,8 @@ type Store struct {
 	// Expire saves the token with a time to live that ends when it expires.
 	Expire bool
 
+	// mu guards the fields below. It is never held during a refresh or a
+	// call to the state store.
 	mu     sync.Mutex
 	token  Token
 	loaded bool
@@ -67,6 +74,8 @@ type Store struct {
 	// unsaved is set when a new token could not be saved; the next call
 	// saves it again.
 	unsaved bool
+	// renewal is the one in progress, if any.
+	renewal *renewal
 }
 
 // Timing of refreshes.
@@ -81,28 +90,87 @@ const (
 )
 
 // AccessToken returns a usable access token, from memory, the state store
-// or a refresh.
+// or a refresh. Callers share the work of getting one, which goes on when a
+// caller's context ends: a refresh that is cut off loses the refresh token
+// the provider rotated.
 func (s *Store) AccessToken(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	if s.usable(s.token) && s.loaded && !s.unsaved {
+		defer s.mu.Unlock()
+		return s.token.AccessToken, nil
+	}
+	c := s.renewal
+	if c == nil {
+		c = &renewal{done: make(chan struct{})}
+		s.renewal = c
+		go s.renew(context.WithoutCancel(ctx), c)
+	}
+	s.mu.Unlock()
+	select {
+	case <-c.done:
+		return c.token, c.err
+	case <-ctx.Done():
+		if s.Go != nil {
+			s.Go(ctx, c.wait)
+		}
+		return "", ctx.Err()
+	}
+}
+
+// Invalidate drops an access token the provider refused, so the next call
+// refreshes it. A refusal of an older token leaves a newer one in place.
+func (s *Store) Invalidate(accessToken string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.loaded {
-		stored, err := s.load(ctx)
-		if err != nil {
-			return "", err
-		}
-		s.token, s.loaded = s.Initial, true
-		if stored != nil {
-			s.token = *stored
-		}
+	s.rejected = accessToken
+	if s.token.AccessToken == accessToken {
+		s.token.AccessToken, s.token.ExpiresAt = "", time.Time{}
 	}
-	if s.usable(s.token) {
-		if s.unsaved {
-			if err := s.save(ctx, s.token); err != nil {
-				return "", err
-			}
-			s.unsaved = false
+}
+
+// renewal is the work of getting a usable token, shared by the callers that
+// wait for it. token and err are set before done is closed.
+type renewal struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
+// wait returns when the renewal is over or ctx ends.
+func (c *renewal) wait(ctx context.Context) error {
+	select {
+	case <-c.done: // its error went to the callers
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+// renew gets a usable token for the callers waiting on c. It runs on a
+// goroutine of its own, so a panic, such as one in Refresh, becomes their
+// error instead of ending the program.
+func (s *Store) renew(ctx context.Context, c *renewal) {
+	ctx, cancel := context.WithTimeout(ctx, waitTime+refreshTime)
+	defer cancel()
+	defer func() {
+		if v := recover(); v != nil {
+			c.token, c.err = "", &chat.PanicError{Value: v, Stack: debug.Stack()}
 		}
-		return s.token.AccessToken, nil
+		s.mu.Lock()
+		s.renewal = nil
+		s.mu.Unlock()
+		close(c.done)
+	}()
+	c.token, c.err = s.obtain(ctx)
+}
+
+// obtain returns a usable token from memory, the state store or a refresh.
+func (s *Store) obtain(ctx context.Context) (string, error) {
+	token, err := s.current(ctx)
+	if token != "" || err != nil {
+		return token, err
 	}
 	state, err := s.State()
 	if err != nil {
@@ -135,37 +203,60 @@ func (s *Store) AccessToken(ctx context.Context) (string, error) {
 	}
 }
 
-// Invalidate drops an access token the provider refused, so the next call
-// refreshes it. A refusal of an older token leaves a newer one in place.
-func (s *Store) Invalidate(accessToken string) {
+// current returns the token in memory, read from the state store the first
+// time, or "" when it is not usable. A token that could not be saved is
+// saved first.
+func (s *Store) current(ctx context.Context) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.rejected = accessToken
-	if s.token.AccessToken == accessToken {
-		s.token.AccessToken, s.token.ExpiresAt = "", time.Time{}
+	loaded := s.loaded
+	s.mu.Unlock()
+	if !loaded {
+		stored, err := s.load(ctx)
+		if err != nil {
+			return "", err
+		}
+		token := s.Initial
+		if stored != nil {
+			token = *stored
+		}
+		s.mu.Lock()
+		s.token, s.loaded = token, true
+		s.mu.Unlock()
 	}
+	s.mu.Lock()
+	token, usable, unsaved := s.token, s.usable(s.token), s.unsaved
+	s.mu.Unlock()
+	if !usable {
+		return "", nil
+	}
+	if unsaved {
+		if err := s.save(ctx, token); err != nil {
+			return "", err
+		}
+		s.setUnsaved(false)
+	}
+	return token.AccessToken, nil
 }
 
 // refreshLocked refreshes the token while holding the state lock.
 func (s *Store) refreshLocked(ctx context.Context) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTime)
+	ctx, cancel := context.WithTimeout(ctx, refreshTime)
 	defer cancel()
 	// Another instance may have finished just before the lock.
+	if token, ok, err := s.adoptStored(ctx); err != nil || ok {
+		return token, err
+	}
 	stored, err := s.load(ctx)
 	if err != nil {
 		return "", err
 	}
-	if stored != nil && s.usable(*stored) {
-		s.token = *stored
-		return stored.AccessToken, nil
-	}
+	s.mu.Lock()
 	current := s.token
-	if stored != nil && stored.RefreshToken != "" {
+	// The refresh that could not be saved used up the stored refresh token.
+	if stored != nil && stored.RefreshToken != "" && !s.unsaved {
 		current = *stored
 	}
+	s.mu.Unlock()
 	token, err := s.Refresh(ctx, current)
 	if err != nil {
 		// An instance that does not take the lock, such as one running the
@@ -184,25 +275,38 @@ func (s *Store) refreshLocked(ctx context.Context) (string, error) {
 	if token.RefreshToken == "" {
 		token.RefreshToken = current.RefreshToken
 	}
-	s.token, s.rejected = token, ""
+	s.mu.Lock()
+	s.token, s.rejected, s.unsaved = token, "", true
+	s.mu.Unlock()
 	if err := s.save(ctx, token); err != nil {
-		s.unsaved = true
 		return "", err
 	}
-	s.unsaved = false
+	s.setUnsaved(false)
 	return token.AccessToken, nil
 }
 
 // adoptStored uses the stored token when it is usable.
 func (s *Store) adoptStored(ctx context.Context) (string, bool, error) {
 	stored, err := s.load(ctx)
-	if err != nil || stored == nil || !s.usable(*stored) {
+	if err != nil || stored == nil {
 		return "", false, err
 	}
-	s.token = *stored
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.usable(*stored) {
+		return "", false, nil
+	}
+	s.token, s.unsaved = *stored, false
 	return stored.AccessToken, true, nil
 }
 
+func (s *Store) setUnsaved(unsaved bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unsaved = unsaved
+}
+
+// usable reports whether t can be used. The caller holds mu.
 func (s *Store) usable(t Token) bool {
 	return t.AccessToken != "" && t.AccessToken != s.rejected && time.Until(t.ExpiresAt) > Margin
 }
