@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"cmp"
 	"regexp"
 	"strconv"
 	"strings"
@@ -88,7 +89,9 @@ func (a *Adapter) awardName(e chat.Emoji) string {
 	if name, ok := awardNames[e]; ok {
 		return name
 	}
-	return a.emoji.Slack(e)
+	// Config.Emoji holds Slack's names, such as "+1".
+	name := a.emoji.Slack(e)
+	return cmp.Or(awardNames[wellKnown.FromSlack(name)], name)
 }
 
 // awardOfCharacter is GitLab's name of the characters whose well-known emoji
