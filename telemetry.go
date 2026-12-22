@@ -81,7 +81,14 @@ func (c *Chat) trace(ctx context.Context, name string, attrs []slog.Attr, op fun
 		return op(ctx)
 	}
 	ctx, span := c.cfg.Telemetry.StartSpan(ctx, name, attrs...)
+	returned := false
+	defer func() {
+		if !returned {
+			span.End(true) // op panicked
+		}
+	}()
 	err := op(ctx)
+	returned = true
 	var result []slog.Attr
 	if describe != nil {
 		result = describe(err)

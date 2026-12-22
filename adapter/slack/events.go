@@ -1,7 +1,6 @@
 package slack
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -421,11 +420,7 @@ func (a *Adapter) attachment(ctx context.Context, f file, teamID string) chat.At
 			if hasToken {
 				fetchCtx = WithToken(fetchCtx, token)
 			}
-			data, err := a.client.fetchFile(fetchCtx, f.URLPrivate)
-			if err != nil {
-				return nil, err
-			}
-			return io.NopCloser(bytes.NewReader(data)), nil
+			return a.client.fetchFile(fetchCtx, f.URLPrivate)
 		}
 	}
 	return att

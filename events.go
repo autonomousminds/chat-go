@@ -21,6 +21,10 @@ type ReactionEvent struct {
 	Added    bool
 	User     Author
 	Raw      any
+	// DeliveryID identifies this delivery of the event. When an adapter sets
+	// it, an event with an ID seen before is dropped, so a webhook that the
+	// platform sends again does not run handlers twice.
+	DeliveryID string
 }
 
 // MessageDeletedEvent is a message deletion. Platforms rarely send the
@@ -57,6 +61,8 @@ type ActionEvent struct {
 	TriggerID string
 	User      Author
 	Raw       any
+	// DeliveryID is as in ReactionEvent.
+	DeliveryID string
 
 	openModal func(m *card.Modal) (string, error)
 }
@@ -157,6 +163,8 @@ type SlashCommandEvent struct {
 	TriggerID string
 	User      Author
 	Raw       any
+	// DeliveryID is as in ReactionEvent.
+	DeliveryID string
 
 	openModal func(m *card.Modal) (string, error)
 }

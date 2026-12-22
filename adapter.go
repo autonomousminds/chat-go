@@ -33,7 +33,7 @@ type Adapter interface {
 	// has learnt it.
 	BotUserID() string
 
-	// Initialize is called once by NewChat before any other method. The
+	// Initialize is called once by New before any other method. The
 	// adapter keeps host to deliver the events it receives.
 	Initialize(ctx context.Context, host Host) error
 	// ServeHTTP handles the platform's webhook requests. Mount it with
@@ -43,7 +43,9 @@ type Adapter interface {
 	// ChannelID returns the ID of the channel that holds threadID.
 	ChannelID(threadID string) (string, error)
 
-	// PostMessage posts m to the thread and returns the sent message.
+	// PostMessage posts m to the thread and returns the sent message. When m
+	// is sent as several messages and a later one fails, it returns the last
+	// one sent together with the error.
 	PostMessage(ctx context.Context, threadID string, m PostableMessage) (*SentMessage, error)
 	// EditMessage replaces the content of a message the bot sent.
 	EditMessage(ctx context.Context, threadID, messageID string, m PostableMessage) (*SentMessage, error)
@@ -328,6 +330,10 @@ type TraitsReporter interface {
 // is generated. Without it, the Chat posts a message and edits it as text
 // arrives. Stream returns a nil message and a nil error, without reading
 // chunks, to leave a stream it cannot handle to the Chat in the same way.
+//
+// When chunks yields an error, or a call to the platform fails, Stream
+// leaves the text that arrived in the thread, finished as far as the
+// platform is concerned, and returns that message together with the error.
 type Streamer interface {
 	Stream(ctx context.Context, threadID string, chunks iter.Seq2[StreamChunk, error], opts StreamOptions) (*SentMessage, error)
 }
@@ -419,7 +425,7 @@ type TypingStopper interface {
 }
 
 // Mentioner is implemented by adapters with their own mention syntax. The
-// default is "@" + userID.
+// default is "<@" + userID + ">".
 type Mentioner interface {
 	MentionUser(userID string) string
 }
