@@ -104,6 +104,8 @@ The core differs from the TypeScript SDK in these ways:
   (`dedupe:<channel ID>:<message ID>`), because Slack's and Teams' message IDs
   repeat across channels. While a Go and a TypeScript bot share a store, both
   could handle the same message.
+- A link to a message can still fetch it after the message was queued or stored.
+  In TypeScript `fetchMessage` is gone then.
 - `queueEntryTtlMs` does not count the wait of `debounce` and `burst`.
 - A message queued just after another got the lock counts as the newer of the
   two.

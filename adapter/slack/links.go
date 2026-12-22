@@ -52,6 +52,13 @@ func (a *Adapter) links(ev *event) []chat.LinkPreview {
 	return links
 }
 
+// RehydrateLink implements chat.LinkRehydrater: it restores FetchMessage for a
+// link to a Slack message.
+func (a *Adapter) RehydrateLink(link chat.LinkPreview) chat.LinkPreview {
+	link.FetchMessage = a.messageFetcher(link.URL)
+	return link
+}
+
 // bodyLinks returns the addresses that a message's own text links to, in order
 // and without repeats.
 func bodyLinks(ev *event) []string {

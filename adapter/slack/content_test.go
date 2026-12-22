@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -320,6 +321,9 @@ func TestSlackLinksFetchTheirMessage(t *testing.T) {
 		}
 		if m.ID != "1700000000.000100" || m.ThreadID != "slack:C7:"+tt.thread {
 			t.Errorf("%s: message %s in %s", tt.url, m.ID, m.ThreadID)
+		}
+		if stored := b.adapter.RehydrateLink(chat.LinkPreview{URL: link.URL}); stored.FetchMessage == nil {
+			t.Errorf("%s: no FetchMessage after storing", tt.url)
 		}
 	}
 	if link := New(Config{}).links(&event{Text: "<https://x.com/archives/C7/p1700000000000100>"})[0]; link.FetchMessage != nil {

@@ -539,6 +539,38 @@ func TestShutdownPutsMessagesBackUnderTheLock(t *testing.T) {
 	}
 }
 
+// A message loses the functions of its links in the store.
+func TestQueuedMessageCanFetchItsLinks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &linkAdapter{Adapter: chattest.New("test")}
+		bot, state := newBotWith(t, a, chat.Config{Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		var got []string
+		bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, m *chat.Message) error {
+			for _, link := range m.Links {
+				linked, err := link.FetchMessage(ctx)
+				if err != nil {
+					return err
+				}
+				got = append(got, linked.Text)
+			}
+			return nil
+		})
+		queued := &chat.Message{ID: "queued", ThreadID: "test:C1:T1", Links: []chat.LinkPreview{{URL: "https://a.com"}}}
+		e := chat.QueueEntry{Message: queued, EnqueuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute)}
+		if _, err := state.Enqueue(t.Context(), "test:C1:T1", e, 10); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		if err := a.Host().ProcessMessage(t.Context(), a, "test:C1:T1", &chat.Message{ID: "next", ThreadID: "test:C1:T1"}); err != nil {
+			t.Fatal(err)
+		}
+		shutdown(t, bot)
+		if !slices.Equal(got, []string{"message at https://a.com"}) {
+			t.Errorf("fetched %q", got)
+		}
+	})
+}
+
 // Platforms can deliver messages out of order. Queue handles them as they
 // came in.
 func TestQueueKeepsTheOrderOfArrival(t *testing.T) {
@@ -739,6 +771,16 @@ type hookedRestore struct {
 func (s *hookedRestore) RestoreQueue(ctx context.Context, id string, entries []chat.QueueEntry) error {
 	s.before()
 	return s.Store.RestoreQueue(ctx, id, entries)
+}
+
+// linkAdapter is an adapter whose links all point to messages.
+type linkAdapter struct{ *chattest.Adapter }
+
+func (a *linkAdapter) RehydrateLink(l chat.LinkPreview) chat.LinkPreview {
+	l.FetchMessage = func(context.Context) (*chat.Message, error) {
+		return &chat.Message{Text: "message at " + l.URL}, nil
+	}
+	return l
 }
 
 // hookedDepth is a state store that calls before when asked for the depth of

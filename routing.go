@@ -723,6 +723,13 @@ func (c *Chat) rehydrate(a Adapter, m *Message) *Message {
 			}
 		}
 	}
+	if r, ok := a.(LinkRehydrater); ok {
+		for i, link := range m.Links {
+			if link.FetchMessage == nil {
+				m.Links[i] = r.RehydrateLink(link)
+			}
+		}
+	}
 	if m.ReplyTo != nil {
 		m.ReplyTo = c.rehydrate(a, m.ReplyTo)
 	}
