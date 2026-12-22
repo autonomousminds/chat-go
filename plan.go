@@ -224,7 +224,7 @@ func (p *Plan) edit(ctx context.Context) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.posted.messageID = editedID(sent, at.messageID)
+	p.posted.threadID, p.posted.messageID = afterEdit(sent, at.threadID, at.messageID)
 	return nil
 }
 

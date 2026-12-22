@@ -185,7 +185,8 @@ func (t *Thread) Reply(ctx context.Context, target *Message, m PostableMessage) 
 // message instead and reports usedDM. Otherwise it returns an error wrapping
 // ErrNotSupported.
 func (t *Thread) PostEphemeral(ctx context.Context, userID string, m PostableMessage, fallbackToDM bool) (sent *SentMessage, usedDM bool, err error) {
-	if err := m.validate(); err != nil {
+	m, err = m.normalize()
+	if err != nil {
 		return nil, false, err
 	}
 	if p, ok := t.adapter.(EphemeralPoster); ok {
@@ -223,10 +224,11 @@ func (t *Thread) Schedule(ctx context.Context, m PostableMessage, at time.Time) 
 	if !ok {
 		return nil, NotSupported(t.adapter.Name(), "scheduled messages")
 	}
-	if err := m.validate(); err != nil {
+	m, err := m.normalize()
+	if err != nil {
 		return nil, err
 	}
-	m, err := t.chat.withCallbacks(ctx, m, t.callbackScope(), time.Until(at))
+	m, err = t.chat.withCallbacks(ctx, m, t.callbackScope(), time.Until(at))
 	if err != nil {
 		return nil, err
 	}
@@ -451,7 +453,8 @@ func (p *PostedMessage) Edit(ctx context.Context, m PostableMessage) (*PostedMes
 	if err != nil {
 		return nil, err
 	}
-	edited := p.thread.sentMessage(&SentMessage{ID: editedID(sent, p.ID), ThreadID: p.ThreadID}, m, p.ReplyTo)
+	threadID, id := afterEdit(sent, p.ThreadID, p.ID)
+	edited := p.thread.sentMessage(&SentMessage{ID: id, ThreadID: threadID}, m, p.ReplyTo)
 	edited.Metadata = MessageMetadata{DateSent: p.Metadata.DateSent, Edited: true, EditedAt: time.Now()}
 	return &PostedMessage{Message: *edited, thread: p.thread}, nil
 }
@@ -487,7 +490,8 @@ func (t *Thread) Posted(m *Message) *PostedMessage { return &PostedMessage{Messa
 
 // prepare checks m and makes the callbacks of its buttons work.
 func (t *Thread) prepare(ctx context.Context, m PostableMessage) (PostableMessage, error) {
-	if err := m.validate(); err != nil {
+	m, err := m.normalize()
+	if err != nil {
 		return m, err
 	}
 	return t.chat.withCallbacks(ctx, m, t.callbackScope(), 0)
@@ -586,16 +590,19 @@ func deleteMessage(ctx context.Context, a Adapter, threadID, messageID string) e
 	return d.DeleteMessage(ctx, threadID, messageID)
 }
 
-// editedID is the ID of the message id after an edit that returned sent.
-func editedID(sent *SentMessage, id string) string {
+// afterEdit returns the thread and ID of a message after an edit that
+// returned sent. They belong together: a platform that gives the message a new
+// ID may only know that ID in the thread it names with it.
+func afterEdit(sent *SentMessage, threadID, id string) (newThreadID, newID string) {
 	if sent == nil || sent.ID == "" {
-		return id
+		return threadID, id
 	}
-	return sent.ID
+	return cmp.Or(sent.ThreadID, threadID), sent.ID
 }
 
-// validate checks that m says something.
-func (m PostableMessage) validate() error {
+// normalize returns m without a body that says nothing, such as a CardBody
+// with a nil Card, or an error if that leaves nothing to send.
+func (m PostableMessage) normalize() (PostableMessage, error) {
 	empty := false
 	switch b := m.Body.(type) {
 	case nil:
@@ -611,10 +618,14 @@ func (m PostableMessage) validate() error {
 	case NativeBody:
 		empty = b.Message == nil
 	}
-	if empty && len(m.Files) == 0 {
-		return errors.New("chat: a PostableMessage needs a Body or Files")
+	if !empty {
+		return m, nil
 	}
-	return nil
+	if len(m.Files) == 0 {
+		return m, errors.New("chat: a PostableMessage needs a Body or Files")
+	}
+	m.Body = nil
+	return m, nil
 }
 
 // content returns the plain text and Markdown tree of m.

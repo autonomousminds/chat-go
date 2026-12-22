@@ -140,10 +140,26 @@ func (t *Thread) fallbackStream(ctx context.Context, chunks iter.Seq2[StreamChun
 	if s.failed != nil {
 		err = errors.Join(err, s.failed)
 	}
-	// Write the final text even when the stream failed or was cancelled
-	// part-way, so the reader sees what arrived; the error is still returned.
-	return s.finish(context.WithoutCancel(ctx), err)
+	if err == nil && ctx.Err() != nil && !canEdit {
+		err = context.Cause(ctx)
+	}
+	switch {
+	case err != nil:
+		// Write the text even when the stream failed or was cancelled
+		// part-way, so the reader sees what arrived; the error is still
+		// returned.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), abandonTimeout)
+		defer cancel()
+	case canEdit:
+		// Part of the reply is showing, so it must be completed.
+		ctx = context.WithoutCancel(ctx)
+	}
+	return s.finish(ctx, err)
 }
+
+// abandonTimeout bounds showing the text of a stream that failed.
+const abandonTimeout = 30 * time.Second
 
 // editedStream is a reply streamed by editing one message.
 type editedStream struct {
@@ -329,7 +345,7 @@ func (s *editedStream) edit(ctx context.Context, m PostableMessage) error {
 	if err != nil {
 		return err
 	}
-	s.msg.ID = editedID(sent, s.msg.ID)
+	s.msg.ThreadID, s.msg.ID = afterEdit(sent, s.msg.ThreadID, s.msg.ID)
 	return nil
 }
 
