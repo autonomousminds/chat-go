@@ -73,21 +73,40 @@ func Benchmark(b *testing.B, newStore func(b *testing.B) chat.StateStore) {
 			}
 		})
 	}
+	b.Run("ParallelTurns", func(b *testing.B) {
+		s := newStore(b)
+		var workers atomic.Int64
+		b.SetParallelism(16) // more messages at once than CPUs, as in a busy bot
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			worker := workers.Add(1)
+			for i := 0; pb.Next(); i++ {
+				if err := turn(b.Context(), s, fmt.Sprint("slack:C1:", worker), i); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	})
 }
 
 // benchTurn is what handling one message in a quiet thread asks of the store.
 func benchTurn(ctx context.Context, s chat.StateStore, i int) error {
-	if _, err := s.SetIfNotExists(ctx, fmt.Sprint("dedupe:", i), json.RawMessage("true"), time.Minute); err != nil {
+	return turn(ctx, s, "slack:C1:1", i)
+}
+
+func turn(ctx context.Context, s chat.StateStore, thread string, i int) error {
+	if _, err := s.SetIfNotExists(ctx, fmt.Sprint("dedupe:", thread, ":", i), json.RawMessage("true"), time.Minute); err != nil {
 		return err
 	}
-	lock, err := s.AcquireLock(ctx, "slack:C1:1", time.Minute)
+	lock, err := s.AcquireLock(ctx, thread, time.Minute)
 	if err != nil {
 		return err
 	}
-	if _, err := s.IsSubscribed(ctx, "slack:C1:1"); err != nil {
+	if _, err := s.IsSubscribed(ctx, thread); err != nil {
 		return err
 	}
-	if _, err := s.QueueDepth(ctx, "slack:C1:1"); err != nil {
+	if _, err := s.QueueDepth(ctx, thread); err != nil {
 		return err
 	}
 	return s.ReleaseLock(ctx, lock)

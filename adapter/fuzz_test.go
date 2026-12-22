@@ -186,7 +186,11 @@ func signedReceivers() map[string]*receiver {
 	return map[string]*receiver{
 		"discord": {
 			adapter: discord.New(discord.Config{BotToken: "t", ApplicationID: "1", PublicKey: hex.EncodeToString(public), HTTPClient: c}),
-			sign: func(h http.Header, _ string, body []byte) {
+			sign: func(h http.Header, event string, body []byte) {
+				if event == "forwarded" { // by a process that holds the Gateway connection
+					h.Set("X-Discord-Gateway-Token", "t")
+					return
+				}
 				h.Set("X-Signature-Timestamp", "1")
 				h.Set("X-Signature-Ed25519", hex.EncodeToString(ed25519.Sign(private, append([]byte("1"), body...))))
 			},
@@ -194,6 +198,8 @@ func signedReceivers() map[string]*receiver {
 				`{"type":1}`,
 				`{"type":2,"id":"1","token":"t","application_id":"1","channel_id":"2","guild_id":"3","member":{"user":{"id":"4","username":"ann"}},"data":{"name":"ask","options":[{"name":"q","type":3,"value":"hi"}]}}`,
 				`{"type":3,"id":"1","token":"t","channel_id":"2","message":{"id":"5"},"user":{"id":"4"},"data":{"component_type":3,"custom_id":"pick\nv","values":["a"]}}`,
+			}, "forwarded": {
+				`{"type":"GATEWAY_MESSAGE_CREATE","data":{"id":"5","channel_id":"2","content":"hi","author":{"id":"4","username":"ann"}}}`,
 			}},
 			threads: []string{"discord:1:2", "discord:1:2:3", "discord:@me:2"},
 		},
@@ -270,7 +276,7 @@ func signedReceivers() map[string]*receiver {
 				h.Set("X-Notion-Signature", "sha256="+hexMAC("v", body))
 			},
 			seeds: map[string][]string{"": {
-				`{"id":"e","type":"comment.created","timestamp":"2026-01-02T03:04:05Z","workspace_id":"w","authors":[{"id":"u","type":"person"}],"entity":{"id":"c","type":"comment"},"data":{"page_id":"11111111-1111-1111-1111-111111111111","parent":{"id":"11111111-1111-1111-1111-111111111111","type":"page"}}}`,
+				`{"id":"e","type":"comment.created","timestamp":"2026-01-02T03:04:05Z","workspace_id":"w","authors":[{"id":"u","type":"person"}],"entity":{"id":"22222222-2222-2222-2222-222222222222","type":"comment"},"data":{"page_id":"11111111-1111-1111-1111-111111111111","parent":{"id":"11111111-1111-1111-1111-111111111111","type":"page"}}}`,
 			}},
 			threads: []string{"notion:11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222"},
 		},

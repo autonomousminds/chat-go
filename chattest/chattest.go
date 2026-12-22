@@ -46,6 +46,7 @@ type Adapter struct {
 	reactions []string
 	typing    []string
 	history   map[string][]*chat.Message
+	failures  []error
 }
 
 // Post is a message the bot posted or an edit it made.
@@ -101,6 +102,14 @@ func (a *Adapter) Host() chat.Host {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.host
+}
+
+// FailNext makes the platform refuse the bot's next posts and edits, one for
+// each error. A nil error lets that call through.
+func (a *Adapter) FailNext(errs ...error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.failures = append(a.failures, errs...)
 }
 
 // Posts returns the messages the bot posted, in order.
@@ -176,6 +185,9 @@ func (a *Adapter) IsDM(threadID string) bool {
 func (a *Adapter) PostMessage(_ context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.failure(); err != nil {
+		return nil, err
+	}
 	a.seq++
 	id := fmt.Sprintf("sent%d", a.seq)
 	a.posts = append(a.posts, Post{ThreadID: threadID, MessageID: id, Message: m})
@@ -186,6 +198,9 @@ func (a *Adapter) PostMessage(_ context.Context, threadID string, m chat.Postabl
 func (a *Adapter) EditMessage(_ context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.failure(); err != nil {
+		return nil, err
+	}
 	a.edits = append(a.edits, Post{ThreadID: threadID, MessageID: messageID, Message: m})
 	return &chat.SentMessage{ID: messageID, ThreadID: threadID}, nil
 }
@@ -241,6 +256,16 @@ func (a *Adapter) StartTyping(_ context.Context, threadID string, opts chat.Typi
 
 // RenderMarkdown implements chat.Adapter.
 func (a *Adapter) RenderMarkdown(root *markdown.Root) string { return markdown.String(root) }
+
+// failure takes the next error of FailNext. The caller holds a.mu.
+func (a *Adapter) failure() error {
+	if len(a.failures) == 0 {
+		return nil
+	}
+	err := a.failures[0]
+	a.failures = a.failures[1:]
+	return err
+}
 
 func (a *Adapter) message(id, threadID string, author chat.Author, text string) *chat.Message {
 	author.IsMe = author.UserID == a.BotUserID()
