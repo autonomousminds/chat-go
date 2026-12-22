@@ -266,7 +266,7 @@ func (a *Adapter) serveSlashCommand(ctx context.Context, w http.ResponseWriter, 
 		if u := a.lookupUser(ctx, host, userID); u != nil {
 			e.User.UserName, e.User.FullName = u.DisplayName, u.RealName
 		}
-		host.ProcessSlashCommand(ctx, e)
+		_ = host.ProcessSlashCommand(ctx, e) // a failure went to Config.OnError
 		return nil
 	})
 	w.WriteHeader(http.StatusOK)

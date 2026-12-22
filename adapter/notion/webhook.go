@@ -192,6 +192,5 @@ func (a *Adapter) onCommentCreated(ctx context.Context, host chat.Host, ev *Webh
 		return err
 	}
 	thread := ThreadID{PageID: page, DiscussionID: c.DiscussionID}.String()
-	host.ProcessMessage(ctx, a, thread, a.message(c, thread, ev))
-	return nil
+	return host.ProcessMessage(ctx, a, thread, a.message(c, thread, ev))
 }

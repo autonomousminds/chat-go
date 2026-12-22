@@ -37,6 +37,26 @@ func TestPollingConfirmsTheLastUpdatesWhenStopped(t *testing.T) {
 	}
 }
 
+// An update the Chat did not take is fetched again.
+func TestPollingRepeatsAnUpdateTheChatRefused(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.onError = func(error) {} // the refusal is reported too
+	if err := b.chat.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b.api.updates = func(float64) string {
+		return `[{"update_id":100,"message":` + groupMessage(1, "@test_bot one") + `}]`
+	}
+	if err := b.adapter.RunPolling(t.Context(), PollingConfig{}); !errors.Is(err, chat.ErrShutdown) {
+		t.Fatalf("RunPolling: %v", err)
+	}
+	for _, poll := range b.api.callsTo("getUpdates") {
+		if poll.JSON["offset"] == float64(101) {
+			t.Error("update 100 was confirmed")
+		}
+	}
+}
+
 func TestPollingSkipsAnUpdateItCannotRead(t *testing.T) {
 	b := newTestBot(t, Config{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
