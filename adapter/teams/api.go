@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -151,11 +150,7 @@ func responseError(op string, resp *http.Response, data []byte) error {
 		perr.Err = errors.New(body.Error.Message)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		var after time.Duration
-		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
-			after = time.Duration(s) * time.Second
-		}
-		return &chat.RateLimitError{RetryAfter: after, Err: perr}
+		return &chat.RateLimitError{RetryAfter: retry.After(resp.Header.Get("Retry-After"), time.Now()), Err: perr}
 	}
 	return perr
 }

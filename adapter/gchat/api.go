@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -60,16 +59,22 @@ const (
 // call makes a JSON request to base + path and decodes the response into
 // out, when out is not nil.
 func (a *Adapter) call(ctx context.Context, as identity, op, method, base, path string, query url.Values, body, out any) error {
-	token, err := a.accessToken(ctx, as)
-	if err != nil {
-		return err
-	}
+	token := func(ctx context.Context) (string, error) { return a.accessToken(ctx, as) }
 	return a.callWith(ctx, token, op, method, base, path, query, body, out)
 }
 
-// callWith is call with the given access token.
-func (a *Adapter) callWith(ctx context.Context, token, op, method, base, path string, query url.Values, body, out any) error {
-	data, err := a.request(ctx, token, op, method, base, path, query, body)
+// callWith is call with the access token that token returns. It waits out
+// rate limits, and asks for the token again after each wait.
+func (a *Adapter) callWith(ctx context.Context, token func(context.Context) (string, error), op, method, base, path string, query url.Values, body, out any) error {
+	var data []byte
+	err := retry.Do(ctx, func(ctx context.Context) error {
+		t, err := token(ctx)
+		if err != nil {
+			return err
+		}
+		data, err = a.request(ctx, t, op, method, base, path, query, body)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -82,17 +87,9 @@ func (a *Adapter) callWith(ctx context.Context, token, op, method, base, path st
 	return nil
 }
 
-// request makes a request, waiting out rate limits, and returns its response
-// body, or an error for a response that is not a success.
-func (a *Adapter) request(ctx context.Context, token, op, method, base, path string, query url.Values, body any) (data []byte, err error) {
-	err = retry.Do(ctx, func(ctx context.Context) error {
-		data, err = a.requestOnce(ctx, token, op, method, base, path, query, body)
-		return err
-	})
-	return data, err
-}
-
-func (a *Adapter) requestOnce(ctx context.Context, token, op, method, base, path string, query url.Values, body any) ([]byte, error) {
+// request makes a request once and returns its response body, or an error for
+// a response that is not a success.
+func (a *Adapter) request(ctx context.Context, token, op, method, base, path string, query url.Values, body any) ([]byte, error) {
 	target := base + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
@@ -152,11 +149,7 @@ func responseError(op string, resp *http.Response, data []byte) error {
 		e.Message = strings.TrimSpace(string(data[:min(len(data), 500)]))
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		var after time.Duration
-		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
-			after = time.Duration(s) * time.Second
-		}
-		return &chat.RateLimitError{RetryAfter: after, Err: e}
+		return &chat.RateLimitError{RetryAfter: retry.After(resp.Header.Get("Retry-After"), time.Now()), Err: e}
 	}
 	return e
 }

@@ -185,10 +185,7 @@ func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
 	}
 	// A direct message between the app and one user is set up by that
 	// user, with no memberships.
-	token, err := a.tokens.token(ctx, userScopes, user.Email)
-	if err != nil {
-		return "", err
-	}
+	token := func(ctx context.Context) (string, error) { return a.tokens.token(ctx, userScopes, user.Email) }
 	body := map[string]any{"space": map[string]any{"spaceType": "DIRECT_MESSAGE", "singleUserBotDm": true}}
 	var created Space
 	if err := a.callWith(ctx, token, "spaces.setup", http.MethodPost, a.api, "/v1/spaces:setup", nil, body, &created); err != nil {

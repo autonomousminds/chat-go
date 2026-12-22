@@ -581,6 +581,11 @@ func TestListingADirectMessageKeepsItsThreadID(t *testing.T) {
 
 func TestRateLimitIsWaitedOut(t *testing.T) {
 	b := newTestBot(t, Config{})
+	tokens := 0
+	b.adapter.tokens.custom = func(context.Context, []string, string) (string, error) {
+		tokens++
+		return "token", nil
+	}
 	calls := 0
 	b.api.answer = func(w http.ResponseWriter, _ apiCall) bool {
 		if calls++; calls > 1 {
@@ -592,6 +597,9 @@ func TestRateLimitIsWaitedOut(t *testing.T) {
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), ThreadID{Space: "spaces/A"}.String(), chat.Text("hi")); err != nil || calls != 2 {
 		t.Errorf("posting: %v after %d calls, want it to work the second time", err, calls)
+	}
+	if tokens != 2 {
+		t.Errorf("asked for %d tokens, want a fresh one after the wait", tokens)
 	}
 }
 
