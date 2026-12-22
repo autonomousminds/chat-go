@@ -148,26 +148,65 @@ type TableRow struct{ Container }
 // TableCell is a cell of a TableRow.
 type TableCell struct{ Container }
 
-func (*Root) Kind() string          { return "root" }
-func (*Paragraph) Kind() string     { return "paragraph" }
-func (*Heading) Kind() string       { return "heading" }
+// Kind implements Node.
+func (*Root) Kind() string { return "root" }
+
+// Kind implements Node.
+func (*Paragraph) Kind() string { return "paragraph" }
+
+// Kind implements Node.
+func (*Heading) Kind() string { return "heading" }
+
+// Kind implements Node.
 func (*ThematicBreak) Kind() string { return "thematicBreak" }
-func (*Blockquote) Kind() string    { return "blockquote" }
-func (*List) Kind() string          { return "list" }
-func (*ListItem) Kind() string      { return "listItem" }
-func (*Code) Kind() string          { return "code" }
-func (*HTML) Kind() string          { return "html" }
-func (*Text) Kind() string          { return "text" }
-func (*Emphasis) Kind() string      { return "emphasis" }
-func (*Strong) Kind() string        { return "strong" }
-func (*Delete) Kind() string        { return "delete" }
-func (*InlineCode) Kind() string    { return "inlineCode" }
-func (*Break) Kind() string         { return "break" }
-func (*Link) Kind() string          { return "link" }
-func (*Image) Kind() string         { return "image" }
-func (*Table) Kind() string         { return "table" }
-func (*TableRow) Kind() string      { return "tableRow" }
-func (*TableCell) Kind() string     { return "tableCell" }
+
+// Kind implements Node.
+func (*Blockquote) Kind() string { return "blockquote" }
+
+// Kind implements Node.
+func (*List) Kind() string { return "list" }
+
+// Kind implements Node.
+func (*ListItem) Kind() string { return "listItem" }
+
+// Kind implements Node.
+func (*Code) Kind() string { return "code" }
+
+// Kind implements Node.
+func (*HTML) Kind() string { return "html" }
+
+// Kind implements Node.
+func (*Text) Kind() string { return "text" }
+
+// Kind implements Node.
+func (*Emphasis) Kind() string { return "emphasis" }
+
+// Kind implements Node.
+func (*Strong) Kind() string { return "strong" }
+
+// Kind implements Node.
+func (*Delete) Kind() string { return "delete" }
+
+// Kind implements Node.
+func (*InlineCode) Kind() string { return "inlineCode" }
+
+// Kind implements Node.
+func (*Break) Kind() string { return "break" }
+
+// Kind implements Node.
+func (*Link) Kind() string { return "link" }
+
+// Kind implements Node.
+func (*Image) Kind() string { return "image" }
+
+// Kind implements Node.
+func (*Table) Kind() string { return "table" }
+
+// Kind implements Node.
+func (*TableRow) Kind() string { return "tableRow" }
+
+// Kind implements Node.
+func (*TableCell) Kind() string { return "tableCell" }
 
 func (*Root) node()          {}
 func (*Paragraph) node()     {}
@@ -190,9 +229,16 @@ func (*Table) node()         {}
 func (*TableRow) node()      {}
 func (*TableCell) node()     {}
 
-func (n *Code) Text() string       { return n.Value }
-func (n *HTML) Text() string       { return n.Value }
-func (n *Text) Text() string       { return n.Value }
+// Text implements Literal.
+func (n *Code) Text() string { return n.Value }
+
+// Text implements Literal.
+func (n *HTML) Text() string { return n.Value }
+
+// Text implements Literal.
+func (n *Text) Text() string { return n.Value }
+
+// Text implements Literal.
 func (n *InlineCode) Text() string { return n.Value }
 
 // Children returns the children of n, or nil when n holds none.
