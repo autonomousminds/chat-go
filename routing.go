@@ -52,7 +52,7 @@ func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message
 		return nil
 	}
 	if dedupe {
-		if seen, err := c.seen(ctx, a, m); err != nil || seen {
+		if seen, err := c.seen(ctx, a, threadID, m); err != nil || seen {
 			return err
 		}
 	}
@@ -90,12 +90,18 @@ func (c *Chat) eventSeen(ctx context.Context, a Adapter, kind, deliveryID string
 	return !first, nil
 }
 
-// seen records m as delivered and reports whether it had been already.
-func (c *Chat) seen(ctx context.Context, a Adapter, m *Message) (bool, error) {
+// seen records m as delivered and reports whether it had been already. On
+// some platforms (Slack, Teams) an ID is unique in its channel only; the
+// thread does not count, as two events of one message may name it differently.
+func (c *Chat) seen(ctx context.Context, a Adapter, threadID string, m *Message) (bool, error) {
+	channelID, err := a.ChannelID(threadID)
+	if err != nil {
+		return false, err
+	}
 	var first bool
-	err := c.trace(ctx, "chat.deduplicate", platformAttrs(a), func(ctx context.Context) error {
+	err = c.trace(ctx, "chat.deduplicate", platformAttrs(a), func(ctx context.Context) error {
 		var err error
-		first, err = c.state.SetIfNotExists(ctx, "dedupe:"+a.Name()+":"+m.ID, json.RawMessage("true"), c.cfg.DedupeTTL)
+		first, err = c.state.SetIfNotExists(ctx, "dedupe:"+channelID+":"+m.ID, json.RawMessage("true"), c.cfg.DedupeTTL)
 		return err
 	}, func(err error) []slog.Attr {
 		if err != nil {

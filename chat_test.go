@@ -107,6 +107,21 @@ func TestDuplicateDeliveriesAreDropped(t *testing.T) {
 	}
 }
 
+// Two messages sent in the same instant have the same ID on some platforms.
+func TestSameMessageIDInAnotherChannelIsNoDuplicate(t *testing.T) {
+	a := chattest.New("test")
+	bot, _ := newBot(t, a, chat.Concurrency{})
+	turns := recordTurns(bot)
+	for _, threadID := range []string{"test:C1:T1", "test:C2:T2", "test:C2:T3"} {
+		a.Host().ProcessMessage(t.Context(), a, threadID, &chat.Message{ID: "1", ThreadID: threadID, Text: "hi"})
+		waitFor(t, func() bool { return len(turns.sorted()) > 0 && (threadID != "test:C2:T2" || len(turns.sorted()) == 2) })
+	}
+	shutdown(t, bot)
+	if got := turns.sorted(); !slices.Equal(got, []string{"T1: hi", "T2: hi"}) {
+		t.Errorf("turns = %q, want one in each channel", got)
+	}
+}
+
 func TestHandleMessageRunsInTheRequest(t *testing.T) {
 	a := chattest.New("test")
 	bot, _ := newBot(t, a, chat.Concurrency{})

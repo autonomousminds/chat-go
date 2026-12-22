@@ -96,6 +96,10 @@ The core differs from the TypeScript SDK in these ways:
 - A message queued just as the lock is let go is handled at once, not when the
   next one arrives, and messages already taken from the queue are handled when
   the state store then fails.
+- The key that drops duplicate messages has the channel's ID in it
+  (`dedupe:<channel ID>:<message ID>`), because Slack's and Teams' message IDs
+  repeat across channels. While a Go and a TypeScript bot share a store, both
+  could handle the same message.
 - `queueEntryTtlMs` does not count the wait of `debounce` and `burst`.
 - The identity resolver also runs for skipped messages.
 - The context of a modal outlives the modals pushed over it.
