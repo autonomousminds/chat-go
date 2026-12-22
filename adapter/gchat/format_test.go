@@ -127,6 +127,7 @@ func TestParseMessageKeepsAllText(t *testing.T) {
 		{"2.", "2."},
 		{"[ERROR]: timeout", "[ERROR]: timeout"},
 		{"``` a", "``` a"},
+		{"> > ``` a\n> > b\n> c", "``` a\nb\nc"},
 		{"```sql\nselect 2 * 3", "```sql\nselect 2 * 3"},
 	}
 	for _, tt := range tests {

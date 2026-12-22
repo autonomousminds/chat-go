@@ -182,18 +182,20 @@ func EscapeRules(text string) string {
 	lines := strings.Split(text, "\n")
 	var open openFence // the fence the line is in
 	for i := 0; i < len(lines) || open.marker != ""; i++ {
-		if i == len(lines) {
-			// Nothing closes the fence, so it is text, and so is what follows.
-			// Indented far enough, it may be code that shows its backticks.
+		var rest string
+		depth := -1 // past the end
+		if i < len(lines) {
+			rest, depth = cutQuote(lines[i], len(lines[i]))
+		}
+		if open.marker != "" && depth < open.depth {
+			// The text or the quote ends and nothing closed the fence, so it
+			// is text, and so is what follows. Indented far enough, it may be
+			// code that shows its backticks.
 			if !strings.HasPrefix(lines[open.line], "    ") {
 				lines[open.line] = escapeFence(lines[open.line], open.marker)
 			}
 			i, open = open.line, openFence{}
 			continue
-		}
-		rest, depth := cutQuote(lines[i], len(lines[i]))
-		if depth < open.depth {
-			open = openFence{} // the fence ends with its quote
 		}
 		if open.marker != "" {
 			if open.closedBy(lines[i]) {
