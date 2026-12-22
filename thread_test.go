@@ -525,6 +525,20 @@ func TestPostedMessage(t *testing.T) {
 	}
 }
 
+// A message without a thread ID, such as one made from an ID that the bot
+// kept, is one of the thread.
+func TestPostedMessageWithoutAThreadID(t *testing.T) {
+	a := chattest.New("test")
+	bot, _ := newBot(t, a, chat.Concurrency{})
+	p := thread(t, bot, "test:C1:T1").Posted(&chat.Message{ID: "m1"})
+	if _, err := p.Edit(t.Context(), chat.Text("new")); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Edits(); len(got) != 1 || got[0].ThreadID != "test:C1:T1" {
+		t.Errorf("edits = %+v", got)
+	}
+}
+
 func TestPostEphemeral(t *testing.T) {
 	ctx := t.Context()
 	orDM := chat.EphemeralOptions{FallbackToDM: true}

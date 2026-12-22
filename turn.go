@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -166,7 +167,9 @@ func (c *Chat) withLock(ctx context.Context, lock *Lock, fn func(*heartbeat) err
 	defer func() {
 		close(hb.stop)
 		<-hb.done
-		if rerr := c.state.ReleaseLock(context.WithoutCancel(ctx), lock); rerr != nil {
+		// A lock left behind would keep the thread's messages waiting.
+		ctx := context.WithoutCancel(ctx)
+		if _, rerr := insist(ctx, c, func() (struct{}, error) { return struct{}{}, c.state.ReleaseLock(ctx, lock) }); rerr != nil {
 			err = errors.Join(err, fmt.Errorf("chat: releasing lock %s: %w", lock.ID, rerr))
 		}
 	}()
@@ -215,34 +218,45 @@ func (c *Chat) beat(ctx context.Context, lock *Lock, hb *heartbeat) {
 	}
 }
 
-// slot limits concurrent handlers per thread.
+// slot limits the handlers that run at once in a thread.
 type slot struct {
-	sem chan struct{}
-	n   int // users, to delete the slot when idle
+	running int
+	waiting []chan struct{} // of those whose turn is yet to come, in order
 }
 
-func (c *Chat) acquireSlot(ctx context.Context, key string, limit int) (release func(), err error) {
+// joinSlot asks for one of the limit places among the running handlers of key.
+// ready is closed when it is free; those who ask first get theirs first. The
+// caller calls release when it is done, or no longer wants the place.
+func (c *Chat) joinSlot(key string, limit int) (ready <-chan struct{}, release func()) {
 	c.turnsMu.Lock()
+	defer c.turnsMu.Unlock()
 	s := c.slots[key]
 	if s == nil {
-		s = &slot{sem: make(chan struct{}, limit)}
+		s = &slot{}
 		c.slots[key] = s
 	}
-	s.n++
-	c.turnsMu.Unlock()
-	done := func() {
+	place := make(chan struct{})
+	if s.running < limit {
+		s.running++
+		close(place)
+	} else {
+		s.waiting = append(s.waiting, place)
+	}
+	return place, func() {
 		c.turnsMu.Lock()
 		defer c.turnsMu.Unlock()
-		if s.n--; s.n == 0 {
+		if i := slices.Index(s.waiting, place); i >= 0 {
+			s.waiting = slices.Delete(s.waiting, i, i+1)
+			return
+		}
+		if len(s.waiting) > 0 {
+			close(s.waiting[0]) // it takes over the place
+			s.waiting = slices.Delete(s.waiting, 0, 1)
+			return
+		}
+		if s.running--; s.running == 0 {
 			delete(c.slots, key)
 		}
-	}
-	select {
-	case s.sem <- struct{}{}:
-		return func() { <-s.sem; done() }, nil
-	case <-ctx.Done():
-		done()
-		return nil, context.Cause(ctx)
 	}
 }
 
