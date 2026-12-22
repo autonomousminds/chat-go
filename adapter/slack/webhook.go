@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 )
 
 // ServeHTTP implements http.Handler for Slack's Events API, interactivity
@@ -38,9 +38,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not initialized", http.StatusServiceUnavailable)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestSize))
-	if err != nil {
-		http.Error(w, "cannot read body", http.StatusBadRequest)
+	body, ok := httpbody.Read(w, r, maxRequestSize)
+	if !ok {
 		return
 	}
 	if err := a.verify(r, body); err != nil {
@@ -266,7 +265,7 @@ func (a *Adapter) serveSlashCommand(ctx context.Context, w http.ResponseWriter, 
 		if u := a.lookupUser(ctx, host, userID); u != nil {
 			e.User.UserName, e.User.FullName = u.DisplayName, u.RealName
 		}
-		host.ProcessSlashCommand(ctx, e)
+		_ = host.ProcessSlashCommand(ctx, e) // a failure went to Config.OnError
 		return nil
 	})
 	w.WriteHeader(http.StatusOK)

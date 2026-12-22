@@ -90,7 +90,8 @@ func register(bot *chat.Chat) {
 		// Skipped holds the earlier messages that queued up during a reply.
 		for _, m := range append(t.Skipped(), m) {
 			_, err := t.Stream(ctx, chat.TextChunks(answer(ctx, m.Text)), chat.StreamOptions{
-				RecipientUserID: m.Author.UserID, // Slack streams in channels only to a named user
+				// The default is the newest message's author.
+				Platform: slack.StreamOptions{RecipientUserID: m.Author.UserID},
 			})
 			if err != nil {
 				return err

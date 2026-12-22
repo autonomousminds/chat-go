@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -229,6 +230,32 @@ func TestSyncAfterShutdownKeepsTheEmail(t *testing.T) {
 	}
 	if cursor, delivered := b.state(t, "cursor"), b.state(t, "delivered:m1"); cursor != `"100"` || delivered != "" {
 		t.Errorf("cursor %s, delivered %q", cursor, delivered)
+	}
+}
+
+// An email the Chat could not record is not marked as delivered.
+func TestSyncRepeatsAnEmailTheChatRefused(t *testing.T) {
+	store := &refusingStore{Store: memory.New()}
+	store.refuse.Store(true)
+	b := newTestBot(t, nil, func(c *chat.Config) {
+		c.State = store
+		c.OnError = func(context.Context, error) {}
+	})
+	b.store = store.Store
+	b.api.addEmail("m1", "t1", []string{"INBOX", "Label_1"}, "Message-ID: <m1@example.com>", "From: a@example.com", "", "hi")
+	b.api.history = []History{{History: []HistoryRecord{{ID: "101", MessagesAdded: []MessageChange{{Message: Reference{ID: "m1", ThreadID: "t1"}}}}}, HistoryID: "101"}}
+	b.seedCursor(t, "100")
+	handled := 0
+	b.chat.OnMention(func(context.Context, *chat.Thread, *chat.Message) error { handled++; return nil })
+	if err := b.adapter.Sync(t.Context()); !errors.Is(err, errRefused) {
+		t.Errorf("Sync = %v, want the store's error", err)
+	}
+	store.refuse.Store(false)
+	if err := b.adapter.Sync(t.Context()); err != nil {
+		t.Error(err)
+	}
+	if handled != 1 {
+		t.Errorf("email handled %d times", handled)
 	}
 }
 
@@ -700,6 +727,50 @@ func TestHistoryPages(t *testing.T) {
 	}
 }
 
+func TestFetchThread(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "", "hi")
+	info, err := b.adapter.FetchThread(t.Context(), b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"}))
+	if err != nil || info.IsDM || info.Metadata["threadId"] != "t1" || info.Metadata["mailbox"] != "agent@example.com" {
+		t.Errorf("thread %+v, %v", info, err)
+	}
+	dm, _ := b.adapter.OpenDM(t.Context(), "ann@example.com")
+	info, err = b.adapter.FetchThread(t.Context(), dm)
+	if err != nil || !info.IsDM || info.Metadata["recipient"] != "ann@example.com" {
+		t.Errorf("route %+v, %v", info, err)
+	}
+	if _, err := b.adapter.FetchThread(t.Context(), b.adapter.ThreadIDString(ThreadID{ThreadID: "gone"})); err == nil {
+		t.Error("a deleted thread was found")
+	}
+}
+
+func TestClientCallsBeyondTheAdapter(t *testing.T) {
+	b := newTestBot(t, nil)
+	c := b.adapter.client
+	labels, err := c.Labels(t.Context())
+	if err != nil || len(labels) != 1 || labels[0].ID != "Label_1" || labels[0].Name != "Support" {
+		t.Errorf("Labels = %+v, %v", labels, err)
+	}
+	draft, err := c.CreateDraft(t.Context(), Outgoing{To: []Address{{Address: "ann@example.com"}}, Subject: "Hello", Text: "Later"})
+	if err != nil || draft.ID != "draft1" {
+		t.Fatalf("CreateDraft = %+v, %v", draft, err)
+	}
+	var body struct{ Message struct{ Raw string } }
+	if err := json.Unmarshal([]byte(b.api.bodiesTo("POST drafts")[0]), &body); err != nil {
+		t.Fatal(err)
+	}
+	e, err := ParseMessage(&Message{Reference: Reference{ID: "d", ThreadID: "t"}, Raw: body.Message.Raw})
+	if err != nil || e.Subject != "Hello" || !slices.Equal(addresses(e.To), []string{"ann@example.com"}) {
+		t.Errorf("draft %+v, %v", e, err)
+	}
+	if n := len(b.api.sent()); n != 0 {
+		t.Errorf("creating a draft sent %d emails", n)
+	}
+	if err := c.Stop(t.Context()); err != nil || len(b.api.bodiesTo("POST stop")) != 1 {
+		t.Errorf("Stop = %v after %v", err, b.api.calls())
+	}
+}
+
 func TestAttachmentsAreRestoredFromGmail(t *testing.T) {
 	b := newTestBot(t, nil)
 	raw, err := Compose(Outgoing{From: "ann@example.com", To: []Address{{Address: "agent@example.com"}}, Text: "see file",
@@ -955,6 +1026,21 @@ func (s *lockStore) ExtendLock(ctx context.Context, lock *chat.Lock, ttl time.Du
 	return s.Store.ExtendLock(ctx, lock, ttl)
 }
 
+var errRefused = errors.New("store refused the record")
+
+// refusingStore is a store that can refuse the Chat's record of a message.
+type refusingStore struct {
+	*memory.Store
+	refuse atomic.Bool
+}
+
+func (s *refusingStore) SetIfNotExists(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) (bool, error) {
+	if s.refuse.Load() && strings.HasPrefix(key, "dedupe:") {
+		return false, errRefused
+	}
+	return s.Store.SetIfNotExists(ctx, key, value, ttl)
+}
+
 type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -1067,6 +1153,12 @@ func (f *fakeGmail) serve(w http.ResponseWriter, r *http.Request) {
 		reply(f.profile)
 	case call == "POST watch":
 		reply(f.watch)
+	case call == "POST stop":
+		w.WriteHeader(http.StatusNoContent)
+	case call == "GET labels":
+		reply(map[string]any{"labels": []Label{{ID: "Label_1", Name: "Support"}}})
+	case call == "POST drafts":
+		reply(map[string]any{"id": "draft1", "message": Reference{ID: "m", ThreadID: "t"}})
 	case call == "GET history":
 		if f.historyStatus != 0 {
 			w.Header().Set("Retry-After", f.retryAfter)
