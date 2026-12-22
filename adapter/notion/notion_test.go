@@ -1034,12 +1034,21 @@ func TestRichTextMarkdownIsParsed(t *testing.T) {
 		{"a bold list", []RichText{{PlainText: "a\n\nb\nc", Annotations: bold}}, "**a**\n\n**b**\n**c**"},
 		{"brackets over two lines of a link", []RichText{{PlainText: "a [b\nc] d", Href: "https://e.com"}}, "[a \\[b](https://e.com)\n[c\\] d](https://e.com)"},
 		{"typed backticks in a link", []RichText{{PlainText: "`a[0]`", Href: "https://e.com"}}, "[\\`a\\[0\\]\\`](https://e.com)"},
+		{"typed Markdown in a link", []RichText{{PlainText: "*a_b_* &nbsp; <b> ~~c~~", Href: "https://e.com"}}, "[\\*a\\_b\\_\\* \\&nbsp; \\<b> \\~\\~c\\~\\~](https://e.com)"},
 		{"parenthesis in a link", []RichText{{PlainText: "x", Href: "https://e.com/a)b"}}, "[x](<https://e.com/a)b>)"},
 	}
 	for _, tt := range tests {
 		if got := richTextMarkdown(tt.spans); got != tt.want {
 			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
 		}
+	}
+}
+
+func TestLinkLabelIsLiteral(t *testing.T) {
+	const label = "`&nbsp;` *a* _b_ ~~c~~ a[0] <b> \\ d"
+	root := markdown.Parse(richTextMarkdown([]RichText{{PlainText: label, Href: "https://e.com"}}))
+	if got := markdown.PlainText(root); got != label {
+		t.Errorf("label %q, want %q", got, label)
 	}
 }
 
