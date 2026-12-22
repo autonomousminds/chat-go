@@ -18,11 +18,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
@@ -295,6 +297,34 @@ func TestMediaIsSpreadOverMessages(t *testing.T) {
 	}
 }
 
+func TestCaptionedImages(t *testing.T) {
+	for _, tt := range []struct {
+		att  chat.Attachment
+		want bool
+	}{
+		{chat.Attachment{URL: "https://x.dev/a.PNG?sig=1"}, true},
+		{chat.Attachment{Type: chat.AttachmentImage, URL: "https://x.dev/chart"}, true},
+		{chat.Attachment{MIMEType: "image/jpeg", URL: "https://x.dev/1"}, true},
+		{chat.Attachment{Type: chat.AttachmentImage, MIMEType: "image/webp", URL: "https://x.dev/1"}, false},
+		{chat.Attachment{Type: chat.AttachmentImage, URL: "https://x.dev/a.webp"}, false},
+		{chat.Attachment{Type: chat.AttachmentFile, URL: "https://x.dev/a.png"}, false},
+	} {
+		if got := isImage(tt.att); got != tt.want {
+			t.Errorf("isImage(%+v) = %v", tt.att, got)
+		}
+	}
+}
+
+func TestIntroOfAFailedRichCardIsReported(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failSend, b.api.failCode = 2, 30001
+	c := &card.Card{Children: []card.Child{card.Text{Content: strings.Repeat("a", 1100)}, card.Actions{card.Button{ID: "a", Label: "A"}}}}
+	sent, err := b.adapter.PostMessage(t.Context(), "twilio:MG1:%2B15550000002", chat.CardMessage(c))
+	if err == nil || sent == nil || sent.ID != "SM_sent" {
+		t.Fatalf("sent %+v, error %v, want the text that arrived and the error", sent, err)
+	}
+}
+
 func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.failSend = 2
@@ -500,6 +530,21 @@ func TestSMSHasNoBackslashes(t *testing.T) {
 	}
 }
 
+func TestSMSShowsNoMarkup(t *testing.T) {
+	for md, want := range map[string]string{
+		"see https://x.dev/a_b?c=1&d=2 now":       "see https://x.dev/a_b?c=1&d=2 now",
+		"[a](<https://x.dev/a b)c>)":              "[a](https://x.dev/a%20b%29c)",
+		"[a](https://x.dev/Go_(game))":            "[a](https://x.dev/Go_(game))",
+		"mail <a@x.dev>":                          "mail a@x.dev",
+		"one  \ntwo\\\nthree":                     "one\ntwo\nthree",
+		"[**the** docs](https://x.dev \"title\")": "[**the** docs](https://x.dev)",
+	} {
+		if got := RenderMarkdown(markdown.Parse(md)); got != want {
+			t.Errorf("%q is sent as %q, want %q", md, got, want)
+		}
+	}
+}
+
 func TestCardText(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"**Bold** and *soft*, ***both***", "Bold and soft, both"},
@@ -659,6 +704,27 @@ func TestStreamSendsTheWholeReplyOnce(t *testing.T) {
 	}
 }
 
+func TestStoppedStreamSendsWhatArrived(t *testing.T) {
+	b := newTestBot(t, Config{PhoneNumber: "+15550000001"})
+	th, err := b.chat.Thread("twilio:%2B15550000001:%2B15550000002")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	sent, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk("Your order"), nil)
+		stop()
+		yield(chat.TextChunk(" has shipped."), nil)
+	}, chat.StreamOptions{})
+	if !errors.Is(err, context.Canceled) || sent == nil || sent.Text != "Your order" {
+		t.Errorf("sent %+v, error %v, want the text that arrived and the cancellation", sent, err)
+	}
+	sends := b.api.callsTo("/2010-04-01/Accounts/AC123/Messages.json")
+	if len(sends) != 1 || sends[0].Form.Get("Body") != "Your order" {
+		t.Errorf("sends %+v, want one with the text that arrived", sends)
+	}
+}
+
 func TestSignedGETWithAConfiguredURL(t *testing.T) {
 	b := newTestBot(t, Config{})
 	form := smsForm("SM1", "hello")
@@ -692,6 +758,18 @@ func TestSignedURLMayHaveAPort(t *testing.T) {
 	b.chat.Webhook("twilio").ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
 		t.Errorf("status %d, want 200", w.Code)
+	}
+}
+
+func TestTogglePortKeepsCredentials(t *testing.T) {
+	for u, want := range map[string]string{
+		"https://user:pass@bot.example/hook":     "https://user:pass@bot.example:443/hook",
+		"https://user:pass@bot.example:443/hook": "https://user:pass@bot.example/hook",
+		"https://bot.example/hook?to=a@b:c":      "https://bot.example:443/hook?to=a@b:c",
+	} {
+		if got := togglePort(u); got != want {
+			t.Errorf("togglePort(%q) = %q, want %q", u, got, want)
+		}
 	}
 }
 
@@ -731,6 +809,132 @@ func TestAPIErrors(t *testing.T) {
 }
 
 const testWebhookURL = "https://bot.example.com/webhooks/twilio"
+
+func TestFetchedPartsOfOneReplyKeepTheirOrder(t *testing.T) {
+	b := newTestBot(t, Config{})
+	// Twilio lists the newest first, with times in whole seconds.
+	b.api.outbound = `{"messages":[
+		{"sid":"SM_part2","direction":"outbound-api","body":"two","date_sent":"Mon, 01 Jan 2024 00:00:05 +0000"},
+		{"sid":"SM_part1","direction":"outbound-api","body":"one","date_sent":"Mon, 01 Jan 2024 00:00:05 +0000"}]}`
+	b.api.inbound = `{"messages":[
+		{"sid":"SM_question","direction":"inbound","body":"?","date_sent":"Mon, 01 Jan 2024 00:00:05 +0000"}]}`
+	for limit, want := range map[int]string{10: "SM_question,SM_part1,SM_part2", 1: "SM_part2"} {
+		page, err := b.adapter.FetchMessages(t.Context(), "twilio:%2B15550000001:%2B15550000002", chat.FetchOptions{Limit: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, m := range page.Messages {
+			ids = append(ids, m.ID)
+		}
+		if got := strings.Join(ids, ","); got != want {
+			t.Errorf("limit %d: messages = %s, want %s", limit, got, want)
+		}
+	}
+}
+
+func TestCardToWhatsAppThroughAMessagingServiceIsText(t *testing.T) {
+	b := newTestBot(t, Config{MessagingServiceSID: "MG1"})
+	th, err := b.adapter.OpenDM(t.Context(), "whatsapp:+15550000002")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &card.Card{Title: "Deploy?", Children: []card.Child{card.Text{Content: "Ship v2"}, card.Actions{card.Button{ID: "a", Label: "A"}}}}
+	if _, err := b.adapter.PostMessage(t.Context(), th, chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	if sends := b.api.sends(); len(sends) != 1 || sends[0].Get("Body") != "Deploy?\nShip v2" {
+		t.Errorf("sends = %v, want the card as text: WhatsApp does not show the body of an RCS card", sends)
+	}
+}
+
+func TestRichCardsFitTwilioLimits(t *testing.T) {
+	long := strings.TrimSpace(strings.Repeat("word ", 330))
+	var many card.Actions
+	for i := range 12 {
+		many = append(many, card.Button{ID: strconv.Itoa(i), Label: "A label of 25 characters!"})
+	}
+	link := card.LinkButton{Label: "Docs", URL: "https://x.dev"}
+	signed := card.LinkButton{Label: "File", URL: "https://x.dev/" + strings.Repeat("s", 1100)}
+	tests := []struct {
+		name  string
+		card  *card.Card
+		intro string // the text before the card, or "" when the card is alone
+	}{
+		{"many buttons", &card.Card{Children: []card.Child{card.Text{Content: "Pick"}, many}}, ""},
+		{"long quick reply", &card.Card{Children: []card.Child{card.Text{Content: long[:1100]}, many[:2]}}, long[:1100]},
+		{"long card", &card.Card{Title: "T", Children: []card.Child{card.Text{Content: long[:1605]}, many[:2]}}, long[:1605]},
+		{"long call to action", &card.Card{Title: "T", Children: []card.Child{card.Text{Content: long[:1100]}, card.Actions{link}}}, long[:1100]},
+		{"long third link", &card.Card{Children: []card.Child{card.Actions{link, link, signed}}}, "File: " + signed.URL},
+		{"long fallback", &card.Card{Title: "T", Children: []card.Child{card.Text{Content: long[:1590]}, card.Actions{many[0], link}}}, long[:1590]},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			if _, err := b.adapter.PostMessage(t.Context(), "twilio:MG1:%2B15550000002", chat.CardMessage(tt.card)); err != nil {
+				t.Fatal(err)
+			}
+			sends := b.api.sends()
+			var intro []string
+			for _, s := range sends[:len(sends)-1] {
+				intro = append(intro, s.Get("Body"))
+			}
+			if got := strings.Join(intro, " "); got != tt.intro || sends[len(sends)-1].Get("ContentSid") == "" {
+				t.Errorf("sent %d messages, the text %q, want %q before the rich card", len(sends), got, tt.intro)
+			}
+		})
+	}
+}
+
+func TestElevenRepliesSurviveALongCard(t *testing.T) {
+	var row card.Actions
+	for i := range 11 {
+		row = append(row, card.Button{ID: strconv.Itoa(i), Label: "B"})
+	}
+	row = append(row, card.LinkButton{Label: "File", URL: "https://x.dev/" + strings.Repeat("s", 450)})
+	content, intro := richCard(&card.Card{Children: []card.Child{card.Text{Content: strings.Repeat("a", 1200)}, row}})
+	rc, ok := content.Types["twilio/card"].(cardContent)
+	if !ok || len(rc.Actions) != 11 || !strings.Contains(intro, "File: https://x.dev/") {
+		t.Errorf("content %+v, intro %q, want 11 replies and the link in the intro", content, intro)
+	}
+}
+
+func TestCardWithTooLongButtonsIsText(t *testing.T) {
+	b := newTestBot(t, Config{})
+	long := card.LinkButton{Label: "File", URL: "https://x.dev/" + strings.Repeat("s", 900)}
+	c := &card.Card{Children: []card.Child{card.Actions{long, long}}}
+	if _, err := b.adapter.PostMessage(t.Context(), "twilio:MG1:%2B15550000002", chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	sends := b.api.sends()
+	if len(sends) != 2 || sends[0].Get("ContentSid")+sends[1].Get("ContentSid") != "" {
+		t.Errorf("sent %v, want both links as text", sends)
+	}
+}
+
+func TestRateLimitedTemplateLookupIsRepeated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := New(Config{AccountSID: "AC1", AuthToken: "t"})
+		calls := 0
+		a.http = &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+			calls++
+			status, body := http.StatusOK, `{"contents":[],"sid":"HX1"}`
+			if calls%2 == 1 { // each call is refused once
+				status, body = http.StatusTooManyRequests, `{"code":20429}`
+			}
+			if r.Method == http.MethodPost && r.Body != nil {
+				if data, _ := io.ReadAll(r.Body); len(data) == 0 {
+					t.Error("the template was sent without a body")
+				}
+			}
+			return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		sid, err := a.contentSID(t.Context(), &Content{Language: "en", Types: map[string]any{"twilio/text": textContent{Body: "x"}}})
+		if err != nil || sid != "HX1" || calls != 4 {
+			t.Errorf("contentSID = %q, %v after %d calls", sid, err, calls)
+		}
+	})
+}
 
 type testBot struct {
 	t       *testing.T
@@ -799,6 +1003,8 @@ type fakeTwilio struct {
 	failCode       int // its error code
 	failSendStatus int // its HTTP status, 400 when zero
 
+	inbound, outbound string // replace the listed messages when set
+
 	mu    sync.Mutex
 	calls []apiCall
 	next  int
@@ -835,6 +1041,10 @@ func newFakeTwilio(t *testing.T) *fakeTwilio {
 		case r.URL.Path == "/v1/Content" && r.Method == http.MethodGet:
 			_, _ = io.WriteString(w, `{"contents":[{"sid":"HX0","friendly_name":"other"}],"meta":{"next_page_url":null}}`)
 		case r.URL.Path == "/v1/Content":
+			if msg := contentProblem(body); msg != "" {
+				http.Error(w, fmt.Sprintf(`{"code":20001,"message":%q}`, msg), http.StatusBadRequest)
+				return
+			}
 			_, _ = io.WriteString(w, `{"sid":"HX1"}`)
 		case r.URL.Path == "/v3/Indicators/Typing.json":
 			_, _ = io.WriteString(w, `{"success":true}`)
@@ -854,6 +1064,10 @@ func newFakeTwilio(t *testing.T) *fakeTwilio {
 				{"sid":"SM_svc_in","direction":"inbound","from":"+15550000002","to":"+15550000001","messaging_service_sid":"MG1","date_sent":"Mon, 01 Jan 2024 00:00:01 +0000"}]}`)
 		case r.URL.Path == "/2010-04-01/Accounts/AC123/Messages.json" && r.Method == http.MethodGet:
 			from := r.URL.Query().Get("From")
+			if list := map[bool]string{true: f.outbound, false: f.inbound}[from == "+15550000001"]; list != "" {
+				_, _ = io.WriteString(w, list)
+				return
+			}
 			if from == "+15550000001" {
 				_, _ = io.WriteString(w, `{"messages":[
 					{"sid":"SM_out2","direction":"outbound-api","from":"+15550000001","to":"+15550000002","body":"two","date_sent":"Mon, 01 Jan 2024 00:00:02 +0000"},
@@ -864,6 +1078,10 @@ func newFakeTwilio(t *testing.T) *fakeTwilio {
 				{"sid":"SM_in3","direction":"inbound","from":"+15550000002","to":"+15550000001","body":"three","num_media":"1","date_sent":"Mon, 01 Jan 2024 00:00:03 +0000"},
 				{"sid":"SM_in1","direction":"inbound","from":"+15550000002","to":"+15550000001","body":"one","date_created":"Mon, 01 Jan 2024 00:00:01 +0000"}]}`)
 		case r.URL.Path == "/2010-04-01/Accounts/AC123/Messages.json":
+			if msg := messageProblem(call.Form); msg != "" {
+				http.Error(w, fmt.Sprintf(`{"code":21617,"message":%q}`, msg), http.StatusBadRequest)
+				return
+			}
 			f.next++
 			if f.next == f.failSend {
 				http.Error(w, fmt.Sprintf(`{"code":%d,"message":"refused"}`, f.failCode), cmp.Or(f.failSendStatus, http.StatusBadRequest))
@@ -876,6 +1094,57 @@ func newFakeTwilio(t *testing.T) *fakeTwilio {
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// messageProblem returns why Twilio would refuse a message, or "".
+func messageProblem(form url.Values) string {
+	content := form.Get("ContentSid") != ""
+	switch {
+	case utf16.Len(form.Get("Body")) > 1600:
+		return "the message body exceeds the 1600 character limit"
+	case !content && form.Get("Body") == "" && !form.Has("MediaUrl"):
+		return "a text message body or media urls must be specified"
+	case content && (form.Has("Body") || form.Has("MediaUrl")):
+		return "ContentSid cannot go with Body or MediaUrl"
+	case len(form["MediaUrl"]) > 10:
+		return "the number of media files exceeds the allowed limit"
+	case form.Has("From") == form.Has("MessagingServiceSid"):
+		return "one of From and MessagingServiceSid is required"
+	case form.Has("From") && IsWhatsAppAddress(form.Get("From")) != IsWhatsAppAddress(form.Get("To")):
+		return "From and To must be of the same channel"
+	}
+	return ""
+}
+
+// contentProblem returns which of the documented limits a template breaks,
+// or "".
+//
+// See https://www.twilio.com/docs/content/twilio-quick-reply and
+// https://www.twilio.com/docs/content/twiliocard
+func contentProblem(data []byte) string {
+	var c struct {
+		Types map[string]struct {
+			Title, Body string
+			Actions     []contentAction
+		}
+	}
+	if err := json.Unmarshal(data, &c); err != nil {
+		return err.Error()
+	}
+	for kind, v := range c.Types {
+		limits := map[string]struct{ body, actions int }{
+			"twilio/text": {1600, 0}, "twilio/card": {1600, 11}, "twilio/quick-reply": {1024, 10}, "twilio/call-to-action": {1024, 2},
+		}[kind]
+		if v.Body == "" || utf16.Len(v.Body) > limits.body || len(v.Actions) > limits.actions || utf16.Len(v.Title) > 200 {
+			return kind + " is over a limit or has no body"
+		}
+		for _, a := range v.Actions {
+			if n := utf16.Len(a.Title); n == 0 || n > 25 || a.Type == "quick_reply" && (n > 20 || len(a.ID) > 200) {
+				return "bad action " + a.Title
+			}
+		}
+	}
+	return ""
 }
 
 // sends returns the forms of the messages sent.
@@ -905,3 +1174,7 @@ func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
 }
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

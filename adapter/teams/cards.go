@@ -190,6 +190,10 @@ func (r *cardRenderer) actionsBlock(a card.Actions) []Object {
 	for _, action := range a {
 		switch b := action.(type) {
 		case card.Button:
+			if b.Disabled {
+				elems = append(elems, r.disabledButton(b))
+				continue
+			}
 			buttons = append(buttons, r.button(b))
 		case card.LinkButton:
 			buttons = append(buttons, r.linkButton(b))
@@ -201,16 +205,10 @@ func (r *cardRenderer) actionsBlock(a card.Actions) []Object {
 			elems = append(elems, r.choiceSet(b.ID, b.Label, "", b.Options, b.InitialOption, b.Optional, "expanded"))
 		case card.Checkboxes:
 			hasInputs = true
-			r.multiInputs = append(r.multiInputs, b.ID)
-			set := r.choiceSet(b.ID, b.Label, "", encodeChoices(b.Options), joinChoices(b.InitialOptions), b.Optional, "expanded")
-			set["isMultiSelect"] = true
-			elems = append(elems, set)
+			elems = append(elems, r.multiChoiceSet(b.ID, b.Label, "", b.Options, b.InitialOptions, b.Optional, "expanded"))
 		case card.MultiSelect:
 			hasInputs = true
-			r.multiInputs = append(r.multiInputs, b.ID)
-			set := r.choiceSet(b.ID, b.Label, b.Placeholder, encodeChoices(b.Options), joinChoices(b.InitialOptions), b.Optional, "compact")
-			set["isMultiSelect"] = true
-			elems = append(elems, set)
+			elems = append(elems, r.multiChoiceSet(b.ID, b.Label, b.Placeholder, b.Options, b.InitialOptions, b.Optional, "compact"))
 		}
 	}
 	switch {
@@ -242,6 +240,12 @@ func (r *cardRenderer) button(b card.Button) Object {
 		o["associatedInputs"] = "none"
 	}
 	return o
+}
+
+// disabledButton draws a button that can't be pressed as subtle text. Teams
+// ignores isEnabled on an Action.Submit, and would send the action.
+func (r *cardRenderer) disabledButton(b card.Button) Object {
+	return Object{"type": "TextBlock", "text": r.text(b.Label), "isSubtle": true, "wrap": true}
 }
 
 func (r *cardRenderer) linkButton(b card.LinkButton) Object {
@@ -279,6 +283,15 @@ func (r *cardRenderer) choiceSet(id, label, placeholder string, options []card.O
 	}
 	setIf(o, "placeholder", placeholder)
 	setIf(o, "value", initial)
+	return o
+}
+
+// multiChoiceSet is choiceSet for an input that takes several choices. It
+// records the input in r.multiInputs.
+func (r *cardRenderer) multiChoiceSet(id, label, placeholder string, options []card.Option, initial []string, optional bool, style string) Object {
+	r.multiInputs = append(r.multiInputs, id)
+	o := r.choiceSet(id, label, placeholder, encodeChoices(options), joinChoices(initial), optional, style)
+	o["isMultiSelect"] = true
 	return o
 }
 
@@ -408,7 +421,7 @@ func hasContentAfterButtons(children []card.Child) bool {
 	probe := &cardRenderer{emoji: chat.NewEmojiResolver(nil)}
 	for _, c := range leaves[first+1:] {
 		if a, ok := c.(card.Actions); ok {
-			if slices.ContainsFunc(a, isInput) {
+			if slices.ContainsFunc(a, func(a card.Action) bool { return !isButton(a) }) {
 				return true
 			}
 			continue
@@ -434,7 +447,7 @@ func submitsInputs(children []card.Child) bool {
 			case card.Actions:
 				button := slices.ContainsFunc(c, func(a card.Action) bool {
 					b, ok := a.(card.Button)
-					return ok && !b.OpensModal // the dialog collects its own input
+					return ok && !b.Disabled && !b.OpensModal // a dialog collects its own input
 				})
 				submits = button || submits && !slices.ContainsFunc(c, isInput)
 			}
@@ -444,9 +457,13 @@ func submitsInputs(children []card.Child) bool {
 	return submits
 }
 
+// isButton reports whether a is drawn as a button, which a disabled one is
+// not.
 func isButton(a card.Action) bool {
-	switch a.(type) {
-	case card.Button, card.LinkButton:
+	switch a := a.(type) {
+	case card.Button:
+		return !a.Disabled
+	case card.LinkButton:
 		return true
 	}
 	return false

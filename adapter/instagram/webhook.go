@@ -290,6 +290,29 @@ type Attachment struct {
 	} `json:"payload"`
 }
 
+// UnmarshalJSON decodes an attachment, whose payload.id Meta sends as a
+// string or, for shared posts, a number.
+func (a *Attachment) UnmarshalJSON(data []byte) error {
+	type plain Attachment
+	raw := struct {
+		*plain
+		Payload struct {
+			ID           json.RawMessage `json:"id"`
+			AttachmentID string          `json:"attachment_id"`
+			URL          string          `json:"url"`
+		} `json:"payload"`
+	}{plain: (*plain)(a)}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	a.Payload.AttachmentID, a.Payload.URL = raw.Payload.AttachmentID, raw.Payload.URL
+	a.Payload.ID = ""
+	if id := string(raw.Payload.ID); id != "null" {
+		a.Payload.ID = strings.Trim(id, `"`)
+	}
+	return nil
+}
+
 // Postback is the press of a template's postback button.
 type Postback struct {
 	MID     string `json:"mid,omitempty"`

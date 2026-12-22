@@ -109,7 +109,9 @@ Slack differs from the TypeScript adapter in these ways:
 - Links in rich text lists are in `Links`, and a link to a reply in a thread
   can fetch it.
 - `ListThreads` pages by timestamp, so threads beyond a page's limit are on
-  the next one, and paging a channel forward starts at its beginning.
+  the next one, and paging a channel forward starts at its beginning, whether
+  Slack answers with the oldest or the newest messages first.
+- `FetchMessage` returns nil for a message that is gone.
 - Cards split fields and actions over as many blocks as Slack's limits need,
   leave out empty texts, and refuse a menu with too many options.
 - An edit, ephemeral or scheduled message with more text than Slack takes is
@@ -120,7 +122,12 @@ Slack differs from the TypeScript adapter in these ways:
 - Streaming that one workspace rejects stays on for the others.
 - A native stream sends its text as chunks only, as Slack rejects a stream
   that mixes them with `markdown_text`, and goes on in a new message before it
-  reaches Slack's 12,000 characters.
+  reaches Slack's 12,000 characters or 50 tasks.
+- A streaming call that fails in passing is made once more, and a stream that
+  Slack ended early goes on in a new message, instead of ending the reply.
+- A streamed reply is not cut within a line of code unless the line takes
+  longer than a minute, and `@names` in code in lists and quotes stay as they
+  are.
 - The time, date-time, user, channel and conversation pickers of native
   blocks have their values in actions and modal submissions.
 - An installation store that fails is a 500 to Slack, also for interactions
@@ -143,7 +150,11 @@ WhatsApp differs from the TypeScript adapter in these ways:
   is.
 - A webhook's contact card is only taken for a message's sender when their
   IDs match or there is one of each.
-- Audio WhatsApp cannot play, such as WAV, is sent as a document.
+- Audio WhatsApp cannot play, such as WAV, is sent as a document, and text
+  files such as CSV and JSON are uploaded as `text/plain`, the only text type
+  WhatsApp takes.
+- Buttons whose titles are the same once cut are numbered, since WhatsApp
+  refuses a message with two alike.
 - A phone number its user changes away from is unlinked from them and
   marked retired, since WhatsApp reassigns numbers: its next user gets a
   conversation of their own (keyed by their business-scoped user ID, or the
@@ -160,8 +171,18 @@ Teams, not yet ported:
 - Targeted (ephemeral) messages and the post-ephemeral fallback.
 - The dependency-free `cards-primitives` subpath. Raw Adaptive Cards are
   posted with `PostableMessage.Native`.
+- Deleted messages (`messageDelete`), which the TypeScript adapter ignores
+  too.
 
 Teams, different on purpose:
+
+- A reaction arrives as the emoji it shows: `1f525_fire` as `fire`, and
+  `1f440_eyes` as `eyes`, which is also what sends it. TypeScript knows only
+  the six oldest reactions.
+- Line breaks and paragraphs in a message's HTML become newlines, where
+  TypeScript joins the words on either side.
+- Dialogs can have `Checkboxes` and `MultiSelect`, a disabled button is
+  drawn as text, since Teams would let it be pressed, and an updated dialog without a title is called "Dialog".
 
 - A streamed reply survives a failed update: updates are skipped while Teams
   refuses them, `Retry-After` is respected and the final message is retried.
@@ -184,10 +205,17 @@ Twilio, not yet ported or different on purpose:
 - The `voice` subpath (TwiML call helpers).
 - WhatsApp threads get WhatsApp's markup and are read with it; TypeScript
   sends them standard Markdown.
-- An SMS has no backslashes before literal characters, which a phone would
-  show.
+- An SMS has no backslashes, which a phone would show, and bare URLs have no
+  angle brackets.
+- Cards to a `whatsapp:` recipient are text also from a Messaging Service:
+  WhatsApp does not show the body of a `twilio/card`.
+- Quick replies are cut to 20 characters and 11 buttons (a rich card when
+  there are more than 10), Twilio's documented limits, and a text too long for a template is sent before it.
+- Fetched messages of the same second keep the order they were sent in.
+  Twilio does not tell which of a received and a sent one came first, so the
+  received one goes first.
 - Each WhatsApp message holds one media file, and text goes with it only
-  when it is an image, since WhatsApp drops the text of other media.
+  when it is a JPEG or PNG, since WhatsApp drops the text of other media.
 - Rich cards keep their title, attachments, images, tables, links and every
   row of buttons, and a template deleted from the account is made again.
 - A card sent as text lists the URLs of its link buttons, and keeps stars
@@ -216,6 +244,17 @@ Google Chat, not yet ported or different on purpose:
   reactivated, since Google allows an app only one per space. A failed
   operation is returned as an error.
 - Editing a message to a card clears the text it had.
+- Batched Workspace Events (`message.v1.batchCreated` and those of
+  reactions), which Google sends in place of single ones when several happen
+  close together, are delivered one by one. TypeScript drops them.
+- A pushed message does not say whether its space is a direct message, so
+  Google Chat is asked once for each space. When it can't be, the push gets a
+  503 and Pub/Sub sends it again.
+- A `MultiSelect` without a limit allows every option, where Google Chat's
+  default is three, and a card without a title is given a header Google
+  accepts.
+- App commands of add-ons (`appCommandPayload`) are not handled yet, as in
+  TypeScript.
 - `PostChannelMessage` returns the ID of the thread it started, and
   `PostMessage` that of the new thread when the old one is gone.
 - Listed messages of a direct message have the DM's thread ID, and removing
@@ -323,7 +362,10 @@ Messenger, not yet ported or different on purpose:
 - Text over the limit is split instead of cut, and the text of a card goes
   first when a template would leave some of it out.
 - A template with too many buttons drops link buttons first; their URLs are
-  in the text.
+  in the text, as are links that are not to web pages, which Meta refuses.
+- Markdown is sent without backslash escapes, and tables as monospace blocks.
+- A card with only buttons is a template with the text "Choose an option",
+  and a sticker is an image.
 - Attachments can be downloaded after a message was queued.
 - Configuration is explicit: no `FACEBOOK_*` environment variables.
   `Initialize` fails when it cannot learn the Page's ID and name, unless
@@ -341,7 +383,10 @@ Instagram, not yet ported or different on purpose:
 - Text over the limit is split instead of cut, and the text of a card goes
   first when a template would leave some of it out.
 - Link buttons go into the text when a template would otherwise drop reply
-  buttons, which then become quick replies.
+  buttons, which then become quick replies, or when it is not to a web page.
+- A person's picture is read from `profile_pic`; Instagram refuses
+  `profile_picture_url` for anyone but the account itself. `BotUserID` is the
+  account ID that webhooks use, not the app-scoped ID.
 - A deleted message reaches `OnMessageDeleted` instead of arriving as an
   empty message.
 - Configuration is explicit: no `INSTAGRAM_*` environment variables.
@@ -540,8 +585,9 @@ Go additions beyond the TypeScript SDK:
 - `Concurrency.MaxLockLifetime` limits each handler and not the whole time
   that a busy thread's queue is being drained.
 - A stream that fails before any text arrived removes its placeholder.
-- A platform that shows a stream only once complete (GitHub, GitLab) gets
-  the text that arrived when the stream fails.
+- A platform that shows a stream only once complete (GitHub, GitLab,
+  WhatsApp, Twilio, Messenger, Instagram) gets the text that arrived when the
+  stream fails or the turn is stopped, and nothing for a blank reply.
 - Paging goes on past an empty page that has a next cursor.
 - Discord, Telegram, X and Twitch calls refused because of a rate limit are
   made again after the wait the platform asks for, up to two minutes

@@ -36,7 +36,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
-	"github.com/autonomousminds/chat-go/internal/streambuf"
+	"github.com/autonomousminds/chat-go/internal/poststream"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -233,10 +233,10 @@ func (a *Adapter) FetchUser(_ context.Context, userID string) (*chat.UserInfo, e
 
 // Stream implements chat.Streamer. It sends a streamed reply once it is
 // complete, as one or more messages: sent messages cannot be edited as text
-// arrives. When the stream fails, the text that had arrived is sent and the
-// SentMessage is returned with the error.
+// arrives. When the stream fails or the turn is stopped, the text that had
+// arrived is sent and the SentMessage is returned with the error.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
-	return streambuf.Post(ctx, threadID, chunks, a.PostMessage)
+	return poststream.Post(ctx, threadID, chunks, a.PostMessage)
 }
 
 // EditMessage returns an error wrapping chat.ErrNotSupported: sent
