@@ -179,7 +179,19 @@ Slack differs from the TypeScript adapter in these ways:
 - A code block in a list or a quote is closed and opened again when a reply is
   cut inside it. Where it is indented by four columns or more, the next message
   opens it in a list item.
+- A list cut before a line that is indented by four columns or more goes on in
+  list items, as the line would be code by itself.
 - A disabled button is left out, as Slack would let it be pressed.
+- Buttons that share an action ID go in separate rows, table rows are filled up
+  to the same length, and a table may have 200 rows and 20,000 characters, as
+  Slack's documentation says.
+- Table cells, names and dates are text, so a column named `#`, a cell `- 5` or
+  a user `_sam_` reads as it does in Slack.
+- An edit with more than 4,000 characters of plain text is `ErrTooLong`, and a
+  card's notification text is cut to that length in an edit.
+- An edit or deletion of a direct message has the thread of the message, also
+  once it has replies or when the app subscribed to the conversation.
+- A streamed reply without any text leaves no message.
 - Attachments by URL, and files in edits and in ephemeral messages, are
   `ErrNotSupported` instead of being left out.
 
@@ -236,8 +248,14 @@ Teams, different on purpose:
 - A reaction arrives as the emoji it shows: `1f525_fire` as `fire`, and
   `1f440_eyes` as `eyes`, which is also what sends it. TypeScript knows only
   the six oldest reactions.
-- Line breaks and paragraphs in a message's HTML become newlines, where
-  TypeScript joins the words on either side.
+- The emoji in Microsoft's list of reactions are sent under Teams' own names,
+  such as `no` for `thumbs_down`. TypeScript knows seven of them.
+- Line breaks and blocks in a message's HTML become newlines and table cells
+  are kept apart, where TypeScript joins the words on either side.
+- Backslashes, entities, lines of dashes and number signs that someone typed
+  stay text, and a comparison such as `1 < 2 and 3 > 2` is not a tag. In a
+  sent message, text that would read as Markdown is escaped.
+- A card select can't have an ID that a button's own data uses.
 - Formatted HTML text reads the same as in Teams: nested formatting, spaces
   inside `<b>` and code blocks survive, and formatting Markdown can't express
   is dropped, where TypeScript shows the asterisks.
@@ -310,7 +328,11 @@ Google Chat, not yet ported or different on purpose:
   a space where nobody writes for a day is still heard. TypeScript ignores
   them.
 - All text between code fences is code, also on the line of the opening one,
-  and lines of dashes stay text. TypeScript drops both.
+  and lines of dashes, number signs, backslashes and entities stay text.
+  TypeScript drops them. Stars in a URL are part of it.
+- A message to the app also renews the subscription of its space, so one that
+  lapsed or was suspended comes back.
+- A reaction has the cached name of its user, not only the email.
 - Editing a message to a card clears the text it had.
 - Batched Workspace Events (`message.v1.batchCreated` and those of
   reactions), which Google sends in place of single ones when several happen
@@ -367,6 +389,9 @@ Discord, not yet ported or different on purpose:
   invisible description, as Discord refuses an empty embed.
 - Characters escaped in Markdown stay escaped, code that holds backticks stays
   code, images become links, and bold in bold stays bold.
+- Code in an incoming message is kept as written: `a || b || c` in it is no
+  spoiler, and `<@id>` no mention.
+- A reply sets `ReplyTo` to the message Discord sends with it.
 - The bot's own forwarded messages start no thread, thread titles are cut to
   100 characters, and a thread's last reply is dated by its last message.
 - Files in a Components v2 card are renamed to letters, digits, dots, dashes
@@ -391,7 +416,8 @@ GitHub, not yet ported or different on purpose:
   alerts and footnotes survive.
 - Cards, here and for GitLab and Linear, end their lines with hard breaks and
   escape literal text further: HTML, code, whatever would start a heading,
-  list or quote, and a slash that would start a GitLab quick action. An
+  list or quote, a dollar sign, which GitLab reads as the start of a formula,
+  and a slash that would start a GitLab quick action. An
   address next to an escaped character is written as a link, since GitHub
   takes the backslash as part of a bare one. Tables keep their column
   alignment, and cells beyond the header; as in TypeScript, Markdown and HTML
@@ -654,7 +680,14 @@ Telegram, not yet ported or different on purpose:
   `ErrEmptyMessage`.
 - Formatting in incoming messages is written so that Markdown reads it: line by
   line, with code blocks on lines of their own and without punctuation between
-  the marks and a word.
+  the marks and a word. Nested formats in rich messages are written in one
+  fixed order, and marks that would run into others are left out.
+- `ReplyTo` is not set for a message that only answers the notice that its
+  topic was created, as every message in a topic does.
+- Reactions are sent without a trailing variation selector, as Telegram writes
+  them.
+- With `LongMessagesSplit`, a stream whose first text needs several messages is
+  sent when it ends, not edited into the last of them.
 - A disabled button is left out: Telegram has none, and TypeScript sends one
   that can be pressed.
 - Tables in cards are code blocks, and a button without a label shows its ID or

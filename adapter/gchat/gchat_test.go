@@ -293,6 +293,24 @@ func TestReactionIsDeliveredInItsThread(t *testing.T) {
 	}
 }
 
+func TestReactionHasTheCachedName(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got chat.Author
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
+		got = e.User
+		return nil
+	})
+	b.mustServe(messageEvent("spaces/S1", "SPACE", message("spaces/S1/messages/M1", "spaces/S1/threads/T1", "hi")))
+	b.mustServe(pushBody("google.workspace.chat.reaction.v1.created", map[string]any{"reaction": map[string]any{
+		"name":  "spaces/S1/messages/M1/reactions/R1",
+		"user":  map[string]any{"name": "users/alice", "type": "HUMAN"},
+		"emoji": map[string]any{"unicode": "👍"},
+	}}))
+	if got.FullName != "Alice" || got.UserName != "Alice" || got.Email != "alice@example.com" {
+		t.Errorf("reaction by %+v, want Alice", got)
+	}
+}
+
 func TestCustomEmojiReaction(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var got []string
@@ -817,6 +835,21 @@ func TestSpaceSubscriptionIsCreatedOnce(t *testing.T) {
 	raw, err := b.state.Get(t.Context(), "gchat:space-sub:spaces/S1")
 	if err != nil || !strings.Contains(string(raw), `"subscriptionName":"subscriptions/new"`) {
 		t.Errorf("cached %s, %v", raw, err)
+	}
+}
+
+func TestMessageRevivesALapsedSubscription(t *testing.T) {
+	b := newTestBot(t, Config{PubSubTopic: "projects/p/topics/chat"})
+	lapsed := &spaceSubscription{Name: "subscriptions/old", ExpireMS: time.Now().Add(-time.Hour).UnixMilli()}
+	if err := lapsed.save(t.Context(), b.state, spaceSubscriptionKey("spaces/S1")); err != nil {
+		t.Fatal(err)
+	}
+	b.mustServe(messageEvent("spaces/S1", "SPACE", message("spaces/S1/messages/M1", "spaces/S1/threads/T1", "@Chatbot hi", mention(0, 8))))
+	if err := b.chat.Shutdown(context.Background()); err != nil { // waits for the work the message started
+		t.Fatal(err)
+	}
+	if n := len(b.api.callsTo(http.MethodPost, "/v1/subscriptions")); n != 1 {
+		t.Errorf("%d subscriptions created, want 1", n)
 	}
 }
 

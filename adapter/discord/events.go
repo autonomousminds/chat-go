@@ -195,6 +195,9 @@ func (a *Adapter) parseMessage(raw *Message, threadID string) *chat.Message {
 		out.Metadata.Edited = true
 		out.Metadata.EditedAt = (&Message{Timestamp: *m.EditedTimestamp}).sent()
 	}
+	if m.Type == messageTypeReply && m.ReferencedMessage != nil {
+		out.ReplyTo = a.parseMessage(m.ReferencedMessage, repliedThread(m.ReferencedMessage, threadID))
+	}
 	for _, f := range files {
 		out.Attachments = append(out.Attachments, a.RehydrateAttachment(chat.Attachment{
 			Type:          attachmentType(f.ContentType),
@@ -208,6 +211,18 @@ func (a *Adapter) parseMessage(raw *Message, threadID string) *chat.Message {
 		}))
 	}
 	return out
+}
+
+// repliedThread returns the thread that m, which a message in threadID
+// replies to, is in: the channel when only the reply is in a Discord thread.
+// The message a thread started on counts as in it.
+func repliedThread(m *Message, threadID string) string {
+	t, err := DecodeThreadID(threadID)
+	if err != nil || t.Thread == "" || m.ChannelID != t.Channel || m.ID == t.Thread {
+		return threadID
+	}
+	t.Thread = ""
+	return t.String()
 }
 
 // RehydrateAttachment implements chat.AttachmentRehydrater. Discord's

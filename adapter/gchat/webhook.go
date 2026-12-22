@@ -169,6 +169,11 @@ func (a *Adapter) handleEvent(ctx context.Context, host chat.Host, e *Event) err
 		if p.Space.saysType() {
 			a.spaces.learn(p.Space.Name, p.Space.isDM(false))
 		}
+		if space := p.Space.Name; space != "" && e.Chat.AddedToSpacePayload == nil {
+			// A subscription that has lapsed or is suspended sends nothing that
+			// would renew it, but a mention still arrives.
+			host.Go(ctx, func(ctx context.Context) error { return a.EnsureSpaceSubscription(ctx, space) })
+		}
 		threadID := a.eventThreadID(&p.Space, &p.Message)
 		if err := a.users.set(ctx, p.Message.Sender); err != nil {
 			host.Logger().WarnContext(ctx, "gchat: caching the sender", "error", err)
@@ -397,7 +402,11 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 	if cached, err := a.users.get(ctx, userID); err != nil {
 		host.Logger().WarnContext(ctx, "gchat: looking up the reacting user", "error", err)
 	} else if cached != nil {
+		// Pub/Sub sends neither the name nor the email.
 		who.Email = cached.Email
+		if user.DisplayName == "" && cached.DisplayName != "" {
+			who.UserName, who.FullName = cached.DisplayName, cached.DisplayName
+		}
 	}
 	emoji, raw := a.reactionEmoji(r)
 	_ = host.ProcessReaction(ctx, chat.ReactionEvent{

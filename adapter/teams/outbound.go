@@ -266,23 +266,58 @@ func aiGeneratedEntity() Object {
 	}
 }
 
-// reactionType returns the Teams reaction for an emoji: Teams' own name
-// for the few that differ, else the emoji's name.
+// reactionType returns the Teams reaction for an emoji: Teams' own ID where
+// it is known to differ from the emoji's name, else the name.
 func reactionType(e chat.Emoji) string {
-	if r, ok := teamsReactions[string(e)]; ok {
+	if r, ok := teamsReactions[e]; ok {
 		return r
 	}
 	return string(e)
 }
 
-var teamsReactions = map[string]string{
-	"check":     "2705_whiteheavycheckmark",
-	"eyes":      "1f440_eyes",
-	"pin":       "1f4cc_pushpin",
-	"rocket":    "launch",
-	"thinking":  "think",
-	"thumbs_up": "like",
-	"x":         "274c_crossmark",
+// teamsReactions are the Teams IDs of emoji that Teams calls otherwise.
+//
+// See https://learn.microsoft.com/microsoftteams/platform/agents-in-teams/teams-reactions-reference
+var teamsReactions = map[chat.Emoji]string{
+	chat.EmojiBoom:         "1f4a5_collisionsymbol",
+	chat.EmojiCheck:        "2705_whiteheavycheckmark",
+	chat.EmojiCry:          "loudlycrying",
+	chat.EmojiEyes:         "1f440_eyes",
+	chat.EmojiGrimace:      "1f62c_grimacingface",
+	chat.EmojiHug:          "1f917_huggingface",
+	chat.EmojiHundred:      "1f4af_hundredpointssymbol",
+	chat.EmojiLightbulb:    "idea",
+	chat.EmojiLoveEyes:     "hearteyes",
+	chat.EmojiMindBlown:    "1f92f_explodinghead",
+	chat.EmojiNeutral:      "speechless",
+	chat.EmojiOkHand:       "ok",
+	chat.EmojiPin:          "1f4cc_pushpin",
+	chat.EmojiPointDown:    "pointdownindex",
+	chat.EmojiPointLeft:    "pointleftindex",
+	chat.EmojiPointRight:   "pointrightindex",
+	chat.EmojiPointUp:      "1f446_backhandindexpointingup",
+	chat.EmojiPray:         "praying",
+	chat.EmojiRaisedHands:  "handsinair",
+	chat.EmojiRocket:       "launch",
+	chat.EmojiRollingEyes:  "dull",
+	chat.EmojiSick:         "1f922_nauseatedface",
+	chat.EmojiSleeping:     "sleepingface",
+	chat.EmojiSpeechBubble: "speechbubble",
+	chat.EmojiThinking:     "think",
+	chat.EmojiThumbsDown:   "no",
+	chat.EmojiThumbsUp:     "like",
+	chat.EmojiWave:         "1f44b_wavinghand",
+	chat.EmojiX:            "274c_crossmark",
+	chat.EmojiZany:         "1f92a_zanyface",
+}
+
+// otherReactions are further Teams IDs of the same emoji.
+var otherReactions = map[string]chat.Emoji{
+	"clappinghands": chat.EmojiClap,
+	"cry":           chat.EmojiSad, // the face with one tear
+	"cwl":           chat.EmojiLaugh,
+	"hi":            chat.EmojiWave,
+	"yes":           chat.EmojiThumbsUp,
 }
 
 // reactionEmoji returns the emoji of a Teams reaction, the reverse of
@@ -292,8 +327,11 @@ func (a *Adapter) reactionEmoji(reaction string) chat.Emoji {
 	reaction, _, _ = strings.Cut(reaction, "-tone")
 	for e, r := range teamsReactions {
 		if r == reaction {
-			return chat.Emoji(e)
+			return e
 		}
+	}
+	if e, ok := otherReactions[reaction]; ok {
+		return e
 	}
 	var char strings.Builder
 	parts := strings.Split(reaction, "_")

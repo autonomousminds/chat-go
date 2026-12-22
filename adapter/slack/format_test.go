@@ -96,6 +96,48 @@ func TestRenderMrkdwnKeepsTextOutOfMarkup(t *testing.T) {
 	}
 }
 
+func TestLinksKeepTheirAddressAndLabel(t *testing.T) {
+	tests := []struct{ in, text, url string }{
+		{"見て<https://a.com>を見て", "見てhttps://a.comを見て", "https://a.com"},
+		{"a:<https://a.com/x><!here>", "a:https://a.com/x@here", "https://a.com/x"},
+		{"<https://a.com/?q=what?>", "https://a.com/?q=what?", "https://a.com/?q=what?"},
+		{"<https://a.com?a=1&amp;b=2>.", "https://a.com?a=1&b=2.", "https://a.com?a=1&b=2"},
+		{"<https://a.com/a)b|label>", "label", "https://a.com/a)b"},
+		{"<https://a.com/a_(b)|label>", "label", "https://a.com/a_(b)"},
+		{"<https://a.com|a]b>", "a]b", "https://a.com"},
+		{"<https://a.com|[A-1] b>", "[A-1] b", "https://a.com"},
+	}
+	for _, tt := range tests {
+		root := ParseMrkdwn(tt.in)
+		if got := markdown.PlainText(root); got != tt.text {
+			t.Errorf("%q: text = %q, want %q", tt.in, got, tt.text)
+		}
+		var url string
+		for _, n := range markdown.Children(root.Children[0]) {
+			if link, ok := n.(*markdown.Link); ok {
+				url = link.URL
+			}
+		}
+		if url != tt.url {
+			t.Errorf("%q: links to %q, want %q", tt.in, url, tt.url)
+		}
+	}
+}
+
+func TestNamesAreNotMarkup(t *testing.T) {
+	for in, want := range map[string]string{
+		"<@U1|_sam_> hi":                 "@_sam_ hi",
+		"in <#C1|_a_>":                   "in #_a_ (C1)",
+		"<!subteam^S1|@_ops_> hi":        "@_ops_ hi",
+		"`<@U1|_sam_>` ok":               "@_sam_ ok",
+		"```<@U1|_sam_> <#C1|_a_>``` ok": "@_sam_ #_a_ (C1)\n\nok",
+	} {
+		if got := markdown.PlainText(ParseMrkdwn(in)); got != want {
+			t.Errorf("%q reads %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestMrkdwnToMarkdownIsLinear(t *testing.T) {
 	for _, text := range []string{strings.Repeat("<", 40_000), strings.Repeat("`*x*` ", 6000)} {
 		if got := MrkdwnToMarkdown(text); got != text {

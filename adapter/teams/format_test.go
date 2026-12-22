@@ -23,7 +23,7 @@ func TestMessageToMarkdown(t *testing.T) {
 		{"<p>one</p>\n<p class=\"x\">two</p>", "one\n\ntwo"},
 		{"<div>one</div>\n<div>two</div>", "one\ntwo"},
 		{`<at id="0">Bot</at> hi`, "@Bot hi"},
-		{"&lt;b&gt; &amp;lt; &quot;q&quot; &#39;s&#39;", `<b> &lt; "q" 's'`},
+		{"&lt;b&gt; &amp;lt; &quot;q&quot; &#39;s&#39;", `<b> \&lt; "q" 's'`},
 	}
 	for _, tt := range tests {
 		if got := MessageToMarkdown(tt.in); got != tt.want {
@@ -104,8 +104,31 @@ func TestParseMessageKeepsTheText(t *testing.T) {
 	}
 }
 
+func TestParseMessageKeepsWhatIsOnlyText(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{`\\server\_share\`, `\\server\_share\`},
+		{"type &amp;amp; or &amp;lt;", "type &amp; or &lt;"},
+		{"`C:\\_dir &amp;lt;`", `C:\_dir &lt;`},
+		{"# 1 issue", "# 1 issue"},
+		{"&gt; ---", "---"},
+		{"1 < 2 and 3 > 2", "1 < 2 and 3 > 2"},
+		{"<s>a</s>~b", "a~b"},
+		{"<table><tr><td>Name</td><td>Age</td></tr></table>", "Name Age"},
+		{"See<blockquote>this</blockquote>", "See\nthis"},
+		{"<ul><li>a<ul><li>b</li></ul></li></ul>", "a\nb"},
+	}
+	for _, tt := range tests {
+		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {
+			t.Errorf("text of ParseMessage(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
 func TestMessageToPlainText(t *testing.T) {
 	tests := []struct{ in, want string }{
+		{"<table><tr><td>Name</td> <td>Age</td></tr><tr><td>Bob</td><td>3</td></tr></table>", "Name Age\nBob 3"},
+		{"Items:<ul><li>a<ul><li>b</li></ul></li></ul>", "Items:\na\nb"},
+		{"1 < 2 and 3 > 2", "1 < 2 and 3 > 2"},
 		{"<p>one</p><p>two</p>", "one\ntwo"},
 		{"a<br>b", "a\nb"},
 		{"<at>Ann</at>&nbsp;hi", "@Ann\u00a0hi"},
@@ -131,6 +154,13 @@ func TestRenderMarkdown(t *testing.T) {
 		{"`` a`b ``", "``a`b``"},
 		{"[docs](<https://example.com/a (b)>)", "[docs](https://example.com/a%20%28b%29)"},
 		{"![chart](https://example.com/c.png)", "![chart](https://example.com/c.png)"},
+		{`call \_\_init\_\_ or \*all\*`, `call \_\_init\_\_ or \*all\*`},
+		{"2 * 3 * 4, snake_case, a [1] b", "2 * 3 * 4, snake_case, a [1] b"},
+		{`\# not a heading`, `\# not a heading`},
+		{`[a\]b](https://example.com)`, `[a\]b](https://example.com)`},
+		{"un*believ*able", "un*believ*able"},
+		{"one  \ntwo", "one  \ntwo"},
+		{"| Path |\n|---|\n| `C:\\dir` |", "| Path |\n| --- |\n| `C:\\dir` |"},
 	}
 	for _, tt := range tests {
 		if got := renderMarkdown(markdown.Parse(tt.in)); got != tt.want {

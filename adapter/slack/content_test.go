@@ -327,6 +327,48 @@ func TestSlackLinksFetchTheirMessage(t *testing.T) {
 	}
 }
 
+func TestTableCellsKeepTheirText(t *testing.T) {
+	texts := []string{"#", "- 5", "1. a", "*x* a_b_", "__init__", "5 < 6 &lt;", "`a", "<@U1>"}
+	for _, kind := range []string{"raw_text", "rich_text"} {
+		for _, size := range []int{0, maxParseLength} {
+			for _, text := range texts {
+				cell := Block{"type": "raw_text", "text": text}
+				if kind == "rich_text" {
+					cell = Block{"type": "rich_text", "elements": []any{
+						Block{"type": "rich_text_section", "elements": []any{Block{"type": "text", "text": text}}},
+					}}
+				}
+				ev := parseEvent(t, mustJSONString(t, Block{"text": strings.Repeat("a", size), "blocks": []any{Block{"type": "data_table", "rows": []any{[]any{cell}}}}}))
+				root := messageContent(ev, func(s string) string { return s })
+				if got := strings.TrimSpace(markdown.PlainText(root.Children[0])); got != text {
+					t.Errorf("%s cell %q reads %q (text of %d bytes)", kind, text, got, size)
+				}
+			}
+		}
+	}
+	styled := parseEvent(t, `{"blocks":[{"type":"data_table","rows":[[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[
+		{"type":"text","text":"a_b","style":{"bold":true}},{"type":"link","url":"https://x.com","text":"x"}]}]}]]}]}`)
+	if got := markdown.String(messageContent(styled, func(s string) string { return s })); !strings.Contains(got, "[x](https://x.com)") {
+		t.Errorf("table = %q, want the link", got)
+	}
+}
+
+func TestRichTextThatLooksLikeMarkup(t *testing.T) {
+	tests := []struct{ name, element, want string }{
+		{"date", `{"type":"rich_text_section","elements":[{"type":"date","timestamp":1,"fallback":"2. Januar 2026"}]}`, "2. Januar 2026"},
+		{"backtick in code", "{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"a ` b\",\"style\":{\"code\":true}},{\"type\":\"text\",\"text\":\" c\"}]}", "a ` b c"},
+		{"link that cannot be code", `{"type":"rich_text_section","elements":[{"type":"link","url":"https://x.com","text":"a*b* c","style":{"code":true,"bold":true}},
+			{"type":"text","text":"d","style":{"italic":true}}]}`, "a*b* cd"},
+		{"fence in code", "{\"type\":\"rich_text_preformatted\",\"elements\":[{\"type\":\"text\",\"text\":\"# a\\n```\\n*b*\\n```\"}]}", "# a\n```\n*b*\n```"},
+	}
+	for _, tt := range tests {
+		ev := parseEvent(t, `{"text":"","blocks":[{"type":"rich_text","elements":[`+tt.element+`]}]}`)
+		if got := markdown.PlainText(messageContent(ev, func(s string) string { return s })); got != tt.want {
+			t.Errorf("%s: text = %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
 func parseEvent(t *testing.T, s string) *event {
 	t.Helper()
 	var ev event

@@ -50,7 +50,7 @@ func CardToAdaptiveCard(c *card.Card, emoji *chat.EmojiResolver) (Object, error)
 	if emoji == nil {
 		emoji = chat.NewEmojiResolver(nil)
 	}
-	r := &cardRenderer{emoji: emoji, inline: hasContentAfterButtons(c.Children), submits: submitsInputs(c.Children)}
+	r := &cardRenderer{emoji: emoji, inline: hasContentAfterButtons(c.Children), submits: submitsInputs(c.Children), hasValue: submitsValue(c.Children)}
 	var body []Object
 	if c.Title != "" {
 		body = append(body, Object{"type": "TextBlock", "text": r.text(c.Title), "weight": "Bolder", "size": "Large", "wrap": true})
@@ -133,6 +133,7 @@ type cardRenderer struct {
 	emoji           *chat.EmojiResolver
 	inline          bool // draw buttons in place; see hasContentAfterButtons
 	submits         bool // the card has a button for its selects; see submitsInputs
+	hasValue        bool // a button submits a value; see submitsValue
 	actions         []Object
 	autoSubmitAdded bool
 	multiInputs     []string // IDs of inputs that take several choices
@@ -147,6 +148,12 @@ func (r *cardRenderer) child(child card.Child) ([]Object, error) {
 	case card.Divider:
 		return []Object{{"type": "Container", "separator": true, "items": []Object{}}}, nil
 	case card.Actions:
+		for _, a := range c {
+			// Only a button with a value of its own puts one in the data.
+			if id := inputID(a); slices.Contains(buttonSubmitKeys, id) && (id != "value" || r.hasValue) {
+				return nil, fmt.Errorf("teams: a card select can't use the ID %q, which buttons use for their own submit data", id)
+			}
+		}
 		return r.actionsBlock(c), nil
 	case card.Section:
 		var items []Object
@@ -458,6 +465,23 @@ func submitsInputs(children []card.Child) bool {
 	return submits
 }
 
+// submitsValue reports whether a button that submits the card's inputs has a
+// value, looking into sections.
+func submitsValue(children []card.Child) bool {
+	return slices.ContainsFunc(children, func(c card.Child) bool {
+		switch c := c.(type) {
+		case card.Section:
+			return submitsValue(c)
+		case card.Actions:
+			return slices.ContainsFunc(c, func(a card.Action) bool {
+				b, ok := a.(card.Button)
+				return ok && !b.Disabled && !b.OpensModal && b.Value != ""
+			})
+		}
+		return false
+	})
+}
+
 // isButton reports whether a is drawn as a button, which a disabled one is
 // not.
 func isButton(a card.Action) bool {
@@ -476,6 +500,21 @@ func isInput(a card.Action) bool {
 		return true
 	}
 	return false
+}
+
+// inputID returns the ID of an action that is an input, or "".
+func inputID(a card.Action) string {
+	switch a := a.(type) {
+	case card.Select:
+		return a.ID
+	case card.RadioSelect:
+		return a.ID
+	case card.Checkboxes:
+		return a.ID
+	case card.MultiSelect:
+		return a.ID
+	}
+	return ""
 }
 
 // cardInputValues returns the input values of an Action.Submit payload,

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net/url"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
@@ -492,6 +494,57 @@ func TestLongPostThatFailsHalfwayReturnsWhatWasSent(t *testing.T) {
 	}
 }
 
+func TestLongPlainTextStaysAsTyped(t *testing.T) {
+	tests := map[string]string{
+		"list":  strings.Repeat("x", maxPlainText-10) + "\n- a\n    tail of the item",
+		"table": "| A | B |\n|---|---|\n" + strings.Repeat("| 1 | 2 |\n", 4500) + "| 3 | 4 |",
+	}
+	for name, text := range tests {
+		b := newTestBot(t, Config{})
+		if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.Text(text)); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, c := range b.api.callsTo("chat.postMessage") {
+			got = append(got, c.Args.Get("text"))
+		}
+		if len(got) != 2 || strings.Join(got, "\n") != text {
+			t.Errorf("%s: %d messages, the last starting %.40q, want the text cut in two", name, len(got), got[len(got)-1])
+		}
+	}
+}
+
+func TestSplitMarkdownReadsLikeTheWhole(t *testing.T) {
+	blocks := []string{
+		"alpha beta gamma\n", "p1 @bob\nq2 r3\n", "- item one\n- item two\n  more\n",
+		"1. first\n   - nested deep\n   - nested b\n2. second\n",
+		"- a\n    - b\n        - c\n        - d\n            - e\n    - f\n- g\n",
+		"```go\nx := 1\n    y := 2\n\n- z\n```\n", "- step\n  ```sh\n  run a\n    run b\n  - c\n  ```\n- next\n",
+		"1. step\n\n   ```\n   aa\n\n   # bb\n   ```\n\n2. more\n", "- a\n  - b\n    ```\n    deep\n      deeper\n    ```\n    after\n",
+		"- a\n  - b\n    - c\n      - d\n        - e\n          ```\n          deep\n          code\n          ```\n",
+		"> quote a\n> quote b\n", "> ```\n> code a\n> - code b\n> ```\n", "# head\n", "long " + strings.Repeat("w", 150) + "\n", "~~~\n```\nin\n```\n~~~\n",
+	}
+	words := func(md string) string { return strings.Join(strings.Fields(markdown.FromMarkdownToPlainText(md)), "") }
+	for seed := range uint64(2000) {
+		r := rand.New(rand.NewPCG(seed, 0))
+		var b strings.Builder
+		for range 2 + r.IntN(8) {
+			b.WriteString(blocks[r.IntN(len(blocks))] + "\n")
+		}
+		md, limit, got := b.String(), 60+r.IntN(100), ""
+		pieces := splitMarkdown(md, limit)
+		for _, p := range pieces {
+			got += words(p)
+			if n := utf16.Len(p); n > limit {
+				t.Fatalf("seed %d: a piece of %d characters, over %d", seed, n, limit)
+			}
+		}
+		if want := words(md); got != want {
+			t.Fatalf("seed %d: pieces %q\nread %q\nwant %q", seed, pieces, got, want)
+		}
+	}
+}
+
 func TestLongPlainTextIsSplit(t *testing.T) {
 	b := newTestBot(t, Config{})
 	text := strings.Repeat("a line of a log\n", 3000) // 48,000 characters
@@ -507,6 +560,18 @@ func TestLongPlainTextIsSplit(t *testing.T) {
 	}
 	if _, err := b.adapter.EditMessage(t.Context(), "slack:C1:1.1", "1.2", chat.Text(text)); !errors.Is(err, ErrTooLong) {
 		t.Errorf("edit: err = %v, want ErrTooLong", err)
+	}
+}
+
+func TestEditsStayWithinSlacksLimitOnText(t *testing.T) {
+	b := newTestBot(t, Config{})
+	long := strings.Repeat("word ", 1000)
+	m := chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Children: []card.Child{card.Text{Content: long[:2500]}, card.Text{Content: long[:2500]}}}}}
+	if _, err := b.adapter.EditMessage(t.Context(), "slack:C1:1.1", "1.2", m); err != nil {
+		t.Errorf("a card whose fallback text is long: %v", err)
+	}
+	if _, err := b.adapter.EditMessage(t.Context(), "slack:C1:1.1", "1.2", chat.Text(long)); !errors.Is(err, ErrTooLong) {
+		t.Errorf("a text of %d characters: err = %v, want ErrTooLong", len(long), err)
 	}
 }
 

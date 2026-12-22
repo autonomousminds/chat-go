@@ -226,6 +226,38 @@ func TestReactionsAreDiffed(t *testing.T) {
 	}
 }
 
+func TestReactionsAreWrittenAsTelegramDoes(t *testing.T) {
+	b := newTestBot(t, Config{})
+	for _, e := range []chat.Emoji{"heart", "\u2764\ufe0f", "\u2764\ufe0f\u200d\U0001f525"} {
+		if err := b.adapter.AddReaction(t.Context(), "telegram:-100", "-100:5", e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := b.api.callsTo("setMessageReaction")
+	for i, want := range []string{"\u2764", "\u2764", "\u2764\ufe0f\u200d\U0001f525"} {
+		if got := calls[i].JSON["reaction"].([]any)[0].(map[string]any)["emoji"]; got != want {
+			t.Errorf("reaction %d is %+q, want %+q", i, got, want)
+		}
+	}
+}
+
+func TestOnlyAnExplicitReplyHasReplyTo(t *testing.T) {
+	a := New(Config{BotToken: "x"})
+	message := func(replyTo int64) *Message {
+		return &Message{
+			MessageID: 50, MessageThreadID: 42, IsTopicMessage: true, Text: "hi",
+			Chat:           Chat{ID: -100, Type: "supergroup"},
+			ReplyToMessage: &Message{MessageID: replyTo, Text: "before", Chat: Chat{ID: -100, Type: "supergroup"}},
+		}
+	}
+	if m := a.parseMessage(message(42), "telegram:-100:42", nil); m.ReplyTo != nil {
+		t.Errorf("a message in a topic replies to %+v", m.ReplyTo)
+	}
+	if m := a.parseMessage(message(45), "telegram:-100:42", nil); m.ReplyTo == nil || m.ReplyTo.Text != "before" {
+		t.Errorf("a reply in a topic has ReplyTo %+v", m.ReplyTo)
+	}
+}
+
 func TestAllowedUsers(t *testing.T) {
 	b := newTestBot(t, Config{AllowedUserIDs: []string{"42"}})
 	handled := 0
@@ -865,6 +897,11 @@ func refusal(call apiCall) string {
 	case "sendDocument":
 		if call.JSON["document"] == nil && call.Files["document"] == "" {
 			return "there is no document in the request"
+		}
+	}
+	if rich, ok := call.JSON["rich_message"].(map[string]any); ok && call.Method == "editMessageText" {
+		if s := markdown.PlainText(markdown.Parse(rich["markdown"].(string))); strings.TrimSpace(s) == "" {
+			return "message text is empty"
 		}
 	}
 	if caption, ok := call.JSON["caption"]; ok {

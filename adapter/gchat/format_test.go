@@ -65,6 +65,14 @@ func TestToMarkdown(t *testing.T) {
 	}
 }
 
+func TestPastedURLIsUnchanged(t *testing.T) {
+	const url = "https://example.com/?a=1&amp;b=2"
+	p := ParseMessage("see " + url).Children[0].(*markdown.Paragraph)
+	if link, ok := p.Children[1].(*markdown.Link); !ok || link.URL != url || markdown.PlainText(p) != "see "+url {
+		t.Errorf("got %q linking to %+v", markdown.PlainText(p), p.Children[1])
+	}
+}
+
 func TestParseMessageKeepsAllText(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"```foo\nbar```", "foo\nbar"},
@@ -75,6 +83,15 @@ func TestParseMessageKeepsAllText(t *testing.T) {
 		{"```\n---\n```", "---"},
 		{"> ```\n> *ptr*\n> ```\n*b*", "*ptr*\n\nb"},
 		{"```\r\nx\r\n```", "x"},
+		{"# 1 issue", "# 1 issue"},
+		{"> ---", "---"},
+		{`\\server\_share\`, `\\server\_share\`},
+		{"`C:\\_dir` and *C:\\_dir*", `C:\_dir and C:\_dir`},
+		{"write &amp; not &", "write &amp; not &"},
+		{"see https://x.y/*a*b/~me~/ *now*", "see https://x.y/*a*b/~me~/ now"},
+		{"*https://x.y/z*", "https://x.y/z"},
+		{"```code``` - item", "code\n\n- item"},
+		{"```code``` \\- item", "code\n\n\\- item"},
 	}
 	for _, tt := range tests {
 		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {

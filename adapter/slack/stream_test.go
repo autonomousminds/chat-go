@@ -482,6 +482,20 @@ func TestStreamPostsNoEmptyMessageAtItsEnd(t *testing.T) {
 	}
 }
 
+func TestStreamWithoutTextSetsTheSessionStatus(t *testing.T) {
+	b := newTestBot(t, Config{AgentView: true})
+	opts := chat.StreamOptions{Platform: StreamOptions{SessionStatus: SessionSuspended}}
+	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(""), opts); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.api.messages) != 0 {
+		t.Errorf("%d messages, want none", len(b.api.messages))
+	}
+	if calls := b.api.callsTo("agents.sessions.setStatus"); len(calls) != 1 || calls[0].Args.Get("status") != "suspended" {
+		t.Errorf("status calls %v, want the session suspended", calls)
+	}
+}
+
 // Slack shows at most 50 tasks in a message.
 func TestStreamWithManyTasksGoesOnInANewMessage(t *testing.T) {
 	for _, status := range []chat.TaskStatus{chat.TaskComplete, chat.TaskInProgress} {
@@ -608,6 +622,33 @@ func TestCutsKeepCodeApartFromProse(t *testing.T) {
 
 // A cancelled context must not cost the reader the end of a short reply, which
 // Slack has not seen before the stream ends.
+// Without the list around it, a line indented by four columns is code.
+func TestStreamCutInANestedListStaysAList(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var list strings.Builder
+	list.WriteString("- a\n    - b\n")
+	for i := range 900 {
+		fmt.Fprintf(&list, "        - item %d of the list\n", i)
+	}
+	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1.1", words(list.String()), chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	segments := b.api.streamedSegments()
+	if len(segments) < 2 {
+		t.Fatalf("%d messages, want the list cut", len(segments))
+	}
+	var got []string
+	for i, segment := range segments {
+		if kind := markdown.Parse(segment).Children[0].Kind(); kind != "list" {
+			t.Errorf("message %d starts with a %s: %.60q", i, kind, segment)
+		}
+		got = append(got, strings.Fields(markdown.FromMarkdownToPlainText(segment))...)
+	}
+	if want := strings.Fields(markdown.FromMarkdownToPlainText(list.String())); !slices.Equal(got, want) {
+		t.Errorf("the messages read as %d words, want %d", len(got), len(want))
+	}
+}
+
 func TestShortReplySurvivesCancellationAtItsEnd(t *testing.T) {
 	b := newTestBot(t, Config{})
 	ctx, cancel := context.WithCancel(t.Context())

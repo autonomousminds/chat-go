@@ -545,6 +545,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	}
 	if noText(err) {
 		rich = nil
+		b.plain = truncatePlain(full.plain, CaptionLimit)
 		err = withMarkdownFallback(mode, b, func(mode parseMode, text string) error {
 			fields := map[string]any{}
 			addCaption(fields, text, mode)
@@ -656,8 +657,20 @@ func (a *Adapter) reactionType(e chat.Emoji) ReactionType {
 	if id, ok := strings.CutPrefix(string(e), "custom:"); ok {
 		return ReactionType{Type: "custom_emoji", CustomEmojiID: id}
 	}
-	return ReactionType{Type: "emoji", Emoji: a.emoji.Unicode(chat.Emoji(strings.ToLower(string(e))))}
+	emoji := a.emoji.Unicode(chat.Emoji(strings.ToLower(string(e))))
+	if !strings.Contains(emoji, zeroWidthJoiner) {
+		// Telegram's reactions are written without it: its heart is U+2764.
+		emoji = strings.TrimSuffix(emoji, variationSelector)
+	}
+	return ReactionType{Type: "emoji", Emoji: emoji}
 }
+
+const (
+	// variationSelector asks for the coloured form of the character before it.
+	variationSelector = "\ufe0f"
+	// zeroWidthJoiner makes one emoji of several.
+	zeroWidthJoiner = "\u200d"
+)
 
 // StartTyping implements chat.TypingStarter. The indicator lasts five seconds or
 // until the bot's next message.

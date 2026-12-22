@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"encoding/json"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -83,6 +84,66 @@ func TestRichEmphasisNextToWords(t *testing.T) {
 		if shown := markdown.PlainText(markdown.Parse(got)); shown != RichToText(m) {
 			t.Errorf("%q shows %q, want %q", got, shown, RichToText(m))
 		}
+	}
+}
+
+// TestRichTextReadsAsShown writes random rich text as Markdown and reads it
+// back.
+func TestRichTextReadsAsShown(t *testing.T) {
+	fragments := []string{"a", "word", " ", "!", "*", "_", "~", "`", "é", "。", "😀", ".", "(", ")", "1", "\\", "&amp;", "<b>", "|", "https://x.dev/a_b"}
+	types := []string{"", "", "bold", "italic", "strikethrough", "code", "url"}
+	r := rand.New(rand.NewPCG(1, 2))
+	var text func(depth int, inside bool) RichText
+	text = func(depth int, inside bool) RichText {
+		kind := types[r.IntN(len(types))]
+		if kind == "code" && inside {
+			kind = "" // Telegram formats no code
+		}
+		switch {
+		case depth == 0 || r.IntN(3) == 0:
+			s := ""
+			for range 1 + r.IntN(3) {
+				s += fragments[r.IntN(len(fragments))]
+			}
+			return RichText{Plain: s}
+		case kind == "":
+			array := RichText{IsArray: true}
+			for range 1 + r.IntN(3) {
+				array.Parts = append(array.Parts, text(depth-1, inside))
+			}
+			return array
+		}
+		inner := text(depth-1, true)
+		return RichText{Type: kind, Text: &inner, URL: "https://example.com"}
+	}
+	for range 50000 {
+		in := text(3, false)
+		m := &RichMessage{Blocks: []RichBlock{{Type: "paragraph", Text: &in}}}
+		md, want := RichToMarkdown(m), RichToText(m)
+		if got := markdown.PlainText(markdown.Parse(md)); strings.TrimSpace(got) != want {
+			src, _ := json.Marshal(in)
+			t.Fatalf("%s: %q shows %q, want %q", src, md, got, want)
+		}
+	}
+}
+
+func TestRichTables(t *testing.T) {
+	m := richMessage(t, `{"blocks":[{"type":"table","cells":[
+		[{"text":"Results","colspan":2}],
+		[{"text":{"type":"code","text":"a | b"}},{"text":"one\ntwo"},{"text":"c|d"}],
+		[]]}]}`)
+	want := "| Results |  |  |\n| --- | --- | --- |\n| `a \\| b` | one two | c\\|d |\n|  |  |  |"
+	got := RichToMarkdown(m)
+	if got != want {
+		t.Errorf("table = %q, want %q", got, want)
+	}
+	root := markdown.Parse(got)
+	table, ok := root.Children[0].(*markdown.Table)
+	if !ok || len(root.Children) != 1 || len(table.Children) != 3 {
+		t.Fatalf("read as %q", markdown.String(root))
+	}
+	if cells := markdown.Children(table.Children[1]); len(cells) != 3 || markdown.PlainText(cells[0]) != "a | b" {
+		t.Errorf("row read as %q", markdown.String(root))
 	}
 }
 

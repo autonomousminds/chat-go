@@ -6,6 +6,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/autonomousminds/chat-go/internal/codefence"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -14,6 +15,7 @@ import (
 // formatting that Markdown can't express where it stands: its markers would
 // show as text.
 func htmlToMarkdown(html string) string {
+	html = cellBoundary.ReplaceAllString(html, "$1 $2")
 	c := &htmlConverter{open: make([]element, 1)}
 	for html != "" {
 		loc := anyTag.FindStringIndex(html)
@@ -25,6 +27,9 @@ func htmlToMarkdown(html string) string {
 		tag := html[loc[0]:loc[1]]
 		html = html[loc[1]:]
 		kind := elementKind(tag)
+		if kind != kindPre && blockStartTag.MatchString(tag) && !c.inside(kindCode, kindPre) && c.last() != nil && c.before() != '\n' {
+			c.write("\n")
+		}
 		switch {
 		case kind != "" && strings.HasPrefix(tag, "</"):
 			c.end(kind, html)
@@ -191,7 +196,7 @@ func (c *htmlConverter) format(content, marker, rest string) {
 		first, _ = utf8.DecodeRuneInString(strings.TrimLeft(core, "*"))
 		last, _ = utf8.DecodeLastRuneInString(strings.TrimRight(core, "*"))
 	}
-	if before == rune(written[0]) || isWord(before) && !isWord(first) || isWord(after) && !isWord(last) {
+	if before == rune(written[0]) || marker != kindBold && after == rune(written[0]) || isWord(before) && !isWord(first) || isWord(after) && !isWord(last) {
 		c.write(content)
 		return
 	}
@@ -209,7 +214,13 @@ func (c *htmlConverter) text(html string) {
 		c.write(strings.ReplaceAll(decodeEntities(html, true), "\u00a0", " "))
 		return
 	}
-	s := decodeEntities(html, false)
+	s := codefence.MapText(html, func(s string) string {
+		s = codefence.MapURLs(s, func(url string) string { return url }, func(s string) string {
+			// "&amp;lt;" is the text "&lt;", which Markdown would decode again.
+			return escapedEntity.ReplaceAllString(codefence.EscapeBackslashes(s), `\&amp;$1`)
+		})
+		return decodeEntities(s, false)
+	}, func(s string) string { return decodeEntities(s, false) })
 	if c.inside(kindLink) {
 		s = brackets.Replace(s)
 	}
@@ -311,6 +322,8 @@ var brackets = strings.NewReplacer("[", `\[`, "]", `\]`)
 
 var (
 	tagName = regexp.MustCompile(`^</?([A-Za-z][A-Za-z0-9]*)`)
+	// escapedEntity matches an entity that is itself text.
+	escapedEntity = regexp.MustCompile(`&amp;((?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);)`)
 	// outerSpace splits text from the white space around it.
 	outerSpace    = regexp.MustCompile(`(?s)^((?:\s|\x{a0}|&nbsp;)*)(.*?)((?:\s|\x{a0}|&nbsp;)*)$`)
 	hrefAttribute = regexp.MustCompile(`(?i)\shref=(?:"([^"]*)"|'([^']*)')`)

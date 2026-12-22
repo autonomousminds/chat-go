@@ -20,10 +20,7 @@ func mentionsBot(ev *event, botUserID string) (mentioned, checked bool) {
 	if botUserID == "" && ev.Type != "app_mention" {
 		return false, false
 	}
-	found := bodyMentions(ev)
-	for _, att := range authorAttachments(ev) {
-		found.add(attachmentMentions(att))
-	}
+	found := mentionsIn(ev)
 	bot := strings.ToUpper(botUserID)
 	switch {
 	case found.shown[bot]:
@@ -47,6 +44,15 @@ func newUserMentions() userMentions {
 func (m userMentions) add(other userMentions) {
 	maps.Copy(m.shown, other.shown)
 	maps.Copy(m.all, other.all)
+}
+
+// mentionsIn reads a message with the attachments its author wrote.
+func mentionsIn(ev *event) userMentions {
+	found := bodyMentions(ev)
+	for _, att := range authorAttachments(ev) {
+		found.add(attachmentMentions(att))
+	}
+	return found
 }
 
 // bodyMentions reads a message without its attachments. The blocks decide

@@ -1,4 +1,5 @@
-// Package linktext truncates plain text without breaking a URL in it.
+// Package linktext truncates plain text without breaking a URL in it, and
+// writes URLs as link destinations.
 //
 // A shortened URL still looks tappable but opens a different address, so
 // when a cut would land inside a URL that has other text in front of it, the
@@ -31,6 +32,33 @@ func TruncateUTF16(s string, n int) string {
 	}
 	end := len(utf16.Prefix(s, n-1))
 	return s[:endBeforeSplitURL(s, end)] + "…"
+}
+
+// Destination encodes the characters of u that would end the link written with
+// it, as "[label](u)": white space, and parentheses unless they are balanced.
+func Destination(u string) string {
+	u = strings.NewReplacer(" ", "%20", "\t", "%09", "\n", "%0A", "\r", "%0D").Replace(u)
+	if !Balanced(u) {
+		u = strings.NewReplacer("(", "%28", ")", "%29").Replace(u)
+	}
+	return u
+}
+
+// Balanced reports whether each parenthesis in u has its partner.
+func Balanced(u string) bool {
+	depth := 0
+	for _, r := range u {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+		if depth < 0 {
+			return false
+		}
+	}
+	return depth == 0
 }
 
 // endBeforeSplitURL moves a cut at end back to before the URL it splits. The
