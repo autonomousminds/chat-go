@@ -82,6 +82,12 @@ func TestRenderEscapesMarkersThatWouldPairWithFormatting(t *testing.T) {
 		"~5 min, ~~10 min~~":                            `\~5 min, ~10 min~`,
 		"**Total** 5* and *more*":                       "*Total* 5* and _more_",
 		"2 * **3**":                                     "2 * *3*",
+		"**from ~$50** ~~$80~~":                         `*from \~$50* ~$80~`,
+		"[*a](https://x.dev) **b**":                     `\*a (https://x.dev) *b*`,
+		"# 4* Hotel":                                    `*4\* Hotel*`,
+		`**4\* Hotel** and more`:                        `*4\* Hotel* and more`,
+		"~~[5~ deal](https://x.dev) now~~":              `~5\~ deal (https://x.dev) now~`,
+		"# `5*` https://x.dev/a_b_ 2*3 5 * 3":           "*`5*` https://x.dev/a_b_ 2*3 5 * 3*",
 	} {
 		if got := Render(markdown.Parse(in)); got != want {
 			t.Errorf("Render(%q) = %q, want %q", in, got, want)
@@ -95,6 +101,27 @@ func TestRenderKeepsAFenceInsideACodeBlock(t *testing.T) {
 		got := Render(markdown.Doc(markdown.CodeBlock(inner+"go\nx := 1\n"+inner, "md")))
 		if fences := strings.Count(got, "```"); fences != 2 || strings.ReplaceAll(got, "\u200b", "") != "```\n"+inner+"go\nx := 1\n"+inner+"\n```" {
 			t.Errorf("Render = %q, with %d fences, want 2", got, fences)
+		}
+	}
+}
+
+func TestRenderWritesCodeWithBackticksAsText(t *testing.T) {
+	in, want := "Use `` ``` `` to open, `` ``` `` to close, ``a`b`` or `c`", "Use \\`\\`\\` to open, \\`\\`\\` to close, a\\`b or `c`"
+	if got := Render(markdown.Parse(in)); got != want {
+		t.Errorf("Render(%q) = %q, want %q", in, got, want)
+	}
+}
+
+func TestRenderKeepsALiteralBacktickApartFromCode(t *testing.T) {
+	for in, want := range map[string]string{
+		"```a``b`c``` or `d`":                        "a\\`\\`b\\`c or `d`",
+		"the \\` key, `x`":                           "the \\` key, `x`",
+		"Get-ChildItem \\`\n  -Force\nor `Get-Help`": "Get-ChildItem `\n-Force\nor `Get-Help`",
+		"the \\` key, **x**":                         "the ` key, *x*",
+	} {
+		got := Render(markdown.Parse(in))
+		if got != want {
+			t.Errorf("Render(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
@@ -282,12 +309,43 @@ func TestParseKeepsWhatWhatsAppShowsAsItIs(t *testing.T) {
 		"- a\n\nb\n\n    C:\\.cache": "a\n\nb\n\nC:\\.cache",
 		"`config`    C:\\.cache":     `config    C:\.cache`,
 		"> Use ``` to start.\n\nOpen C:\\.cache.\n\n> Use ``` to end.": "Use ``` to start.\n\nOpen C:\\.cache.\n\nUse ``` to end.",
-		"    `a` C:\\.b":           "`a` C:\\.b",
-		"- a\n\n      C:\\.b":      "a\nC:\\.b",
-		`https://x.dev/a\_b \*c\*`: `https://x.dev/a\_b \c\`,
+		"    `a` C:\\.b":            "`a` C:\\.b",
+		"~~~ party\nsee you":        "~~~ party\nsee you",
+		"> ```\n> ~~~ party\n> ```": "~~~ party",
+		"\n\n    ~~~ x\n":           "~~~ x",
+		"~~~ party\nsee ⁓":          "~~~ party\nsee ⁓",
+		"~~~~draft~":                "~~~~draft~",
+		"~~~a~~~ *b* ~c~":           "~~~a~~~ b c",
+		"- a\n  ~~~~":               "a\n~~~~",
+		"- a\n\n      C:\\.b":       "a\nC:\\.b",
+		`https://x.dev/a\_b \*c\*`:  `https://x.dev/a\_b \c\`,
 	} {
 		if got := markdown.PlainText(Parse(in)); got != want {
 			t.Errorf("Parse(%q) reads %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestParseLinksAnAddressWithoutTheTildesAfterIt(t *testing.T) {
+	root := Parse("See https://x.dev/help.~~~")
+	links := 0
+	for n := range markdown.All(root) {
+		if link, ok := n.(*markdown.Link); ok {
+			links++
+			if link.URL != "https://x.dev/help" {
+				t.Errorf("link to %q", link.URL)
+			}
+		}
+	}
+	if got, want := markdown.PlainText(root), "See https://x.dev/help.~~~"; got != want || links != 1 {
+		t.Errorf("reads %q with %d links, want %q with 1", got, links, want)
+	}
+}
+
+func TestToMarkdownKeepsALineOfTildes(t *testing.T) {
+	for _, in := range []string{"~~~ party\nsee you", "~~~~draft~"} {
+		if got := markdown.FromMarkdownToPlainText(ToMarkdown(in)); got != in {
+			t.Errorf("ToMarkdown(%q) reads %q", in, got)
 		}
 	}
 }

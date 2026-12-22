@@ -40,7 +40,7 @@ type delivery struct {
 // duplicate, synchronously.
 func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message, d *delivery) error {
 	defer d.arrival.settle()
-	d.arrival.wait(ctx)
+	d.arrival.wait(ctx, arrivalTimeout)
 	traits := c.traits(a)
 	if traits.PersistThreadHistory {
 		if err := c.recordHistory(ctx, a, threadID, m); err != nil {
@@ -54,8 +54,7 @@ func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message
 	}
 	switch s := c.strategy(a); {
 	case s == Concurrent:
-		d.arrival.settle()
-		return c.handleConcurrent(ctx, a, threadID, m)
+		return c.handleConcurrent(ctx, a, threadID, m, d)
 	case s.queued():
 		return (&threadQueue{c: c, a: a, strategy: s, key: lockKey}).handle(ctx, m, d)
 	default:
@@ -172,7 +171,7 @@ func (c *Chat) acquireLock(ctx context.Context, a Adapter, lockKey string) (*Loc
 	var lock *Lock
 	err := c.trace(ctx, "chat.acquireLock", platformAttrs(a), func(ctx context.Context) error {
 		var err error
-		lock, err = c.state.AcquireLock(ctx, lockKey, lockTTL)
+		lock, err = insist(ctx, c, func() (*Lock, error) { return c.state.AcquireLock(ctx, lockKey, lockTTL) })
 		return err
 	}, func(err error) []slog.Attr {
 		if err != nil {
@@ -183,16 +182,20 @@ func (c *Chat) acquireLock(ctx context.Context, a Adapter, lockKey string) (*Loc
 	return lock, err
 }
 
-func (c *Chat) handleConcurrent(ctx context.Context, a Adapter, threadID string, m *Message) error {
+func (c *Chat) handleConcurrent(ctx context.Context, a Adapter, threadID string, m *Message, d *delivery) error {
 	limit := c.cfg.Concurrency.MaxConcurrent
 	if limit == 0 {
+		d.arrival.settle()
 		return c.dispatch(ctx, a, threadID, m, nil)
 	}
-	release, err := c.acquireSlot(ctx, threadID, limit)
-	if err != nil {
-		return err
-	}
+	ready, release := c.joinSlot(threadID, limit)
 	defer release()
+	d.arrival.settle()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
 	return c.dispatch(ctx, a, threadID, m, nil)
 }
 
@@ -252,7 +255,7 @@ func (c *Chat) runTurn(ctx context.Context, a Adapter, threadID string, m *Messa
 	for _, s := range skipped {
 		hasMention = c.flagMention(a, s) || hasMention
 	}
-	subscribed, err := c.state.IsSubscribed(ctx, threadID)
+	subscribed, err := insist(ctx, c, func() (bool, error) { return c.state.IsSubscribed(ctx, threadID) })
 	if err != nil {
 		return false, fmt.Errorf("chat: checking subscription of %s: %w", threadID, err)
 	}
@@ -362,6 +365,23 @@ func (c *Chat) rehydrate(a Adapter, m *Message) *Message {
 		m.ReplyTo = c.rehydrate(a, m.ReplyTo)
 	}
 	return m
+}
+
+// insist makes a call to the state store that a message depends on. The
+// platform does not send the message again, so a call that fails is made
+// again, twice, before insist gives up and returns the error.
+func insist[T any](ctx context.Context, c *Chat, call func() (T, error)) (T, error) {
+	for _, d := range []time.Duration{200 * time.Millisecond, time.Second} {
+		v, err := call()
+		if err == nil || ctx.Err() != nil {
+			return v, err
+		}
+		c.reportError(ctx, fmt.Errorf("chat: trying the state store again: %w", err))
+		if sleep(ctx, d) != nil {
+			return v, err
+		}
+	}
+	return call()
 }
 
 // sleep waits for d, or returns the cause of ctx's end if that comes first.

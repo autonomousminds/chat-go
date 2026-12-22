@@ -29,6 +29,7 @@ func TestCardText(t *testing.T) {
 		}}, "*Pic*\n\nhttps://example.com/a.png\n\nB: https://example.com/b.png\n\n---\n\n_end_"},
 		{"escaping", &card.Card{Title: "a*b", Children: []card.Child{card.Text{Content: "snake_case \\~x\\~", Style: card.Bold}}},
 			"*a*b*\n\n*snake_case \\~x\\~*"},
+		{"a star inside bold", &card.Card{Title: "4* Hotel Adler"}, `*4\* Hotel Adler*`},
 		{"space around a title", &card.Card{Title: "Order ", Children: []card.Child{card.Text{Content: " ", Style: card.Bold}, card.Text{Content: "end"}}},
 			"*Order* \n\nend"},
 		{"styled markdown", &card.Card{Children: []card.Child{

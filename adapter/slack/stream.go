@@ -903,11 +903,11 @@ func (s *nativeStream) resolveCommitted(ctx context.Context, committed string, a
 		case !complete && !atEnd:
 			return nil
 		default:
-			resolved, err := s.a.resolveNames(ctx, s.threadID, piece, mapProse)
+			resolved, err := s.resolveRest(ctx, committed[lineStart:lineEnd], s.sourceDone-lineStart)
 			if err != nil {
 				return err
 			}
-			s.resolved += finalize(resolved, s.a.emoji)
+			s.resolved += resolved
 		}
 		if complete {
 			s.code.feed(line)
@@ -915,6 +915,28 @@ func (s *nativeStream) resolveCommitted(ctx context.Context, committed string, a
 		s.sourceDone = lineEnd
 	}
 	return nil
+}
+
+// resolveRest returns line from the offset done on, with its mentions resolved.
+// What comes before, which flushLine sent, tells whether an @ there starts a
+// mention or goes on with an address.
+func (s *nativeStream) resolveRest(ctx context.Context, line string, done int) (string, error) {
+	resolve := func(text string) (string, error) {
+		resolved, err := s.a.resolveNames(ctx, s.threadID, text, mapProse)
+		return finalize(resolved, s.a.emoji), err
+	}
+	whole, err := resolve(line)
+	if done == 0 || err != nil {
+		return whole, err
+	}
+	sent, err := resolve(line[:done])
+	if err != nil {
+		return "", err
+	}
+	if rest, ok := strings.CutPrefix(whole, sent); ok {
+		return rest, nil
+	}
+	return resolve(line[done:]) // the rest changed what the start means
 }
 
 // append adds text to the segment's buffer and sends the buffer once it is

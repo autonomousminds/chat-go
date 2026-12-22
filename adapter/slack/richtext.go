@@ -18,7 +18,7 @@ import (
 func richTextBody(ev *event) (string, bool) {
 	var bodies []string
 	for _, b := range ev.Blocks {
-		if isTable(b) {
+		if isTable(b) || isWordless(b) {
 			continue
 		}
 		elements := list(b["elements"])
@@ -31,15 +31,19 @@ func richTextBody(ev *event) (string, bool) {
 	if strings.TrimSpace(all) == "" {
 		return "", false
 	}
-	// The blocks hold only IDs. The text may label them.
+	return labelTokens(all, ev.Text), true
+}
+
+// labelTokens gives the mentions in body, which was made from blocks and so has
+// only their IDs, the labels that they have in the message's text.
+func labelTokens(body, text string) string {
 	labelled := map[string]string{}
-	for _, m := range labelledToken.FindAllStringSubmatch(ev.Text, -1) {
+	for _, m := range labelledToken.FindAllStringSubmatch(text, -1) {
 		labelled["<"+m[1]+">"] = m[0]
 	}
-	body := unlabelledToken.ReplaceAllStringFunc(all, func(token string) string {
+	return unlabelledToken.ReplaceAllStringFunc(body, func(token string) string {
 		return cmp.Or(labelled[token], token)
 	})
-	return body, true
 }
 
 var (
@@ -128,7 +132,8 @@ func richTextList(e Block, columns []int) (string, []int) {
 		}
 		column := base + len(marker)
 		columns = append(columns[:level], column)
-		text := strings.TrimRight(richTextElement(item.(Block)), "\n")
+		// Below a blank first line, the text would not belong to the item.
+		text := strings.Trim(richTextElement(item.(Block)), "\n")
 		for j, line := range strings.Split(text, "\n") {
 			if j == 0 {
 				lines = append(lines, strings.Repeat(" ", base)+marker+line)
@@ -250,6 +255,9 @@ func elementRuns(e Block) []run {
 	case "link":
 		if label := str(e["text"]); label != "" {
 			inCode = text
+			if strings.Contains(label, "`") {
+				m &^= code // the backtick would end it
+			}
 			text = "<" + str(e["url"]) + "|" + asciiPunct.ReplaceAllStringFunc(label, encodeByte) + ">"
 		}
 	case "broadcast":
