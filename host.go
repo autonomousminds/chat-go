@@ -17,7 +17,9 @@ import (
 // Adapter.Initialize; tests can supply their own.
 //
 // The Process methods return quickly: handlers run in the background, so the
-// adapter can acknowledge the webhook within the platform's deadline.
+// adapter can acknowledge the webhook within the platform's deadline. An
+// adapter that has several events delivers them in the order they happened, and
+// the Chat keeps that order for events about the same message.
 //
 // Those that return an error first record the event in the state store, which
 // is how the Chat tells a redelivery. An error means that the Chat did not take
@@ -134,7 +136,7 @@ func (h host) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID str
 	if m.Author.IsMe {
 		return
 	}
-	h.background(ctx, h.traceEvent("chat.processMessageUpdated", "message_updated", a, func(ctx context.Context) error {
+	h.background(ctx, h.inOrder(eventKey("change", a, threadID, m.ID, ""), h.traceEvent("chat.processMessageUpdated", "message_updated", a, func(ctx context.Context) error {
 		h.identify(ctx, a, m)
 		t := h.newThread(ctx, a, threadID, m)
 		for _, handle := range snapshot(h.Chat, &h.handlers.updated) {
@@ -143,19 +145,19 @@ func (h host) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID str
 			}
 		}
 		return nil
-	}))
+	})))
 }
 
 // ProcessMessageDeleted implements Host.
 func (h host) ProcessMessageDeleted(ctx context.Context, e MessageDeletedEvent) {
-	h.background(ctx, h.traceEvent("chat.processMessageDeleted", "message_deleted", e.Adapter, func(ctx context.Context) error {
+	h.background(ctx, h.inOrder(eventKey("change", e.Adapter, e.ThreadID, e.MessageID, ""), h.traceEvent("chat.processMessageDeleted", "message_deleted", e.Adapter, func(ctx context.Context) error {
 		for _, handle := range snapshot(h.Chat, &h.handlers.deleted) {
 			if err := handle(ctx, &e); err != nil {
 				return err
 			}
 		}
 		return nil
-	}))
+	})))
 }
 
 // ProcessReaction implements Host.
@@ -163,8 +165,8 @@ func (h host) ProcessReaction(ctx context.Context, e ReactionEvent) error {
 	if e.User.IsMe {
 		return nil
 	}
-	isNew := func(ctx context.Context) (bool, error) { return h.isNewEvent(ctx, e.Adapter, "reaction", e.DeliveryID) }
-	return h.accept(ctx, eventSpan("chat.processReaction", "reaction", e.Adapter), isNew, func(ctx context.Context) error {
+	key := eventKey("reaction", e.Adapter, e.ThreadID, e.MessageID, e.User.UserID)
+	return h.acceptInOrder(ctx, eventSpan("chat.processReaction", "reaction", e.Adapter), e.Adapter, "reaction", e.DeliveryID, key, func(ctx context.Context) error {
 		e.Thread = h.newThread(ctx, e.Adapter, e.ThreadID, e.Message)
 		hs := matching(h.Chat, &h.handlers.reaction, func(key string) bool {
 			return Emoji(key) == e.Emoji || key == e.RawEmoji || key == toneless(e.RawEmoji)
@@ -183,8 +185,8 @@ func (h host) ProcessAction(ctx context.Context, e ActionEvent) error {
 	if e.User.IsMe {
 		return nil
 	}
-	isNew := func(ctx context.Context) (bool, error) { return h.isNewEvent(ctx, e.Adapter, "action", e.DeliveryID) }
-	return h.accept(ctx, eventSpan("chat.processAction", "action", e.Adapter), isNew, func(ctx context.Context) error {
+	key := eventKey("action", e.Adapter, e.ThreadID, e.MessageID, e.User.UserID)
+	return h.acceptInOrder(ctx, eventSpan("chat.processAction", "action", e.Adapter), e.Adapter, "action", e.DeliveryID, key, func(ctx context.Context) error {
 		return h.processAction(ctx, e)
 	})
 }
@@ -242,8 +244,8 @@ func (h host) ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) erro
 	if e.User.IsMe {
 		return nil
 	}
-	isNew := func(ctx context.Context) (bool, error) { return h.isNewEvent(ctx, e.Adapter, "command", e.DeliveryID) }
-	return h.accept(ctx, eventSpan("chat.processSlashCommand", "slash_command", e.Adapter), isNew, func(ctx context.Context) error {
+	key := eventKey("command", e.Adapter, e.ChannelID, "", e.User.UserID)
+	return h.acceptInOrder(ctx, eventSpan("chat.processSlashCommand", "slash_command", e.Adapter), e.Adapter, "command", e.DeliveryID, key, func(ctx context.Context) error {
 		e.Channel = h.newChannel(e.Adapter, e.ChannelID)
 		e.openModal = func(modal *card.Modal) (string, error) {
 			return h.openModal(ctx, e.Adapter, e.TriggerID, modal, nil, "", e.Channel)
@@ -368,14 +370,14 @@ func (c *Chat) optionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGro
 
 // ProcessEvent implements Host.
 func (h host) ProcessEvent(ctx context.Context, e Event) {
-	h.background(ctx, h.traceEvent("chat.processEvent", "event", e.EventAdapter(), func(ctx context.Context) error {
+	h.background(ctx, h.startInOrder(eventKey("event", e.EventAdapter(), "", "", ""), h.traceEvent("chat.processEvent", "event", e.EventAdapter(), func(ctx context.Context) error {
 		for _, handle := range snapshot(h.Chat, &h.handlers.events) {
 			if _, err := handle(ctx, e); err != nil {
 				return err
 			}
 		}
 		return nil
-	}))
+	})))
 }
 
 // Go implements Host. It runs task like the Chat's own background work.

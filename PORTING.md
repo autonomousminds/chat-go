@@ -116,6 +116,12 @@ The core differs from the TypeScript SDK in these ways:
 - Messages delivered right after each other keep their order: each waits until
   the one before it in its channel has the lock or its place in the queue, for
   at most 10 seconds.
+- Reactions, button presses and slash commands of one user, and edits and the
+  deletion of one message, are handled in the order they came in: each waits
+  for the handlers of the one before it, for at most a second. Other events
+  start in order.
+- A call to the state store that a message depends on is made up to three times
+  before the message counts as failed.
 - A message whose history cannot be recorded is still handled; the failure goes
   to `Config.OnError`.
 - A `Shutdown` that is cut short waits two seconds more for the handlers it
