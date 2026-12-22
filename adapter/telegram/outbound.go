@@ -14,7 +14,9 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/cardmap"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	iutf16 "github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -396,9 +398,10 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 	var b bodies
 	switch body := m.Body.(type) {
 	case chat.CardBody:
+		c := cardmap.Text(body.Card, a.unicode)
 		b = bodies{
-			a.markdownV2(markdown.Parse(cmp.Or(body.FallbackText, cardMarkdown(body.Card)))),
-			cmp.Or(body.FallbackText, card.FallbackText(body.Card)),
+			a.markdownV2(markdown.Parse(cmp.Or(body.FallbackText, cardMarkdown(c)))),
+			cmp.Or(body.FallbackText, card.FallbackText(c)),
 		}
 	case chat.TextBody:
 		b = bodies{string(body), string(body)}
@@ -416,9 +419,9 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 }
 
 // markdownV2 renders a tree as MarkdownV2 with its emoji placeholders
-// resolved.
+// resolved: in tables first, as they are drawn to the width of their text.
 func (a *Adapter) markdownV2(root *markdown.Root) string {
-	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(root), func(s string) string {
+	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(plaintext.ReplaceInTables(root, a.unicode)), func(s string) string {
 		return EscapeMarkdownV2(a.unicode(markdownV2Escape.ReplaceAllString(s, "$1")))
 	}))
 }
@@ -482,23 +485,31 @@ func (a *Adapter) keyboard(m chat.PostableMessage) (*InlineKeyboard, error) {
 // buttons; editing anything else removes them. A message sent with a file has
 // its caption replaced and keeps the file.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	sent, _, err := a.editMessage(ctx, threadID, msgID, m)
+	return sent, err
+}
+
+// editMessage edits a message as EditMessage does. It also reports whether the
+// text was cut, as it is over the limit of a regular message and was not
+// accepted as a rich one.
+func (a *Adapter) editMessage(ctx context.Context, threadID, msgID string, m chat.PostableMessage) (_ *chat.SentMessage, cut bool, _ error) {
 	if _, ok := m.Body.(chat.NativeBody); ok {
-		return nil, chat.NotSupported("telegram", "native messages")
+		return nil, false, chat.NotSupported("telegram", "native messages")
 	}
 	if len(m.Files) > 0 || len(m.Attachments) > 0 {
-		return nil, chat.NotSupported("telegram", "files in edits")
+		return nil, false, chat.NotSupported("telegram", "files in edits")
 	}
 	thread, err := resolveThreadID(threadID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	id, err := decodeMessageID(msgID, thread.ChatID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	keyboard, err := a.keyboard(m)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if keyboard == nil {
 		keyboard = &InlineKeyboard{Rows: [][]InlineButton{}}
@@ -507,7 +518,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	full := a.bodies(m)
 	b := bodies{truncate(full.text, MessageLimit, mode), truncatePlain(full.plain, MessageLimit)}
 	if strings.TrimSpace(b.text) == "" {
-		return nil, ErrEmptyMessage
+		return nil, false, ErrEmptyMessage
 	}
 	rich := a.richContent(m)
 
@@ -528,6 +539,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 		return err
 	}
 	regular := func() ([]*Message, error) {
+		cut = !fitsRegular(full)
 		return nil, withMarkdownFallback(mode, b, func(mode parseMode, text string) error {
 			fields := map[string]any{"text": text}
 			if pm := mode.botAPI(); pm != "" {
@@ -553,7 +565,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 		})
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	var content *sentContent
@@ -569,15 +581,15 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 		case content == nil:
 			content = &sentContent{text: b.plain, formatted: parseIncoming(b.plain)}
 		}
-		return a.editCached(thread, id, content), nil
+		return a.editCached(thread, id, content), cut, nil
 	}
 	var raw Message
 	if err := json.Unmarshal(result, &raw); err != nil {
-		return nil, &chat.PlatformError{Adapter: "telegram", Op: "editMessageText", Err: err}
+		return nil, false, &chat.PlatformError{Adapter: "telegram", Op: "editMessageText", Err: err}
 	}
 	parsed := a.parseMessage(&raw, threadOf(&raw, &thread).String(), content)
 	a.cache.put(parsed)
-	return &chat.SentMessage{ID: parsed.ID, ThreadID: parsed.ThreadID, Raw: &raw}, nil
+	return &chat.SentMessage{ID: parsed.ID, ThreadID: parsed.ThreadID, Raw: &raw}, cut, nil
 }
 
 // editCached gives the cached copy of an edited message its new content, or

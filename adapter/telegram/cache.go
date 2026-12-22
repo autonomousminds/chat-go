@@ -198,16 +198,10 @@ func paginate(msgs []*chat.Message, opts chat.FetchOptions) *chat.MessagePage {
 	if len(msgs) == 0 {
 		return &chat.MessagePage{}
 	}
-	cursor := -1
-	if opts.Cursor != "" {
-		cursor = slices.IndexFunc(msgs, func(m *chat.Message) bool { return m.ID == opts.Cursor })
-	}
 	if opts.Direction == chat.Backward {
 		end := len(msgs)
 		if opts.Cursor != "" {
-			// A cursor no longer in memory was among the oldest messages, so
-			// nothing older is left.
-			end = max(cursor, 0)
+			end = position(msgs, opts.Cursor)
 		}
 		start := max(0, end-limit)
 		page := &chat.MessagePage{Messages: msgs[start:end]}
@@ -216,11 +210,30 @@ func paginate(msgs []*chat.Message, opts chat.FetchOptions) *chat.MessagePage {
 		}
 		return page
 	}
-	start := cursor + 1
+	start := 0
+	if opts.Cursor != "" {
+		if start = position(msgs, opts.Cursor); start < len(msgs) && msgs[start].ID == opts.Cursor {
+			start++
+		}
+	}
 	end := min(len(msgs), start+limit)
 	page := &chat.MessagePage{Messages: msgs[start:end]}
 	if end < len(msgs) && len(page.Messages) > 0 {
 		page.NextCursor = page.Messages[len(page.Messages)-1].ID
 	}
 	return page
+}
+
+// position returns the index of the message id in msgs. For one that was
+// deleted since, or is no longer in memory, it is the index of the first
+// message after it.
+func position(msgs []*chat.Message, id string) int {
+	i := slices.IndexFunc(msgs, func(m *chat.Message) bool { return m.ID == id })
+	if i < 0 {
+		i = slices.IndexFunc(msgs, func(m *chat.Message) bool { return sequence(m.ID) > sequence(id) })
+	}
+	if i < 0 {
+		return len(msgs)
+	}
+	return i
 }

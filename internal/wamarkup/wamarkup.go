@@ -11,7 +11,6 @@ package wamarkup
 
 import (
 	"iter"
-	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -111,28 +110,14 @@ func Literal(texts ...string) string {
 // WhatsApp would show as they are. Links
 // and images, which WhatsApp has no markup for, are written "label (url)".
 func Render(root *markdown.Root) string {
-	return render(root, handlers)
+	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{Bullet: '-', Emphasis: '_', Handlers: handlers}))
 }
 
 // RenderEmoji is Render with emoji, which converts the placeholders in a text,
 // applied to the cells of tables before their columns are lined up. Elsewhere
 // placeholders are left as they are.
 func RenderEmoji(root *markdown.Root, emoji func(string) string) string {
-	withEmoji := maps.Clone(handlers)
-	withEmoji["table"] = func(_ *markdown.Writer, n markdown.Node) string {
-		table := &markdown.Table{}
-		for _, row := range markdown.Children(n) {
-			r := &markdown.TableRow{}
-			for _, cell := range markdown.Children(row) {
-				c := &markdown.TableCell{}
-				c.Children = []markdown.Node{markdown.T(emoji(markdown.PlainText(cell)))}
-				r.Children = append(r.Children, c)
-			}
-			table.Children = append(table.Children, r)
-		}
-		return codeBlock(markdown.TableASCII(table))
-	}
-	return render(root, withEmoji)
+	return Render(plaintext.ReplaceInTables(root, emoji))
 }
 
 // Split splits WhatsApp markup into pieces of at most limit UTF-16 code
@@ -204,10 +189,6 @@ func Wrap(s, marker string) string {
 }
 
 const fence = "```"
-
-func render(root *markdown.Root, handlers map[string]func(*markdown.Writer, markdown.Node) string) string {
-	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{Bullet: '-', Emphasis: '_', Handlers: handlers}))
-}
 
 var handlers = map[string]func(*markdown.Writer, markdown.Node) string{
 	"paragraph": func(w *markdown.Writer, n markdown.Node) string {

@@ -101,7 +101,7 @@ func (r *cardRenderer) modalChild(child card.ModalChild) Object {
 	case card.Fields:
 		facts := make([]Object, len(c))
 		for i, f := range c {
-			facts[i] = Object{"title": r.text(f.Label), "value": r.text(f.Value)}
+			facts[i] = Object{"title": r.block(f.Label), "value": r.block(f.Value)}
 		}
 		return Object{"type": "FactSet", "facts": facts}
 	}
@@ -148,7 +148,7 @@ func taskModuleResponse(r chat.ModalResponse, contextID string, emoji *chat.Emoj
 		// form.
 		body := []Object{{"type": "TextBlock", "text": "Please fix the following errors:", "weight": "Bolder", "wrap": true}}
 		for _, field := range slices.Sorted(maps.Keys(r.Errors)) {
-			body = append(body, Object{"type": "TextBlock", "text": "**" + field + "**: " + unicodeEmoji(r.Errors[field], emoji), "wrap": true, "color": "Attention"})
+			body = append(body, Object{"type": "TextBlock", "text": "**" + field + "**: " + blockText(r.Errors[field], emoji), "wrap": true, "color": "Attention"})
 		}
 		return continueResponse("Validation Error", Object{
 			"type":    "AdaptiveCard",

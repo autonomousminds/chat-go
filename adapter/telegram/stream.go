@@ -103,6 +103,7 @@ type editedStream struct {
 	posted  *chat.SentMessage // nil until there is something to show
 	content string            // what the message shows
 	at      time.Time         // when it was last written
+	cut     bool              // whether the last edit cut the text
 
 	// A rate limit, rateErr, holds edits back until blockedUntil.
 	blockedUntil time.Time
@@ -126,7 +127,7 @@ func (e *editedStream) update(ctx context.Context) error {
 		return nil
 	}
 	if content := e.text.Render(); showsText(content) && e.changes(content) {
-		_ = e.edit(oneshot.Context(ctx), content) // skipped: the next edit carries this text
+		_ = e.edit(oneshot.Context(ctx), chat.Markdown(content), content) // skipped: the next edit carries this text
 	}
 	return nil
 }
@@ -143,15 +144,59 @@ func (e *editedStream) finish(ctx context.Context, source string, streamErr erro
 		return sent, errors.Join(streamErr, err)
 	case strings.TrimSpace(final) == "":
 		return nil, errors.Join(cmp.Or(streamErr, ErrEmptyMessage), e.a.DeleteMessage(ctx, e.posted.ThreadID, e.posted.ID))
-	case !e.changes(final):
+	case !e.changes(final) && !e.a.splits(final):
 		return e.posted, streamErr
 	}
-	err := e.lastEdit(ctx, final)
-	return e.posted, errors.Join(streamErr, err)
+	sent, err := e.write(ctx, final, !e.a.richOff.Load())
+	return sent, errors.Join(streamErr, err)
+}
+
+// write makes the message show the whole reply, or its first part, with the
+// others in messages of their own, when it is to be split. It returns the last
+// message of the reply. rich is whether to size the parts for rich messages.
+func (e *editedStream) write(ctx context.Context, final string, rich bool) (*chat.SentMessage, error) {
+	var parts []chat.PostableMessage
+	if e.a.splits(final) {
+		parts = e.a.splitLong(chat.Markdown(final), rich)
+	}
+	if len(parts) < 2 {
+		err := e.lastEdit(ctx, chat.Markdown(final), final)
+		if err == nil && rich && e.cut && e.a.splits(final) {
+			return e.write(ctx, final, false)
+		}
+		return e.posted, err
+	}
+	var shown []string
+	rest := markdown.Doc()
+	for i, p := range parts {
+		root := p.Body.(chat.ASTBody).Root // as splitLong makes of Markdown
+		if i == 0 {
+			shown = append(shown, strings.TrimSpace(markdown.String(root)))
+		} else {
+			rest.Children = append(rest.Children, root.Children...)
+		}
+	}
+	if err := e.lastEdit(ctx, parts[0], shown[0]); err != nil {
+		return e.posted, err
+	}
+	if rich && e.cut {
+		return e.write(ctx, final, false)
+	}
+	sent, err := e.a.PostMessage(ctx, e.threadID, chat.FromAST(rest))
+	if err == nil {
+		return sent, nil
+	}
+	if sent == nil {
+		sent = e.posted
+	} else if sent.Delivered != nil {
+		shown = append(shown, *sent.Delivered)
+	}
+	sent.Delivered = new(strings.Join(shown, "\n\n"))
+	return sent, err
 }
 
 // lastEdit edits the message once its interval and any rate limit are over.
-func (e *editedStream) lastEdit(ctx context.Context, content string) error {
+func (e *editedStream) lastEdit(ctx context.Context, m chat.PostableMessage, content string) error {
 	blocked := e.blockedUntil.Sub(e.a.now())
 	if blocked > finalEditMaxWait && e.rateErr != nil {
 		return e.rateErr
@@ -159,7 +204,7 @@ func (e *editedStream) lastEdit(ctx context.Context, content string) error {
 	if err := e.a.sleep(ctx, max(blocked, e.interval-e.a.now().Sub(e.at))); err != nil {
 		return err
 	}
-	return e.edit(ctx, content)
+	return e.edit(ctx, m, content)
 }
 
 func (e *editedStream) post(ctx context.Context, m chat.PostableMessage, content string) error {
@@ -171,8 +216,8 @@ func (e *editedStream) post(ctx context.Context, m chat.PostableMessage, content
 	return nil
 }
 
-func (e *editedStream) edit(ctx context.Context, content string) error {
-	sent, err := e.a.EditMessage(ctx, e.posted.ThreadID, e.posted.ID, chat.Markdown(content))
+func (e *editedStream) edit(ctx context.Context, m chat.PostableMessage, content string) error {
+	sent, cut, err := e.a.editMessage(ctx, e.posted.ThreadID, e.posted.ID, m)
 	if rl, ok := errors.AsType[*chat.RateLimitError](err); ok {
 		e.blockedUntil = laterOf(e.blockedUntil, e.a.now().Add(max(rl.RetryAfter, time.Second)))
 		e.rateErr = err
@@ -180,7 +225,7 @@ func (e *editedStream) edit(ctx context.Context, content string) error {
 	if err != nil {
 		return err
 	}
-	e.posted, e.content, e.at = sent, content, e.a.now()
+	e.posted, e.content, e.at, e.cut = sent, content, e.a.now(), cut
 	e.blockedUntil, e.rateErr = time.Time{}, nil
 	return nil
 }
@@ -257,10 +302,14 @@ func (a *Adapter) draftStream(ctx context.Context, thread ThreadID, chunks iter.
 	return sent, errors.Join(streamErr, err)
 }
 
-// send sends the finished reply as a message.
+// send sends the finished reply as a message, or as several when it is to be
+// split.
 func (d *draft) send(ctx context.Context) (*chat.SentMessage, error) {
 	a, thread, text := d.a, d.thread, d.accumulated.String()
 	final := d.r.Finish()
+	if a.splits(final) {
+		return a.PostMessage(ctx, thread.String(), chat.Markdown(final))
+	}
 	if d.mode == draftRich {
 		p := thread.target()
 		p["rich_message"] = map[string]any{"markdown": truncateRich(a.unicode(final))}

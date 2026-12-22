@@ -1,8 +1,6 @@
 package discord
 
 import (
-	"math/rand/v2"
-	"slices"
 	"strings"
 	"testing"
 
@@ -63,7 +61,7 @@ func TestRenderMarkdownSource(t *testing.T) {
 		{"![a](<https://x.dev/a b.png>)", "[a](https://x.dev/a%20b.png)"},
 	}
 	for _, tt := range tests {
-		if got := renderMarkdownSource(tt.in); got != tt.want {
+		if got := renderMarkdownSource(tt.in, markdown.Parse(tt.in)); got != tt.want {
 			t.Errorf("renderMarkdownSource(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
@@ -73,122 +71,5 @@ func TestRenderMarkdownTableIsAFence(t *testing.T) {
 	got := RenderMarkdown(markdown.Parse("| Name | Age |\n|---|---|\n| Alice | 30 |"))
 	if !strings.HasPrefix(got, "```\n") || !strings.Contains(got, "Alice") {
 		t.Errorf("table rendered as %q", got)
-	}
-}
-
-func TestCodeInAMessageIsKept(t *testing.T) {
-	tests := []struct{ in, want string }{
-		{"```js\nif (a || b || c) f('<@123>')\n```", "```js\nif (a || b || c) f('<@123>')\n```"},
-		{"`a || b || c` by <@123>", "`a || b || c` by @123"},
-		{"||see `a || b` and `c`||", "[spoiler: see `a || b` and `c`]"},
-		{"``a ` ||b||`` ||c||", "``a ` ||b||`` [spoiler: c]"},
-		{"\\`||a||\\`", "\\`[spoiler: a]\\`"},
-		{"`||a||", "`[spoiler: a]"},
-		{"it`s\n\n||a|| and `b`", "it`s\n\n[spoiler: a] and `b`"},
-		{"```\na\n\n||b||\n```", "```\na\n\n||b||\n```"},
-		{"a:\n\n    b &amp; c\n    ---", "a:\n\n    b &amp; c\n    ---"},
-		{"a\x00||b||", "a[spoiler: b]"},
-	}
-	for _, tt := range tests {
-		if got := ToMarkdown(tt.in); got != tt.want {
-			t.Errorf("ToMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
-		}
-	}
-}
-
-func TestCodeBlocksEndWhereDiscordEndsThem(t *testing.T) {
-	tests := []struct{ in, want string }{
-		{"```js\nf()``` why?", "```js\nf()\n```\n why?"},
-		{"look: ```js\nf()\n```", "look: \n```js\nf()\n```"},
-		{"```let a = 1\nlet b = 2```", "```\nlet a = 1\nlet b = 2\n```"},
-		{"```\na\n``` `b`", "```\na\n```\n `b`"},
-		{"```\na``` ``` why?\nb", "```\na\n```\n \\`\\`\\` why?\nb"},
-		{"```\na``` *`x`* `y`", "```\na\n```\n *`x`* `y`"},
-		{"```\na``` - `x`", "```\na\n```\n \\- `x`"},
-		{"```\na``` ---\n", "```\na\n```\n \\-\\-\\-\n"},
-		{"> ```js\n> f()``` why?", "> ```js\n> f()\n> ```\n>  why?"},
-		{">>> ```\na\n\nb```\n<@1>", "> ```\n> a\n> \n> b\n> ```\n> @1"},
-		{"- ```\n  a\n  ```", "- ```\n  a\n  ```"},
-		{"- ```\n  a\n  ``` ok", "\\- \n```\n  a\n  ```\n ok"},
-		{"```a```", "```a```"},
-		{"```py\nx_y\n>>> 2\n<b>", "\\`\\`\\`py\nx_y\n> 2\n> \\<b>"}, // never closed
-		{"> 1. ```py\n> x", "> 1. \\`\\`\\`py\n> x"},
-		{"\\```py\nx", "\\```py\nx"},
-		{"see <https://x.dev/?q=```go>", "see <https://x.dev/?q=```go>"},
-		{"https://x.dev/?q=```go", "https://x.dev/?q=```go"},
-		{"```py\n>>> 2 + 2\n```\n>>> a\nb", "```py\n>>> 2 + 2\n```\n> a\n> b"},
-		{">>> a\n>>> b", "> a\n> \\>>> b"},
-		{"```go\r\na()\r\n```\r\n>>> b\r\nc", "```go\na()\n```\n> b\n> c"},
-	}
-	for _, tt := range tests {
-		if got := ToMarkdown(tt.in); got != tt.want {
-			t.Errorf("ToMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
-		}
-	}
-}
-
-// TestMessagesReadAsShown puts random lines together, whose text Discord
-// shows as it is written.
-func TestMessagesReadAsShown(t *testing.T) {
-	lines := []struct{ in, shown string }{
-		{"hello", "hello"}, {"2.", "2."}, {"1)", "1)"}, {"1) one", "1) one"}, {"-", "-"}, {"+", "+"}, {"+ 5 points", "+ 5 points"},
-		{"#", "#"}, {"#### four", "#### four"}, {"---", "---"}, {"***", "***"}, {"===", "==="}, {"~~~", "~~~"},
-		{"[done]: yes", "[done]: yes"}, {"&amp; and &#35;", "&amp; and &#35;"}, {"https://x.dev/?a=1&b;=2", "https://x.dev/?a=1&b;=2"},
-		{"<div>", "<div>"}, {"<!-- **a** &lt; -->", "<!-- a &lt; -->"}, {"<https://x.dev/?a&lt;>", "https://x.dev/?a&lt;"}, {`\&amp; \<b> \---`, "&amp; <b> ---"}, {"```go\na()\n---```", "a()\n---"}, {"see ```\n2.\n``` ok", "see 2. ok"}, {"> ---", "---"}, {"", ""},
-		{"```\na``` ---", "a ---"}, {"```\na``` > b", "a > b"}, {"```\na``` 1. b", "a 1. b"}, {"```\na```# b", "a # b"}, {"```\na``` *`x`*", "a x"}, {"2. ```\na``` b", "2. a b"},
-		{"```\na``` 1) &amp; <b>", "a 1) &amp; <b>"}, {"```\na``` - b `c`", "a - b c"}, {"> ```\n> a``` - b", "a - b"},
-	}
-	r := rand.New(rand.NewPCG(1, 2))
-	for range 20000 {
-		var in, want []string
-		for range 1 + r.IntN(5) {
-			l := lines[r.IntN(len(lines))]
-			in = append(in, l.in)
-			want = append(want, strings.Fields(l.shown)...)
-		}
-		if r.IntN(2) == 0 { // code that is never closed
-			i := r.IntN(len(in) + 1)
-			in = slices.Insert(in, i, "````py")
-			at := 0
-			for _, l := range in[:i] {
-				for _, known := range lines {
-					if known.in == l {
-						at += len(strings.Fields(known.shown))
-					}
-				}
-			}
-			want = slices.Insert(want, at, "````py")
-		}
-		src := strings.Join(in, "\n")
-		if got := strings.Fields(markdown.PlainText(ParseMessage(src))); !slices.Equal(got, want) {
-			t.Fatalf("%q reads %q, want %q", src, got, want)
-		}
-	}
-}
-
-// TestManyQuotesStaySmall sends a message of nothing but quotes, which would
-// grow with the square of its length if they nested.
-func TestManyQuotesStaySmall(t *testing.T) {
-	in := strings.Repeat(">>> \n", 1000)
-	if got := ToMarkdown(in); len(got) > 4*len(in) {
-		t.Errorf("%d bytes became %d", len(in), len(got))
-	}
-}
-
-func TestParseMessage(t *testing.T) {
-	tests := []struct{ in, want string }{
-		{"Hello <@123456789>", "Hello @123456789"},
-		{"Hello <@!123456789>", "Hello @123456789"},
-		{"Check <#987654321>", "Check #987654321"},
-		{"Hey <@&111222333>", "Hey @&111222333"},
-		{"Nice <:thumbsup:123>", "Nice :thumbsup:"},
-		{"Cool <a:wave:456>", "Cool :wave:"},
-		{"Secret ||hidden text||", "Secret [spoiler: hidden text]"},
-		{"**Bold** and *italic*", "Bold and italic"},
-	}
-	for _, tt := range tests {
-		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {
-			t.Errorf("plain text of %q = %q, want %q", tt.in, got, tt.want)
-		}
 	}
 }

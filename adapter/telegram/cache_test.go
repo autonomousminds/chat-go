@@ -20,6 +20,27 @@ func TestPagingEndsWhenTheCursorIsForgotten(t *testing.T) {
 	}
 }
 
+func TestPagingContinuesWhenTheCursorIsDeleted(t *testing.T) {
+	msgs := []*chat.Message{{ID: "-1:8"}, {ID: "-1:9"}, {ID: "-1:11"}, {ID: "-1:12"}}
+	for direction, want := range map[chat.FetchDirection]string{chat.Backward: "-1:9", chat.Forward: "-1:11"} {
+		page := paginate(msgs, chat.FetchOptions{Cursor: "-1:10", Direction: direction, Limit: 1})
+		if len(page.Messages) != 1 || page.Messages[0].ID != want {
+			t.Errorf("%v from a deleted message: %+v, want %s", direction, page.Messages, want)
+		}
+	}
+	if page := paginate(msgs, chat.FetchOptions{Cursor: "-1:13", Direction: chat.Forward}); len(page.Messages) != 0 {
+		t.Errorf("newer messages than the last: %+v", page.Messages)
+	}
+}
+
+func TestFetchMessageTakesABareID(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.adapter.cache.put(&chat.Message{ID: "5:7", ThreadID: "telegram:5"})
+	if m, err := b.adapter.FetchMessage(t.Context(), "telegram:5", "7"); err != nil || m == nil || m.ID != "5:7" {
+		t.Errorf("got %+v, %v", m, err)
+	}
+}
+
 func TestAnUnchangedEditLeavesTheMessageAlone(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.adapter.richOff.Store(true)

@@ -110,6 +110,9 @@ func TestParseMessageKeepsWhatIsOnlyText(t *testing.T) {
 		{"type &amp;amp; or &amp;lt;", "type &amp; or &lt;"},
 		{"`C:\\_dir &amp;lt;`", `C:\_dir &lt;`},
 		{"# 1 issue", "# 1 issue"},
+		{"2.", "2."},
+		{"[ERROR]: timeout", "[ERROR]: timeout"},
+		{"``` a", "``` a"},
 		{"&gt; ---", "---"},
 		{"1 < 2 and 3 > 2", "1 < 2 and 3 > 2"},
 		{"<s>a</s>~b", "a~b"},
@@ -161,6 +164,10 @@ func TestRenderMarkdown(t *testing.T) {
 		{"un*believ*able", "un*believ*able"},
 		{"one  \ntwo", "one  \ntwo"},
 		{"Done!https://x.y", `Done\![https://x.y](https://x.y)`},
+		{"**Done!https://x.y**", `**Done\![https://x.y](https://x.y)**`},
+		{"# Done!https://x.y", `Done\![https://x.y](https://x.y)`},
+		{"| a |\n|---|\n| b!https://x.y |", "| a |\n| --- |\n| b\\![https://x.y](https://x.y) |"},
+		{"**un*believ*able**", "**un*believ*able**"},
 		{"| Path |\n|---|\n| `C:\\dir` |", "| Path |\n| --- |\n| `C:\\dir` |"},
 	}
 	for _, tt := range tests {

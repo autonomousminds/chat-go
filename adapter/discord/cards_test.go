@@ -8,6 +8,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/markdown"
 )
 
 func TestCardAsEmbed(t *testing.T) {
@@ -57,6 +58,29 @@ func TestCardTextThatDiscordWouldShowLiterally(t *testing.T) {
 		if shown.Content != want[i] {
 			t.Errorf("shown as %q, want %q", shown.Content, want[i])
 		}
+	}
+}
+
+func TestCardTablesShowEmoji(t *testing.T) {
+	c := &card.Card{Children: []card.Child{card.Table{Headers: []string{"Step"}, Rows: [][]string{{"{{emoji:wave}} hi"}}}}}
+	for _, format := range []ContentFormat{ContentEmbeds, ContentComponentsV2} {
+		if got := renderJSON(t, c, format); !strings.Contains(got, "| 👋 hi |") {
+			t.Errorf("table in %s", got)
+		}
+	}
+}
+
+func TestTablesAreDrawnAroundTheirEmoji(t *testing.T) {
+	const table = "> | A | B |\n> |---|---|\n> | {{emoji:thumbs_up}} | 1 |"
+	tree := markdown.Parse(table)
+	for _, body := range []chat.Body{chat.MarkdownBody(table), chat.ASTBody{Root: tree}} {
+		got := New(Config{}).renderText(body)
+		if want := "> ```\n> A | B\n> --|--\n> 👍 | 1\n> ```"; got != want {
+			t.Errorf("table = %q, want %q", got, want)
+		}
+	}
+	if !strings.Contains(markdown.PlainText(tree), "{{emoji:thumbs_up}}") {
+		t.Error("the caller's tree was changed")
 	}
 }
 

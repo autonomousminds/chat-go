@@ -299,6 +299,8 @@ Teams, different on purpose:
 - Backslashes, entities, lines of dashes and number signs that someone typed
   stay text, and a comparison such as `1 < 2 and 3 > 2` is not a tag. In a
   sent message, text that would read as Markdown is escaped.
+- A single line break in card text is sent as an empty line, outside lists,
+  since Teams would join the two lines.
 - A card select can't have an ID that a button's own data uses.
 - Formatted HTML text reads the same as in Teams: nested formatting, spaces
   inside `<b>` and code blocks survive, and formatting Markdown can't express
@@ -433,12 +435,15 @@ Discord, not yet ported or different on purpose:
   invisible description, as Discord refuses an empty embed.
 - Characters escaped in Markdown stay escaped, code that holds backticks stays
   code, images become links, and bold in bold stays bold.
-- Code in an incoming message is kept as written: `a || b || c` in it is no
-  spoiler, and `<@id>` no mention. A code block ends where Discord ends it, also
-  in the middle of a line.
-- What Markdown would read in an incoming message and Discord does not, such as
-  `2.` alone, `---`, `1) x`, `&amp;` or a code fence that is never closed, stays
-  text.
+- Incoming messages are read by a parser that follows Discord's own rules, not
+  Markdown's: a quote or a list ends where Discord ends it, `**Note:**text` is
+  bold, links lead to http(s) only, code is kept as written, and what Discord
+  shows as typed, such as `2.` alone, `---`, `| a |`, `&amp;` or a code fence
+  that is never closed, stays text.
+- A message with only stickers or a poll is described in its text, and sticker
+  images are attachments.
+- Emoji placeholders in tables become emoji before the table is laid out, here
+  and on the other platforms that draw tables in ASCII.
 - A select that the user cleared has an empty `Value`, not its action ID.
 - Neither `@name` nor an image in a link's label becomes a mention or a link.
 - A reply sets `ReplyTo` to the message Discord sends with it.
@@ -742,7 +747,9 @@ Telegram, not yet ported or different on purpose:
   for a business account.
 - A streamed reply that turns out blank deletes the placeholder and returns
   `ErrEmptyMessage`.
-- Formatting in incoming messages is written so that Markdown reads it: line by
+- `Formatted` is built from a message's entities, as Telegram formats only by
+  them: marks that a person typed, such as `__init__` or `- a`, are text.
+- `Text` holds the formatting so that Markdown reads it: line by
   line, with code blocks on lines of their own and without punctuation between
   the marks and a word. Nested formats in rich messages are written in one
   fixed order, and marks that would run into others are left out.
@@ -753,7 +760,8 @@ Telegram, not yet ported or different on purpose:
 - Reactions are sent without a trailing variation selector, as Telegram writes
   them.
 - With `LongMessagesSplit`, a stream whose first text needs several messages is
-  sent when it ends, not edited into the last of them.
+  sent when it ends, not edited into the last of them. One that outgrows its
+  message, or its draft, continues in further messages when it ends.
 - A disabled button is left out: Telegram has none, and TypeScript sends one
   that can be pressed.
 - Tables in cards are code blocks, and a button without a label shows its ID or

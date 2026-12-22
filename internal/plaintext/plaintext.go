@@ -54,6 +54,14 @@ var shownMarkdown = map[string]func(*markdown.Writer, markdown.Node) string{
 	},
 }
 
+// ReplaceInTables returns root with f applied to the text of its tables'
+// cells, which lose their formatting. A table drawn in monospace is laid out
+// around its text, so emoji placeholders in it are resolved before that. The
+// tree passed in is not changed.
+func ReplaceInTables(root *markdown.Root, f func(string) string) *markdown.Root {
+	return &markdown.Root{Container: replaceInTables(root.Container, f)}
+}
+
 // Renderer flattens a Markdown tree to plain text: formatting is dropped,
 // lists get "•" and numbers, block quotes become their paragraphs, and links
 // are written as "label (url)". Blocks that render to nothing are left out.
@@ -137,6 +145,35 @@ func (r *Renderer) node(n markdown.Node, inLink bool) string {
 		b.WriteString(r.node(c, inLink))
 	}
 	return b.String()
+}
+
+// replaceInTables does the work of ReplaceInTables for the blocks in c.
+func replaceInTables(c markdown.Container, f func(string) string) markdown.Container {
+	out := make([]markdown.Node, len(c.Children))
+	for i, n := range c.Children {
+		switch b := n.(type) {
+		case *markdown.Blockquote:
+			n = &markdown.Blockquote{Container: replaceInTables(b.Container, f)}
+		case *markdown.List:
+			list := *b
+			list.Container = replaceInTables(b.Container, f)
+			n = &list
+		case *markdown.ListItem:
+			item := *b
+			item.Container = replaceInTables(b.Container, f)
+			n = &item
+		case *markdown.Table:
+			table := *b
+			table.Container = replaceInTables(b.Container, f)
+			n = &table
+		case *markdown.TableRow:
+			n = &markdown.TableRow{Container: replaceInTables(b.Container, f)}
+		case *markdown.TableCell:
+			n = &markdown.TableCell{Container: markdown.Container{Children: []markdown.Node{markdown.T(f(markdown.PlainText(b)))}}}
+		}
+		out[i] = n
+	}
+	return markdown.Container{Children: out}
 }
 
 var urlPattern = regexp.MustCompile(`https?://[^\s<>"'\]]+`)

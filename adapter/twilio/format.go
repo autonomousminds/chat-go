@@ -47,12 +47,12 @@ func plainBody(t ThreadID, body string) string {
 }
 
 // renderBody renders a Markdown tree for thread t. The emoji placeholders of
-// tables on WhatsApp are converted with emoji.
+// tables are converted with emoji.
 func renderBody(t ThreadID, root *markdown.Root, emoji func(string) string) string {
 	if t.isWhatsApp() {
 		return wamarkup.RenderEmoji(root, emoji)
 	}
-	return RenderMarkdown(root)
+	return RenderMarkdown(plaintext.ReplaceInTables(root, emoji))
 }
 
 // splitBody splits text for thread t into messages of at most MaxTextLength.

@@ -201,6 +201,7 @@ func (a *Adapter) messageBody(m chat.PostableMessage) (*Message, error) {
 		return nil, chat.NotSupported("gchat", "files and attachments")
 	}
 	var text string
+	convert := func(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
 	switch b := m.Body.(type) {
 	case chat.NativeBody:
 		cards, ok := b.Message.([]CardV2)
@@ -212,13 +213,13 @@ func (a *Adapter) messageBody(m chat.PostableMessage) (*Message, error) {
 		c := RenderCard(b.Card, CardOptions{CardID: newCardID(), EndpointURL: a.buttonEndpoint(), Emoji: a.emoji})
 		return &Message{CardsV2: []CardV2{c}, FallbackText: cmp.Or(b.FallbackText, markdown.PlainText(markdown.Parse(CardText(b.Card, a.emoji))))}, nil
 	case chat.MarkdownBody:
-		text = RenderMarkdown(markdown.Parse(string(b)))
+		text = renderMarkdown(markdown.Parse(string(b)), convert)
 	case chat.ASTBody:
-		text = RenderMarkdown(b.Root)
+		text = renderMarkdown(b.Root, convert)
 	case chat.TextBody:
 		text = string(b)
 	}
-	return &Message{Text: chat.ReplaceEmojiPlaceholders(text, a.emoji.Unicode)}, nil
+	return &Message{Text: convert(text)}, nil
 }
 
 // newCardID returns a card ID unique within its message.

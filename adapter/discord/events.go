@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -176,11 +177,16 @@ func (a *Adapter) parseMessage(raw *Message, threadID string) *chat.Message {
 	}
 	texts := []string{m.Content}
 	files := m.Attachments
+	stickers := m.StickerItems
 	for _, s := range m.MessageSnapshots {
 		texts = append(texts, s.Message.Content)
-		files = append(files[:len(files):len(files)], s.Message.Attachments...)
+		files = slices.Concat(files, s.Message.Attachments)
+		stickers = slices.Concat(stickers, s.Message.StickerItems)
 	}
 	text := joinNonEmpty(texts, "\n\n")
+	if text == "" {
+		text = describeContent(m.Poll, stickers)
+	}
 	formatted := ParseMessage(text)
 	out := &chat.Message{
 		ID:        m.ID,
@@ -210,7 +216,58 @@ func (a *Adapter) parseMessage(raw *Message, threadID string) *chat.Message {
 			FetchMetadata: map[string]string{"url": f.URL},
 		}))
 	}
+	for _, s := range stickers {
+		if s.FormatType != stickerLottie { // which is no image
+			out.Attachments = append(out.Attachments, a.stickerImage(s))
+		}
+	}
 	return out
+}
+
+// describeContent describes a poll or stickers sent without text, so that such
+// a message never arrives empty. Discord shows their words as typed, so marks in
+// them are escaped.
+func describeContent(poll *Poll, stickers []Sticker) string {
+	var lines []string
+	if poll != nil {
+		lines = append(lines, "📊 "+escapeSyntax(poll.Question.Text))
+		for _, answer := range poll.Answers {
+			lines = append(lines, "- "+escapeSyntax(describePollMedia(answer.PollMedia)))
+		}
+	}
+	for _, s := range stickers {
+		lines = append(lines, escapeSyntax(cmp.Or(s.Name, "sticker")))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// describePollMedia returns the emoji and the text of a poll's answer.
+func describePollMedia(m PollMedia) string {
+	if m.Emoji == nil || m.Emoji.Name == "" {
+		return m.Text
+	}
+	emoji := m.Emoji.Name
+	if m.Emoji.ID != "" {
+		emoji = ":" + emoji + ":"
+	}
+	return strings.TrimSpace(emoji + " " + m.Text)
+}
+
+// stickerImage returns a sticker as an image to download.
+//
+// See https://discord.com/developers/docs/reference#image-formatting-cdn-endpoints
+func (a *Adapter) stickerImage(s Sticker) chat.Attachment {
+	mimeType, url := "image/png", "https://cdn.discordapp.com/stickers/"+s.ID+".png"
+	if s.FormatType == stickerGIF {
+		mimeType, url = "image/gif", "https://media.discordapp.net/stickers/"+s.ID+".gif"
+	}
+	return a.RehydrateAttachment(chat.Attachment{
+		Type:          chat.AttachmentImage,
+		URL:           url,
+		Name:          s.Name,
+		MIMEType:      mimeType,
+		FetchMetadata: map[string]string{"url": url},
+	})
 }
 
 // repliedThread returns the thread that m, which a message in threadID

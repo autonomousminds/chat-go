@@ -209,12 +209,17 @@ type Checklist struct {
 }
 
 // PaidMedia are photos and videos to pay for. Those not paid for have
-// neither field set.
+// none of the fields set.
 type PaidMedia struct {
 	Media []struct {
 		Type  string      `json:"type"`
 		Photo []PhotoSize `json:"photo,omitempty"`
 		Video *Media      `json:"video,omitempty"`
+		// LivePhoto is a photo with a short video.
+		LivePhoto *struct {
+			Media
+			Photo []PhotoSize `json:"photo,omitempty"`
+		} `json:"live_photo,omitempty"`
 	} `json:"paid_media"`
 }
 
@@ -329,6 +334,8 @@ type RichBlock struct {
 	TableCaption *RichText `json:"-"`
 	// Caption is the caption of a collage, slideshow, map or media block.
 	Caption *RichCaption `json:"-"`
+	// Location is the center of a map.
+	Location *Location `json:"location,omitempty"`
 
 	Photo     []PhotoSize `json:"photo,omitempty"`
 	Animation *Media      `json:"animation,omitempty"`

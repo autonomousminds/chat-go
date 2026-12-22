@@ -25,13 +25,16 @@ type Message struct {
 	MentionRoles    []string     `json:"mention_roles,omitempty"`
 	MentionEveryone bool         `json:"mention_everyone,omitempty"`
 	Attachments     []Attachment `json:"attachments,omitempty"`
+	StickerItems    []Sticker    `json:"sticker_items,omitempty"`
+	Poll            *Poll        `json:"poll,omitempty"`
 	// ReferencedMessage is the message a reply or thread starter points to.
 	ReferencedMessage *Message `json:"referenced_message,omitempty"`
 	// MessageSnapshots hold the content of forwarded messages.
 	MessageSnapshots []struct {
 		Message struct {
-			Content     string       `json:"content"`
-			Attachments []Attachment `json:"attachments,omitempty"`
+			Content      string       `json:"content"`
+			Attachments  []Attachment `json:"attachments,omitempty"`
+			StickerItems []Sticker    `json:"sticker_items,omitempty"`
 		} `json:"message"`
 	} `json:"message_snapshots,omitempty"`
 
@@ -84,6 +87,43 @@ type Attachment struct {
 	Size        int64  `json:"size"`
 	Width       int    `json:"width,omitempty"`
 	Height      int    `json:"height,omitempty"`
+}
+
+// Sticker is a sticker sent in a message.
+//
+// See https://discord.com/developers/docs/resources/sticker#sticker-item-object
+type Sticker struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// FormatType is 1 for a PNG, 2 for an animated PNG, 3 for a Lottie
+	// animation and 4 for a GIF.
+	FormatType int `json:"format_type"`
+}
+
+// Sticker formats that are no PNG.
+const (
+	stickerLottie = 3
+	stickerGIF    = 4
+)
+
+// Poll is a poll sent as a message.
+//
+// See https://discord.com/developers/docs/resources/poll#poll-object
+type Poll struct {
+	Question PollMedia `json:"question"`
+	Answers  []struct {
+		PollMedia PollMedia `json:"poll_media"`
+	} `json:"answers"`
+}
+
+// PollMedia is what a poll's question or an answer shows. An answer may be
+// an emoji alone, which has an ID when it is a custom one.
+type PollMedia struct {
+	Text  string `json:"text,omitempty"`
+	Emoji *struct {
+		ID   string `json:"id,omitempty"`
+		Name string `json:"name,omitempty"`
+	} `json:"emoji,omitempty"`
 }
 
 // Channel is a Discord channel: a guild text channel, a thread or a DM.

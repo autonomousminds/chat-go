@@ -267,6 +267,34 @@ func TestAReplyNamesTheMessageItAnswers(t *testing.T) {
 	}
 }
 
+func TestStickersAndPollsAreDescribed(t *testing.T) {
+	a := New(Config{ApplicationID: testAppID})
+	tests := []struct{ in, text, file string }{
+		{`{"id":"1","sticker_items":[{"id":"5","name":"Wave","format_type":1}]}`, "Wave", "https://cdn.discordapp.com/stickers/5.png"},
+		{`{"id":"1","content":"hi","sticker_items":[{"id":"5","name":"Wave","format_type":4}]}`, "hi", "https://media.discordapp.net/stickers/5.gif"},
+		{`{"id":"1","sticker_items":[{"id":"5","name":"Wave","format_type":3}]}`, "Wave", ""},
+		{`{"id":"1","message_snapshots":[{"message":{"content":"","sticker_items":[{"id":"5","name":"Wave","format_type":1}]}}]}`, "Wave", "https://cdn.discordapp.com/stickers/5.png"},
+		{`{"id":"1","poll":{"question":{"text":"Lunch?"},"answers":[{"answer_id":1,"poll_media":{"text":"Pizza"}},{"answer_id":2,"poll_media":{"text":"Soup"}}]}}`, "📊 Lunch?\n\nPizza\nSoup", ""},
+		{`{"id":"1","poll":{"question":{"text":"Ship?"},"answers":[{"poll_media":{"emoji":{"name":"👍"}}},{"poll_media":{"emoji":{"id":"7","name":"nope"},"text":"No"}}]}}`, "📊 Ship?\n\n👍\n:nope: No", ""},
+		{`{"id":"1","poll":{"question":{"text":"*Which*?"},"answers":[{"poll_media":{"text":"2. a_b_"}},{"poll_media":{"emoji":{"id":"7","name":"__yes__"}}}]}}`, "📊 *Which*?\n\n2. a_b_\n:__yes__:", ""},
+		{`{"id":"1","sticker_items":[{"id":"5","name":"# Wave","format_type":3}]}`, "# Wave", ""},
+	}
+	for _, tt := range tests {
+		var m Message
+		if err := json.Unmarshal([]byte(tt.in), &m); err != nil {
+			t.Fatal(err)
+		}
+		got := a.parseMessage(&m, "discord:111:222")
+		file := ""
+		if len(got.Attachments) > 0 {
+			file = got.Attachments[0].URL
+		}
+		if got.Text != tt.text || file != tt.file {
+			t.Errorf("%s reads %q with file %q, want %q with %q", tt.in, got.Text, file, tt.text, tt.file)
+		}
+	}
+}
+
 func TestFetchUserWhoIsUnknown(t *testing.T) {
 	a, _ := newScriptedAPI(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
