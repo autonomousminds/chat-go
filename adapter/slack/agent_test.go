@@ -60,7 +60,7 @@ func TestAgentViewSessionTitleAndStatus(t *testing.T) {
 		if err := th.StartTyping(ctx, "Searching flights..."); err != nil {
 			return err
 		}
-		_, err := th.Stream(ctx, words("Done."), chat.StreamOptions{SessionStatus: chat.SessionSuspended})
+		_, err := th.Stream(ctx, words("Done."), chat.StreamOptions{Platform: &StreamOptions{SessionStatus: SessionSuspended}})
 		return err
 	})
 	b.mustServe(b.signedJSON(dmEvent("Ev1", "1700000000.000300", "Plan my trip")))

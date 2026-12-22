@@ -99,9 +99,7 @@ message and edits it, or posts the finished reply where messages can't be edited
 ```go
 bot.OnMention(func(ctx context.Context, t *chat.Thread, m *chat.Message) error {
 	var tokens iter.Seq2[string, error] = model.Stream(ctx, m.Text) // your model
-	_, err := t.Stream(ctx, chat.TextChunks(tokens), chat.StreamOptions{
-		RecipientUserID: m.Author.UserID, // needed for native streaming in Slack channels
-	})
+	_, err := t.Stream(ctx, chat.TextChunks(tokens), chat.StreamOptions{})
 	return err
 })
 ```

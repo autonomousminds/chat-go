@@ -313,7 +313,9 @@ func (a *Adapter) deliver(ctx context.Context, ref Reference) (bool, error) {
 	}
 	msg := a.parseMessage(e)
 	msg.IsMention, msg.MentionChecked = true, true
-	host.ProcessMessage(ctx, a, msg.ThreadID, msg)
+	if err := host.ProcessMessage(ctx, a, msg.ThreadID, msg); err != nil {
+		return false, err
+	}
 	if err := a.guard(ctx); err != nil {
 		return false, err
 	}

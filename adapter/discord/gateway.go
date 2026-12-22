@@ -311,7 +311,8 @@ func (g *gateway) forgetSession() {
 
 // dispatch handles one Gateway event. Events of one channel are handled in
 // the order Discord sent them, in the background, so that the connection
-// keeps reading.
+// keeps reading. Discord does not send them again, so what the Chat could not
+// take is lost; the errors ignored here went to Config.OnError.
 func (g *gateway) dispatch(ctx context.Context, event string, d json.RawMessage) {
 	a, host := g.a, g.host
 	switch event {
@@ -332,7 +333,7 @@ func (g *gateway) dispatch(ctx context.Context, event string, d json.RawMessage)
 		if m.Author.Bot || !m.isWritten() {
 			return
 		}
-		g.queues.run(ctx, host, m.ChannelID, func(ctx context.Context) { a.handleMessage(ctx, host, &m) })
+		g.queues.run(ctx, host, m.ChannelID, func(ctx context.Context) { _ = a.handleMessage(ctx, host, &m) })
 	case "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE":
 		var r Reaction
 		if err := json.Unmarshal(d, &r); err != nil {
@@ -343,7 +344,7 @@ func (g *gateway) dispatch(ctx context.Context, event string, d json.RawMessage)
 			return
 		}
 		added := event == "MESSAGE_REACTION_ADD"
-		g.queues.run(ctx, host, r.ChannelID, func(ctx context.Context) { a.handleReaction(ctx, host, &r, added) })
+		g.queues.run(ctx, host, r.ChannelID, func(ctx context.Context) { _ = a.handleReaction(ctx, host, &r, added) })
 	case "INTERACTION_CREATE":
 		var in Interaction
 		if err := json.Unmarshal(d, &in); err != nil {
@@ -387,7 +388,7 @@ func (a *Adapter) handleGatewayInteraction(ctx context.Context, host chat.Host, 
 		if err := a.callInteraction(ctx, "POST /interactions/{id}/{token}/callback", http.MethodPost, callback, map[string]int{"type": responseDeferredUpdateMessage}, nil); err != nil {
 			return err
 		}
-		a.handleComponent(ctx, host, in)
+		_ = a.handleComponent(ctx, host, in)
 	case InteractionApplicationCommand:
 		ev, reply, ok := a.commandEvent(ctx, host, in)
 		if !ok {
@@ -396,7 +397,7 @@ func (a *Adapter) handleGatewayInteraction(ctx context.Context, host chat.Host, 
 		if err := a.callInteraction(ctx, "POST /interactions/{id}/{token}/callback", http.MethodPost, callback, deferredResponse(reply.flags), nil); err != nil {
 			return err
 		}
-		host.ProcessSlashCommand(context.WithValue(ctx, commandKey{}, reply), ev)
+		_ = host.ProcessSlashCommand(context.WithValue(ctx, commandKey{}, reply), ev)
 	}
 	return nil
 }

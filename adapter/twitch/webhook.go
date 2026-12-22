@@ -14,6 +14,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 )
 
 // maxRequestSize bounds a webhook body.
@@ -40,9 +41,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestSize))
-	if err != nil {
-		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+	body, ok := httpbody.Read(w, r, maxRequestSize)
+	if !ok {
 		return
 	}
 	id, timestamp := r.Header.Get("Twitch-Eventsub-Message-Id"), r.Header.Get("Twitch-Eventsub-Message-Timestamp")
@@ -277,7 +277,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, n *Notification,
 			return nil
 		}
 		threadID := ThreadID{BroadcasterID: e.BroadcasterUserID}.String()
-		host.ProcessMessage(ctx, a, threadID, a.chatMessage(&RawMessage{Chat: &e, ReceivedAt: receivedAt}, threadID))
+		return host.ProcessMessage(ctx, a, threadID, a.chatMessage(&RawMessage{Chat: &e, ReceivedAt: receivedAt}, threadID))
 	case "user.whisper.message":
 		e, ok := decodeEvent[WhisperEvent](n)
 		if !ok || e.WhisperID == "" || e.FromUserID == "" || e.ToUserID == "" {
@@ -292,7 +292,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, n *Notification,
 			return err
 		}
 		threadID := ThreadID{Whisper: true, UserID: e.FromUserID}.String()
-		host.ProcessMessage(ctx, a, threadID, a.whisperMessage(&RawMessage{Whisper: &e, ReceivedAt: receivedAt}, threadID))
+		return host.ProcessMessage(ctx, a, threadID, a.whisperMessage(&RawMessage{Whisper: &e, ReceivedAt: receivedAt}, threadID))
 	default:
 		host.Logger().DebugContext(ctx, "twitch: ignoring notification", "type", n.Subscription.Type)
 	}

@@ -48,7 +48,8 @@ const maxPollingBackoff = 30 * time.Second
 
 // RunPolling receives updates with long polling and delivers them until
 // ctx ends, when it returns ctx's error. Failed calls are retried with
-// backoff; it returns early only when Telegram refuses the bot token.
+// backoff; it returns early only when Telegram refuses the bot token
+// or the Chat was shut down.
 //
 // Telegram keeps the position in the update queue: each call confirms the
 // updates before it, and so does RunPolling as it returns, so a restarted
@@ -72,7 +73,7 @@ func (a *Adapter) RunPolling(ctx context.Context, cfg PollingConfig) error {
 			failures = 0
 			continue
 		}
-		if tokenRefused(err) {
+		if tokenRefused(err) || errors.Is(err, chat.ErrShutdown) {
 			return err
 		}
 		failures++
@@ -163,13 +164,16 @@ func (p *poller) poll(ctx context.Context) error {
 		if err := json.Unmarshal(raw, &id); err != nil {
 			return fmt.Errorf("telegram: getUpdates returned an update without an ID: %w", err)
 		}
-		p.offset = id.UpdateID + 1
 		var u Update
 		if err := json.Unmarshal(raw, &u); err != nil {
+			p.offset = id.UpdateID + 1
 			p.host.Logger().ErrorContext(ctx, "telegram: skipped an undecodable update", "update_id", id.UpdateID, "error", err)
 			continue
 		}
-		p.a.dispatch(ctx, p.host, &u)
+		if err := p.a.dispatch(ctx, p.host, &u); err != nil {
+			return fmt.Errorf("telegram: delivering update %d: %w", id.UpdateID, err) // it is fetched again
+		}
+		p.offset = id.UpdateID + 1
 	}
 	return nil
 }

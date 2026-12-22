@@ -359,7 +359,7 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.Ty
 		return nil
 	}
 	if a.cfg.AgentView && status == "" {
-		return a.SetSessionStatus(ctx, threadID, chat.SessionProcessing, opts.InitiatorUserID)
+		return a.SetSessionStatus(ctx, threadID, SessionProcessing, opts.InitiatorUserID)
 	}
 	if status == "" {
 		status = "Typing..."
