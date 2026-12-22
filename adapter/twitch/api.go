@@ -258,6 +258,9 @@ func (a *Adapter) requestToken(ctx context.Context, what string, form map[string
 			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(data, &e) // the status is the error; the body only describes it
+		if res.StatusCode == http.StatusTooManyRequests {
+			return fail("%w", &chat.RateLimitError{RetryAfter: retryAfter(res.Header, now), Err: fmt.Errorf("HTTP %d %s", res.StatusCode, e.Message)})
+		}
 		return fail("HTTP %d %s (check the client ID, client secret and refresh token)", res.StatusCode, e.Message)
 	}
 	var tok struct {
@@ -284,8 +287,5 @@ func retryAfter(h http.Header, now time.Time) time.Duration {
 	if reset, err := strconv.ParseInt(h.Get("Ratelimit-Reset"), 10, 64); err == nil {
 		return max(0, time.Unix(reset, 0).Sub(now).Round(time.Second))
 	}
-	if secs, err := strconv.Atoi(strings.TrimSpace(h.Get("Retry-After"))); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	return 0
+	return retry.After(h.Get("Retry-After"), now)
 }

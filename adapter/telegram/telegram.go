@@ -347,14 +347,14 @@ func DecodeThreadID(id string) (ThreadID, error) {
 	return t, nil
 }
 
-// resolveThreadID decodes a thread ID, or takes a bare chat ID as the
-// chat's thread.
+// resolveThreadID decodes a thread ID, or takes a bare chat ID, a number or
+// an @username, as the chat's thread.
 func resolveThreadID(id string) (ThreadID, error) {
 	if strings.HasPrefix(id, "telegram:") {
 		return DecodeThreadID(id)
 	}
-	if id == "" {
-		return ThreadID{}, fmt.Errorf("%w: empty", chat.ErrInvalidThreadID)
+	if _, err := strconv.ParseInt(id, 10, 64); err != nil && (len(id) < 2 || id[0] != '@' || strings.Contains(id, ":")) {
+		return ThreadID{}, fmt.Errorf("%w: %q is not a Telegram chat", chat.ErrInvalidThreadID, id)
 	}
 	return ThreadID{ChatID: id}, nil
 }
