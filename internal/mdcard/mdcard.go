@@ -422,6 +422,7 @@ func textIn(s string) markdown.Container {
 		target := url
 		if www := strings.EqualFold(url[:4], "www."); www {
 			if start > 0 && !strings.ContainsRune(" \t\n*_~(", rune(s[start-1])) {
+				from = start + len("www.")
 				continue // it is no link after a letter
 			}
 			target = "http://" + url
@@ -461,7 +462,9 @@ func trimAddress(url string) string {
 }
 
 var (
-	address     = regexp.MustCompile("(?i)(?:(?:https?|ftp)://|www\\.)[^\\s<>*`\\[\\]\\\\]*[^\\s<>*`\\[\\]\\\\?!.,:;_~'\")(]")
+	// address ends in what may not be part of it, for trimAddress to cut off,
+	// but does not start with that.
+	address     = regexp.MustCompile("(?i)(?:(?:https?|ftp)://|www\\.)[^\\s<>*`\\[\\]\\\\?!.,:;_~'\")(][^\\s<>*`\\[\\]\\\\]*")
 	placeholder = regexp.MustCompile(`\{\{emoji:[^{}]+\}\}`)
 	quickAction = regexp.MustCompile(`(?m)^/`)
 	// tilde matches a "~" that the writer left alone, and what to pass over: an
