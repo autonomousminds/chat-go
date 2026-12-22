@@ -90,9 +90,12 @@ func TestRenderEscapesMarkersThatWouldPairWithFormatting(t *testing.T) {
 }
 
 func TestRenderKeepsAFenceInsideACodeBlock(t *testing.T) {
-	got := Render(markdown.Parse("````md\n```go\nx := 1\n```\n````"))
-	if n := strings.Count(got, "```"); n != 2 || !strings.Contains(got, "go\nx := 1\n") {
-		t.Errorf("Render = %q, with %d fences, want 2", got, n)
+	for n := 3; n <= 9; n++ {
+		inner := strings.Repeat("`", n)
+		got := Render(markdown.Doc(markdown.CodeBlock(inner+"go\nx := 1\n"+inner, "md")))
+		if fences := strings.Count(got, "```"); fences != 2 || strings.ReplaceAll(got, "\u200b", "") != "```\n"+inner+"go\nx := 1\n"+inner+"\n```" {
+			t.Errorf("Render = %q, with %d fences, want 2", got, fences)
+		}
 	}
 }
 
@@ -272,6 +275,8 @@ func TestParseKeepsWhatWhatsAppShowsAsItIs(t *testing.T) {
 		`\\srv\_new_\x`:            `\\srv\new\x`,
 		"`C:\\_a_` in C:\\Users\\": `C:\_a_ in C:\Users\`,
 		"*a*\\":                    `a\`,
+		"see\n\n    C:\\.cache\\":  "see\n\nC:\\.cache\\",
+		"see\n    C:\\.cache":      "see\nC:\\.cache",
 	} {
 		if got := markdown.PlainText(Parse(in)); got != want {
 			t.Errorf("Parse(%q) reads %q, want %q", in, got, want)

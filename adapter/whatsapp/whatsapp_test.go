@@ -559,10 +559,13 @@ func TestFetchedMediaIsSentAsWhatItsBytesShow(t *testing.T) {
 		{chat.AttachmentAudio, mp4, "audio", "audio/mp4"},
 		{chat.AttachmentAudio, "\xff\xfb\x90\x64\x00", "audio", "audio/mpeg"},
 		{chat.AttachmentAudio, "OggS\x00", "audio", "audio/ogg"},
+		{"", "\x89PNG\r\n\x1a\n", "image", "image/png"},
+		{"", "%PDF-1.7", "document", "application/pdf"},
+		{chat.AttachmentFile, "\x89PNG\r\n\x1a\n", "document", "image/png"},
 	}
 	for _, tt := range tests {
 		b := newTestBot(t, Config{})
-		m := chat.PostableMessage{Attachments: []chat.Attachment{{Type: tt.kind, Fetch: func(context.Context) (io.ReadCloser, error) {
+		m := chat.PostableMessage{Attachments: []chat.Attachment{{Type: tt.kind, MIMEType: "application/octet-stream", Fetch: func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(strings.NewReader(tt.data)), nil
 		}}}}
 		if _, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", m); err != nil {

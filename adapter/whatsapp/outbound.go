@@ -483,7 +483,14 @@ func (a *Adapter) resolveMedia(ctx context.Context, phoneNumberID string, m chat
 			if err != nil {
 				return nil, err
 			}
-			kind, mimeType := fetchedMediaType(kind, inferMIMEType(name, att.MIMEType, data))
+			mimeType := inferMIMEType(name, att.MIMEType, data)
+			if att.Type == "" {
+				kind = MediaType(mimeType) // the bytes may show more than the name
+				if err := checkSize(kind, int64(len(data))); err != nil {
+					return nil, err
+				}
+			}
+			kind, mimeType = fetchedMediaType(kind, mimeType)
 			name = withExtension(name, mimeType)
 			id, err := a.uploadMedia(ctx, phoneNumberID, name, mimeType, data)
 			if err != nil {

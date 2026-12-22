@@ -43,7 +43,7 @@ func Parse(text string) *markdown.Root {
 // ToMarkdown converts WhatsApp markup to standard Markdown.
 func ToMarkdown(text string) string {
 	return codefence.EscapeRules(codefence.Normalize(text, func(s string) string {
-		s = codefence.MapText(s, escapeBackslashes, func(code string) string { return code })
+		s = escapeBackslashes(s)
 		s = replaceMarkers(s, '*', "**", `\*`)
 		return replaceMarkers(s, '~', "~~", `\~`)
 	}))
@@ -244,7 +244,10 @@ func without(nodes []markdown.Node, kind string) []markdown.Node {
 // codeBlock writes a block of code. A fence inside it, as in Markdown about
 // Markdown, would end the block, so its backticks are kept apart.
 func codeBlock(text string) string {
-	return fence + "\n" + strings.ReplaceAll(text, fence, "``\u200b`") + "\n" + fence
+	for strings.Contains(text, fence) { // a run of five needs it twice
+		text = strings.ReplaceAll(text, fence, "``\u200b`")
+	}
+	return fence + "\n" + text + "\n" + fence
 }
 
 // inline writes inline nodes that sit between the text before and after.
@@ -446,13 +449,29 @@ func escapeBlockStarts(value, before string) string {
 	}
 }
 
-// escapeBackslashes doubles the backslashes of prose that Markdown would drop:
-// those before punctuation, at the end of a line and next to each other.
-func escapeBackslashes(prose string) string {
-	return droppedBackslashes.ReplaceAllStringFunc(prose, func(s string) string {
-		run := s[:strings.LastIndexByte(s, '\\')+1]
-		return run + s
-	})
+// escapeBackslashes doubles the backslashes of text that Markdown would drop:
+// those before punctuation, at the end of a line and next to each other. In
+// code, also that of indented lines after a blank one, it drops none.
+func escapeBackslashes(text string) string {
+	double := func(s string) string {
+		return droppedBackslashes.ReplaceAllStringFunc(s, func(s string) string {
+			run := s[:strings.LastIndexByte(s, '\\')+1]
+			return run + s
+		})
+	}
+	same := func(s string) string { return s }
+	var b strings.Builder
+	code := true // whether an indented line would be code
+	for line := range strings.Lines(text) {
+		indented := strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t")
+		blank := strings.TrimSpace(line) == ""
+		if code = blank || code && indented; code {
+			b.WriteString(line)
+		} else {
+			b.WriteString(codefence.MapText(line, double, same))
+		}
+	}
+	return b.String()
 }
 
 var droppedBackslashes = regexp.MustCompile(`\\{2,}|\\(?:[[:punct:]\n]|$)`)
