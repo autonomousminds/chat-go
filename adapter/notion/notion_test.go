@@ -724,6 +724,8 @@ func TestFlattenMarkdown(t *testing.T) {
 		"| a \\| b | c |\n|---|---|":      "a | b — c",
 		"a\n\n***\n\nb":                   "a\n\n\nb",
 		"# A\r\n| x | y |\r\n":            "**A**\nx — y",
+		"- # h\n- > q\n- - a\n- > - b":    "**h**\nq\na\nb",
+		"a\\\nb\\\\\nc\\":                 "a\nb\\\\\nc\\",
 		// markdown.String keeps two lists apart with an empty comment.
 	}
 	for in, want := range tests {
@@ -786,6 +788,9 @@ func TestSplitComment(t *testing.T) {
 	}
 	if got := splitComment(strings.Repeat("z", 500), 200); len(got) != 3 || strings.Join(got, "") != strings.Repeat("z", 500) {
 		t.Errorf("long line %d", len(got))
+	}
+	if got := splitComment(strings.Repeat("word ", 60), 202); len(got) != 2 || strings.Trim(got[0]+got[1], "word ") != "" || !strings.HasSuffix(got[0], " word") || !strings.HasPrefix(got[1], "word ") {
+		t.Errorf("a word was cut %q", got)
 	}
 	if got := splitComment(strings.Repeat("😀", 150), 200); len(got) != 2 || got[0] != strings.Repeat("😀", 100) {
 		t.Errorf("emoji split %d", len(got))
@@ -968,6 +973,12 @@ func TestRichTextMarkdownIsParsed(t *testing.T) {
 		{"spaces inside a style", []RichText{{PlainText: "a"}, {PlainText: " bold ", Annotations: bold}, {PlainText: "b"}}, "a **bold** b"},
 		{"only spaces", []RichText{{PlainText: "a"}, {PlainText: " ", Annotations: bold}, {PlainText: "b"}}, "a b"},
 		{"backtick in code", []RichText{{PlainText: "a`b", Annotations: code}}, "`` a`b ``"},
+		{"a color inside bold", []RichText{{PlainText: "a", Annotations: bold}, {PlainText: "b", Annotations: Annotations{Bold: true, Color: "red"}}}, "**ab**"},
+		{"one code span in two colors", []RichText{{PlainText: "a", Annotations: code}, {PlainText: "b", Annotations: Annotations{Code: true, Color: "red"}}}, "`ab`"},
+		{"punctuation before a letter", []RichText{{PlainText: "注意：", Annotations: bold}, {PlainText: "请看"}}, "**注意**：请看"},
+		{"punctuation after a letter", []RichText{{PlainText: "见"}, {PlainText: "（一）", Annotations: bold}, {PlainText: " a"}}, "见（**一）** a"},
+		{"punctuation before a space", []RichText{{PlainText: "Note:", Annotations: bold}, {PlainText: " a"}}, "**Note:** a"},
+		{"only punctuation", []RichText{{PlainText: "a"}, {PlainText: "...", Annotations: bold}, {PlainText: "b"}}, "a...b"},
 		{"parenthesis in a link", []RichText{{PlainText: "x", Href: "https://e.com/a)b"}}, "[x](<https://e.com/a)b>)"},
 	}
 	for _, tt := range tests {
@@ -1040,6 +1051,27 @@ func TestStreamEditFailure(t *testing.T) {
 	b.api.status["PATCH /comments/posted-1"] = http.StatusBadGateway
 	if _, err := b.adapter.Stream(t.Context(), "notion:"+pageID, textStream(b.clock, "one", " two"), chat.StreamOptions{}); err == nil {
 		t.Error("a failed last edit is not reported")
+	}
+}
+
+// A reply without text, such as one of tool calls only, leaves no "…" behind.
+func TestBlankStream(t *testing.T) {
+	task := chat.StreamChunk{Task: &chat.TaskUpdate{ID: "1", Status: chat.TaskComplete}}
+	for name, chunks := range map[string][]chat.StreamChunk{"no chunks": nil, "a task": {task}, "white space": {chat.TextChunk(" "), chat.TextChunk("\n")}} {
+		b := newTestBot(t, Config{})
+		sent, err := b.adapter.Stream(t.Context(), "notion:"+pageID, func(yield func(chat.StreamChunk, error) bool) {
+			for _, c := range chunks {
+				if !yield(c, nil) {
+					return
+				}
+			}
+		}, chat.StreamOptions{})
+		if err != nil || sent == nil || *sent != (chat.SentMessage{ThreadID: "notion:" + pageID}) {
+			t.Errorf("%s: sent %+v, error %v", name, sent, err)
+		}
+		if posts, deletes := len(b.api.calls("POST /comments")), len(b.api.calls("DELETE /comments/")); posts != deletes {
+			t.Errorf("%s: %d comments posted, %d deleted", name, posts, deletes)
+		}
 	}
 }
 

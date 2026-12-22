@@ -6,6 +6,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 )
 
@@ -61,22 +62,39 @@ func flattenMarkdown(md string) string {
 		if thematicBreak.MatchString(line) {
 			continue
 		}
+		if i < len(lines)-1 {
+			line = withoutHardBreak(line)
+		}
 		out = append(out, flattenLine(line))
 	}
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
+// withoutHardBreak drops the backslash that makes the line break after line
+// a hard one: Notion keeps every line break, and shows the backslash.
+func withoutHardBreak(line string) string {
+	text := strings.TrimRight(line, `\`)
+	if (len(line)-len(text))%2 == 1 {
+		return line[:len(line)-1]
+	}
+	return line
+}
+
 // flattenLine reduces one line outside a code block to inline Markdown.
 func flattenLine(line string) string {
-	// Indentation only nests a line in a list, or makes it a code block.
-	line = strings.TrimLeft(line, "\t ")
+	// Indentation only nests a line in a list, or makes it a code block. A
+	// list item may start with a quote or another list.
+	for before := ""; line != before; {
+		before = line
+		line = strings.TrimLeft(quotePrefix.ReplaceAllString(line, ""), "\t ")
+		line = listMarker.ReplaceAllString(line, "")
+	}
 	if m := headingLine.FindStringSubmatch(line); m != nil {
 		// Bold inside a bold line would end it.
 		return "**" + boldOrCode.ReplaceAllStringFunc(m[1], func(s string) string {
 			return strings.TrimSuffix(strings.TrimPrefix(s, "**"), "**")
 		}) + "**"
 	}
-	line = listMarker.ReplaceAllString(line, "")
 	if tableSeparator.MatchString(line) {
 		return ""
 	}
@@ -161,7 +179,7 @@ var dollars = regexp.MustCompile("\\\\.|`+[^`]*`+|\\]\\([^)\\s]*\\)|https?://[^\
 var paragraphBreak = regexp.MustCompile(`\n{2,}`)
 
 // splitComment splits Markdown into comment bodies of at most limit UTF-16
-// code units: at paragraph breaks, else at line breaks, else anywhere. It
+// code units: at paragraph breaks, else at line breaks, else at spaces. It
 // returns nothing for empty text.
 func splitComment(text string, limit int) []string {
 	if utf16.Len(text) <= limit {
@@ -199,8 +217,8 @@ func splitComment(text string, limit int) []string {
 	return chunks
 }
 
-// splitLines splits an over-long paragraph at line breaks, and cuts lines
-// that are still too long.
+// splitLines splits an over-long paragraph at line breaks, and lines that
+// are still too long between words.
 func splitLines(text string, limit int) []string {
 	var out []string
 	var buf string
@@ -213,11 +231,7 @@ func splitLines(text string, limit int) []string {
 	for _, line := range strings.Split(text, "\n") {
 		if utf16.Len(line) > limit {
 			flush()
-			for line != "" {
-				head := utf16.Prefix(line, limit)
-				out = append(out, head)
-				line = line[len(head):]
-			}
+			out = append(out, textsplit.UTF16(line, limit)...)
 			continue
 		}
 		candidate := line

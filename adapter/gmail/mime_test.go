@@ -139,6 +139,28 @@ func TestCharsetsAndEncodings(t *testing.T) {
 	}
 }
 
+// Some mailers cut a long header between the bytes of a character.
+func TestCharactersSplitOverEncodedWords(t *testing.T) {
+	for _, words := range []string{
+		"=?gb2312?B?ysC9?= =?GB2312?B?57rD?=",
+		"=?gb2312?B?ysC9?=\r\n =?gb2312?Q?=E7=BA=C3?=",
+		"=?utf-8?B?5LiW55U=?= =?utf-8?B?jOWlvQ==?=",
+	} {
+		e := mustParse(t, "From: "+words+" <a@example.com>", "To: "+words+" <b@example.com", "Subject: Re: "+words+" =?utf-8?Q?=C3=A9?= x", "", "hi")
+		if e.From.Name != "世界好" || e.To[0].Name != "世界好" || e.Subject != "Re: 世界好é x" {
+			t.Errorf("%q: from %q, to %q, subject %q", words, e.From.Name, e.To[0].Name, e.Subject)
+		}
+	}
+	for in, want := range map[string]string{
+		"=?gb2312?B?!!?= =?gb2312?B?57rD?=": "=?gb2312?B?!!?= 绾\uFFFD",
+		"=?utf-8?Q?a?= b =?utf-8?Q?c?=":     "a b c",
+	} {
+		if got := decodeWords(in); got != want {
+			t.Errorf("decodeWords(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestAddressesMailClientsAccept(t *testing.T) {
 	tests := []struct {
 		name, header string

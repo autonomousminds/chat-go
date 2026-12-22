@@ -454,6 +454,8 @@ Gmail, not yet ported or different on purpose:
 - `postEphemeral` is `PostPrivate(ctx, threadID, address, m)`. The Chat's
   ephemeral fallback opens a recipient route, so it starts a new email
   instead of staying in the thread.
+- Markdown is sent as written. TypeScript parses it and writes it again,
+  which puts backslashes such as `5 \* 3` in a plain text email.
 - The Chat runs handlers in the background, so a handler that fails is not
   recorded as a `handler` failure: its error goes to `Config.OnError`, and
   the email counts as delivered.
@@ -528,6 +530,8 @@ Web, not yet ported or different on purpose:
 - Cross-origin requests must be `application/json`, for messages as well as
   actions.
 - A turn stopped by `AbortTurn` ends the response normally.
+- Editing a card that is already in the response does not end the text being
+  streamed, as for tasks.
 - Requests are identified before their body is read, only POST is served,
   and bodies are capped by `Config.MaxBodyBytes` (10 MiB).
 - Files and attachments in a posted message return an error wrapping
@@ -546,6 +550,8 @@ Notion, not yet ported or different on purpose:
 - More than three files is an error, not a list of "📎 name" links, and a
   file that fails to upload returns its error. URL attachments that Notion
   cannot import are still linked.
+- A streamed reply without text leaves no "…" comment behind, and long lines
+  are split between words.
 - An inline discussion's history is read from its block, recorded under the
   state key `notion:discussion-block:{id}`, which TypeScript ignores. Until a
   webhook or the bot's own post records the block, that history is empty.
