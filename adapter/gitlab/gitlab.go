@@ -34,6 +34,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/poststream"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -80,8 +81,9 @@ type Adapter struct {
 	signingKey []byte
 	secretHash [sha256.Size]byte
 
-	mu       sync.RWMutex
-	host     chat.Host
+	mu   sync.RWMutex
+	host chat.Host
+	// userName is the bot's username, "" until known.
 	userName string
 
 	// botUserID is the bot's user ID, 0 until known.
@@ -146,8 +148,8 @@ func (a *Adapter) BotUserID() string {
 var signingKeyPattern = regexp.MustCompile(`^[A-Za-z0-9+/]{43}=$`)
 
 // Initialize implements chat.Adapter. It checks the configuration and
-// learns the bot's identity from GET /user unless both are configured;
-// failing to is only logged, and retried when a comment arrives.
+// learns the bot's user ID and username from GET /user unless both are
+// configured; failing to is only logged, and retried when a comment arrives.
 func (a *Adapter) Initialize(ctx context.Context, host chat.Host) error {
 	if a.cfg.Token == "" {
 		return errors.New("gitlab: Token is required")
@@ -170,10 +172,8 @@ func (a *Adapter) Initialize(ctx context.Context, host chat.Host) error {
 	a.mu.Lock()
 	a.host = host
 	a.mu.Unlock()
-	if a.botUserID.Load() == 0 || a.cfg.UserName == "" {
-		if err := a.detectBotUser(ctx, true); err != nil {
-			host.Logger().WarnContext(ctx, "gitlab: could not learn the bot user; set Config.BotUserID", "error", err)
-		}
+	if err := a.detectBotUser(ctx); err != nil {
+		host.Logger().WarnContext(ctx, "gitlab: could not learn the bot user; set Config.BotUserID and Config.UserName", "error", err)
 	}
 	return nil
 }
@@ -202,14 +202,7 @@ func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error
 // Stream implements chat.Streamer. GitLab refuses empty comments, so the
 // reply is posted once, when the stream ends.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
-	var text strings.Builder
-	for chunk, err := range chunks {
-		if err != nil {
-			return nil, err
-		}
-		text.WriteString(chunk.Markdown)
-	}
-	return a.PostMessage(ctx, threadID, chat.Markdown(text.String()))
+	return poststream.Post(ctx, threadID, chunks, a.PostMessage)
 }
 
 const (
@@ -219,29 +212,43 @@ const (
 	detectTimeout = 5 * time.Second
 )
 
-// detectBotUser learns the bot's user ID, and its username when none is
-// configured, from the token's user. Unless force is set, it is tried at
-// most once per detectCooldown.
-func (a *Adapter) detectBotUser(ctx context.Context, force bool) error {
+// detectBotUser learns the bot's identity from the token's user while it is
+// incomplete, at most once per detectCooldown. Webhooks that arrive
+// meanwhile wait for the same lookup, so it outlives ctx.
+func (a *Adapter) detectBotUser(ctx context.Context) error {
 	a.detectMu.Lock()
 	defer a.detectMu.Unlock()
-	if !force && (a.botUserID.Load() != 0 || a.now().Sub(a.lastDetect) < detectCooldown) {
+	if a.hasIdentity() || a.now().Sub(a.lastDetect) < detectCooldown {
 		return nil
 	}
 	a.lastDetect = a.now()
-	ctx, cancel := context.WithTimeout(ctx, detectTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detectTimeout)
 	defer cancel()
 	var u User
 	if _, err := a.request(ctx, "GET", "/user", nil, &u); err != nil {
 		return err
 	}
-	a.botUserID.CompareAndSwap(0, u.ID)
-	if a.cfg.UserName == "" && u.Username != "" {
-		a.mu.Lock()
-		a.userName = u.Username
-		a.mu.Unlock()
-	}
+	a.learnBotUser(u)
 	return nil
+}
+
+// learnBotUser fills in what is not yet known of the bot's identity from
+// its own user.
+func (a *Adapter) learnBotUser(u User) {
+	a.botUserID.CompareAndSwap(0, u.ID)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.userName == "" {
+		a.userName = u.Username
+	}
+}
+
+// hasIdentity reports whether both the bot's user ID, to tell its own
+// comments, and its username, to tell mentions, are known.
+func (a *Adapter) hasIdentity() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.botUserID.Load() != 0 && a.userName != ""
 }
 
 // knowsItself reports whether the bot can tell its own comments: it knows

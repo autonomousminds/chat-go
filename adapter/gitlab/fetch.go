@@ -10,55 +10,29 @@ import (
 )
 
 // FetchMessages implements chat.Adapter, oldest first within a page. A
-// merge request or issue thread pages through all its comments, with
-// GitLab's page number as cursor; a discussion thread returns the
-// discussion's. System and internal notes are left out.
+// merge request or issue thread pages through all its comments, a
+// discussion thread through the discussion's, with a page number as cursor.
+// System and internal notes are left out, so a page can be short; one left
+// empty is skipped.
 func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return nil, err
 	}
-	limit := opts.Limit
-	if limit <= 0 || limit > maxPerPage {
-		limit = maxPerPage
+	limit := pageSize(opts.Limit, maxPerPage)
+	if t.DiscussionID != "" {
+		return a.discussionPage(ctx, t, opts, limit)
 	}
-	var notes []Note
-	out := &chat.MessagePage{}
-	if t.DiscussionID == "" {
-		sort := "desc"
-		if opts.Direction == chat.Forward {
-			sort = "asc"
-		}
-		q := url.Values{"order_by": {"created_at"}, "sort": {sort}, "per_page": {strconv.Itoa(limit)}}
-		if validPage(opts.Cursor) {
-			q.Set("page", opts.Cursor)
-		}
-		h, err := a.request(ctx, "GET", t.path()+"/notes?"+q.Encode(), nil, &notes)
-		if err != nil {
+	page := &chat.MessagePage{NextCursor: opts.Cursor}
+	for range maxPages {
+		if page, err = a.notesPage(ctx, t, page.NextCursor, opts.Direction, limit); err != nil {
 			return nil, err
 		}
-		out.NextCursor = h.Get("X-Next-Page")
-	} else {
-		var d Discussion
-		if _, err := a.request(ctx, "GET", t.path()+"/discussions/"+url.PathEscape(t.DiscussionID), nil, &d); err != nil {
-			return nil, err
-		}
-		notes = d.Notes
-	}
-	for _, n := range notes {
-		if !n.System && !n.private() {
-			out.Messages = append(out.Messages, a.ParseRaw(rawOf(n, t)))
+		if len(page.Messages) > 0 || page.NextCursor == "" {
+			break
 		}
 	}
-	slices.SortStableFunc(out.Messages, func(x, y *chat.Message) int { return x.Metadata.DateSent.Compare(y.Metadata.DateSent) })
-	if t.DiscussionID != "" && len(out.Messages) > limit {
-		if opts.Direction == chat.Forward {
-			out.Messages = out.Messages[:limit]
-		} else {
-			out.Messages = out.Messages[len(out.Messages)-limit:]
-		}
-	}
-	return out, nil
+	return page, nil
 }
 
 // FetchMessage implements chat.MessageFetcher. It returns nil, nil for a
@@ -122,12 +96,9 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 || limit > maxPerPage {
-		limit = 30
-	}
-	q := url.Values{"state": {"opened"}, "order_by": {"updated_at"}, "sort": {"desc"}, "per_page": {strconv.Itoa(limit)}}
-	if validPage(cursor) {
-		q.Set("page", cursor)
+	q := url.Values{"state": {"opened"}, "order_by": {"updated_at"}, "sort": {"desc"}, "per_page": {strconv.Itoa(pageSize(limit, 30))}}
+	if page := pageNumber(cursor); page > 1 {
+		q.Set("page", strconv.Itoa(page))
 	}
 	var mrs []Noteable
 	h, err := a.request(ctx, "GET", "/projects/"+strconv.FormatInt(project, 10)+"/merge_requests?"+q.Encode(), nil, &mrs)
@@ -162,7 +133,7 @@ func (a *Adapter) FetchProject(ctx context.Context, channelID string) (*Project,
 func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo, error) {
 	id, err := strconv.ParseInt(userID, 10, 64)
 	if err != nil || id <= 0 {
-		return nil, nil
+		return nil, nil //nolint:nilerr // no user can have such an ID
 	}
 	var u User
 	if _, err := a.request(ctx, "GET", "/users/"+strconv.FormatInt(id, 10), nil, &u); err != nil {
@@ -181,9 +152,80 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 	}, nil
 }
 
-// validPage reports whether a cursor is a page number; any other cursor
-// reads the first page.
-func validPage(cursor string) bool {
+// notesPage returns one of GitLab's pages of a merge request's or issue's
+// comments.
+func (a *Adapter) notesPage(ctx context.Context, t ThreadID, cursor string, dir chat.FetchDirection, limit int) (*chat.MessagePage, error) {
+	sort := "desc"
+	if dir == chat.Forward {
+		sort = "asc"
+	}
+	q := url.Values{"order_by": {"created_at"}, "sort": {sort}, "per_page": {strconv.Itoa(limit)}}
+	if page := pageNumber(cursor); page > 1 {
+		q.Set("page", strconv.Itoa(page))
+	}
+	var notes []Note
+	h, err := a.request(ctx, "GET", t.path()+"/notes?"+q.Encode(), nil, &notes)
+	if err != nil {
+		return nil, err
+	}
+	if dir == chat.Backward {
+		slices.Reverse(notes)
+	}
+	return &chat.MessagePage{Messages: a.publicMessages(notes, t), NextCursor: h.Get("X-Next-Page")}, nil
+}
+
+// discussionPage returns a page of a discussion's comments. GitLab returns
+// a discussion whole, so the pages are cut here.
+func (a *Adapter) discussionPage(ctx context.Context, t ThreadID, opts chat.FetchOptions, limit int) (*chat.MessagePage, error) {
+	var d Discussion
+	if _, err := a.request(ctx, "GET", t.path()+"/discussions/"+url.PathEscape(t.DiscussionID), nil, &d); err != nil {
+		return nil, err
+	}
+	all := a.publicMessages(d.Notes, t)
+	slices.SortStableFunc(all, func(x, y *chat.Message) int { return x.Metadata.DateSent.Compare(y.Metadata.DateSent) })
+	page := pageNumber(opts.Cursor)
+	if page-1 > len(all)/limit {
+		return &chat.MessagePage{}, nil
+	}
+	start := min((page-1)*limit, len(all))
+	end := min(start+limit, len(all))
+	out := &chat.MessagePage{}
+	if end < len(all) {
+		out.NextCursor = strconv.Itoa(page + 1)
+	}
+	if opts.Direction == chat.Backward {
+		start, end = len(all)-end, len(all)-start
+	}
+	out.Messages = all[start:end]
+	return out, nil
+}
+
+// publicMessages returns the messages of notes, without system and internal
+// ones.
+func (a *Adapter) publicMessages(notes []Note, t ThreadID) []*chat.Message {
+	var out []*chat.Message
+	for _, n := range notes {
+		if !n.System && !n.private() {
+			out = append(out, a.ParseRaw(rawOf(n, t)))
+		}
+	}
+	return out
+}
+
+// pageSize is the per_page for a requested limit: def when none is given,
+// and at most maxPerPage.
+func pageSize(limit, def int) int {
+	if limit <= 0 {
+		return def
+	}
+	return min(limit, maxPerPage)
+}
+
+// pageNumber reads a cursor. Anything but a page number is the first page.
+func pageNumber(cursor string) int {
 	n, err := strconv.Atoi(cursor)
-	return err == nil && n >= 1
+	if err != nil || n < 1 {
+		return 1
+	}
+	return n
 }

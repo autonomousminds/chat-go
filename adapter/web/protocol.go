@@ -219,9 +219,9 @@ func readBody(body map[string]json.RawMessage, idField string) (request, map[str
 		return request{}, nil, badRequest("Request body must include a messages array")
 	}
 	var req request
-	if raw, ok := body[idField]; ok && string(raw) != "null" {
+	if raw, ok := body[idField]; ok {
 		var id string
-		if json.Unmarshal(raw, &id) != nil {
+		if !isString(raw) || json.Unmarshal(raw, &id) != nil {
 			return request{}, nil, badRequest(`Request body field "` + idField + `" must be a string`)
 		}
 		req.conversationID = &id
@@ -247,7 +247,8 @@ func messageID(m map[string]json.RawMessage) string {
 	return newID()
 }
 
-// partsOf returns the parts in raw that are objects with a string type.
+// partsOf returns the parts in raw that are objects with a string type,
+// less text parts whose text is not a string.
 func partsOf(raw json.RawMessage) []Part {
 	var items []json.RawMessage
 	if json.Unmarshal(raw, &items) != nil {
@@ -256,9 +257,14 @@ func partsOf(raw json.RawMessage) []Part {
 	var parts []Part
 	for _, item := range items {
 		var p Part
-		if json.Unmarshal(item, &p) == nil {
-			parts = append(parts, p)
+		if json.Unmarshal(item, &p) != nil {
+			continue
 		}
+		var fields map[string]json.RawMessage
+		if p.Type == "text" && (json.Unmarshal(item, &fields) != nil || !isString(fields["text"])) {
+			continue
+		}
+		parts = append(parts, p)
 	}
 	return parts
 }
@@ -267,3 +273,6 @@ func isArray(raw json.RawMessage) bool {
 	var items []json.RawMessage
 	return raw != nil && json.Unmarshal(raw, &items) == nil && items != nil
 }
+
+// isString reports whether raw, the value of a field, is a JSON string.
+func isString(raw json.RawMessage) bool { return len(raw) > 0 && raw[0] == '"' }

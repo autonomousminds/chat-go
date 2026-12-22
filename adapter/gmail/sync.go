@@ -291,7 +291,7 @@ func (a *Adapter) deliver(ctx context.Context, ref Reference) (bool, error) {
 	}
 	msg := a.parseMessage(e)
 	msg.IsMention, msg.MentionChecked = true, true
-	host.ProcessMessage(context.WithValue(ctx, emailKey{}, e), a, msg.ThreadID, msg)
+	host.ProcessMessage(ctx, a, msg.ThreadID, msg)
 	if err := a.guard(ctx); err != nil {
 		return false, err
 	}
@@ -346,9 +346,9 @@ func (a *Adapter) selected(labels []string) bool {
 }
 
 // exclusive runs fn holding the mailbox's synchronization lock, renewed
-// while fn runs. If a renewal fails, fn's context is canceled with
-// ErrLeaseLost, and guard reports it.
-func (a *Adapter) exclusive(ctx context.Context, fn func(ctx context.Context) error) error {
+// while fn runs. If a renewal fails, fn's context is canceled and the error
+// wraps ErrLeaseLost.
+func (a *Adapter) exclusive(ctx context.Context, fn func(ctx context.Context) error) (err error) {
 	host, err := a.hostOf()
 	if err != nil {
 		return err
@@ -363,6 +363,19 @@ func (a *Adapter) exclusive(ctx context.Context, fn func(ctx context.Context) er
 	}
 	runCtx, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
+	// Deferred so that a panic does not leave the lock renewed forever.
+	defer func() {
+		cancel(nil)
+		<-done
+		if cause := context.Cause(runCtx); err != nil && errors.Is(cause, ErrLeaseLost) && !errors.Is(err, ErrLeaseLost) {
+			err = fmt.Errorf("%w: %w", cause, err)
+		}
+		// Release even when ctx is done, so the next run need not wait out
+		// the lock.
+		if rerr := state.ReleaseLock(context.WithoutCancel(ctx), lock); err == nil {
+			err = rerr
+		}
+	}()
 	go func() {
 		defer close(done)
 		t := time.NewTicker(syncLockRenew)
@@ -372,7 +385,11 @@ func (a *Adapter) exclusive(ctx context.Context, fn func(ctx context.Context) er
 			case <-runCtx.Done():
 				return
 			case <-t.C:
-				ok, err := state.ExtendLock(runCtx, lock, syncLockTTL)
+				// A store that does not answer must not hide that the lock
+				// has lapsed.
+				extendCtx, stop := context.WithTimeout(runCtx, syncLockRenew)
+				ok, err := state.ExtendLock(extendCtx, lock, syncLockTTL)
+				stop()
 				if err != nil || !ok {
 					cancel(errors.Join(ErrLeaseLost, err))
 					return
@@ -380,15 +397,7 @@ func (a *Adapter) exclusive(ctx context.Context, fn func(ctx context.Context) er
 			}
 		}
 	}()
-	err = fn(runCtx)
-	cancel(nil)
-	<-done
-	// Release even when ctx is done, so the next run need not wait out
-	// the lock.
-	if rerr := state.ReleaseLock(context.WithoutCancel(ctx), lock); err == nil {
-		err = rerr
-	}
-	return err
+	return fn(runCtx)
 }
 
 // guard returns the reason a run must stop: its lock was lost or its
@@ -409,15 +418,6 @@ func (a *Adapter) syncKey(suffix string) string {
 		k += ":" + suffix
 	}
 	return k
-}
-
-// emailKey is the context key of the email being handed off, which a
-// reply in its thread continues.
-type emailKey struct{}
-
-func emailFrom(ctx context.Context) *Email {
-	e, _ := ctx.Value(emailKey{}).(*Email)
-	return e
 }
 
 func jsonString(s string) json.RawMessage {

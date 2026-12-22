@@ -76,17 +76,22 @@ func (a *Adapter) PostPrivate(ctx context.Context, threadID, to string, m chat.P
 }
 
 // Stream sends a streamed reply once it is complete: email cannot be
-// edited after it is sent. The text is capped at 1 MiB.
+// edited after it is sent. A stream without text sends nothing. The text is
+// capped at 1 MiB.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
 	var text strings.Builder
 	for c, err := range chunks {
 		if err != nil {
+			// Half an email cannot be taken back or completed.
 			return nil, err
 		}
 		text.WriteString(c.Markdown)
 		if text.Len() > maxStreamText {
-			return nil, fmt.Errorf("gmail: %w: the streamed email is over 1 MiB", ErrTooLarge)
+			return nil, fmt.Errorf("%w: the streamed email is over 1 MiB", ErrTooLarge)
 		}
+	}
+	if strings.TrimSpace(text.String()) == "" {
+		return &chat.SentMessage{ThreadID: threadID}, nil
 	}
 	return a.PostMessage(ctx, threadID, chat.Text(text.String()))
 }
@@ -120,7 +125,16 @@ func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error
 // being handled when it is in the thread, or else the newest email in it
 // that the mailbox did not send.
 func (a *Adapter) continuation(ctx context.Context, threadID string) (*Continuation, error) {
-	if e := emailFrom(ctx); e != nil && e.Message.ThreadID == threadID {
+	if m := chat.MessageFrom(ctx); m != nil && m.ThreadID == a.encode(ThreadID{ThreadID: threadID}) {
+		e, ok := m.Raw.(*Email)
+		if !ok {
+			// A message that was queued in the state store comes back
+			// without its email.
+			var err error
+			if e, err = a.fetchEmail(ctx, m.ThreadID, m.ID); err != nil {
+				return nil, err
+			}
+		}
 		return ExtractContinuation(e, a.mailbox, a.cfg.ReplyAll)
 	}
 	th, err := a.client.Thread(ctx, threadID)

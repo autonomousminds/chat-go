@@ -36,13 +36,24 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize+1))
 	if err != nil {
 		http.Error(w, "reading body", http.StatusBadRequest)
 		return
 	}
+	if len(body) > maxWebhookSize {
+		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+		return
+	}
 	if !a.verify(r, body) {
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+	// Other events have fields of other types, and GitLab disables a webhook
+	// that keeps refusing them.
+	event := r.Header.Get("X-Gitlab-Event")
+	if event != "Note Hook" && event != "Emoji Hook" {
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	var p webhookPayload
@@ -56,11 +67,11 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	switch event := r.Header.Get("X-Gitlab-Event"); {
+	switch {
 	case event == "Note Hook" && p.ObjectKind == "note":
 		a.note(ctx, host, &p)
 	case event == "Emoji Hook" && p.ObjectKind == "emoji":
-		a.award(ctx, host, &p)
+		a.award(ctx, host, &p, deliveryID(r.Header))
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -99,7 +110,7 @@ func (a *Adapter) note(ctx context.Context, host chat.Host, p *webhookPayload) {
 
 // award delivers a reaction given to or taken from a public comment by
 // someone other than the bot.
-func (a *Adapter) award(ctx context.Context, host chat.Host, p *webhookPayload) {
+func (a *Adapter) award(ctx context.Context, host chat.Host, p *webhookPayload, deliveryID string) {
 	attrs := &p.ObjectAttributes
 	n := p.Note
 	if attrs.AwardableType != "Note" || n == nil || n.Internal || n.Confidential || p.Issue != nil && p.Issue.Confidential {
@@ -111,24 +122,31 @@ func (a *Adapter) award(ctx context.Context, host chat.Host, p *webhookPayload) 
 	}
 	t.DiscussionID = n.DiscussionID
 	host.ProcessReaction(ctx, chat.ReactionEvent{
-		Adapter:   a,
-		ThreadID:  t.String(),
-		MessageID: strconv.FormatInt(n.ID, 10),
-		Emoji:     a.fromAward(attrs.Name),
-		RawEmoji:  attrs.Name,
-		Added:     p.EventType == "award",
-		User:      a.author(p.User),
-		Raw:       p,
+		Adapter:    a,
+		ThreadID:   t.String(),
+		MessageID:  strconv.FormatInt(n.ID, 10),
+		Emoji:      a.fromAward(attrs.Name),
+		RawEmoji:   attrs.Name,
+		Added:      p.EventType == "award",
+		User:       a.author(p.User),
+		Raw:        p,
+		DeliveryID: deliveryID,
 	})
 }
 
+// deliveryID is the ID that GitLab gives a webhook and each retry of it, or
+// "" from GitLab before 17.4. Idempotency-Key is its older name.
+//
+// See https://docs.gitlab.com/user/project/integrations/webhooks/#delivery-headers
+func deliveryID(h http.Header) string {
+	return firstNonEmpty(h.Get("Webhook-Id"), h.Get("Idempotency-Key"))
+}
+
 // identify makes sure the bot can tell its own comments before one is
-// delivered, retrying GET /user while its ID is unknown.
+// delivered, retrying GET /user while its ID or username is unknown.
 func (a *Adapter) identify(ctx context.Context, host chat.Host) bool {
-	if a.botUserID.Load() == 0 {
-		if err := a.detectBotUser(ctx, false); err != nil {
-			host.Logger().WarnContext(ctx, "gitlab: could not learn the bot user", "error", err)
-		}
+	if err := a.detectBotUser(ctx); err != nil {
+		host.Logger().WarnContext(ctx, "gitlab: could not learn the bot user", "error", err)
 	}
 	if !a.knowsItself() {
 		host.Logger().WarnContext(ctx, "gitlab: ignoring a comment, as the bot cannot tell its own; set Config.BotUserID")

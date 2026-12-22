@@ -13,6 +13,8 @@ var (
 	// ErrMessageID means a message ID is not a GitHub comment ID, or the
 	// issue thread ID of an issue's opening message.
 	ErrMessageID = errors.New("github: message ID is not a GitHub comment ID")
+
+	errNoHost = errors.New("github: adapter is not initialized")
 )
 
 // APIError is an error response from the GitHub REST API.

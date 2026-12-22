@@ -39,12 +39,19 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "Invalid user id")
 		return
 	}
+	// A page on another site can post a form or plain text with the user's
+	// cookies, but JSON only when the app's CORS policy allows that site.
+	if !isJSON(r) && http.NewCrossOriginProtection().Check(r) != nil {
+		jsonError(w, http.StatusUnsupportedMediaType, "Cross-origin requests must use Content-Type: application/json")
+		return
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, a.cfg.MaxBodyBytes))
+	if errors.As(err, new(*http.MaxBytesError)) {
+		jsonError(w, http.StatusRequestEntityTooLarge, "Request body too large")
+		return
+	}
 	var body map[string]json.RawMessage
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, a.cfg.MaxBodyBytes)).Decode(&body); err != nil {
-		if errors.As(err, new(*http.MaxBytesError)) {
-			jsonError(w, http.StatusRequestEntityTooLarge, "Request body too large")
-			return
-		}
+	if err != nil || json.Unmarshal(data, &body) != nil {
 		jsonError(w, http.StatusBadRequest, "Invalid JSON body")
 		return
 	}
@@ -85,9 +92,9 @@ func (a *Adapter) serveMessage(w http.ResponseWriter, r *http.Request, u User, b
 }
 
 func (a *Adapter) serveAction(w http.ResponseWriter, r *http.Request, u User, body map[string]json.RawMessage) {
-	// A form cannot send JSON across sites, so requiring it keeps other
-	// sites from pressing buttons for a signed-in user.
-	if t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); t != "application/json" {
+	// Actions must always be JSON, so that another site cannot press a
+	// button even through a browser that does not send a request's origin.
+	if !isJSON(r) {
 		jsonError(w, http.StatusUnsupportedMediaType, "Action requests must use Content-Type: application/json")
 		return
 	}
@@ -146,23 +153,29 @@ func (a *Adapter) serveTurn(w http.ResponseWriter, r *http.Request, u User, thre
 	w.WriteHeader(http.StatusOK)
 	t.send(a.protocol.begin(rn)...)
 
+	// w must not be written to once this returns, even by a panic.
+	defer t.close()
 	err := handle(context.WithValue(r.Context(), turnKey{}, t))
+	t.close()
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.closed = true
 	var errText string
 	switch {
+	case errors.Is(err, chat.ErrTurnAborted):
+		// Stopping a reply is not a failure: the response ends where it is.
+		a.host.Logger().DebugContext(r.Context(), "web: turn aborted", "thread", threadID, "error", err)
+		err = nil
 	case err == nil:
-	case r.Context().Err() != nil:
+	case errors.Is(err, errClientLeft), r.Context().Err() != nil && errors.Is(err, context.Canceled):
 		// The client has gone, and the handlers stopped with it.
 		a.host.Logger().DebugContext(r.Context(), "web: request ended before the reply", "thread", threadID, "error", err)
 	default:
 		a.host.Logger().ErrorContext(r.Context(), "web: handler failed", "thread", threadID, "error", err)
 		errText = a.cfg.ErrorMessage(err)
 	}
-	t.sendLocked(a.protocol.end(rn, errText, err != nil)...)
+	t.send(a.protocol.end(rn, errText, err != nil)...)
 	if done := a.protocol.done(); done != "" {
+		t.mu.Lock()
+		defer t.mu.Unlock()
 		t.writeLocked(done)
 	}
 }
@@ -202,7 +215,7 @@ func parseAction(body map[string]json.RawMessage) (*ActionRequest, *requestError
 		if !ok && !f.required {
 			continue
 		}
-		if json.Unmarshal(raw, f.dst) != nil || raw[0] != '"' {
+		if !isString(raw) || json.Unmarshal(raw, f.dst) != nil {
 			return nil, actionFieldError(f.name, f.required)
 		}
 		if f.required && *f.dst == "" {
@@ -217,7 +230,7 @@ func parseAction(body map[string]json.RawMessage) (*ActionRequest, *requestError
 		a.Values = make(map[string]string, len(values))
 		for k, v := range values {
 			var s string
-			if json.Unmarshal(v, &s) != nil || v[0] != '"' {
+			if !isString(v) || json.Unmarshal(v, &s) != nil {
 				return nil, badRequest(`Action request field "values" must be an object of string values`)
 			}
 			a.Values[k] = s
@@ -246,7 +259,12 @@ type turn struct {
 	threadID string
 	userID   string
 
-	mu sync.Mutex
+	// cardMu is held while a card's controls are saved and the card is
+	// written, so that the controls saved last are those of the card shown.
+	// It is locked before mu.
+	cardMu sync.Mutex
+
+	mu sync.Mutex // guards the fields below and writes to w
 	// closed reports that the handlers have returned.
 	closed bool
 	// closeOpen ends the text or reasoning part being streamed, before
@@ -260,7 +278,7 @@ type turn struct {
 	gone bool
 }
 
-// turnFor returns the turn ctx serves, for threadID.
+// turnFor returns the open turn ctx serves, for threadID.
 func turnFor(ctx context.Context, threadID string) (*turn, error) {
 	t, _ := ctx.Value(turnKey{}).(*turn)
 	if t == nil {
@@ -269,16 +287,34 @@ func turnFor(ctx context.Context, threadID string) (*turn, error) {
 	if t.threadID != threadID {
 		return nil, &OtherThreadError{Request: t.threadID, Target: threadID}
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return nil, ErrNoRequest
+	}
 	return t, nil
 }
 
-// emit writes events; t.mu must be held.
+// close ends the open part, which a stream still running in a goroutine of
+// its own may have left, and refuses later events.
+func (t *turn) close() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.endOpenPart()
+	t.closed = true
+}
+
+// emit writes events, and returns an error when the client may not have got
+// them; t.mu must be held.
 func (t *turn) emit(events ...event) error {
 	if t.closed {
 		return ErrNoRequest
 	}
 	for _, e := range events {
 		t.sendLocked(t.protocol.encode(e)...)
+	}
+	if t.gone {
+		return errClientLeft
 	}
 	return nil
 }
@@ -313,6 +349,12 @@ func (t *turn) writeLocked(frame string) {
 	if err := t.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		t.gone = true
 	}
+}
+
+// isJSON reports whether r says that its body is JSON.
+func isJSON(r *http.Request) bool {
+	t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return t == "application/json"
 }
 
 func jsonError(w http.ResponseWriter, status int, msg string) {

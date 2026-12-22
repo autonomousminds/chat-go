@@ -42,9 +42,13 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize+1))
 	if err != nil {
 		http.Error(w, "reading body", http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxWebhookSize {
+		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	if a.cfg.VerifyWebhook != nil {
@@ -64,18 +68,18 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid webhook", http.StatusBadRequest)
 		return
 	}
-	if a.cfg.VerifyWebhook == nil && env.WebhookTimestamp != nil {
-		if age := a.now().Sub(time.UnixMilli(*env.WebhookTimestamp)).Abs(); age > timestampTolerance {
-			http.Error(w, "Invalid webhook", http.StatusBadRequest)
-			return
-		}
+	if a.cfg.VerifyWebhook == nil && a.now().Sub(time.UnixMilli(env.WebhookTimestamp)).Abs() > timestampTolerance {
+		// Also when the timestamp is missing: Linear signs one into every
+		// webhook.
+		http.Error(w, "Invalid webhook", http.StatusBadRequest)
+		return
 	}
 	host, err := a.hostOrErr()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	if err := a.dispatch(r.Context(), host, env, body); err != nil {
+	if err := a.dispatch(r.Context(), host, env, body, r.Header.Get("Linear-Delivery")); err != nil {
 		host.Logger().ErrorContext(r.Context(), "linear: handling webhook", "type", env.Type, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
@@ -95,8 +99,8 @@ func (a *Adapter) validSignature(sig string, body []byte) bool {
 	return hmac.Equal(got, mac.Sum(nil))
 }
 
-// dispatch delivers a verified webhook.
-func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvelope, body []byte) error {
+// dispatch delivers a verified webhook, which deliveryID identifies.
+func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvelope, body []byte, deliveryID string) error {
 	if env.Type == "OAuthApp" {
 		if env.Action == "revoked" && a.multiTenant() {
 			return a.DeleteInstallation(ctx, env.OrganizationID)
@@ -119,7 +123,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvel
 		if err := json.Unmarshal(body, &e); err != nil {
 			return fmt.Errorf("decoding comment event: %w", err)
 		}
-		a.onComment(ctx, host, &e)
+		a.onComment(ctx, host, &e, json.RawMessage(body))
 	case "AgentSessionEvent":
 		if a.mode != ModeAgentSessions {
 			host.Logger().WarnContext(ctx, "linear: ignoring an agent session event; set Mode to ModeAgentSessions to take part in agent sessions")
@@ -135,7 +139,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvel
 		if err := json.Unmarshal(body, &e); err != nil {
 			return fmt.Errorf("decoding reaction event: %w", err)
 		}
-		a.onReaction(ctx, host, &e, json.RawMessage(body))
+		a.onReaction(ctx, host, &e, json.RawMessage(body), deliveryID)
 	}
 	return nil
 }
@@ -145,7 +149,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvel
 // multi-tenant app has no installation there.
 func (a *Adapter) webhookTenant(ctx context.Context, host chat.Host, orgID string) (context.Context, bool, error) {
 	if !a.multiTenant() {
-		if a.cfg.TokenSource != nil && a.BotUserID() == "" {
+		if a.BotUserID() == "" {
 			// Learning the bot failed at Initialize. Without it the bot
 			// would answer its own comments, so the webhook fails and
 			// Linear retries it.
@@ -168,7 +172,7 @@ func (a *Adapter) webhookTenant(ctx context.Context, host chat.Host, orgID strin
 }
 
 // onComment delivers a comment's creation, edit or deletion.
-func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent) {
+func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent, raw json.RawMessage) {
 	switch e.Action {
 	case "create":
 		if e.Data.User == nil {
@@ -178,8 +182,8 @@ func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent
 			host.ProcessMessage(ctx, a, m.ThreadID, m)
 		}
 	case "update":
-		var before string
-		if json.Unmarshal(e.UpdatedFrom["body"], &before) != nil || e.Data.Body == nil || before == *e.Data.Body {
+		var before *string
+		if json.Unmarshal(e.UpdatedFrom["body"], &before) != nil || before == nil || e.Data.Body == nil || *before == *e.Data.Body {
 			// Resolving or reacting to a comment also updates it.
 			return
 		}
@@ -187,10 +191,10 @@ func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent
 		if m == nil {
 			return
 		}
-		raw := *m.Raw.(*RawMessage)
-		raw.Comment.Body = before
-		raw.Comment.UpdatedAt = previousEdit(e)
-		host.ProcessMessageUpdated(ctx, a, m.ThreadID, m, a.message(ctx, &raw))
+		old := *m.Raw.(*RawMessage)
+		old.Comment.Body = *before
+		old.Comment.UpdatedAt = previousEdit(e)
+		host.ProcessMessageUpdated(ctx, a, m.ThreadID, m, a.message(ctx, &old))
 	case "remove":
 		if e.Data.IssueID == "" || e.Data.ID == "" {
 			return
@@ -203,7 +207,7 @@ func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent
 			MessageID:       e.Data.ID,
 			DeletedAt:       e.CreatedAt,
 			PreviousMessage: a.commentEventMessage(ctx, e),
-			Raw:             e,
+			Raw:             raw,
 		})
 	}
 }
@@ -289,6 +293,10 @@ func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent
 			host.Logger().WarnContext(ctx, "linear: prompted agent session event has no activity", "session", s.ID)
 			return
 		}
+		if act.Signal == "stop" {
+			host.Go(ctx, func(ctx context.Context) error { return a.stopSession(ctx, host, issueID, s.ID) })
+			return
+		}
 		raw.Comment = CommentData{
 			ID: firstNonEmpty(act.SourceCommentID, act.ID), Body: act.Content.Body, IssueID: issueID,
 			User: webhookActor(act.User), CreatedAt: act.CreatedAt, UpdatedAt: act.CreatedAt, URL: s.URL,
@@ -303,9 +311,22 @@ func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent
 	host.ProcessMessage(ctx, a, m.ThreadID, m)
 }
 
+// stopSession cancels the reply running in an agent session and confirms
+// it, as Linear asks of agents.
+//
+// See https://linear.app/developers/agent-signals.
+func (a *Adapter) stopSession(ctx context.Context, host chat.Host, issueID, sessionID string) error {
+	threadID := ThreadID{IssueID: issueID, AgentSessionID: sessionID}.String()
+	if err := host.AbortTurn(ctx, threadID); err != nil {
+		return fmt.Errorf("linear: stopping agent session %s: %w", sessionID, err)
+	}
+	_, err := a.createActivity(ctx, sessionID, bodyContent("response", "Stopped."), false)
+	return err
+}
+
 // onReaction delivers a reaction to a comment. The webhook does not say
 // which issue the comment is on, so it is looked up in the background.
-func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEvent, raw json.RawMessage) {
+func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEvent, raw json.RawMessage, deliveryID string) {
 	d := &e.Data
 	if d.CommentID == "" || (e.Action != "create" && e.Action != "remove") {
 		return
@@ -318,6 +339,10 @@ func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEve
 	user.IsMe = user.UserID != "" && user.UserID == a.identityOf(ctx).botUserID
 	host.Go(ctx, func(ctx context.Context) error {
 		c, err := a.comment(ctx, d.CommentID)
+		if errors.Is(err, ErrNotInThread) {
+			// The comment has been deleted since.
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("linear: looking up the comment of a reaction: %w", err)
 		}
@@ -326,14 +351,15 @@ func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEve
 		}
 		t := ThreadID{IssueID: c.issueID(), CommentID: firstNonEmpty(c.parentID(), c.ID)}
 		host.ProcessReaction(ctx, chat.ReactionEvent{
-			Adapter:   a,
-			ThreadID:  t.String(),
-			MessageID: c.ID,
-			Emoji:     a.fromReaction(d.Emoji),
-			RawEmoji:  d.Emoji,
-			Added:     e.Action == "create",
-			User:      user,
-			Raw:       raw,
+			Adapter:    a,
+			ThreadID:   t.String(),
+			MessageID:  c.ID,
+			Emoji:      a.fromReaction(d.Emoji),
+			RawEmoji:   d.Emoji,
+			Added:      e.Action == "create",
+			User:       user,
+			Raw:        raw,
+			DeliveryID: deliveryID,
 		})
 		return nil
 	})

@@ -137,6 +137,9 @@ type Adapter struct {
 	refreshMu sync.Mutex
 
 	posted postedComments
+	// reactionNames holds the string Linear stored for each chat.Emoji the
+	// bot reacted with: it renames standard emoji.
+	reactionNames sync.Map
 
 	now func() time.Time
 }
@@ -189,11 +192,16 @@ func (a *Adapter) BotUserID() string {
 	return a.self.botUserID
 }
 
+// Traits implements chat.TraitsReporter: a user can stop the agent's reply
+// in an agent session.
+func (a *Adapter) Traits() chat.Traits {
+	return chat.Traits{TurnCancellation: a.mode == ModeAgentSessions}
+}
+
 // Initialize implements chat.Adapter. It checks the configuration, gets a
 // client credentials token, and learns the bot's user and organization.
 // Failing to learn them is only logged: it is retried when a webhook
-// arrives with a TokenSource, and otherwise the bot cannot tell its own
-// comments.
+// arrives, which fails until the bot can tell its own comments.
 func (a *Adapter) Initialize(ctx context.Context, host chat.Host) error {
 	if err := a.checkConfig(); err != nil {
 		return err

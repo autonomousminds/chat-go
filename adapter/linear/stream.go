@@ -2,41 +2,72 @@ package linear
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"strings"
+	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
+// abandonTimeout bounds sending the text of a stream that failed.
+const abandonTimeout = 30 * time.Second
+
 // streamSession streams a reply into an agent session. Activities cannot
 // be edited, so text is sent in pieces as each becomes complete Markdown:
-// before a task update, as a thought, and at the end, as the response.
+// before a task update, as a thought, and at the end, as the response. When
+// chunks or a call fails, the text that arrived is still sent, except a piece
+// Linear may already have.
 //
 // See https://linear.app/developers/agent-interaction.
 func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string, chunks iter.Seq2[chat.StreamChunk, error]) (*chat.SentMessage, error) {
 	var (
-		renderer markdown.StreamRenderer
-		sent     string // the Markdown already sent
+		renderer  markdown.StreamRenderer
+		sent      string         // the Markdown already sent, answered or not
+		delivered string         // the part of sent that Linear confirmed
+		last      *AgentActivity // the activity that ended it
 	)
 	// flush sends the Markdown after what was sent as an activity of type
 	// typ, unless it is blank and force is not set.
-	flush := func(typ, text string, force bool) (*AgentActivity, error) {
-		delta := text
-		if strings.HasPrefix(text, sent) {
-			delta = text[len(sent):]
+	flush := func(ctx context.Context, typ, text string, force bool) error {
+		piece := strings.TrimPrefix(text, sent)
+		body := strings.TrimSpace(piece)
+		if body == "" && !force {
+			return nil
 		}
-		delta = strings.TrimSpace(delta)
-		if delta == "" && !force {
-			return nil, nil
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		sent = text
-		return a.createActivity(ctx, t.AgentSessionID, bodyContent(typ, delta), false)
+		act, err := a.createActivity(ctx, t.AgentSessionID, bodyContent(typ, body), false)
+		if err != nil {
+			if _, ok := errors.AsType[*unansweredError](err); ok {
+				// Linear may have it; sending it again could show it twice.
+				sent = text
+			}
+			return err
+		}
+		sent, last = text, act
+		delivered += piece
+		return nil
+	}
+	// abandon ends a reply that cause cut short.
+	abandon := func(cause error) (*chat.SentMessage, error) {
+		// cause is often that ctx was cancelled.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeout)
+		defer cancel()
+		err := errors.Join(cause, flush(ctx, "response", renderer.Finish(), false))
+		if last == nil {
+			return nil, err
+		}
+		msg := a.sentActivity(ctx, t, threadID, last)
+		msg.Delivered = delivered
+		return msg, err
 	}
 
 	for c, err := range chunks {
 		if err != nil {
-			return nil, err
+			return abandon(err)
 		}
 		switch {
 		case c.Markdown != "":
@@ -44,23 +75,22 @@ func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string
 		case c.Task != nil:
 			// Text before an action is shown as a thought, apart from the
 			// response.
-			if _, err := flush("thought", renderer.Committable(), false); err != nil {
-				return nil, err
+			if err := flush(ctx, "thought", renderer.Committable(), false); err != nil {
+				return abandon(err)
 			}
 			if err := a.sendTask(ctx, t.AgentSessionID, c.Task); err != nil {
-				return nil, err
+				return abandon(err)
 			}
 		case c.PlanTitle != "":
 			if err := a.updatePlan(ctx, t.AgentSessionID, c.PlanTitle); err != nil {
-				return nil, err
+				return abandon(err)
 			}
 		}
 	}
-	final, err := flush("response", renderer.Finish(), true)
-	if err != nil {
-		return nil, err
+	if err := flush(ctx, "response", renderer.Finish(), true); err != nil {
+		return abandon(err)
 	}
-	return a.sentActivity(ctx, t, threadID, final)
+	return a.sentActivity(ctx, t, threadID, last), nil
 }
 
 // sendTask shows a task update: an error activity when it failed,

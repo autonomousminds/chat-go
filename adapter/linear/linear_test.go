@@ -3,6 +3,7 @@ package linear
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +24,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -114,9 +116,9 @@ func TestWebhookVerification(t *testing.T) {
 		{"valid", body, sign(body, webhookSecret), 200, ""},
 		{"ten minutes old", withTimestamp(t, now-10*60*1000), "", 400, "Invalid webhook"},
 		{"thirty seconds old", withTimestamp(t, now-30*1000), "", 200, ""},
-		{"no timestamp", withTimestamp(t, 0), "", 200, ""},
+		{"no timestamp", withTimestamp(t, 0), "", 400, "Invalid webhook"},
 		{"invalid JSON", []byte("not-valid-json{{{"), "", 400, "Invalid webhook"},
-		{"unknown type", []byte(`{"type":"Issue","action":"create","organizationId":"org-123"}`), "", 200, ""},
+		{"unknown type", []byte(fmt.Sprintf(`{"type":"Issue","action":"create","organizationId":"org-123","webhookTimestamp":%d}`, now)), "", 200, ""},
 	}
 	for _, tt := range tests {
 		sig := tt.sig
@@ -263,11 +265,31 @@ func TestCommentLifecycle(t *testing.T) {
 		!d.DeletedAt.Equal(time.Date(2026, 4, 1, 12, 4, 5, 0, time.UTC)) || d.PreviousMessage == nil || d.PreviousMessage.Text != "The new text" {
 		t.Errorf("deletion %+v", d)
 	}
+	if raw, ok := d.Raw.(json.RawMessage); !ok || !strings.Contains(string(raw), `"reactionData"`) {
+		t.Errorf("deletion's Raw is %T, not the webhook", d.Raw)
+	}
 	if deleted[1].ThreadID != "linear:issue-123:c:root" || deleted[1].MessageID != "root" || deleted[1].PreviousMessage != nil {
 		t.Errorf("root deletion %+v", deleted[1])
 	}
 	if len(*created) != 0 {
 		t.Errorf("edits delivered as new messages: %v", ids(*created))
+	}
+}
+
+func TestStopSignal(t *testing.T) {
+	b := newTestBot(t, Config{Mode: ModeAgentSessions})
+	var causes []error
+	b.chat.OnMention(func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+		b.deliver(sessionPayload(map[string]any{"action": "prompted", "signal": "stop"}))
+		causes = append(causes, context.Cause(ctx))
+		return nil
+	})
+	b.deliver(sessionPayload(nil))
+	if len(causes) != 1 || !errors.Is(causes[0], chat.ErrTurnAborted) {
+		t.Errorf("handlers ended with %v, want one stopped turn", causes)
+	}
+	if got := b.api.calls("ChatAgentActivityCreate"); len(got) != 1 || !strings.Contains(string(mustJSON(t, got[0].vars)), `"type":"response"`) {
+		t.Errorf("activities %+v, want one response that confirms the stop", got)
 	}
 }
 
@@ -372,8 +394,13 @@ func TestPostEditDeleteComments(t *testing.T) {
 	}
 	b.api.failNext("ChatComment", gqlError(http.StatusOK, "", "RATELIMITED", "Rate limit exceeded"))
 	var rl *chat.RateLimitError
-	if err := b.adapter.DeleteMessage(t.Context(), th.ID(), "reply"); !errors.As(err, &rl) {
+	if err := b.adapter.DeleteMessage(oneshot.Context(t.Context()), th.ID(), "reply"); !errors.As(err, &rl) {
 		t.Errorf("rate limit: %v", err)
+	}
+	// Otherwise the call is repeated.
+	b.api.failNext("ChatComment", gqlError(http.StatusOK, "", "RATELIMITED", "Rate limit exceeded"))
+	if err := b.adapter.DeleteMessage(t.Context(), th.ID(), "reply"); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -442,18 +469,21 @@ func TestReactions(t *testing.T) {
 		return nil
 	})
 	b.deliver(map[string]any{
-		"type": "Reaction", "action": "create", "organizationId": "org-123",
+		"type": "Reaction", "action": "create", "organizationId": "org-123", "webhookTimestamp": time.Now().UnixMilli(),
 		"data": map[string]any{"id": "r3", "emoji": "🎉", "commentId": "reply", "userId": "user-456",
 			"user": map[string]any{"id": "user-456", "name": "Test User", "url": "https://linear.app/test/profiles/test-user"}},
 	})
 	b.deliver(map[string]any{
-		"type": "Reaction", "action": "remove", "organizationId": "org-123",
+		"type": "Reaction", "action": "remove", "organizationId": "org-123", "webhookTimestamp": time.Now().UnixMilli(),
 		"data": map[string]any{"id": "r4", "emoji": "thumbsup", "commentId": "reply", "userId": "user-456"},
 	})
 	if len(got) != 2 {
 		t.Fatalf("reactions %+v", got)
 	}
-	if e := got[0]; e.ThreadID != th || e.MessageID != "reply" || e.Emoji != "hooray" || e.RawEmoji != "🎉" || !e.Added || e.User.UserName != "test-user" {
+	if got[0].DeliveryID == "" {
+		t.Error("no delivery ID")
+	}
+	if e := got[0]; e.ThreadID != th || e.MessageID != "reply" || e.Emoji != "party" || e.RawEmoji != "🎉" || !e.Added || e.User.UserName != "test-user" {
 		t.Errorf("reaction %+v", e)
 	}
 	if e := got[1]; e.Emoji != "thumbs_up" || e.Added {
@@ -611,11 +641,6 @@ func TestFetchMessages(t *testing.T) {
 	if _, err := b.adapter.FetchMessages(t.Context(), "linear:other-issue:c:root", chat.FetchOptions{}); !errors.Is(err, ErrNotInThread) {
 		t.Errorf("thread on another issue: %v", err)
 	}
-
-	b.api.commentPage = []any{map[string]any{"id": "orphan", "body": "x", "createdAt": "2025-01-01T00:00:00Z", "updatedAt": "2025-01-01T00:00:00Z", "issue": map[string]any{"id": "issue-123"}}}
-	if _, err := b.adapter.FetchMessages(t.Context(), "linear:issue-123", chat.FetchOptions{}); err == nil {
-		t.Error("a comment without an author was accepted")
-	}
 }
 
 func TestFetchAgentSession(t *testing.T) {
@@ -632,13 +657,14 @@ func TestFetchAgentSession(t *testing.T) {
 	}
 	b.api.activities = []any{
 		map[string]any{"id": "a2", "createdAt": "2025-01-01T00:00:02Z", "updatedAt": "2025-01-01T00:00:02Z", "content": map[string]any{"__typename": "AgentActivityActionContent", "action": "Search", "parameter": "docs", "result": "found"}},
-		map[string]any{"id": "a1", "createdAt": "2025-01-01T00:00:01Z", "updatedAt": "2025-01-01T00:00:01Z", "user": map[string]any{"id": "user-456", "name": "Test User", "displayName": "test"}, "content": map[string]any{"__typename": "AgentActivityPromptContent", "body": "help"}},
+		map[string]any{"id": "a1", "createdAt": "2025-01-01T00:00:01Z", "updatedAt": "2025-01-01T00:00:01Z", "user": map[string]any{"id": "user-456", "name": "Test User", "displayName": "test"}, "sourceComment": map[string]any{"id": "prompt-comment"}, "content": map[string]any{"__typename": "AgentActivityPromptContent", "body": "help"}},
 	}
 	page, err = b.adapter.FetchMessages(t.Context(), "linear:issue-123:s:no-comment", chat.FetchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Messages) != 2 || page.Messages[0].Author.UserName != "test" || page.Messages[0].Author.IsBot != chat.NotBot ||
+	// A prompt has the ID its webhook gave it.
+	if len(page.Messages) != 2 || page.Messages[0].ID != "prompt-comment" || page.Messages[1].ID != "a2" || page.Messages[0].Author.UserName != "test" || page.Messages[0].Author.IsBot != chat.NotBot ||
 		page.Messages[1].Text != "Search: docs\nfound" || !page.Messages[1].Author.IsMe {
 		t.Errorf("activities %+v", page.Messages)
 	}
@@ -712,7 +738,7 @@ func TestMultiTenant(t *testing.T) {
 		t.Errorf("call outside a webhook: %v", err)
 	}
 
-	r := httptest.NewRequest("GET", "/oauth?code=the-code", nil)
+	r := httptest.NewRequest(http.MethodGet, "/oauth?code=the-code", nil)
 	res, err := b.adapter.HandleOAuthCallback(t.Context(), r, "https://app.example/oauth")
 	if err != nil {
 		t.Fatal(err)
@@ -730,7 +756,7 @@ func TestMultiTenant(t *testing.T) {
 	}
 
 	for _, q := range []string{"/oauth?error=access_denied&error_description=no", "/oauth"} {
-		if _, err := b.adapter.HandleOAuthCallback(t.Context(), httptest.NewRequest("GET", q, nil), "https://app.example/oauth"); err == nil {
+		if _, err := b.adapter.HandleOAuthCallback(t.Context(), httptest.NewRequest(http.MethodGet, q, nil), "https://app.example/oauth"); err == nil {
 			t.Errorf("%s: no error", q)
 		}
 	}
@@ -792,7 +818,7 @@ func TestMultiTenant(t *testing.T) {
 		t.Errorf("plaintext installation %+v, %v", inst, err)
 	}
 
-	b.deliver(map[string]any{"type": "OAuthApp", "action": "revoked", "organizationId": "org-123"})
+	b.deliver(map[string]any{"type": "OAuthApp", "action": "revoked", "organizationId": "org-123", "webhookTimestamp": time.Now().UnixMilli()})
 	if inst, err := b.adapter.Installation(t.Context(), "org-123"); inst != nil || err != nil {
 		t.Errorf("revoked installation %+v, %v", inst, err)
 	}
@@ -826,6 +852,382 @@ func TestTokenSource(t *testing.T) {
 	body := mustJSON(t, commentWebhook(nil))
 	if w := b2.serveSigned(body, sign(body, webhookSecret)); w.Code != http.StatusInternalServerError {
 		t.Errorf("webhook without a bot identity answered %d", w.Code)
+	}
+}
+
+func TestBotIdentityIsRetried(t *testing.T) {
+	// Without its own user ID the bot would answer itself.
+	b := newTestBot(t, Config{}, func(f *fakeLinear) {
+		f.failNext("ChatViewer", gqlError(http.StatusBadGateway, "", "", "down"))
+		f.failNext("ChatViewer", gqlError(http.StatusBadGateway, "", "", "still down"))
+	})
+	got := b.onMessages()
+	own := mustJSON(t, commentWebhook(map[string]any{"user": map[string]any{"id": "bot-user-id", "name": "Bot"}, "body": "@test-bot self"}))
+	if w := b.serveSigned(own, sign(own, webhookSecret)); w.Code != http.StatusInternalServerError {
+		t.Errorf("webhook without a bot identity answered %d", w.Code)
+	}
+	b.deliver(commentWebhook(map[string]any{"user": map[string]any{"id": "bot-user-id", "name": "Bot"}, "body": "@test-bot self"}))
+	if len(*got) != 0 || b.adapter.BotUserID() != "bot-user-id" {
+		t.Errorf("delivered %v as bot %q", ids(*got), b.adapter.BotUserID())
+	}
+}
+
+func TestRateLimitPrefersRetryAfter(t *testing.T) {
+	reset := fmt.Sprint(time.Now().Add(time.Hour).UnixMilli())
+	tests := []struct {
+		name     string
+		header   http.Header
+		api      APIError
+		min, max time.Duration
+	}{
+		{"Retry-After", http.Header{"Retry-After": {"2"}, "X-Ratelimit-Requests-Reset": {reset}}, APIError{Code: "RATELIMITED"}, 2 * time.Second, 2 * time.Second},
+		{"reset only", http.Header{"X-Ratelimit-Requests-Reset": {reset}}, APIError{Code: "RATELIMITED"}, 59 * time.Minute, time.Hour},
+		{"type only", http.Header{"Retry-After": {"2"}}, APIError{Type: "ratelimited"}, 2 * time.Second, 2 * time.Second},
+	}
+	for _, tt := range tests {
+		err := rateLimited(&http.Response{StatusCode: http.StatusBadRequest, Header: tt.header}, &tt.api)
+		var rl *chat.RateLimitError
+		if !errors.As(err, &rl) || rl.RetryAfter < tt.min || rl.RetryAfter > tt.max {
+			t.Errorf("%s: %#v", tt.name, err)
+		}
+	}
+}
+
+func TestRemoveReactionByLinearName(t *testing.T) {
+	// Linear stores a standard emoji under its own name for it.
+	b := newTestBot(t, Config{})
+	b.api.addComment("reply", "issue-123", "root", "user-456", "Hi")
+	for i, tt := range []struct {
+		emoji chat.Emoji
+		name  string
+	}{{"laugh", "smile"}, {"smile", "blush"}, {"hooray", "tada"}, {"party", "tada"}, {"thumbs_up", "+1"}} {
+		b.api.reactionName = tt.name
+		if err := b.adapter.AddReaction(t.Context(), "linear:issue-123:c:root", "reply", tt.emoji); err != nil {
+			t.Fatal(err)
+		}
+		b.api.reactions["reply"] = []any{
+			map[string]any{"id": "other", "emoji": "rocket", "user": map[string]any{"id": "bot-user-id"}},
+			map[string]any{"id": "mine", "emoji": tt.name, "user": map[string]any{"id": "bot-user-id"}},
+		}
+		if err := b.adapter.RemoveReaction(t.Context(), "linear:issue-123:c:root", "reply", tt.emoji); err != nil {
+			t.Fatal(err)
+		}
+		if calls := b.api.calls("ChatReactionDelete"); len(calls) != i+1 || calls[i].vars["id"] != "mine" {
+			t.Fatalf("%s: reactionDelete calls %+v", tt.emoji, calls)
+		}
+	}
+}
+
+func TestRemoveReactionPrefersTheExactOne(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.addComment("reply", "issue-123", "root", "user-456", "Hi")
+	bot := map[string]any{"id": "bot-user-id"}
+	b.api.reactions["reply"] = []any{
+		map[string]any{"id": "partying", "emoji": "🥳", "user": bot},
+		map[string]any{"id": "tada", "emoji": "🎉", "user": bot},
+	}
+	if err := b.adapter.RemoveReaction(t.Context(), "linear:issue-123:c:root", "reply", "hooray"); err != nil {
+		t.Fatal(err)
+	}
+	if calls := b.api.calls("ChatReactionDelete"); len(calls) != 1 || calls[0].vars["id"] != "tada" {
+		t.Errorf("deletions %+v", calls)
+	}
+}
+
+func TestRemoveReactionWithoutIdentity(t *testing.T) {
+	b := newTestBot(t, Config{}, func(f *fakeLinear) {
+		f.failNext("ChatViewer", gqlError(http.StatusBadGateway, "", "", "down"))
+	})
+	b.api.addComment("reply", "issue-123", "root", "user-456", "Hi")
+	b.api.reactions["reply"] = []any{map[string]any{"id": "external", "emoji": "👍", "user": nil}}
+	if err := b.adapter.RemoveReaction(t.Context(), "linear:issue-123:c:root", "reply", "thumbs_up"); err == nil {
+		t.Error("no error")
+	}
+	if calls := b.api.calls("ChatReactionDelete"); len(calls) != 0 {
+		t.Errorf("deleted another user's reaction: %+v", calls)
+	}
+}
+
+func TestReactionToDeletedComment(t *testing.T) {
+	// newTestBot fails the test on an error reported to the Chat.
+	b := newTestBot(t, Config{})
+	b.deliver(map[string]any{
+		"type": "Reaction", "action": "remove", "organizationId": "org-123", "webhookTimestamp": time.Now().UnixMilli(),
+		"data": map[string]any{"id": "r", "emoji": "tada", "commentId": "gone", "userId": "user-456"},
+	})
+}
+
+func TestFailedAgentStreamSendsWhatArrived(t *testing.T) {
+	failed := errors.New("model failed")
+	task := chat.StreamChunk{Task: &chat.TaskUpdate{Title: "Search", Status: chat.TaskComplete}}
+	tests := []struct {
+		name   string
+		chunks []chat.StreamChunk
+		fail   gqlResponse // of the first activity, if set
+		err    error       // of the chunks
+		want   []string    // bodies of the activities that Linear has
+		text   string      // of the message returned, "" for none
+	}{
+		{name: "before any text", err: failed},
+		{"with text", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task, chat.TextChunk("Two")}, gqlResponse{}, failed, []string{"One.", "Search", "Two"}, "One.\n\nTwo"},
+		{"after a thought", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task}, gqlResponse{}, failed, []string{"One.", "Search"}, "One."},
+		{"a refused thought", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task}, gqlError(http.StatusBadGateway, "", "", "down"), nil, []string{"One."}, "One."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{Mode: ModeAgentSessions})
+			skip := 0
+			if tt.fail.status != 0 {
+				b.api.failNext("ChatAgentActivityCreate", tt.fail)
+				skip = 1
+			}
+			sent, err := b.thread("linear:issue-123:s:s1").Stream(t.Context(), func(yield func(chat.StreamChunk, error) bool) {
+				for _, c := range tt.chunks {
+					if !yield(c, nil) {
+						return
+					}
+				}
+				if tt.err != nil {
+					yield(chat.StreamChunk{}, tt.err)
+				}
+			}, chat.StreamOptions{})
+			if err == nil || tt.err != nil && !errors.Is(err, tt.err) {
+				t.Errorf("error %v", err)
+			}
+			text := ""
+			if sent != nil {
+				text = sent.Text
+			}
+			if text != tt.text {
+				t.Errorf("message %q, want %q", text, tt.text)
+			}
+			acts := b.api.activityInputs()[skip:]
+			if len(acts) != len(tt.want) {
+				t.Fatalf("activities %q", acts)
+			}
+			for i, want := range tt.want {
+				if !strings.Contains(acts[i], want) {
+					t.Errorf("activity %d is %s, want %q", i, acts[i], want)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamDoesNotRepeatAnUnansweredActivity(t *testing.T) {
+	task := chat.StreamChunk{Task: &chat.TaskUpdate{Title: "Search", Status: chat.TaskComplete}}
+	tests := []struct {
+		name      string
+		chunks    []chat.StreamChunk
+		lost      int      // the activity whose response is lost, from 1
+		want      []string // bodies of the activities that Linear has
+		delivered string   // of the message returned, "" for none
+	}{
+		{"the response", []chat.StreamChunk{chat.TextChunk("One.")}, 1, []string{"One."}, ""},
+		{"a response after a thought", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task, chat.TextChunk("Two.")}, 3, []string{"One.", "Search", "Two."}, "One.\n\n"},
+		{"a thought before more text", []chat.StreamChunk{chat.TextChunk("One.\nTwo."), task}, 1, []string{"One.", "Two."}, "Two."},
+	}
+	run := func(t *testing.T, name string, lose func(*http.Response) (*http.Response, error)) {
+		for _, tt := range tests {
+			t.Run(name+"/"+tt.name, func(t *testing.T) {
+				b := newTestBot(t, Config{Mode: ModeAgentSessions})
+				calls := 0
+				b.adapter.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					resp, err := http.DefaultTransport.RoundTrip(r)
+					if calls++; err == nil && calls == tt.lost {
+						resp.Body.Close()
+						return lose(resp)
+					}
+					return resp, err
+				})}
+				sent, err := b.adapter.Stream(t.Context(), "linear:issue-123:s:s1", func(yield func(chat.StreamChunk, error) bool) {
+					for _, c := range tt.chunks {
+						if !yield(c, nil) {
+							return
+						}
+					}
+				}, chat.StreamOptions{})
+				if err == nil {
+					t.Error("no error")
+				}
+				delivered := ""
+				if sent != nil {
+					delivered = sent.Delivered
+				}
+				if delivered != tt.delivered {
+					t.Errorf("delivered %q, want %q", delivered, tt.delivered)
+				}
+				acts := b.api.activityInputs()
+				if len(acts) != len(tt.want) {
+					t.Fatalf("activities %q", acts)
+				}
+				for i, want := range tt.want {
+					if !strings.Contains(acts[i], want) {
+						t.Errorf("activity %d is %s, want %q", i, acts[i], want)
+					}
+				}
+			})
+		}
+	}
+	run(t, "no response", func(*http.Response) (*http.Response, error) {
+		return nil, errors.New("timeout awaiting response headers")
+	})
+	run(t, "bad gateway", func(resp *http.Response) (*http.Response, error) {
+		resp.StatusCode, resp.Body = http.StatusBadGateway, io.NopCloser(strings.NewReader("<html>Bad gateway</html>"))
+		return resp, nil
+	})
+}
+
+func TestStreamKeepsALinkWhole(t *testing.T) {
+	b := newTestBot(t, Config{Mode: ModeAgentSessions})
+	chunks := []chat.StreamChunk{
+		chat.TextChunk("See [docs](http"),
+		{Task: &chat.TaskUpdate{Title: "Search", Status: chat.TaskComplete}},
+		chat.TextChunk("s://x.example)"),
+	}
+	_, err := b.thread("linear:issue-123:s:s1").Stream(t.Context(), func(yield func(chat.StreamChunk, error) bool) {
+		for _, c := range chunks {
+			if !yield(c, nil) {
+				return
+			}
+		}
+	}, chat.StreamOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acts := b.api.activityInputs()
+	if last := acts[len(acts)-1]; last != `{"agentSessionId":"s1","content":{"body":"See [docs](https://x.example)","type":"response"}}` {
+		t.Errorf("activities %s", strings.Join(acts, "\n"))
+	}
+}
+
+func TestFetchCommentAuthorsAndEdits(t *testing.T) {
+	b := newTestBot(t, Config{})
+	deleted := apiComment("deleted", issueUUID, "", "", "From a deleted account", "2025-01-01T00:00:00Z")
+	delete(deleted, "user")
+	external := apiComment("external", issueUUID, "", "", "From Slack", "2025-01-02T00:00:00Z")
+	delete(external, "user")
+	external["externalUser"] = map[string]any{"id": "ext-1", "name": "Eve External", "displayName": "eve"}
+	resolved := apiComment("resolved", issueUUID, "", "user-456", "Resolved, not edited", "2025-01-03T00:00:00Z")
+	resolved["updatedAt"] = "2025-01-04T00:00:00Z"
+	b.api.commentPage = []any{deleted, external, resolved}
+
+	page, err := b.adapter.FetchMessages(t.Context(), "linear:TEST-1", chat.FetchOptions{Limit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(page.Messages); !slices.Equal(got, []string{"deleted", "external", "resolved"}) {
+		t.Fatalf("page %v", got)
+	}
+	if a := page.Messages[0].Author; a.UserID != "unknown" || a.IsMe {
+		t.Errorf("author of a deleted account's comment %+v", a)
+	}
+	if a := page.Messages[1].Author; a.UserID != "ext-1" || a.UserName != "eve" || a.FullName != "Eve External" || a.IsBot != chat.NotBot {
+		t.Errorf("external author %+v", a)
+	}
+	if page.Messages[2].Metadata.Edited {
+		t.Error("a resolved comment is reported as edited")
+	}
+	// The thread ID is the one webhooks use, with the issue's UUID.
+	if id := page.Messages[2].ThreadID; id != "linear:"+issueUUID+":c:resolved" {
+		t.Errorf("thread ID %q", id)
+	}
+	if v := b.api.calls("ChatIssueComments")[0].vars["first"]; v != float64(250) {
+		t.Errorf("page size %v, want Linear's maximum", v)
+	}
+}
+
+func TestInstallationRenewal(t *testing.T) {
+	b := newTestBot(t, Config{APIKey: "-", ClientID: "cid", ClientSecret: "csecret"})
+	expiring := Installation{OrganizationID: "org-123", BotUserID: "bot-user-id", AccessToken: "old", RefreshToken: "refresh-1", ExpiresAt: time.Now().Add(time.Hour)}
+	if err := b.adapter.SetInstallation(t.Context(), expiring); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := b.adapter.ForOrganization(t.Context(), "org-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A handler that outlives the token it started with gets a new one.
+	b.adapter.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	for range 2 {
+		if _, err := b.adapter.FetchUser(ctx, "user-456"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range b.api.calls("ChatUser") {
+		if c.auth != "Bearer oauth-token-2" {
+			t.Errorf("call auth %q", c.auth)
+		}
+	}
+	if n := len(b.api.tokenForms()); n != 1 {
+		t.Errorf("%d renewals", n)
+	}
+
+	// An installation revoked while a renewal waited is not saved again.
+	if err := b.adapter.DeleteInstallation(t.Context(), "org-123"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.adapter.refresh(t.Context(), &expiring); !errors.Is(err, ErrNoInstallation) {
+		t.Errorf("renewing a revoked installation: %v", err)
+	}
+	if inst, err := b.adapter.Installation(t.Context(), "org-123"); inst != nil || err != nil {
+		t.Errorf("revoked installation came back: %+v, %v", inst, err)
+	}
+}
+
+func TestRenewedTokensOutliveTheRequest(t *testing.T) {
+	// The webhook's request can end while the token is renewed. The new
+	// refresh token must be saved all the same: the old one stops working.
+	b := newTestBot(t, Config{APIKey: "-", ClientID: "cid", ClientSecret: "csecret"})
+	if err := b.adapter.SetInstallation(t.Context(), Installation{OrganizationID: "org-123", BotUserID: "bot-user-id", AccessToken: "old", RefreshToken: "refresh-1", ExpiresAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	b.adapter.host = strictHost{b.adapter.host}
+	b.adapter.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		cancel()
+		body := `{"access_token":"new","refresh_token":"refresh-2","expires_in":86400}`
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	_, _ = b.adapter.ForOrganization(ctx, "org-123")
+	if inst, err := b.adapter.Installation(t.Context(), "org-123"); err != nil || inst.RefreshToken != "refresh-2" {
+		t.Errorf("saved installation %+v, %v", inst, err)
+	}
+}
+
+func TestIncompletePayloads(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var updates int
+	b.chat.OnMessageUpdated(func(context.Context, *chat.Thread, *chat.Message, *chat.Message) error {
+		updates++
+		return nil
+	})
+	b.deliver(commentUpdate(t, func(p map[string]any) { p["updatedFrom"] = map[string]any{"body": nil} }))
+	if updates != 0 {
+		t.Error("an update without a previous text was delivered")
+	}
+	// Without an organization the one of the credentials is kept.
+	ctx, err := b.adapter.ForOrganization(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if org, _ := OrganizationFrom(ctx); org != "org-123" {
+		t.Errorf("organization %q", org)
+	}
+}
+
+func TestUserNameFromProfile(t *testing.T) {
+	for url, want := range map[string]string{
+		"https://linear.app/acme-workspace/profiles/Bob":                   "Bob",
+		"https://linear.app/acme-workspace/profiles/bob-bob/?foo=bar#more": "bob-bob",
+		"https://linear.app/acme-workspace/profiles/jos%C3%A9":             "josé",
+		"https://linear.app/acme-workspace/profiles/100%":                  "100%",
+		"https://linear.app/acme-workspace/issues/ABC-1":                   "",
+	} {
+		if got := userNameFromProfile(url); got != want {
+			t.Errorf("%s: %q, want %q", url, got, want)
+		}
 	}
 }
 
@@ -909,7 +1311,7 @@ func sessionPayload(o map[string]any) map[string]any {
 			"comment": comment, "creator": creator, "status": "active",
 		},
 		"agentActivity": map[string]any{
-			"id": "agent-activity-1", "sourceCommentId": get("sourceCommentId", "comment-source"),
+			"id": "agent-activity-1", "sourceCommentId": get("sourceCommentId", "comment-source"), "signal": o["signal"],
 			"createdAt": "2025-06-01T12:00:00.000Z", "updatedAt": "2025-06-01T12:00:00.000Z",
 			"content": map[string]any{"type": "prompt", "body": "Hello from app actor"},
 			"user":    map[string]any{"id": "user-456", "name": "Test User", "url": "https://linear.app/test/profiles/test-user"},
@@ -1020,9 +1422,29 @@ func (b *testBot) serveSigned(body []byte, sig string) *httptest.ResponseRecorde
 	if sig != "" {
 		r.Header.Set("Linear-Signature", sig)
 	}
+	r.Header.Set("Linear-Delivery", rand.Text())
 	w := httptest.NewRecorder()
 	b.chat.Webhook("linear").ServeHTTP(w, r)
 	return w
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// strictHost is a Host whose state store, like one on a network, refuses
+// writes when the context has ended.
+type strictHost struct{ chat.Host }
+
+func (h strictHost) State() chat.StateStore { return strictStore{h.Host.State()} }
+
+type strictStore struct{ chat.StateStore }
+
+func (s strictStore) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.StateStore.Set(ctx, key, value, ttl)
 }
 
 func withTimestamp(t *testing.T, ms int64) []byte {
@@ -1073,6 +1495,7 @@ type fakeLinear struct {
 	failures        map[string][]any
 	comments        map[string]map[string]any
 	reactions       map[string][]any
+	reactionName    string // the emoji reactionCreate returns; "" echoes the input
 	sessions        map[string]any
 	commentPage     []any
 	activities      []any
@@ -1161,8 +1584,14 @@ func newFakeLinear(t *testing.T) *fakeLinear {
 			com := map[string]any{"id": c.vars["id"], "body": c.vars["input"].(map[string]any)["body"], "createdAt": "2025-06-01T12:00:00Z", "updatedAt": "2025-06-01T12:01:00Z"}
 			return map[string]any{"commentUpdate": map[string]any{"success": true, "comment": com}}
 		},
-		"ChatCommentDelete":      success("commentDelete"),
-		"ChatReactionCreate":     success("reactionCreate"),
+		"ChatCommentDelete": success("commentDelete"),
+		"ChatReactionCreate": func(c gqlCall) any {
+			name := f.reactionName
+			if name == "" {
+				name = c.vars["input"].(map[string]any)["emoji"].(string)
+			}
+			return map[string]any{"reactionCreate": map[string]any{"success": true, "reaction": map[string]any{"emoji": name}}}
+		},
 		"ChatReactionDelete":     success("reactionDelete"),
 		"ChatAgentSessionUpdate": success("agentSessionUpdate"),
 		"ChatAgentActivityCreate": func(c gqlCall) any {

@@ -78,7 +78,9 @@ type Config struct {
 	VerificationToken string
 	// OnVerificationToken receives the token of the one-time verification
 	// request, to paste into Notion and VerificationToken. Nil means it is
-	// logged at warning level.
+	// logged at warning level. Notion does not sign that request, so anyone
+	// who knows the webhook's URL can send one: do not trust the token
+	// without a person who expects it.
 	OnVerificationToken func(ctx context.Context, token string)
 
 	// UserName is the bot's name, for "@" mentions. It is "notion-bot" when
@@ -131,10 +133,11 @@ type Adapter struct {
 	// recent holds the comments the adapter posted in the last five
 	// minutes, which are the bot's even when Notion names another author.
 	recent ttlSet
-	// blockPages and discussionPages cache the page each block and
-	// discussion is on; the Chat's state store keeps them too.
-	blockPages      sync.Map // block ID -> page ID
-	discussionPages sync.Map // discussion ID -> page ID
+	// blockPages, discussionPages and discussionBlocks cache where each
+	// block and discussion is; the Chat's state store keeps them too.
+	blockPages       sync.Map // block ID -> page ID
+	discussionPages  sync.Map // discussion ID -> page ID
+	discussionBlocks sync.Map // discussion ID -> block ID, for inline discussions
 	// misses holds discussions recently not found on a page, so that a
 	// wrong thread ID does not list the page's comments each time.
 	misses ttlSet
@@ -181,7 +184,7 @@ func New(cfg Config) *Adapter {
 	a.limiter = newLimiter(rps, a)
 	for _, k := range cfg.Keywords {
 		if k = strings.TrimSpace(k); k != "" {
-			a.keywords = append(a.keywords, regexp.MustCompile(`(?i)\b`+regexp.QuoteMeta(k)+`\b`))
+			a.keywords = append(a.keywords, regexp.MustCompile(`(?i)`+regexp.QuoteMeta(k)))
 		}
 	}
 	return a
@@ -308,7 +311,7 @@ func DecodeThreadID(id string) (ThreadID, error) {
 		return ThreadID{}, bad
 	}
 	ids := make([]string, 0, 2)
-	for _, p := range append(parts[1:2], parts[len(parts)-1]) {
+	for _, p := range []string{parts[1], parts[len(parts)-1]} {
 		u, err := NormalizeID(p)
 		if err != nil {
 			return ThreadID{}, bad

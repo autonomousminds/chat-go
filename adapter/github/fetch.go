@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -10,12 +11,8 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 )
 
-const (
-	defaultPageSize = 100
-	// maxReviewPages bounds how many pages of a pull request's review
-	// comments are read to find one thread's.
-	maxReviewPages = 10
-)
+// maxPageSize is the most items GitHub returns in a page.
+const maxPageSize = 100
 
 // FetchMessage implements chat.MessageFetcher. It returns nil, nil when
 // the message is not in the thread.
@@ -28,7 +25,7 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, msgID string) (*ch
 	if err != nil {
 		return nil, err
 	}
-	repo := Repository{Name: t.Repo, FullName: t.Owner + "/" + t.Repo, Owner: User{Login: t.Owner, Type: "User"}}
+	repo := repositoryOf(t.Owner, t.Repo)
 	if t.Issue && msgID == threadID {
 		var issue Issue
 		if _, err := a.request(ctx, inst, "GET", repoPath(t.Owner, t.Repo)+"/issues/"+strconv.Itoa(t.Number), nil, &issue); err != nil {
@@ -42,7 +39,7 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, msgID string) (*ch
 	}
 	id, err := commentID(msgID)
 	if err != nil {
-		return nil, nil
+		return nil, nil //nolint:nilerr // no message can have such an ID
 	}
 	// Comments are looked up by repository, so each is checked to be in
 	// the thread.
@@ -55,7 +52,7 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, msgID string) (*ch
 		if root == 0 {
 			root = c.ID
 		}
-		if !strings.HasSuffix(c.PullRequestURL, "/pulls/"+strconv.Itoa(t.Number)) || root != t.ReviewCommentID || c.User == nil {
+		if !strings.HasSuffix(c.PullRequestURL, "/pulls/"+strconv.Itoa(t.Number)) || root != t.ReviewCommentID {
 			return nil, nil
 		}
 		return a.parseComment(&c, rawReviewComment, repo, t), nil
@@ -63,16 +60,14 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, msgID string) (*ch
 	if _, err := a.request(ctx, inst, "GET", repoPath(t.Owner, t.Repo)+"/issues/comments/"+strconv.FormatInt(id, 10), nil, &c); err != nil {
 		return nil, notFoundIsNil(err)
 	}
-	if !strings.HasSuffix(c.IssueURL, "/issues/"+strconv.Itoa(t.Number)) || c.User == nil {
+	if !strings.HasSuffix(c.IssueURL, "/issues/"+strconv.Itoa(t.Number)) {
 		return nil, nil
 	}
 	return a.parseComment(&c, rawIssueComment, repo, t), nil
 }
 
-// FetchMessages implements chat.Adapter. A conversation pages through its
-// comments with the page number as cursor: backward from the last page,
-// forward from the first. A review thread's comments are found among the
-// pull request's (up to 1,000) and paged by offset.
+// FetchMessages implements chat.Adapter. GitHub has no list of one review
+// thread's comments, so they are picked from all of the pull request's.
 func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
@@ -83,63 +78,105 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 		return nil, err
 	}
 	limit := opts.Limit
-	if limit <= 0 || limit > defaultPageSize {
-		limit = defaultPageSize
+	if limit <= 0 || limit > maxPageSize {
+		limit = maxPageSize
 	}
-	repo := Repository{Name: t.Repo, FullName: t.Owner + "/" + t.Repo, Owner: User{Login: t.Owner, Type: "User"}}
+	repo := repositoryOf(t.Owner, t.Repo)
 	if t.ReviewCommentID != 0 {
 		return a.fetchReviewThread(ctx, inst, t, repo, opts, limit)
 	}
 
-	page, err := cursorPage(opts.Cursor)
-	if err != nil {
-		return nil, err
+	comments := func(page int) ([]Comment, http.Header, error) {
+		q := url.Values{"per_page": {strconv.Itoa(limit)}, "page": {strconv.Itoa(page)}}
+		var out []Comment
+		h, err := a.request(ctx, inst, "GET", repoPath(t.Owner, t.Repo)+"/issues/"+strconv.Itoa(t.Number)+"/comments?"+q.Encode(), nil, &out)
+		return out, h, err
 	}
-	path := func(page int) string {
-		return repoPath(t.Owner, t.Repo) + "/issues/" + strconv.Itoa(t.Number) + "/comments?" + url.Values{
-			"per_page": {strconv.Itoa(limit)}, "page": {strconv.Itoa(page)},
-		}.Encode()
-	}
-	var comments []Comment
-	h, err := a.request(ctx, inst, "GET", path(max(page, 1)), nil, &comments)
-	if err != nil {
-		return nil, err
-	}
-	next := ""
+	fetch := latestComments
 	if opts.Direction == chat.Forward {
-		if nextLink(h) != "" {
-			next = strconv.Itoa(max(page, 1) + 1)
-		}
-	} else {
-		if page == 0 {
-			// Backward starts at the last page.
-			if page = lastPage(h); page > 1 {
-				comments = nil
-				if _, err := a.request(ctx, inst, "GET", path(page), nil, &comments); err != nil {
-					return nil, err
-				}
-			} else {
-				page = 1
-			}
-		}
-		if page > 1 {
-			next = strconv.Itoa(page - 1)
-		}
+		fetch = earliestComments
 	}
-	out := &chat.MessagePage{NextCursor: next}
-	for i := range comments {
-		if comments[i].User != nil {
-			out.Messages = append(out.Messages, a.parseComment(&comments[i], rawIssueComment, repo, t))
-		}
+	cursor, err := parseCursor(opts.Cursor)
+	if err != nil {
+		return nil, err
+	}
+	found, next, err := fetch(comments, cursor, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := &chat.MessagePage{}
+	if next > 0 {
+		out.NextCursor = strconv.Itoa(next)
+	}
+	for i := range found {
+		out.Messages = append(out.Messages, a.parseComment(&found[i], rawIssueComment, repo, t))
 	}
 	sortByDate(out.Messages)
 	return out, nil
 }
 
+// commentPages returns a page of a conversation's comments, oldest first,
+// counting pages from 1.
+type commentPages func(page int) ([]Comment, http.Header, error)
+
+// earliestComments returns the page of comments that cursor numbers, and
+// the number of the page after it or 0.
+func earliestComments(fetch commentPages, cursor, _ int) ([]Comment, int, error) {
+	page := max(cursor, 1)
+	comments, h, err := fetch(page)
+	if err != nil || nextLink(h) == "" {
+		return comments, 0, err
+	}
+	return comments, page + 1, nil
+}
+
+// latestComments returns the newest of the conversation's first cursor
+// comments, or of all when cursor is 0, and how many comments are older
+// than those. size is the page size.
+func latestComments(fetch commentPages, cursor, size int) ([]Comment, int, error) {
+	if cursor > 0 {
+		page := (cursor-1)/size + 1
+		older := (page - 1) * size
+		comments, _, err := fetch(page)
+		return comments[:min(len(comments), cursor-older)], older, err
+	}
+	// GitHub lists the oldest first, so the first page only says which is
+	// the last.
+	comments, h, err := fetch(1)
+	last := lastPage(h)
+	if err != nil || last <= 1 {
+		return comments, 0, err
+	}
+	before := comments
+	if comments, _, err = fetch(last); err != nil {
+		return nil, 0, err
+	}
+	older := (last - 1) * size
+	if missing := size - len(comments); missing > 0 {
+		// The last page is seldom full: take the rest from the one before.
+		if last > 2 {
+			if before, _, err = fetch(last - 1); err != nil {
+				return nil, 0, err
+			}
+		}
+		n := min(missing, len(before))
+		comments = append(slices.Clone(before[len(before)-n:]), comments...)
+		older -= n
+	}
+	return comments, older, nil
+}
+
+// fetchReviewThread returns a page of a review thread's messages. Its
+// cursor counts the messages already returned, from the end going backward
+// or from the start going forward.
 func (a *Adapter) fetchReviewThread(ctx context.Context, inst int64, t ThreadID, repo Repository, opts chat.FetchOptions, limit int) (*chat.MessagePage, error) {
+	offset, err := parseCursor(opts.Cursor)
+	if err != nil {
+		return nil, err
+	}
 	var all []*chat.Message
-	page := repoPath(t.Owner, t.Repo) + "/pulls/" + strconv.Itoa(t.Number) + "/comments?per_page=100"
-	for i := 0; page != "" && i < maxReviewPages; i++ {
+	page := repoPath(t.Owner, t.Repo) + "/pulls/" + strconv.Itoa(t.Number) + "/comments?per_page=" + strconv.Itoa(maxPageSize)
+	for page != "" {
 		var comments []Comment
 		h, err := a.request(ctx, inst, "GET", page, nil, &comments)
 		if err != nil {
@@ -147,28 +184,18 @@ func (a *Adapter) fetchReviewThread(ctx context.Context, inst int64, t ThreadID,
 		}
 		for j := range comments {
 			c := &comments[j]
-			if (c.ID == t.ReviewCommentID || c.InReplyToID == t.ReviewCommentID) && c.User != nil {
+			if c.ID == t.ReviewCommentID || c.InReplyToID == t.ReviewCommentID {
 				all = append(all, a.parseComment(c, rawReviewComment, repo, t))
 			}
 		}
 		page = nextLink(h)
 	}
 	sortByDate(all)
-	offset, err := cursorPage(opts.Cursor)
-	if err != nil {
-		return nil, err
-	}
-	// The cursor counts messages already returned, from the end going
-	// backward or from the start going forward.
 	n := len(all)
-	if offset > n {
-		offset = n
-	}
-	var from, to int
+	offset = min(offset, n)
+	from, to := max(n-offset-limit, 0), n-offset
 	if opts.Direction == chat.Forward {
 		from, to = offset, min(offset+limit, n)
-	} else {
-		from, to = max(n-offset-limit, 0), n-offset
 	}
 	out := &chat.MessagePage{Messages: all[from:to]}
 	if seen := offset + (to - from); seen < n {
@@ -231,10 +258,11 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 || limit > 100 {
+	if limit <= 0 {
 		limit = 30
 	}
-	page, err := cursorPage(cursor)
+	limit = min(limit, maxPageSize)
+	page, err := parseCursor(cursor)
 	if err != nil {
 		return nil, err
 	}
@@ -247,7 +275,6 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 	if _, err := a.request(ctx, inst, "GET", repoPath(owner, repo)+"/pulls?"+q.Encode(), nil, &pulls); err != nil {
 		return nil, err
 	}
-	r := Repository{Name: repo, FullName: owner + "/" + repo, Owner: User{Login: owner, Type: "User"}}
 	out := &chat.ThreadPage{}
 	for _, pr := range pulls {
 		t := ThreadID{Owner: owner, Repo: repo, Number: pr.Number}
@@ -261,7 +288,7 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 				ID: int64(pr.Number), Body: firstNonEmpty(pr.Body, pr.Title), User: pr.User,
 				CreatedAt: pr.CreatedAt, UpdatedAt: pr.UpdatedAt, HTMLURL: pr.HTMLURL,
 			},
-			Repository: r, Number: pr.Number, ThreadType: "pr",
+			Repository: repositoryOf(owner, repo), Number: pr.Number, ThreadType: "pr",
 		}
 		out.Threads = append(out.Threads, chat.ThreadSummary{ID: t.String(), RootMessage: root, LastReplyAt: pr.UpdatedAt})
 	}
@@ -289,17 +316,15 @@ func (a *Adapter) FetchRepository(ctx context.Context, channelID string) (*Repos
 }
 
 // FetchUser implements chat.UserFetcher, by numeric user ID. It returns
-// nil, nil for an unknown user.
+// nil, nil for an unknown user. A multi-tenant App looks the user up as the
+// installation whose webhook is being handled, so ctx must be a handler's;
+// otherwise the error is ErrNoInstallation.
 func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo, error) {
 	id, err := strconv.ParseInt(userID, 10, 64)
 	if err != nil || id <= 0 {
-		return nil, nil
+		return nil, nil //nolint:nilerr // no user can have such an ID
 	}
-	if a.multiTenant() {
-		// A user is not in a repository, so no installation is known.
-		return nil, ErrNoInstallation
-	}
-	inst := a.cfg.InstallationID
+	inst, _ := ctx.Value(installationContext{}).(int64)
 	var u User
 	if _, err := a.request(ctx, inst, "GET", "/user/"+strconv.FormatInt(id, 10), nil, &u); err != nil {
 		return nil, notFoundIsNil(err)
@@ -314,15 +339,17 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 	}, nil
 }
 
+// notFoundIsNil returns err, or nil when it says that something does not
+// exist, or no longer does (410, for a deleted issue).
 func notFoundIsNil(err error) error {
-	if isNotFound(err) {
+	if hasStatus(err, http.StatusNotFound) || hasStatus(err, http.StatusGone) {
 		return nil
 	}
 	return err
 }
 
-// cursorPage parses a numeric cursor; "" is 0.
-func cursorPage(cursor string) (int, error) {
+// parseCursor parses a cursor, a positive number; "" is 0.
+func parseCursor(cursor string) (int, error) {
 	if cursor == "" {
 		return 0, nil
 	}
@@ -333,6 +360,7 @@ func cursorPage(cursor string) (int, error) {
 	return n, nil
 }
 
+// sortByDate puts the oldest message first.
 func sortByDate(msgs []*chat.Message) {
 	slices.SortStableFunc(msgs, func(x, y *chat.Message) int { return x.Metadata.DateSent.Compare(y.Metadata.DateSent) })
 }

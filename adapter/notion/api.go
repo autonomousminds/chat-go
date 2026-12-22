@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"strconv"
@@ -14,6 +16,8 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 )
 
 const (
@@ -21,6 +25,11 @@ const (
 	maxResponseSize = 16 << 20
 	// maxRetries is how often a rate-limited call is retried.
 	maxRetries = 3
+	// maxRetryWait is the longest wait Notion can ask for before a retry; a
+	// longer one is the caller's to decide.
+	maxRetryWait = 2 * time.Minute
+	// maxErrorBody caps how much of an unreadable error response is kept.
+	maxErrorBody = 500
 )
 
 // Request calls the Notion REST API with the adapter's token, for calls
@@ -54,12 +63,14 @@ func (a *Adapter) sendFile(ctx context.Context, uploadID string, f chat.FileUplo
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
 	part, err := w.CreatePart(fileHeader(f))
-	if err != nil {
-		return err
+	if err == nil {
+		_, err = part.Write(f.Data)
 	}
-	part.Write(f.Data)
-	if err := w.Close(); err != nil {
-		return err
+	if err == nil {
+		err = w.Close()
+	}
+	if err != nil {
+		return fmt.Errorf("notion: encoding %s: %w", f.Filename, err)
 	}
 	return a.do(ctx, http.MethodPost, "/file_uploads/"+uploadID+"/send", out, func() (io.Reader, string) {
 		return bytes.NewReader(buf.Bytes()), w.FormDataContentType()
@@ -79,7 +90,7 @@ func (a *Adapter) do(ctx context.Context, method, path string, out any, body fun
 		reader, contentType := body()
 		req, err := http.NewRequestWithContext(ctx, method, a.api+path, reader)
 		if err != nil {
-			return err
+			return fmt.Errorf("notion: %s %s: %w", method, path, err)
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Notion-Version", a.version)
@@ -98,7 +109,7 @@ func (a *Adapter) do(ctx context.Context, method, path string, out any, body fun
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 529 {
 			wait := retryAfter(resp.Header.Get("Retry-After"), a.now())
-			if attempt >= maxRetries {
+			if attempt >= maxRetries || wait > maxRetryWait || oneshot.Is(ctx) {
 				return &chat.RateLimitError{RetryAfter: wait, Err: apiError(method, path, resp.StatusCode, data)}
 			}
 			if err := a.sleep(ctx, max(wait, time.Second)); err != nil {
@@ -129,7 +140,7 @@ func (a *Adapter) token(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("notion: getting a token: %w", err)
 	}
 	if token == "" {
-		return "", fmt.Errorf("notion: TokenSource returned an empty token")
+		return "", errors.New("notion: TokenSource returned an empty token")
 	}
 	return token, nil
 }
@@ -143,7 +154,7 @@ func apiError(method, path string, status int, body []byte) *APIError {
 	if json.Unmarshal(body, &parsed) == nil && parsed.Message != "" {
 		e.Code, e.Message = parsed.Code, parsed.Message
 	} else {
-		e.Message = strings.TrimSpace(string(body))
+		e.Message = utf16.Truncate(strings.TrimSpace(string(body)), maxErrorBody)
 	}
 	return e
 }
@@ -151,11 +162,12 @@ func apiError(method, path string, status int, body []byte) *APIError {
 // retryAfter parses a Retry-After header, in seconds or as a date. It is a
 // second when missing or unreadable.
 func retryAfter(h string, now time.Time) time.Duration {
-	if s, err := strconv.ParseFloat(h, 64); err == nil && s >= 0 {
+	const maxSeconds = float64(math.MaxInt64 / time.Second)
+	if s, err := strconv.ParseFloat(h, 64); err == nil && s >= 0 && s < maxSeconds {
 		return time.Duration(s * float64(time.Second))
 	}
 	if t, err := http.ParseTime(h); err == nil && t.After(now) {
-		return t.Sub(now).Round(time.Second)
+		return time.Duration(math.Ceil(t.Sub(now).Seconds())) * time.Second
 	}
 	return time.Second
 }
@@ -177,14 +189,16 @@ func multipartDisposition(filename string) string {
 // limiter is a token bucket shared by every API call.
 type limiter struct {
 	a     *Adapter
-	rate  float64 // tokens a second, and the bucket's size
+	rate  float64 // tokens a second
+	size  float64 // the most tokens held: a second's worth, at least one
 	mu    sync.Mutex
 	level float64
 	last  time.Time
 }
 
 func newLimiter(rate float64, a *Adapter) *limiter {
-	return &limiter{a: a, rate: rate, level: rate}
+	size := max(rate, 1)
+	return &limiter{a: a, rate: rate, size: size, level: size}
 }
 
 // wait takes a token, waiting for one when the bucket is empty.
@@ -193,7 +207,7 @@ func (l *limiter) wait(ctx context.Context) error {
 		l.mu.Lock()
 		now := l.a.now()
 		if !l.last.IsZero() {
-			l.level = min(l.rate, l.level+now.Sub(l.last).Seconds()*l.rate)
+			l.level = min(l.size, l.level+now.Sub(l.last).Seconds()*l.rate)
 		}
 		l.last = now
 		if l.level >= 1 {

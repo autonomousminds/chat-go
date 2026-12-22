@@ -120,6 +120,21 @@ type WebhookEvent struct {
 	} `json:"data,omitempty"`
 }
 
+// byBot reports whether the event names userID as a bot or an agent. The
+// creator of a comment is given by ID only, so the event is the one place
+// that says. e may be nil.
+func (e *WebhookEvent) byBot(userID string) bool {
+	if e == nil || userID == "" {
+		return false
+	}
+	for _, author := range e.Authors {
+		if author.ID == userID {
+			return author.Type == "bot" || author.Type == "agent"
+		}
+	}
+	return false
+}
+
 // commentList is a page of GET /comments.
 type commentList struct {
 	Results    []Comment `json:"results"`

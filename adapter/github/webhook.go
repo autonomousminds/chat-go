@@ -2,10 +2,12 @@ package github
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -27,7 +29,11 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookSize))
+	if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
+		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+		return
+	}
 	if err != nil {
 		http.Error(w, "reading body", http.StatusBadRequest)
 		return
@@ -65,16 +71,18 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if inst != 0 && a.multiTenant() && p.Repository != nil {
+	if inst > 0 && a.multiTenant() && p.Repository != nil {
 		if err := a.storeInstallation(ctx, p.Repository.Owner.Login, p.Repository.Name, inst); err != nil {
 			host.Logger().WarnContext(ctx, "github: could not record the repository's installation", "error", err)
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		// Learnt before the first message is handled, so the bot knows its
-		// own comments from the start.
+		ctx = context.WithValue(ctx, installationContext{}, inst)
+	}
+	if issueOpened || commentCreated {
+		// Learnt before the message is handled, so the bot knows its own.
 		if err := a.detectBotUserID(ctx, inst); err != nil {
-			host.Logger().WarnContext(ctx, "github: could not learn the bot's user ID", "error", err)
+			host.Logger().WarnContext(ctx, "github: could not learn the bot's user ID; set Config.BotUserID", "error", err)
 		}
 	}
 
@@ -88,7 +96,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m = a.reviewComment(p)
 	}
 	// The bot's own comments are not delivered, so it never answers itself.
-	if m != nil && !(p.Sender != nil && p.Sender.ID == a.botUserID.Load()) {
+	if m != nil && !a.isBot(p.Sender) {
 		host.ProcessMessage(ctx, a, m.ThreadID, m)
 	}
 	w.WriteHeader(http.StatusOK)
@@ -118,9 +126,9 @@ func (a *Adapter) verify(r *http.Request, body []byte) bool {
 	return hmac.Equal(sig, mac.Sum(nil))
 }
 
-// installationID is the App installation a webhook came from, if it names
-// a valid one.
-func installationID(p webhookPayload) (int64, bool) {
+// installationID is the App installation a webhook names, or -1 when it is
+// not a valid one. ok is false when the webhook names none.
+func installationID(p webhookPayload) (id int64, ok bool) {
 	if p.Installation == nil || len(p.Installation.ID) == 0 || string(p.Installation.ID) == "null" {
 		return 0, false
 	}

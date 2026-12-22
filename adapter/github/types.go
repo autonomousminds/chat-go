@@ -27,6 +27,11 @@ type Repository struct {
 	OpenIssuesCount int    `json:"open_issues_count,omitempty"`
 }
 
+// repositoryOf is a repository known only by its name, for a RawMessage.
+func repositoryOf(owner, repo string) Repository {
+	return Repository{Name: repo, FullName: owner + "/" + repo, Owner: User{Login: owner, Type: "User"}}
+}
+
 // Issue is a GitHub issue, or a pull request as the issues API returns it.
 type Issue struct {
 	ID          int64     `json:"id"`

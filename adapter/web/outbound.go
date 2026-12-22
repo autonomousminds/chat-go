@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"iter"
 	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
@@ -67,28 +69,27 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 }
 
 // Stream streams text, reasoning, task and plan updates into the response
-// of the request being served. It stops early when the client leaves.
+// of the request being served. It stops early when the client leaves. When
+// chunks fails, the message as far as it was written is returned with the
+// error, or nil when it has no text yet.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
 	t, err := turnFor(ctx, threadID)
 	if err != nil {
 		return nil, err
 	}
-	s := &stream{turn: t, id: newID()}
+	s := &stream{turn: t, id: newID(), started: map[string]int{}, partial: map[string]string{}}
 	for c, err := range chunks {
+		if err == nil && ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+		if err == nil {
+			err = s.add(c)
+		}
 		if err != nil {
-			return nil, s.finish(err)
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, s.finish(context.Cause(ctx))
-		}
-		if err := s.add(c); err != nil {
-			return nil, s.finish(err)
+			return s.finish(err)
 		}
 	}
-	if err := s.finish(nil); err != nil {
-		return nil, err
-	}
-	return &chat.SentMessage{ID: s.id, ThreadID: threadID, Raw: &Message{ID: s.id, Role: "assistant", Parts: s.result()}}, nil
+	return s.finish(nil)
 }
 
 // stream is one call of Stream: the parts it has written, as the client
@@ -100,9 +101,13 @@ type stream struct {
 	// open is the text or reasoning part being written, or nil. Only one
 	// part is open across a response: a post ends it, and the next delta
 	// starts a new part after the post.
-	open    *Part
-	openID  string
+	open   *Part
+	openID string
+	// started counts the parts started of each kind, "text" or "reasoning".
 	started map[string]int
+	// partial holds, for each kind, the start of a character whose other
+	// bytes are still to come: JSON cannot carry half of one.
+	partial map[string]string
 }
 
 // add writes one chunk.
@@ -142,22 +147,26 @@ type planData struct {
 }
 
 func (s *stream) delta(kind, text string) error {
+	text, s.partial[kind] = cutPartialRune(s.partial[kind] + text)
+	if text == "" {
+		return nil
+	}
 	if s.open == nil || s.open.Type != kind {
 		if err := s.start(kind); err != nil {
 			return err
 		}
 	}
+	if err := s.emit(event{Type: kind + "-delta", ID: s.openID, Delta: text}); err != nil {
+		return err
+	}
 	s.open.Text += text
-	return s.emit(event{Type: kind + "-delta", ID: s.openID, Delta: text})
+	return nil
 }
 
 // start opens a text or reasoning part. The first text part has the
 // message's ID.
 func (s *stream) start(kind string) error {
 	s.endOpenPart()
-	if s.started == nil {
-		s.started = map[string]int{}
-	}
 	n := s.started[kind]
 	s.started[kind]++
 	id := fmt.Sprintf("%s-reasoning-%d", s.id, n)
@@ -209,8 +218,9 @@ func (s *stream) data(kind, id string, v any) error {
 }
 
 // finish closes the open part, after sending one empty text part for a
-// stream that wrote nothing, and returns err.
-func (s *stream) finish(err error) error {
+// stream that wrote nothing. It returns the message and err; the message
+// is nil when err left it without text.
+func (s *stream) finish(err error) (*chat.SentMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.parts) == 0 && !s.closed {
@@ -218,10 +228,25 @@ func (s *stream) finish(err error) error {
 			err = startErr
 		}
 	}
-	if s.closeOpen != nil && s.open != nil {
-		s.end()
+	s.end()
+	sent := &chat.SentMessage{ID: s.id, ThreadID: s.threadID, Raw: &Message{ID: s.id, Role: "assistant", Parts: s.result()}}
+	if err != nil {
+		if sent.Delivered = s.text(); sent.Delivered == "" {
+			return nil, err
+		}
 	}
-	return err
+	return sent, err
+}
+
+// text is the text written, without reasoning.
+func (s *stream) text() string {
+	var b strings.Builder
+	for _, p := range s.parts {
+		if p.Type == "text" {
+			b.WriteString(p.Text)
+		}
+	}
+	return b.String()
 }
 
 func (s *stream) result() []Part {
@@ -245,24 +270,36 @@ func (t *turn) endOpenPart() {
 // on it can be checked.
 func (a *Adapter) writeCard(ctx context.Context, t *turn, id string, c *card.Card) (*chat.SentMessage, error) {
 	c = cardFor(c, t.userID)
-	if err := a.saveControls(ctx, t.threadID, t.userID, id, c); err != nil {
-		return nil, err
-	}
 	data, err := json.Marshal(c)
 	if err != nil {
 		return nil, fmt.Errorf("web: encoding a card: %w", err)
 	}
+	t.cardMu.Lock()
+	defer t.cardMu.Unlock()
+	if err := a.saveControls(ctx, t.threadID, t.userID, id, c); err != nil {
+		return nil, err
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed {
-		return nil, ErrNoRequest
-	}
 	t.endOpenPart()
 	e := event{Type: "data-card", ID: id, Data: data}
 	if err := t.emit(e); err != nil {
 		return nil, err
 	}
 	return &chat.SentMessage{ID: id, ThreadID: t.threadID, Raw: &Message{ID: id, Role: "assistant", Parts: []Part{{Type: e.Type, ID: id, Data: data}}}}, nil
+}
+
+// cutPartialRune splits s before a character it ends in the middle of.
+func cutPartialRune(s string) (whole, partial string) {
+	for i := len(s) - 1; i >= 0 && i > len(s)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(s[i]) {
+			if !utf8.FullRuneInString(s[i:]) {
+				return s[:i], s[i:]
+			}
+			break
+		}
+	}
+	return s, ""
 }
 
 // newID returns a random UUID.

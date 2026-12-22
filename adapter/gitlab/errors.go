@@ -11,6 +11,9 @@ var (
 	ErrMessageID = errors.New("gitlab: message ID is not a GitLab comment ID")
 	// ErrEmptyComment means a message has no text, which GitLab refuses.
 	ErrEmptyComment = errors.New("gitlab: empty comment")
+	// ErrNoComment means a message held nothing but GitLab quick actions,
+	// such as "/close": GitLab ran them, and there is no comment.
+	ErrNoComment = errors.New("gitlab: the message held only quick actions, so there is no comment")
 	// ErrUnknownBot means the bot's user ID is unknown, so its own
 	// reactions cannot be found. Set Config.BotUserID.
 	ErrUnknownBot = errors.New("gitlab: the bot's user ID is unknown")

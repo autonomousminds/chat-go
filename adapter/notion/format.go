@@ -13,42 +13,112 @@ import (
 const maxCommentLength = 1900
 
 var (
-	headingLine    = regexp.MustCompile(`(?m)^#{1,6}\s+(.+)$`)
-	fencedCode     = regexp.MustCompile("```\\w*\\n?([\\s\\S]*?)```")
-	quotePrefix    = regexp.MustCompile(`(?m)^>\s?`)
-	bulletMarker   = regexp.MustCompile(`(?m)^[\t ]*[-*+]\s+`)
-	numberMarker   = regexp.MustCompile(`(?m)^[\t ]*\d+\.\s+`)
-	tableSeparator = regexp.MustCompile(`(?m)^\|[-:| ]+$`)
-	tableRow       = regexp.MustCompile(`(?m)^\|(.+)\|$`)
+	quotePrefix    = regexp.MustCompile(`^(?:[\t ]*>[\t ]?)+`)
+	quoteMarker    = regexp.MustCompile(`^[\t ]*>[\t ]?`)
+	indentedCode   = regexp.MustCompile(`^(?: {4}| {0,3}\t)`)
+	headingLine    = regexp.MustCompile(`^#{1,6}\s+(.+)$`)
+	boldOrCode     = regexp.MustCompile("`[^`]*`|\\*\\*((?:[^*`]|`[^`]*`)+)\\*\\*")
+	thematicBreak  = regexp.MustCompile(`^[\t ]*(?:(?:-[\t ]*){3,}|(?:\*[\t ]*){3,}|(?:_[\t ]*){3,})$`)
+	listMarker     = regexp.MustCompile(`^(?:[-*+]|\d+\.)\s+`)
+	tableSeparator = regexp.MustCompile(`^\|[-:| ]+$`)
+	tableRow       = regexp.MustCompile(`^\|(.+)\|$`)
+	// fenceOpen is the first line of a code block, after the markers of the
+	// quote or list item it is in.
+	fenceOpen = regexp.MustCompile("^([\\t >]*(?:(?:[-*+]|\\d+\\.)[\\t ]+)?)(`{3,})[^`]*$")
 )
 
 // flattenMarkdown reduces Markdown to the inline Markdown Notion comments
-// take: headings become bold, a short one-line code block inline code, and
-// quote and list markers are dropped; table rows become their cells joined
-// by " — ".
+// take: headings become bold, quote and list markers and
+// thematic breaks are dropped, and table rows become their cells joined by
+// " — ". A short one-line code block becomes inline code; any other is left as
+// its lines, as indented code is.
 func flattenMarkdown(md string) string {
-	md = headingLine.ReplaceAllString(md, "**$1**")
-	md = fencedCode.ReplaceAllStringFunc(md, func(block string) string {
-		code := strings.TrimSpace(fencedCode.FindStringSubmatch(block)[1])
-		if !strings.Contains(code, "\n") && utf16.Len(code) < 200 {
-			return "`" + code + "`"
+	var out []string
+	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
+	// A line indented like code is code after a blank line or other code,
+	// unless it goes on a list item.
+	inList, codeCanStart := false, true
+	for i := 0; i < len(lines); i++ {
+		blank := strings.TrimSpace(lines[i]) == ""
+		if !inList && codeCanStart && !blank && indentedCode.MatchString(lines[i]) {
+			out = append(out, lines[i])
+			continue
 		}
-		return code
-	})
-	md = quotePrefix.ReplaceAllString(md, "")
-	md = bulletMarker.ReplaceAllString(md, "")
-	md = numberMarker.ReplaceAllString(md, "")
-	md = tableSeparator.ReplaceAllString(md, "")
-	md = tableRow.ReplaceAllStringFunc(md, func(row string) string {
+		codeCanStart = blank
+		if !blank && strings.TrimLeft(lines[i], "\t ") == lines[i] {
+			inList = false
+		}
+		inList = inList || listMarker.MatchString(strings.TrimLeft(lines[i], "\t "))
+		if m := fenceOpen.FindStringSubmatch(lines[i]); m != nil {
+			code, end := codeBlock(lines[i+1:], m[1], m[2])
+			out = append(out, code)
+			i += end
+			continue
+		}
+		line := quotePrefix.ReplaceAllString(lines[i], "")
+		if thematicBreak.MatchString(line) {
+			continue
+		}
+		out = append(out, flattenLine(line))
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+// flattenLine reduces one line outside a code block to inline Markdown.
+func flattenLine(line string) string {
+	// Indentation only nests a line in a list, or makes it a code block.
+	line = strings.TrimLeft(line, "\t ")
+	if m := headingLine.FindStringSubmatch(line); m != nil {
+		// Bold inside a bold line would end it.
+		return "**" + boldOrCode.ReplaceAllStringFunc(m[1], func(s string) string {
+			return strings.TrimSuffix(strings.TrimPrefix(s, "**"), "**")
+		}) + "**"
+	}
+	line = listMarker.ReplaceAllString(line, "")
+	if tableSeparator.MatchString(line) {
+		return ""
+	}
+	if m := tableRow.FindStringSubmatch(line); m != nil {
+		// A "|" inside a cell is written "\|".
+		const pipe = "\x00"
 		var cells []string
-		for _, c := range strings.Split(tableRow.FindStringSubmatch(row)[1], "|") {
+		for c := range strings.SplitSeq(strings.ReplaceAll(m[1], `\|`, pipe), "|") {
 			if c = strings.TrimSpace(c); c != "" {
-				cells = append(cells, c)
+				cells = append(cells, strings.ReplaceAll(c, pipe, "|"))
 			}
 		}
 		return strings.Join(cells, " — ")
-	})
-	return strings.TrimSpace(md)
+	}
+	return line
+}
+
+// codeBlock reads a code block from the lines after its opening fence,
+// which followed prefix on its line. It returns the code and how many
+// lines it read, up to the closing fence or the end.
+func codeBlock(lines []string, prefix, fence string) (code string, read int) {
+	var body []string
+	quotes := strings.Count(prefix, ">")
+	for _, line := range lines {
+		read++
+		if quotes > 0 {
+			// Any further ">" is the code's.
+			for range quotes {
+				line = line[len(quoteMarker.FindString(line)):]
+			}
+		} else if indent := len(line) - len(strings.TrimLeft(line, "\t ")); indent > 0 {
+			line = line[min(indent, len(prefix)):]
+		}
+		if last, ok := strings.CutSuffix(strings.TrimRight(line, "\t "), fence); ok {
+			body = append(body, last)
+			break
+		}
+		body = append(body, line)
+	}
+	code = strings.TrimRight(strings.Trim(strings.Join(body, "\n"), "\n"), "\t\n ")
+	if !strings.ContainsAny(code, "\n`") && utf16.Len(code) < 200 && strings.TrimSpace(code) != "" {
+		return "`" + strings.TrimSpace(code) + "`", read
+	}
+	return code, read
 }
 
 var paragraphBreak = regexp.MustCompile(`\n{2,}`)
@@ -108,9 +178,6 @@ func splitLines(text string, limit int) []string {
 			flush()
 			for line != "" {
 				head := utf16.Prefix(line, limit)
-				if head == "" { // a character wider than the limit
-					head = line[:len(string([]rune(line)[0]))]
-				}
 				out = append(out, head)
 				line = line[len(head):]
 			}

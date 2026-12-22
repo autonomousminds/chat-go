@@ -1,15 +1,15 @@
 package gmail
 
 import (
-	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
+	"iter"
+	"maps"
 	"mime"
 	"mime/multipart"
-	"mime/quotedprintable"
 	"net/mail"
 	"net/textproto"
 	"regexp"
@@ -17,14 +17,13 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	"golang.org/x/text/encoding/htmlindex"
 )
 
 // Limits on parsing and composing MIME.
 const (
 	maxHeaderSize = 64 << 10
 	maxNesting    = 30
+	maxParts      = 10_000
 	maxHeaderLen  = 998
 	maxRecipients = 100
 	maxReferences = 100
@@ -37,6 +36,8 @@ type Email struct {
 	// Message is the API message it was parsed from.
 	Message *Message `json:"message"`
 
+	// From is the sender. It is nil when the header has no address, or
+	// several, which could pass one sender off as another.
 	From    *Address  `json:"from,omitempty"`
 	ReplyTo []Address `json:"replyTo,omitempty"`
 	To      []Address `json:"to,omitempty"`
@@ -48,8 +49,8 @@ type Email struct {
 	References string    `json:"references,omitempty"`
 	Date       time.Time `json:"date,omitzero"`
 
-	// Text is the plain text body, or the HTML body converted to text when
-	// there is no plain text.
+	// Text is the plain text body, with "\n" line breaks. HTML without a
+	// plain text version is converted to text.
 	Text        string `json:"text"`
 	HTML        string `json:"html,omitempty"`
 	Attachments []File `json:"attachments,omitempty"`
@@ -114,14 +115,18 @@ func ParseMessage(m *Message) (*Email, error) {
 
 // ExtractContinuation returns what a reply to e needs. The reply goes to
 // the Reply-To addresses, or else to the sender. With replyAll, it also
-// goes to the original To and Cc, without mailbox and without duplicates;
-// Bcc is never copied, and aliases and mailing lists are not expanded.
+// goes to the original To and Cc, without mailbox and without duplicates.
+// Malformed addresses are left out. Bcc is never copied, and aliases and
+// mailing lists are not expanded.
 func ExtractContinuation(e *Email, mailbox string, replyAll bool) (*Continuation, error) {
 	account, err := normalizeMailbox(mailbox)
 	if err != nil {
 		return nil, err
 	}
-	recipients := e.ReplyTo
+	usable := func(list []Address) []Address {
+		return slices.DeleteFunc(slices.Clone(list), func(a Address) bool { return checkAddress(a) != nil })
+	}
+	recipients := usable(e.ReplyTo)
 	if len(recipients) == 0 && e.From != nil {
 		recipients = []Address{*e.From}
 	}
@@ -135,10 +140,10 @@ func ExtractContinuation(e *Email, mailbox string, replyAll bool) (*Continuation
 	}
 	if replyAll {
 		seen := map[string]bool{}
-		c.To = unique(append(append([]Address(nil), recipients...), e.To...), account, seen)
-		c.Cc = unique(e.Cc, account, seen)
+		c.To = unique(slices.Concat(recipients, usable(e.To)), account, seen)
+		c.Cc = unique(usable(e.Cc), account, seen)
 	}
-	refs := referencePattern.FindAllString(e.References, -1)
+	refs := slices.DeleteFunc(referencePattern.FindAllString(e.References, -1), func(r string) bool { return len(r) > maxHeaderLen })
 	refs = refs[max(0, len(refs)-(maxReferences-1)):]
 	if !slices.Contains(refs, c.InReplyTo) {
 		refs = append(refs, c.InReplyTo)
@@ -182,7 +187,10 @@ func Compose(out Outgoing) (string, error) {
 	}
 
 	var buf bytes.Buffer
-	h := func(name, value string) { fmt.Fprintf(&buf, "%s: %s\r\n", name, value) }
+	h := func(name, value string) {
+		// Fold between encoded words: a line holds at most 998 characters.
+		fmt.Fprintf(&buf, "%s: %s\r\n", name, strings.ReplaceAll(value, "?= =?", "?=\r\n =?"))
+	}
 	h("From", from)
 	for _, field := range []struct {
 		name  string
@@ -198,12 +206,12 @@ func Compose(out Outgoing) (string, error) {
 			}
 			list[i] = (&mail.Address{Name: a.Name, Address: a.Address}).String()
 		}
-		h(field.name, strings.Join(list, ", "))
+		h(field.name, strings.Join(list, ",\r\n "))
 	}
 	h("Subject", mime.QEncoding.Encode("utf-8", subject))
 	if c != nil {
 		h("In-Reply-To", c.InReplyTo)
-		h("References", strings.Join(c.References, " "))
+		h("References", strings.Join(c.References, "\r\n "))
 	}
 	h("Date", time.Now().Format(time.RFC1123Z))
 	h("MIME-Version", "1.0")
@@ -211,7 +219,7 @@ func Compose(out Outgoing) (string, error) {
 		return "", err
 	}
 	if buf.Len() > MaxMessageSize {
-		return "", fmt.Errorf("gmail: %w: over the 25 MB sending limit", ErrTooLarge)
+		return "", fmt.Errorf("%w: over the 25 MB sending limit", ErrTooLarge)
 	}
 	return base64.RawURLEncoding.EncodeToString(buf.Bytes()), nil
 }
@@ -219,329 +227,331 @@ func Compose(out Outgoing) (string, error) {
 // writeBody writes the Content-Type header and body: text, with HTML as an
 // alternative, and attachments in a mixed multipart.
 func writeBody(buf *bytes.Buffer, out Outgoing) error {
-	textParts := []leaf{{"text/plain; charset=UTF-8", "", []byte(out.Text)}}
+	content := leaf("text/plain; charset=UTF-8", []byte(out.Text))
 	if out.HTML != "" {
-		textParts = append(textParts, leaf{"text/html; charset=UTF-8", "", []byte(out.HTML)})
-	}
-	var files []leaf
-	for _, f := range out.Attachments {
-		if err := checkHeader("filename", f.Filename); err != nil {
-			return err
-		}
-		mimeType := f.MIMEType
-		if mimeType == "" {
-			mimeType = "application/octet-stream"
-		}
-		if err := checkHeader("MIME type", mimeType); err != nil {
-			return err
-		}
-		mt, _, err := mime.ParseMediaType(mimeType)
-		if err != nil {
-			return fmt.Errorf("gmail: attachment %q: MIME type %q: %w", f.Filename, mimeType, err)
-		}
-		files = append(files, leaf{mime.FormatMediaType(mt, map[string]string{"name": f.Filename}), mime.FormatMediaType("attachment", map[string]string{"filename": f.Filename}), f.Data})
-	}
-
-	switch {
-	case len(files) == 0 && len(textParts) == 1:
-		return textParts[0].write(buf, true)
-	case len(files) == 0:
-		return writeMultipart(buf, "alternative", textParts)
-	}
-	mw := multipart.NewWriter(buf)
-	fmt.Fprintf(buf, "Content-Type: multipart/mixed; boundary=%s\r\n\r\n", mw.Boundary())
-	var first bytes.Buffer
-	if len(textParts) == 1 {
-		if err := textParts[0].write(&first, true); err != nil {
-			return err
-		}
-	} else if err := writeMultipart(&first, "alternative", textParts); err != nil {
-		return err
-	}
-	if err := rawPart(mw, first.Bytes()); err != nil {
-		return err
-	}
-	for _, f := range files {
-		var part bytes.Buffer
-		if err := f.write(&part, true); err != nil {
-			return err
-		}
-		if err := rawPart(mw, part.Bytes()); err != nil {
+		var err error
+		if content, err = multipartOf("alternative", content, leaf("text/html; charset=UTF-8", []byte(out.HTML))); err != nil {
 			return err
 		}
 	}
-	return mw.Close()
+	if len(out.Attachments) > 0 {
+		parts := []entity{content}
+		for _, f := range out.Attachments {
+			p, err := attachment(f)
+			if err != nil {
+				return err
+			}
+			parts = append(parts, p)
+		}
+		var err error
+		if content, err = multipartOf("mixed", parts...); err != nil {
+			return err
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(content.header)) {
+		fmt.Fprintf(buf, "%s: %s\r\n", name, content.header.Get(name))
+	}
+	buf.WriteString("\r\n")
+	buf.Write(content.body)
+	return nil
 }
 
-// leaf is a single-part entity, written base64-encoded.
-type leaf struct {
-	contentType string
-	disposition string
-	data        []byte
+// entity is a MIME entity with its body already encoded.
+type entity struct {
+	header textproto.MIMEHeader
+	body   []byte
 }
 
-// write writes the leaf's headers, a blank line and its body.
-func (l leaf) write(w io.Writer, headers bool) error {
-	var b strings.Builder
-	if headers {
-		fmt.Fprintf(&b, "Content-Type: %s\r\nContent-Transfer-Encoding: base64\r\n", l.contentType)
-		if l.disposition != "" {
-			fmt.Fprintf(&b, "Content-Disposition: %s\r\n", l.disposition)
-		}
-		b.WriteString("\r\n")
-	}
-	enc := base64.StdEncoding.EncodeToString(l.data)
+// leaf returns a single-part entity, base64-encoded.
+func leaf(contentType string, data []byte) entity {
+	enc := base64.StdEncoding.EncodeToString(data)
+	var b bytes.Buffer
 	for len(enc) > 76 {
 		b.WriteString(enc[:76] + "\r\n")
 		enc = enc[76:]
 	}
 	b.WriteString(enc + "\r\n")
-	_, err := io.WriteString(w, b.String())
-	return err
+	return entity{textproto.MIMEHeader{"Content-Type": {contentType}, "Content-Transfer-Encoding": {"base64"}}, b.Bytes()}
 }
 
-// writeMultipart writes a multipart entity of the leaves, with its
-// Content-Type header.
-func writeMultipart(buf *bytes.Buffer, subtype string, parts []leaf) error {
-	mw := multipart.NewWriter(buf)
-	fmt.Fprintf(buf, "Content-Type: multipart/%s; boundary=%s\r\n\r\n", subtype, mw.Boundary())
-	for _, p := range parts {
-		var part bytes.Buffer
-		if err := p.write(&part, true); err != nil {
-			return err
-		}
-		if err := rawPart(mw, part.Bytes()); err != nil {
-			return err
-		}
+func attachment(f File) (entity, error) {
+	if err := checkHeader("filename", f.Filename); err != nil {
+		return entity{}, err
 	}
-	return mw.Close()
-}
-
-// rawPart adds an entity whose headers are already written in entity.
-func rawPart(mw *multipart.Writer, entity []byte) error {
-	head, body, ok := bytes.Cut(entity, []byte("\r\n\r\n"))
-	if !ok {
-		return errors.New("gmail: malformed MIME part")
+	mimeType := cmp.Or(f.MIMEType, "application/octet-stream")
+	if err := checkHeader("MIME type", mimeType); err != nil {
+		return entity{}, err
 	}
-	h := make(textproto.MIMEHeader)
-	for line := range strings.SplitSeq(string(head), "\r\n") {
-		name, value, _ := strings.Cut(line, ": ")
-		h.Add(name, value)
-	}
-	w, err := mw.CreatePart(h)
+	mediaType, params, err := mime.ParseMediaType(mimeType)
 	if err != nil {
-		return err
+		return entity{}, fmt.Errorf("gmail: attachment %q: MIME type %q: %w", f.Filename, mimeType, err)
 	}
-	_, err = w.Write(body)
-	return err
+	params["name"] = f.Filename
+	e := leaf(mime.FormatMediaType(mediaType, params), f.Data)
+	e.header.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.Filename}))
+	return e, nil
+}
+
+// multipartOf returns a multipart entity of parts.
+func multipartOf(subtype string, parts ...entity) (entity, error) {
+	var b bytes.Buffer
+	mw := multipart.NewWriter(&b)
+	for _, p := range parts {
+		w, err := mw.CreatePart(p.header)
+		if err != nil {
+			return entity{}, err
+		}
+		if _, err := w.Write(p.body); err != nil {
+			return entity{}, err
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return entity{}, err
+	}
+	return entity{textproto.MIMEHeader{"Content-Type": {"multipart/" + subtype + "; boundary=" + mw.Boundary()}}, b.Bytes()}, nil
 }
 
 func decodeRaw(raw string) ([]byte, error) {
 	trimmed := strings.TrimRight(raw, "=")
 	if base64.RawURLEncoding.DecodedLen(len(trimmed)) > MaxMessageSize {
-		return nil, fmt.Errorf("gmail: %w: the message is over 25 MiB", ErrTooLarge)
+		return nil, fmt.Errorf("%w: the message is over 25 MiB", ErrTooLarge)
 	}
 	src, err := base64.RawURLEncoding.DecodeString(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("gmail: %w: the raw message is not base64url: %w", ErrFormat, err)
+		return nil, fmt.Errorf("%w: the raw message is not base64url: %w", ErrFormat, err)
 	}
 	return src, nil
 }
 
 func parseMIME(m *Message, src []byte) (*Email, error) {
-	if end := headerEnd(src); end < 0 || end > maxHeaderSize {
-		return nil, fmt.Errorf("gmail: %w: the header is missing or over 64 KiB", ErrFormat)
-	}
-	msg, err := mail.ReadMessage(bytes.NewReader(src))
+	h, content, err := readHeader(src)
 	if err != nil {
-		return nil, fmt.Errorf("gmail: %w: %w", ErrFormat, err)
-	}
-	dec := &mime.WordDecoder{CharsetReader: charsetReader}
-	header := func(name string) string {
-		v := msg.Header.Get(name)
-		if d, err := dec.DecodeHeader(v); err == nil {
-			return d
-		}
-		return v
-	}
-	parser := &mail.AddressParser{WordDecoder: dec}
-	list := func(name string) []Address {
-		v := msg.Header.Get(name)
-		if v == "" {
-			return nil
-		}
-		addrs, err := parser.ParseList(v)
-		if err != nil {
-			return nil // an unreadable optional header leaves no recipients, as an email client shows it
-		}
-		out := make([]Address, len(addrs))
-		for i, a := range addrs {
-			out[i] = Address{Address: a.Address, Name: a.Name}
-		}
-		return out
+		return nil, fmt.Errorf("%w: %w", ErrFormat, err)
 	}
 	e := &Email{
 		Message:    m,
-		ReplyTo:    list("Reply-To"),
-		To:         list("To"),
-		Cc:         list("Cc"),
-		Subject:    header("Subject"),
-		MessageID:  strings.TrimSpace(msg.Header.Get("Message-ID")),
-		References: msg.Header.Get("References"),
+		From:       parseSender(h["From"]),
+		ReplyTo:    parseAddresses(h["Reply-To"]),
+		To:         parseAddresses(h["To"]),
+		Cc:         parseAddresses(h["Cc"]),
+		Subject:    decodeWords(h.Get("Subject")),
+		MessageID:  h.Get("Message-ID"),
+		References: h.Get("References"),
 	}
-	if from := list("From"); len(from) > 0 {
-		e.From = &from[0]
+	if id := referencePattern.FindString(e.MessageID); id != "" {
+		e.MessageID = id // without a comment after it
 	}
-	if d, err := msg.Header.Date(); err == nil {
+	if d, err := mail.ParseDate(h.Get("Date")); err == nil {
 		e.Date = d
 	}
+	var p mimeParser
+	if err := p.parse(h, content, nil, 0); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrFormat, err)
+	}
+	e.Attachments = p.attachments
 	var texts, htmls []string
-	err = walk(textproto.MIMEHeader(msg.Header), msg.Body, 0, func(p part) {
-		switch {
-		case p.attachment:
-			e.Attachments = append(e.Attachments, File{Filename: p.filename, MIMEType: p.mediaType, Data: p.data})
-		case p.mediaType == "text/html":
-			htmls = append(htmls, toUTF8(p.data, p.charset))
-		default:
-			texts = append(texts, toUTF8(p.data, p.charset))
+	for _, b := range p.bodies {
+		if len(b.texts)+len(b.htmls) == 0 {
+			continue // an alternative of attachments only
 		}
-	})
-	if err != nil {
-		return nil, fmt.Errorf("gmail: %w: %w", ErrFormat, err)
+		text, html := strings.Join(b.texts, "\n"), strings.Join(b.htmls, "\n")
+		if strings.TrimSpace(text) == "" && html != "" {
+			text = htmlToText(html)
+		}
+		texts = append(texts, text)
+		if html != "" {
+			htmls = append(htmls, html)
+		}
 	}
-	e.HTML = strings.Join(htmls, "\n")
-	if len(texts) > 0 {
-		e.Text = strings.Join(texts, "\n")
-	} else {
-		e.Text = htmlToText(e.HTML)
-	}
+	e.Text, e.HTML = strings.Join(texts, "\n"), strings.Join(htmls, "\n")
 	return e, nil
 }
 
-// part is a decoded leaf of a MIME tree.
-type part struct {
-	mediaType, charset, filename string
-	attachment                   bool
-	data                         []byte
+// mimeParser collects the bodies and attachments of a MIME tree.
+type mimeParser struct {
+	bodies      []*body
+	attachments []File
+	parts       int
 }
 
-// walk calls fn for each leaf of the entity with header h and body r.
-func walk(h textproto.MIMEHeader, r io.Reader, depth int, fn func(part)) error {
+// body is one piece of an email's text: a text part, or the versions of a
+// multipart/alternative, of which a reader sees one.
+type body struct{ texts, htmls []string }
+
+// parse reads the entity with header h and content data. alternative is the
+// body its text belongs to, or nil outside a multipart/alternative.
+func (p *mimeParser) parse(h textproto.MIMEHeader, data []byte, alternative *body, depth int) error {
+	if p.parts++; p.parts > maxParts {
+		return fmt.Errorf("more than %d MIME parts", maxParts)
+	}
 	if depth > maxNesting {
 		return fmt.Errorf("MIME parts nested deeper than %d", maxNesting)
 	}
-	mediaType, params, err := mime.ParseMediaType(h.Get("Content-Type"))
-	if err != nil {
-		mediaType, params = "text/plain", map[string]string{}
-	}
-	if strings.HasPrefix(mediaType, "multipart/") {
-		boundary := params["boundary"]
-		if boundary == "" {
-			return errors.New("a multipart entity has no boundary")
+	mediaType, params := parseParams(h.Get("Content-Type"))
+	if strings.HasPrefix(mediaType, "multipart/") && params["boundary"] != "" {
+		if mediaType == "multipart/alternative" {
+			alternative = &body{}
+			p.bodies = append(p.bodies, alternative)
 		}
-		mr := multipart.NewReader(r, boundary)
-		for {
-			p, err := mr.NextRawPart()
-			if err == io.EOF {
-				return nil
-			}
+		for part := range splitParts(data, params["boundary"]) {
+			ph, pdata, err := readHeader(part)
 			if err != nil {
 				return err
 			}
-			if err := walk(p.Header, p, depth+1, fn); err != nil {
+			if err := p.parse(ph, pdata, alternative, depth+1); err != nil {
 				return err
 			}
 		}
+		return nil
 	}
-	data, err := io.ReadAll(decodeTransfer(h.Get("Content-Transfer-Encoding"), r))
-	if err != nil {
-		return err
+	if !strings.Contains(mediaType, "/") || strings.HasPrefix(mediaType, "multipart/") {
+		mediaType = "text/plain" // the default of RFC 2045, section 5.2
 	}
-	disposition, dparams, _ := mime.ParseMediaType(h.Get("Content-Disposition"))
-	dec := &mime.WordDecoder{CharsetReader: charsetReader}
-	filename := dparams["filename"]
-	if filename == "" {
-		filename = params["name"]
+	data = decodeTransfer(h.Get("Content-Transfer-Encoding"), data)
+	disposition, dparams := parseParams(h.Get("Content-Disposition"))
+	if disposition == "attachment" || mediaType != "text/plain" && mediaType != "text/html" {
+		filename := decodeWords(cmp.Or(dparams["filename"], params["name"], "attachment"))
+		p.attachments = append(p.attachments, File{Filename: filename, MIMEType: mediaType, Data: data})
+		return nil
 	}
-	if d, err := dec.DecodeHeader(filename); err == nil {
-		filename = d
+	if alternative == nil {
+		alternative = &body{}
+		p.bodies = append(p.bodies, alternative)
 	}
-	p := part{mediaType: mediaType, charset: params["charset"], filename: filename, data: data}
-	isText := mediaType == "text/plain" || mediaType == "text/html"
-	p.attachment = disposition == "attachment" || !isText || (filename != "" && disposition != "inline")
-	if p.attachment && p.filename == "" {
-		p.filename = "attachment"
+	text := strings.ReplaceAll(toUTF8(data, params["charset"]), "\r\n", "\n")
+	switch {
+	case mediaType == "text/html":
+		alternative.htmls = append(alternative.htmls, text)
+	case strings.EqualFold(params["format"], "flowed"):
+		alternative.texts = append(alternative.texts, unflow(text, strings.EqualFold(params["delsp"], "yes")))
+	default:
+		alternative.texts = append(alternative.texts, text)
 	}
-	fn(p)
 	return nil
 }
 
-func decodeTransfer(encoding string, r io.Reader) io.Reader {
+// splitParts iterates over the parts of a multipart body. A body cut off
+// before its closing boundary ends its last part.
+func splitParts(data []byte, boundary string) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		delimiter := "--" + strings.TrimRight(boundary, " \t")
+		start, pos := -1, 0 // the current part, and the current line
+		for line := range bytes.Lines(data) {
+			begin := pos
+			pos += len(line)
+			if !bytes.HasPrefix(line, []byte(delimiter)) {
+				continue
+			}
+			tail := strings.TrimRight(string(line[len(delimiter):]), " \t\r\n")
+			if tail != "" && tail != "--" {
+				continue
+			}
+			if start >= 0 {
+				// The line break before a boundary belongs to the boundary.
+				part := bytes.TrimSuffix(data[start:begin], []byte("\n"))
+				if !yield(bytes.TrimSuffix(part, []byte("\r"))) {
+					return
+				}
+			}
+			if tail == "--" {
+				return
+			}
+			start = pos
+		}
+		if start >= 0 {
+			yield(data[start:])
+		}
+	}
+}
+
+func decodeTransfer(encoding string, data []byte) []byte {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "base64":
-		return base64.NewDecoder(base64.StdEncoding, &base64Cleaner{r: bufio.NewReader(r)})
+		return decodeBase64(data)
 	case "quoted-printable":
-		return quotedprintable.NewReader(r)
+		return decodeQuotedPrintable(data)
 	}
-	return r
+	return data
 }
 
-// base64Cleaner drops the characters that are not base64, such as line
-// breaks and spaces, which mail wraps base64 with.
-type base64Cleaner struct{ r *bufio.Reader }
-
-func (c *base64Cleaner) Read(p []byte) (int, error) {
-	n := 0
-	for n < len(p) {
-		b, err := c.r.ReadByte()
-		if err != nil {
-			if n > 0 {
-				return n, nil
+// decodeBase64 decodes base64 as mail carries it: it skips the characters
+// that are not base64, and accepts missing padding and padding between
+// blocks that were encoded one by one.
+func decodeBase64(data []byte) []byte {
+	if out, err := base64.StdEncoding.AppendDecode(nil, data); err == nil {
+		return out
+	}
+	out := make([]byte, 0, base64.StdEncoding.DecodedLen(len(data)))
+	var group []byte
+	flush := func() {
+		// An error means a lone character, which holds no whole byte.
+		if d, err := base64.RawStdEncoding.AppendDecode(out, group); err == nil {
+			out = d
+		}
+		group = group[:0]
+	}
+	for _, b := range data {
+		switch {
+		case 'A' <= b && b <= 'Z' || 'a' <= b && b <= 'z' || '0' <= b && b <= '9' || b == '+' || b == '/':
+			if group = append(group, b); len(group) == 4 {
+				flush()
 			}
-			return 0, err
-		}
-		if 'A' <= b && b <= 'Z' || 'a' <= b && b <= 'z' || '0' <= b && b <= '9' || b == '+' || b == '/' || b == '=' {
-			p[n] = b
-			n++
+		case b == '=':
+			flush()
 		}
 	}
-	return n, nil
+	flush()
+	return out
 }
 
-// toUTF8 converts text in charset to UTF-8. Unknown charsets keep their
-// bytes, with invalid UTF-8 replaced.
-func toUTF8(data []byte, charset string) string {
-	if charset != "" && !strings.EqualFold(charset, "utf-8") && !strings.EqualFold(charset, "us-ascii") {
-		if enc, err := htmlindex.Get(charset); err == nil {
-			if out, err := enc.NewDecoder().Bytes(data); err == nil {
-				data = out
+// decodeQuotedPrintable decodes quoted-printable text, keeping what is not
+// valid as it is.
+func decodeQuotedPrintable(data []byte) []byte {
+	out := make([]byte, 0, len(data))
+	for line := range bytes.Lines(data) {
+		content := bytes.TrimRight(line, "\r\n")
+		text := bytes.TrimRight(content, " \t")
+		if soft, ok := bytes.CutSuffix(text, []byte("=")); ok {
+			out = append(out, decodeEscapes(string(soft), '=')...)
+			continue
+		}
+		out = append(out, decodeEscapes(string(text), '=')...)
+		out = append(out, line[len(content):]...)
+	}
+	return out
+}
+
+// unflow joins the wrapped lines of format=flowed text (RFC 3676): a line
+// that ends with a space continues on the next line of the same quote depth.
+// delSp drops that space.
+func unflow(text string, delSp bool) string {
+	var b strings.Builder
+	flowed := -1 // the quote depth of the line to continue, or -1
+	first := true
+	for line := range strings.SplitSeq(text, "\n") {
+		content := strings.TrimLeft(line, ">")
+		depth := len(line) - len(content)
+		content = strings.TrimPrefix(content, " ") // space-stuffing
+		signature := content == "-- "
+		if flowed != depth || signature {
+			if !first {
+				b.WriteByte('\n')
+			}
+			if depth > 0 {
+				b.WriteString(line[:depth] + " ")
 			}
 		}
+		first = false
+		flowed = -1
+		if strings.HasSuffix(content, " ") && !signature {
+			flowed = depth
+			if delSp {
+				content = content[:len(content)-1]
+			}
+		}
+		b.WriteString(content)
 	}
-	if utf8.Valid(data) {
-		return string(data)
-	}
-	return strings.ToValidUTF8(string(data), "\uFFFD")
-}
-
-func charsetReader(charset string, input io.Reader) (io.Reader, error) {
-	enc, err := htmlindex.Get(charset)
-	if err != nil {
-		return nil, err
-	}
-	return enc.NewDecoder().Reader(input), nil
-}
-
-// headerEnd returns where the header ends, or -1.
-func headerEnd(src []byte) int {
-	crlf, lf := bytes.Index(src, []byte("\r\n\r\n")), bytes.Index(src, []byte("\n\n"))
-	switch {
-	case crlf < 0:
-		return lf
-	case lf < 0:
-		return crlf
-	}
-	return min(crlf, lf)
+	return b.String()
 }
 
 var (
@@ -571,7 +581,7 @@ func (c *Continuation) validate() error {
 			return fmt.Errorf("gmail: continuation: invalid reference %q", r)
 		}
 	}
-	for _, a := range append(append([]Address(nil), c.To...), c.Cc...) {
+	for _, a := range slices.Concat(c.To, c.Cc) {
 		if err := checkAddress(a); err != nil {
 			return err
 		}
@@ -603,7 +613,7 @@ func checkAddress(a Address) error {
 }
 
 func checkHeader(what, v string) error {
-	if len(v) > maxHeaderLen || strings.ContainsAny(v, "\r\n\x00") {
+	if utf8.RuneCountInString(v) > maxHeaderLen || strings.ContainsAny(v, "\r\n\x00") {
 		return fmt.Errorf("gmail: the %s is over %d characters or holds a line break", what, maxHeaderLen)
 	}
 	return nil

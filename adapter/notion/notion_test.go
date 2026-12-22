@@ -253,6 +253,13 @@ func TestMentionModes(t *testing.T) {
 		{Config{MentionMode: MentionAll}, "anything", true, true},
 		{Config{MentionMode: MentionKeyword, Keywords: []string{"deploy", "c++"}}, "Please DEPLOY now", true, true},
 		{Config{MentionMode: MentionKeyword, Keywords: []string{"deploy"}}, "redeployment", false, false},
+		{Config{MentionMode: MentionKeyword, Keywords: []string{"c++"}}, "is c++ fast?", true, true},
+		{Config{MentionMode: MentionKeyword, Keywords: []string{"помощь"}}, "Нужна Помощь!", true, true},
+		{Config{MentionMode: MentionKeyword, Keywords: []string{"art"}}, "déart art\u00e9 art", true, true},
+		{Config{MentionMode: MentionKeyword, Keywords: []string{"art"}}, "éart arté", false, false},
+		{Config{MentionMode: MentionKeyword, Keywords: []string{"展開"}}, "本番に展開して", true, true},
+		{Config{}, "@test-botさん、お願い", true, true},
+		{Config{}, "@test-bot에게", true, true},
 	}
 	for _, tt := range tests {
 		b := newTestBot(t, tt.cfg)
@@ -366,7 +373,7 @@ func TestCommentOwnership(t *testing.T) {
 		b.api.blocks[blockID] = blockOn("page_id", pageID)
 		b.api.failNext("GET /blocks/"+blockID, http.StatusForbidden)
 		var api *APIError
-		if err := mutate(b, "notion:"+pageID, commentID); !errors.As(err, &api) || api.StatusCode != 403 || len(b.api.calls(mutation)) != 0 {
+		if err := mutate(b, "notion:"+pageID, commentID); !errors.As(err, &api) || api.StatusCode != http.StatusForbidden || len(b.api.calls(mutation)) != 0 {
 			t.Errorf("%s with an unreadable block: %v", op, err)
 		}
 
@@ -522,6 +529,30 @@ func TestFiles(t *testing.T) {
 	}
 }
 
+// Notion requires a filename to import a URL, and a file type from its
+// extension or the content type.
+func TestImportedFilename(t *testing.T) {
+	tests := []struct {
+		att  chat.Attachment
+		want string
+	}{
+		{chat.Attachment{Name: "cat.png"}, `{"external_url":"https://e.com/a%20b.jpg?sig=x.y","filename":"cat.png","mode":"external_url"}`},
+		{chat.Attachment{}, `{"external_url":"https://e.com/a%20b.jpg?sig=x.y","filename":"a b.jpg","mode":"external_url"}`},
+		{chat.Attachment{Name: "image"}, `{"external_url":"https://e.com/a%20b.jpg?sig=x.y","filename":"image.jpg","mode":"external_url"}`},
+		{chat.Attachment{Name: "image", MIMEType: "image/png"}, `{"content_type":"image/png","external_url":"https://e.com/a%20b.jpg?sig=x.y","filename":"image","mode":"external_url"}`},
+	}
+	for _, tt := range tests {
+		b := newTestBot(t, Config{})
+		tt.att.URL = "https://e.com/a%20b.jpg?sig=x.y"
+		if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{tt.att}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := mustString(t, b.api.calls("POST /file_uploads")[0].body); got != tt.want {
+			t.Errorf("import %s, want %s", got, tt.want)
+		}
+	}
+}
+
 func TestRateLimits(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.setComment(fixtureComment(nil))
@@ -643,6 +674,30 @@ func TestFlattenMarkdown(t *testing.T) {
 		"> quoted":                         "quoted",
 		"| A | B |\n|---|---|\n| 1 | 2 |":  "A — B\n\n1 — 2",
 		"plain **bold** and _it_ [l](u)  ": "plain **bold** and _it_ [l](u)",
+
+		// Code is left as it is.
+		"a\n```sh\n# list\n- x\n> y\n```\nb": "a\n# list\n- x\n> y\nb",
+		"```c++\nint x;\n```":                "`int x;`",
+		"````\n```\nx\n```\n````":            "```\nx\n```",
+		"- a\n  ```\n  # b\n    c\n  ```":    "a\n# b\n  c",
+		"> ```\n> # a\n>\n> b\n> ```\n> end": "# a\n\nb\nend",
+		"```\nnot closed":                    "`not closed`",
+		"> ```\n> > out.txt\n> b\n> ```":     "> out.txt\nb",
+		"> > ```\n> > > c\n> > d\n> > ```":   "> c\nd",
+		"Run:\n\n    # Set it\n    - x\n\nb": "Run:\n\n    # Set it\n    - x\n\nb",
+		"- a\n\n    # b\n\nc\n\n    # d":     "a\n\n**b**\n\nc\n\n    # d",
+		"use ```x``` here":                   "use ```x``` here",
+
+		"## **Title**":                    "**Title**",
+		"# Use **a** in `x**y**z`":        "**Use a in `x**y**z`**",
+		"> > nested":                      "nested",
+		"- a\n\n    **b**":                "a\n\n**b**",
+		"- a\n\n  | x | y |\n  |---|---|": "a\n\nx — y",
+		"> a\n>\n> b":                     "a\n\nb",
+		"| a \\| b | c |\n|---|---|":      "a | b — c",
+		"a\n\n***\n\nb":                   "a\n\n\nb",
+		"# A\r\n| x | y |\r\n":            "**A**\nx — y",
+		// markdown.String keeps two lists apart with an empty comment.
 	}
 	for in, want := range tests {
 		if got := flattenMarkdown(in); got != want {
@@ -674,6 +729,400 @@ func TestSplitComment(t *testing.T) {
 	}
 	if got := splitComment(strings.Repeat("😀", 150), 200); len(got) != 2 || got[0] != strings.Repeat("😀", 100) {
 		t.Errorf("emoji split %d", len(got))
+	}
+}
+
+func TestInlineDiscussionHistory(t *testing.T) {
+	onBlock := map[string]any{"type": "block_id", "block_id": blockID}
+	setup := func(t *testing.T) *testBot {
+		b := newTestBot(t, Config{MentionMode: MentionAll})
+		b.onMessages()
+		b.api.blocks[blockID] = blockOn("page_id", pageID)
+		// Notion lists a block's comments under the block, not the page.
+		b.api.blockListing[blockID] = []any{
+			fixtureComment(map[string]any{"parent": onBlock}),
+			fixtureComment(map[string]any{"id": id(1), "discussion_id": otherDiscussionID, "parent": onBlock}),
+		}
+		return b
+	}
+	fetch := func(b *testBot, thread string) []string {
+		t.Helper()
+		page, err := b.adapter.FetchMessages(t.Context(), thread, chat.FetchOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return msgIDs(page.Messages)
+	}
+	disc := "notion:" + pageID + ":" + discussionID
+
+	b := setup(t)
+	b.api.setComment(fixtureComment(map[string]any{"parent": onBlock}))
+	b.deliver(commentEvent("evt-1", nil))
+	if got := fetch(b, disc); !slices.Equal(got, []string{commentID}) {
+		t.Errorf("discussion learnt from a webhook: %v", got)
+	}
+	// Another page's thread ID does not reach the block.
+	if got := fetch(b, "notion:"+otherPageID+":"+discussionID); len(got) != 0 {
+		t.Errorf("discussion through another page: %v", got)
+	}
+
+	b = setup(t)
+	sent, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID+":block:"+blockID, chat.Text("hi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.api.blockListing[blockID] = []any{fixtureComment(map[string]any{"id": id(2), "discussion_id": newDiscussionID, "parent": onBlock})}
+	if got := fetch(b, sent.ThreadID); !slices.Equal(got, []string{id(2)}) {
+		t.Errorf("discussion the bot started: %v", got)
+	}
+
+	b = setup(t)
+	if got := fetch(b, "notion:"+pageID+":block:"+blockID); !slices.Equal(got, []string{commentID, id(1)}) {
+		t.Errorf("block thread: %v", got)
+	}
+	if _, err := b.adapter.FetchMessages(t.Context(), "notion:"+otherPageID+":block:"+blockID, chat.FetchOptions{}); !errors.Is(err, ErrNotInThread) {
+		t.Errorf("block of another page: %v", err)
+	}
+}
+
+// A thread ID that names a block as its page must not record the block as
+// the page of the block's discussions.
+func TestDiscussionPageIsNotABlock(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.blocks[blockID] = blockOn("page_id", pageID)
+	b.api.blockListing[blockID] = []any{
+		fixtureComment(map[string]any{"discussion_id": otherDiscussionID, "parent": map[string]any{"type": "block_id", "block_id": blockID}}),
+		fixtureComment(map[string]any{"parent": map[string]any{"type": "block_id", "block_id": blockID}}),
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+blockID+":"+discussionID, chat.Text("x")); !errors.Is(err, ErrNotInThread) {
+		t.Errorf("block as the page: %v", err)
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID+":"+discussionID, chat.Text("x")); err != nil {
+		t.Errorf("the discussion's own page: %v", err)
+	}
+	if v, ok := b.adapter.discussionPages.Load(otherDiscussionID); ok {
+		t.Errorf("other discussion recorded on %v", v)
+	}
+}
+
+// Notion's request may be cancelled while the comment is fetched; the event
+// must still be released for the retry.
+func TestEventReleasedAfterCancel(t *testing.T) {
+	b := newTestBot(t, Config{MentionMode: MentionAll})
+	host := stubHost{state: ctxStore{b.chat.State()}}
+	ctx, cancel := context.WithCancel(t.Context())
+	b.adapter.sleep = func(ctx context.Context, _ time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+	b.api.failNext("GET /comments/"+commentID, http.StatusTooManyRequests, "1")
+	var ev WebhookEvent
+	if err := json.Unmarshal(mustJSON(t, commentEvent("evt-1", nil)), &ev); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.adapter.handleEvent(ctx, host, &ev); !errors.Is(err, context.Canceled) {
+		t.Fatalf("handleEvent = %v", err)
+	}
+	if v, _ := b.chat.State().Get(t.Context(), "notion:event:evt-1"); v != nil {
+		t.Error("the event is still claimed")
+	}
+}
+
+func TestUndecodableEvent(t *testing.T) {
+	b := newTestBot(t, Config{})
+	for _, payload := range []any{
+		commentEvent("evt-1", func(e map[string]any) { e["attempt_number"] = "one" }),
+		map[string]any{"events": "none"},
+	} {
+		body := mustJSON(t, payload)
+		if w := b.serve(body, sign(body, verification)); w.Code != http.StatusInternalServerError {
+			t.Errorf("%s answered %d", body, w.Code)
+		}
+	}
+}
+
+func TestBotAuthors(t *testing.T) {
+	a := New(Config{})
+	for typ, want := range map[string]chat.BotStatus{"person": chat.NotBot, "bot": chat.Bot, "agent": chat.Bot} {
+		var ev WebhookEvent
+		data := mustJSON(t, map[string]any{"id": "e", "type": "comment.created", "authors": []any{map[string]any{"id": personID, "type": typ}}})
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatal(err)
+		}
+		// Notion's comments name their creator by ID only.
+		m := a.message(&Comment{ID: commentID, CreatedBy: CommentAuthor{ID: personID}}, "notion:"+pageID, &ev)
+		if m.Author.IsBot != want {
+			t.Errorf("author of type %s: IsBot %v, want %v", typ, m.Author.IsBot, want)
+		}
+	}
+}
+
+func TestParseRaw(t *testing.T) {
+	a := New(Config{})
+	for category, want := range map[string]chat.AttachmentType{
+		"image": chat.AttachmentImage, "audio": chat.AttachmentAudio, "video": chat.AttachmentVideo,
+		"pdf": chat.AttachmentFile, "productivity": chat.AttachmentFile, "unknown": chat.AttachmentFile,
+	} {
+		raw := &RawMessage{PageID: pageID}
+		data := mustJSON(t, fixtureComment(map[string]any{"attachments": []any{map[string]any{"category": category, "file": map[string]any{"url": "https://example.com/a"}}}}))
+		if err := json.Unmarshal(data, &raw.Comment); err != nil {
+			t.Fatal(err)
+		}
+		m := a.ParseRaw(raw)
+		if m.ThreadID != "notion:"+pageID+":"+discussionID || len(m.Attachments) != 1 || m.Attachments[0].Type != want || m.Attachments[0].Name != category {
+			t.Errorf("%s: %+v", category, m)
+		}
+	}
+
+	names := []struct {
+		name, resolved any
+		full, user     string
+	}{
+		{"Alice", "Alias", "Alice", "Alice"},
+		{nil, "Alias", "Alias", personID},
+		{nil, "   ", personID, personID},
+		{nil, nil, personID, personID},
+	}
+	for _, tt := range names {
+		raw := &RawMessage{PageID: pageID}
+		data := mustJSON(t, fixtureComment(map[string]any{
+			"created_by":   map[string]any{"object": "user", "id": personID, "name": tt.name},
+			"display_name": map[string]any{"type": "custom", "resolved_name": tt.resolved},
+		}))
+		if err := json.Unmarshal(data, &raw.Comment); err != nil {
+			t.Fatal(err)
+		}
+		if got := a.ParseRaw(raw).Author; got.FullName != tt.full || got.UserName != tt.user || got.UserID != personID {
+			t.Errorf("name %v, display name %v: %+v", tt.name, tt.resolved, got)
+		}
+	}
+}
+
+func TestRichTextMarkdownIsParsed(t *testing.T) {
+	bold, code := Annotations{Bold: true}, Annotations{Code: true}
+	tests := []struct {
+		name  string
+		spans []RichText
+		want  string
+	}{
+		{"spaces inside a style", []RichText{{PlainText: "a"}, {PlainText: " bold ", Annotations: bold}, {PlainText: "b"}}, "a **bold** b"},
+		{"only spaces", []RichText{{PlainText: "a"}, {PlainText: " ", Annotations: bold}, {PlainText: "b"}}, "a b"},
+		{"backtick in code", []RichText{{PlainText: "a`b", Annotations: code}}, "`` a`b ``"},
+		{"parenthesis in a link", []RichText{{PlainText: "x", Href: "https://e.com/a)b"}}, "[x](<https://e.com/a)b>)"},
+	}
+	for _, tt := range tests {
+		if got := richTextMarkdown(tt.spans); got != tt.want {
+			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestFetchedAttachment(t *testing.T) {
+	b := newTestBot(t, Config{})
+	att := chat.Attachment{Name: "a.txt", MIMEType: "text/plain", Fetch: func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("data")), nil
+	}}
+	m := chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{att}}
+	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, m); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.api.sentFiles; !slices.Equal(got, []string{"a.txt:text/plain:data"}) {
+		t.Errorf("sent files %v", got)
+	}
+	m.Attachments = []chat.Attachment{att, att, att, att}
+	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, m); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("four attachments without a URL: %v", err)
+	}
+}
+
+func TestStreamLongReply(t *testing.T) {
+	first, second := strings.Repeat("a", 1500), strings.Repeat("b", 1500)
+	for name, chunks := range map[string][]string{
+		"in pieces": {first, "\n\n" + second},
+		"at once":   {first + "\n\n" + second},
+	} {
+		b := newTestBot(t, Config{})
+		sent, err := b.adapter.Stream(t.Context(), "notion:"+pageID, textStream(b.clock, chunks...), chat.StreamOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		posts := b.api.calls("POST /comments")
+		if len(posts) != 2 || posts[0].body["markdown"] != first || posts[1].body["markdown"] != second || posts[1].body["discussion_id"] != newDiscussionID {
+			t.Errorf("%s: %d posts", name, len(posts))
+		}
+		for _, p := range b.api.calls("PATCH /comments/") {
+			if p.body["markdown"] != first {
+				t.Errorf("%s: edited to %d characters", name, len(p.body["markdown"].(string)))
+			}
+		}
+		if sent.ID != "posted-1" {
+			t.Errorf("%s: sent %q", name, sent.ID)
+		}
+	}
+}
+
+func TestStreamEditFailure(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failNext("PATCH /comments/posted-1", http.StatusBadGateway)
+	if _, err := b.adapter.Stream(t.Context(), "notion:"+pageID, textStream(b.clock, "one", " two", " three"), chat.StreamOptions{}); err != nil {
+		t.Errorf("a failed edit on the way ended the stream: %v", err)
+	}
+	patches := b.api.calls("PATCH /comments/")
+	if last := patches[len(patches)-1].body["markdown"]; last != "one two three" {
+		t.Errorf("last edit %q", last)
+	}
+
+	b = newTestBot(t, Config{})
+	b.api.status["PATCH /comments/posted-1"] = http.StatusBadGateway
+	if _, err := b.adapter.Stream(t.Context(), "notion:"+pageID, textStream(b.clock, "one", " two"), chat.StreamOptions{}); err == nil {
+		t.Error("a failed last edit is not reported")
+	}
+}
+
+func TestFailedStream(t *testing.T) {
+	failed := errors.New("model failed")
+	first, second, third := strings.Repeat("a", 1500), strings.Repeat("b", 1500), strings.Repeat("c", 1500)
+	tests := []struct {
+		name    string
+		chunks  []string
+		setup   func(*fakeNotion)
+		err     error  // of the chunks
+		id      string // of the message returned, "" for none
+		text    string
+		deletes int
+	}{
+		{name: "before any chunk", err: failed},
+		{name: "before any text", chunks: []string{" "}, err: failed, deletes: 1},
+		{name: "with text", chunks: []string{"one", " two"}, err: failed, id: "posted-1", text: "one two"},
+		{name: "a refused last edit", chunks: []string{"one", " two"}, id: "posted-1", text: "one", setup: func(f *fakeNotion) {
+			f.status["PATCH /comments/posted-1"] = http.StatusBadGateway
+		}},
+		{name: "a refused last comment", chunks: []string{first, "\n\n" + second + "\n\n" + third}, id: "posted-2", text: first + "\n\n" + second, setup: func(f *fakeNotion) {
+			f.failPost = 3
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			if tt.setup != nil {
+				tt.setup(b.api)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			th, err := b.chat.Thread("notion:" + pageID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+				textStream(b.clock, tt.chunks...)(yield)
+				if tt.err != nil {
+					cancel() // as when the turn is aborted
+					yield(chat.StreamChunk{}, tt.err)
+				}
+			}, chat.StreamOptions{})
+			if err == nil {
+				t.Error("no error")
+			}
+			id, text := "", ""
+			if sent != nil {
+				id, text = sent.ID, sent.Text
+			}
+			if id != tt.id || text != tt.text {
+				t.Errorf("message %q %q, want %q %q", id, text, tt.id, tt.text)
+			}
+			if n := len(b.api.calls("DELETE /comments/")); n != tt.deletes {
+				t.Errorf("%d deletions", n)
+			}
+		})
+	}
+}
+
+func TestAbortedStreamReturnsWhatWasPosted(t *testing.T) {
+	b := newTestBot(t, Config{})
+	th, err := b.chat.Thread("notion:" + pageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sent, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+		if yield(chat.TextChunk("one"), nil) {
+			cancel()
+			yield(chat.TextChunk(" two"), nil)
+		}
+	}, chat.StreamOptions{})
+	if err == nil || sent == nil || sent.Text != "one" {
+		t.Errorf("sent %+v, error %v", sent, err)
+	}
+}
+
+func TestPartlyPostedMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failPost = 2
+	first, second := strings.Repeat("a", 1500), strings.Repeat("b", 1500)
+	sent, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.Markdown(first+"\n\n"+second))
+	if err == nil || sent == nil || sent.ID != "posted-1" || sent.Delivered != first {
+		t.Errorf("sent %+v, error %v", sent, err)
+	}
+}
+
+func TestLongRateLimitIsReturned(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failNext("GET /comments", http.StatusTooManyRequests, "3600")
+	_, err := b.adapter.FetchMessages(t.Context(), "notion:"+pageID, chat.FetchOptions{Direction: chat.Forward})
+	var rl *chat.RateLimitError
+	if !errors.As(err, &rl) || rl.RetryAfter != time.Hour {
+		t.Errorf("error %v", err)
+	}
+}
+
+func TestLongErrorBodyIsCut(t *testing.T) {
+	err := apiError(http.MethodGet, "/x", http.StatusBadGateway, []byte(strings.Repeat("<p>é", 10_000)))
+	if len(err.Error()) > 2000 || !strings.HasPrefix(err.Message, "<p>é") {
+		t.Errorf("error of %d bytes", len(err.Error()))
+	}
+}
+
+func TestRetryAfter(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 400e6, time.UTC)
+	tests := map[string]time.Duration{
+		"":                              time.Second,
+		"2.5":                           2500 * time.Millisecond,
+		"-1":                            time.Second,
+		"NaN":                           time.Second,
+		"Inf":                           time.Second,
+		"1e30":                          time.Second,
+		"soon":                          time.Second,
+		"Thu, 01 Jan 2026 00:00:02 GMT": 2 * time.Second, // never earlier than the date
+		"Wed, 31 Dec 2025 00:00:00 GMT": time.Second,
+	}
+	for h, want := range tests {
+		if got := retryAfter(h, now); got != want {
+			t.Errorf("retryAfter(%q) = %v, want %v", h, got, want)
+		}
+	}
+}
+
+func TestSlowRequestBudget(t *testing.T) {
+	b := newTestBot(t, Config{RequestsPerSecond: 0.5})
+	b.clock.slept = nil
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	b.adapter.sleep = func(_ context.Context, d time.Duration) error {
+		_ = b.clock.Sleep(ctx, d)
+		return ctx.Err()
+	}
+	for range 2 {
+		if err := b.adapter.limiter.wait(ctx); err != nil {
+			t.Fatalf("a budget under one request a second never allows one: %v", err)
+		}
+	}
+	var total time.Duration
+	for _, d := range b.clock.slept {
+		total += d
+	}
+	if total < 2*time.Second || total > 5*time.Second {
+		t.Errorf("waited %v", total)
 	}
 }
 
@@ -844,6 +1293,29 @@ func sign(body []byte, key string) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
+// textStream streams texts, with time for an edit between them.
+func textStream(clock *fakeClock, texts ...string) func(func(chat.StreamChunk, error) bool) {
+	return func(yield func(chat.StreamChunk, error) bool) {
+		for _, text := range texts {
+			if !yield(chat.TextChunk(text), nil) {
+				return
+			}
+			clock.advance(2 * time.Second)
+		}
+	}
+}
+
+// ctxStore is a StateStore that, like a networked one, fails once the
+// context is done.
+type ctxStore struct{ chat.StateStore }
+
+func (s ctxStore) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.StateStore.Delete(ctx, key)
+}
+
 func msgIDs(ms []*chat.Message) []string {
 	out := make([]string, len(ms))
 	for i, m := range ms {
@@ -897,17 +1369,21 @@ type fakeNotion struct {
 	t   *testing.T
 	srv *httptest.Server
 
-	mu        sync.Mutex
-	log       []apiCall
-	status    map[string]int // "METHOD /path" -> status for every call
-	failures  map[string][]failure
-	comments  map[string]map[string]any
-	blocks    map[string]any
-	listing   [][]any // pages of GET /comments
-	uploads   map[string]int
-	sentFiles []string
-	postN     int
-	uploadN   int
+	mu       sync.Mutex
+	log      []apiCall
+	status   map[string]int // "METHOD /path" -> status for every call
+	failures map[string][]failure
+	comments map[string]map[string]any
+	blocks   map[string]any
+	listing  [][]any // pages of GET /comments
+	// blockListing is GET /comments for a block, by block ID.
+	blockListing map[string][]any
+	uploads      map[string]int
+	sentFiles    []string
+	postN        int
+	// failPost is the number of the POST /comments to refuse, from 1.
+	failPost int
+	uploadN  int
 }
 
 type apiCall struct {
@@ -924,7 +1400,7 @@ type failure struct {
 }
 
 func newFakeNotion(t *testing.T) *fakeNotion {
-	f := &fakeNotion{t: t, status: map[string]int{}, failures: map[string][]failure{}, comments: map[string]map[string]any{}, blocks: map[string]any{}, uploads: map[string]int{}}
+	f := &fakeNotion{t: t, status: map[string]int{}, failures: map[string][]failure{}, comments: map[string]map[string]any{}, blocks: map[string]any{}, blockListing: map[string][]any{}, uploads: map[string]int{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -959,8 +1435,6 @@ func (f *fakeNotion) requests() []apiCall {
 	return slices.Clone(f.log)
 }
 
-// calls returns the calls whose route starts with prefix; "GET /comments?"
-// matches listings.
 // calls returns the requests whose route matches prefix. A route with a query
 // string matches as route+"?". A prefix ending in "/" or "?" matches every
 // route that starts with it; any other prefix must match the route exactly.
@@ -1013,6 +1487,8 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case route == "GET /users/me":
 		reply(map[string]any{"object": "user", "id": botID, "type": "bot", "name": "Test Bot", "bot": map[string]any{"workspace_id": "ws-1"}})
+	case route == "GET /comments" && f.blockListing[r.URL.Query().Get("block_id")] != nil:
+		reply(map[string]any{"object": "list", "results": f.blockListing[r.URL.Query().Get("block_id")], "has_more": false, "next_cursor": nil})
 	case route == "GET /comments":
 		cursor := r.URL.Query().Get("start_cursor")
 		n := 0
@@ -1030,6 +1506,8 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		reply(resp)
+	case route == "POST /comments" && f.postN+1 == f.failPost:
+		http.Error(w, `{"object":"error","code":"failure","message":"injected"}`, http.StatusBadGateway)
 	case route == "POST /comments":
 		f.postN++
 		disc := newDiscussionID
@@ -1042,18 +1520,18 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(fixtureComment(map[string]any{"id": fmt.Sprintf("posted-%d", f.postN), "discussion_id": disc, "parent": parent,
 			"created_by": map[string]any{"object": "user", "id": botID}, "rich_text": richText(fmt.Sprint(call.body["markdown"]), "", false)}))
-	case r.Method == "GET" && strings.HasPrefix(path, "/comments/"):
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/comments/"):
 		c, ok := f.comments[strings.TrimPrefix(path, "/comments/")]
 		if !ok {
 			notFound()
 			return
 		}
 		reply(c)
-	case r.Method == "PATCH" && strings.HasPrefix(path, "/comments/"):
+	case r.Method == http.MethodPatch && strings.HasPrefix(path, "/comments/"):
 		reply(fixtureComment(map[string]any{"id": strings.TrimPrefix(path, "/comments/"), "rich_text": richText(fmt.Sprint(call.body["markdown"]), "", false)}))
-	case r.Method == "DELETE" && strings.HasPrefix(path, "/comments/"):
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/comments/"):
 		reply(map[string]any{"object": "comment"})
-	case r.Method == "GET" && strings.HasPrefix(path, "/blocks/"):
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/blocks/"):
 		id, _ := rest("/blocks/")
 		b, ok := f.blocks[id]
 		if !ok {
@@ -1074,7 +1552,7 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 			status = "failed"
 		}
 		reply(map[string]any{"object": "file_upload", "id": upID, "status": status})
-	case r.Method == "POST" && strings.HasSuffix(path, "/send"):
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/send"):
 		_, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		mr := multipart.NewReader(r.Body, params["boundary"])
 		part, err := mr.NextPart()
@@ -1085,7 +1563,7 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 		data, _ := io.ReadAll(part)
 		f.sentFiles = append(f.sentFiles, part.FileName()+":"+part.Header.Get("Content-Type")+":"+string(data))
 		reply(map[string]any{"object": "file_upload", "status": "uploaded"})
-	case r.Method == "GET" && strings.HasPrefix(path, "/file_uploads/"):
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/file_uploads/"):
 		upID, _ := rest("/file_uploads/")
 		f.uploads[upID]--
 		status := "pending"

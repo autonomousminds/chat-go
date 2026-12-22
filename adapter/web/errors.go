@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"fmt"
 )
@@ -10,6 +11,11 @@ import (
 // reply is that request's response. Pass the handler's ctx through, and
 // finish before the handler returns.
 var ErrNoRequest = errors.New("web: no request is open to reply in; pass the handler's ctx and reply before the handler returns")
+
+// errClientLeft is returned for a write after the client has left. It wraps
+// context.Canceled because the request's context is cancelled for the same
+// reason, often a moment later.
+var errClientLeft = fmt.Errorf("web: the client has left: %w", context.Canceled)
 
 // OtherThreadError is returned when a handler posts to a thread other than
 // the one whose request it is serving.

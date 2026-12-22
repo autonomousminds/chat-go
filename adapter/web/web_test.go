@@ -6,14 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
@@ -117,6 +121,7 @@ func TestRequestsAreChecked(t *testing.T) {
 		{"assistant last", map[string]any{"messages": []any{userMessage("m1", "hi"), map[string]any{"id": "a", "role": "assistant", "parts": []any{}}}}, nil, 400, "must be a user message"},
 		{"tool result last", map[string]any{"messages": []any{map[string]any{"role": "tool", "content": "42"}}}, nil, 400, "must be a user message"},
 		{"numeric id", map[string]any{"id": 7, "messages": hello}, nil, 400, `"id" must be a string`},
+		{"null id", map[string]any{"id": nil, "messages": hello}, nil, 400, `"id" must be a string`},
 		{"empty id", map[string]any{"id": "", "messages": hello}, nil, 400, "Invalid conversation id"},
 		{"colon in id", map[string]any{"id": "a:b", "messages": hello}, nil, 400, "Invalid conversation id"},
 		{"AG-UI body", map[string]any{"threadId": "c", "messages": []any{map[string]any{"id": "m", "role": "user", "content": "hi"}}}, nil, 400, `"ag-ui" protocol`},
@@ -149,6 +154,9 @@ func TestRequestsAreChecked(t *testing.T) {
 	b.userErr, b.user = nil, testUser
 	if res := b.sendRaw(http.MethodPost, "{", "application/json"); res.code != http.StatusBadRequest {
 		t.Errorf("bad JSON: %d", res.code)
+	}
+	if res := b.sendRaw(http.MethodPost, mustJSON(b.body("c", "hi"))+"{}", "application/json"); res.code != http.StatusBadRequest {
+		t.Errorf("data after the JSON: %d", res.code)
 	}
 	if res := b.sendRaw(http.MethodGet, "", ""); res.code != http.StatusMethodNotAllowed {
 		t.Errorf("GET: %d", res.code)
@@ -432,6 +440,7 @@ func TestAGUI(t *testing.T) {
 		"AI SDK body":   {map[string]any{"id": "c", "messages": []any{userMessage("m", "hi")}}, `"ai-sdk" protocol`},
 		"numeric ID":    {map[string]any{"threadId": 3, "messages": []any{map[string]any{"role": "user", "content": "hi"}}}, `"threadId" must be a string`},
 		"empty content": {map[string]any{"messages": []any{map[string]any{"role": "user", "content": ""}}}, "No usable content"},
+		"numeric text":  {map[string]any{"messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": 5}, map[string]any{"type": "text"}}}}}, "No usable content"},
 		"tool result":   {map[string]any{"messages": []any{map[string]any{"role": "user", "content": "q"}, map[string]any{"role": "tool", "content": "42"}}}, "must be a user message"},
 	} {
 		if res := b.send(tt.body); res.code != http.StatusBadRequest || !strings.Contains(res.error, tt.want) {
@@ -715,6 +724,457 @@ func TestOverlappingTurns(t *testing.T) {
 	}
 }
 
+func TestTurnCloses(t *testing.T) {
+	b := newTestBot(t, Config{})
+	const thread, cardID = "web:u-test:conv", "card-1"
+	card1 := chat.PostableMessage{Card: &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", Label: "OK"}}}}}
+	var later context.Context
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		later = ctx
+		if _, err := b.adapter.EditMessage(ctx, th.ID(), cardID, card1); err != nil {
+			return err
+		}
+		if m.Text == "panic" {
+			panic("handler bug")
+		}
+		return nil
+	})
+	for _, how := range []string{"return", "panic"} {
+		func() {
+			defer func() { _ = recover() }()
+			b.send(b.body("conv", how))
+		}()
+		if _, err := b.adapter.PostMessage(later, thread, chat.Text("late")); !errors.Is(err, ErrNoRequest) {
+			t.Errorf("%s: post: %v", how, err)
+		}
+		if _, err := b.adapter.PostMessage(later, thread, chat.Text("")); !errors.Is(err, ErrNoRequest) {
+			t.Errorf("%s: empty post: %v", how, err)
+		}
+		if _, err := b.adapter.EditMessage(later, thread, cardID, chat.PostableMessage{Card: &card.Card{Title: "late"}}); !errors.Is(err, ErrNoRequest) {
+			t.Errorf("%s: edit: %v", how, err)
+		}
+		pulled := false
+		_, err := b.adapter.Stream(later, thread, func(func(chat.StreamChunk, error) bool) { pulled = true }, chat.StreamOptions{})
+		if !errors.Is(err, ErrNoRequest) || pulled {
+			t.Errorf("%s: stream: %v, model called %v", how, err, pulled)
+		}
+		// The late edit was not shown, so the card on the client still works.
+		if raw, _ := b.chat.State().Get(t.Context(), controlsKey(thread, "u-test", cardID)); raw == nil {
+			t.Errorf("%s: a late edit removed the card's controls", how)
+		}
+	}
+}
+
+func TestStreamOutlivesHandler(t *testing.T) {
+	for _, p := range []Protocol{AISDK, AGUI} {
+		b := newTestBot(t, Config{Protocol: p})
+		release, done := make(chan struct{}), make(chan error, 1)
+		b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+			started := make(chan struct{})
+			go func() {
+				_, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+					if !yield(chat.TextChunk("one"), nil) {
+						return
+					}
+					close(started)
+					<-release
+					yield(chat.TextChunk("two"), nil)
+				}, chat.StreamOptions{})
+				done <- err
+			}()
+			<-started
+			return nil
+		})
+		res := b.send(b.body("conv", "go"))
+		close(release)
+		if err := <-done; err == nil {
+			t.Errorf("%s: the stream did not fail", p)
+		}
+		end := map[Protocol]string{AISDK: "text-end", AGUI: "TEXT_MESSAGE_END"}[p]
+		if !slicesContainType(res.events, end) {
+			t.Errorf("%s: the open text was not ended: %v", p, res.events)
+		}
+	}
+}
+
+func TestStreamKeepsRunesWhole(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var sent *chat.PostedMessage
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		var cs []chat.StreamChunk
+		for _, c := range []byte("aé€😀") {
+			cs = append(cs, chat.TextChunk(string([]byte{c})))
+		}
+		cs = append(cs, chat.TextChunk("b\xff\xe2"))
+		var err error
+		sent, err = th.Stream(ctx, chunks(cs...), chat.StreamOptions{})
+		return err
+	})
+	var text string
+	for _, e := range b.send(b.body("conv", "go")).parts() {
+		if d, ok := e["delta"].(string); ok {
+			text += d
+		}
+	}
+	if want := "aé€😀b\ufffd"; text != want {
+		t.Errorf("client text %q, want %q", text, want)
+	}
+	if got := sent.Raw.(*Message).Text(); got != "aé€😀b\xff" {
+		t.Errorf("raw text %q", got)
+	}
+}
+
+func TestAbortedTurn(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		_, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+			if !yield(chat.TextChunk("one"), nil) {
+				return
+			}
+			if err := b.chat.AbortTurn(ctx, th.ID()); err != nil {
+				t.Error(err)
+			}
+			yield(chat.TextChunk("two"), nil)
+		}, chat.StreamOptions{})
+		return err
+	})
+	res := b.send(b.body("conv", "go"))
+	if last := res.events[len(res.events)-1]; last["type"] != "finish" || len(res.parts()) != 3 {
+		t.Errorf("events %v", res.events)
+	}
+}
+
+func TestAbortedHandlerFinishes(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		if err := b.chat.AbortTurn(ctx, th.ID()); err != nil {
+			t.Error(err)
+		}
+		<-ctx.Done()
+		return context.Cause(ctx)
+	})
+	res := b.send(b.body("conv", "go"))
+	if last := res.events[len(res.events)-1]; last["type"] != "finish" {
+		t.Errorf("events %v", res.events)
+	}
+}
+
+func TestFailedStreamReturnsWhatWasWritten(t *testing.T) {
+	b := newTestBot(t, Config{ErrorMessage: func(error) string { return "Sorry" }})
+	failed := errors.New("model failed")
+	var texts []string
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		for _, text := range []string{"half", ""} {
+			sent, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+				_ = yield(chat.TextChunk(text), nil) && yield(chat.StreamChunk{}, failed)
+			}, chat.StreamOptions{})
+			if !errors.Is(err, failed) {
+				t.Errorf("error %v", err)
+			}
+			if sent == nil {
+				texts = append(texts, "none")
+				continue
+			}
+			texts = append(texts, sent.Text)
+		}
+		return nil
+	})
+	b.send(b.body("conv", "go"))
+	if !slices.Equal(texts, []string{"half", "none"}) {
+		t.Errorf("messages %q", texts)
+	}
+}
+
+// The client leaves while the bot is still reasoning: the answer that
+// arrives next was never shown, so it is not part of the conversation.
+func TestFailedStreamWithoutTextIsNotRecorded(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		ctx, leave := context.WithCancel(ctx)
+		defer leave()
+		sent, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+			if yield(chat.StreamChunk{Reasoning: "hmm"}, nil) {
+				leave()
+				yield(chat.TextChunk("never shown"), nil)
+			}
+		}, chat.StreamOptions{})
+		if sent != nil || !errors.Is(err, context.Canceled) {
+			t.Errorf("returned %+v, %v", sent, err)
+		}
+		return nil
+	})
+	b.send(b.body("conv", "go"))
+	th, err := b.chat.Thread("web:u-test:conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var texts []string
+	for m, err := range th.AllMessages(t.Context()) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		texts = append(texts, m.Text)
+	}
+	if !slices.Equal(texts, []string{"go"}) {
+		t.Errorf("history %q", texts)
+	}
+}
+
+func TestConcurrentCardEdits(t *testing.T) {
+	store := &slowStore{Store: memory.New(), blocked: make(chan struct{}), release: make(chan struct{})}
+	b := newTestBotWithState(t, Config{}, chat.Concurrency{}, store)
+	button := func(id string) chat.PostableMessage {
+		return chat.PostableMessage{Card: &card.Card{Title: id, Children: []card.Child{card.Actions{card.Button{ID: id, Label: id}}}}}
+	}
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if _, err := b.adapter.EditMessage(ctx, th.ID(), "card-1", button("slow")); err != nil {
+				t.Error(err)
+			}
+		})
+		<-store.blocked
+		wg.Go(func() {
+			if _, err := b.adapter.EditMessage(ctx, th.ID(), "card-1", button("fast")); err != nil {
+				t.Error(err)
+			}
+		})
+		time.Sleep(20 * time.Millisecond) // let the second edit overtake, if it can
+		close(store.release)
+		wg.Wait()
+		return nil
+	})
+	parts := b.send(b.body("conv", "go")).parts()
+	shown := parts[len(parts)-1]["data"].(map[string]any)["title"].(string)
+	b.chat.OnAction(shown, func(context.Context, *chat.ActionEvent) error { return nil })
+	res := b.send(map[string]any{"type": "action", "conversationId": "conv", "messageId": "card-1", "actionId": shown})
+	if res.code != http.StatusOK {
+		t.Errorf("the button shown, %q, is refused: %d %s", shown, res.code, res.error)
+	}
+}
+
+// A control without an ID or options cannot be used, and must not stop the
+// card's others working.
+func TestIncompleteControls(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		_, err := th.Post(ctx, chat.PostableMessage{Card: &card.Card{Children: []card.Child{card.Actions{
+			card.Button{Label: "No ID"},
+			card.Select{ID: "empty"},
+			card.Button{ID: "ok", Label: "OK"},
+		}}}})
+		return err
+	})
+	id := b.send(b.body("conv", "go")).parts()[0]["id"].(string)
+	raw, err := b.chat.State().Get(t.Context(), controlsKey("web:u-test:conv", "u-test", id))
+	want := `{"controls":[{"kind":"button","actionId":""},{"kind":"select","actionId":"empty","allowedValues":[]},{"kind":"button","actionId":"ok"}],"inputIds":["empty"]}`
+	if err != nil || string(raw) != want {
+		t.Errorf("stored %s, %v\nwant %s", raw, err, want) // the TypeScript SDK needs allowedValues
+	}
+	if res := b.send(map[string]any{"type": "action", "conversationId": "conv", "messageId": id, "actionId": "ok"}); res.code != http.StatusOK {
+		t.Errorf("OK: %d %s", res.code, res.error)
+	}
+}
+
+func TestUnencodableCard(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		sent, err := th.Post(ctx, chat.PostableMessage{Card: &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", Label: "OK"}}}}})
+		if err != nil {
+			return err
+		}
+		bad := &card.Card{Children: []card.Child{card.Actions{&card.Button{ID: "ptr", CallbackURL: "https://internal"}}}}
+		if _, err := sent.Edit(ctx, chat.PostableMessage{Card: bad}); err == nil {
+			t.Error("a pointer element was accepted")
+		}
+		return nil
+	})
+	parts := b.send(b.body("conv", "go")).parts()
+	if raw, _ := b.chat.State().Get(t.Context(), controlsKey("web:u-test:conv", "u-test", parts[0]["id"].(string))); raw == nil {
+		t.Error("a failed edit removed the card's controls")
+	}
+}
+
+func TestCrossOriginRequests(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(context.Context, *chat.Thread, *chat.Message) error { return nil })
+	for _, tt := range []struct {
+		site, contentType string
+		want              int
+	}{
+		{"cross-site", "text/plain", http.StatusUnsupportedMediaType}, // what a form can send
+		{"cross-site", "", http.StatusUnsupportedMediaType},
+		{"same-site", "text/plain", http.StatusUnsupportedMediaType},
+		{"cross-site", "application/json; charset=utf-8", http.StatusOK}, // allowed by a CORS preflight
+		{"same-origin", "text/plain", http.StatusOK},
+		{"", "", http.StatusOK}, // not a browser
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(mustJSON(b.body("conv", "hi"))))
+		if tt.site != "" {
+			r.Header.Set("Sec-Fetch-Site", tt.site)
+		}
+		if tt.contentType != "" {
+			r.Header.Set("Content-Type", tt.contentType)
+		}
+		w := httptest.NewRecorder()
+		b.chat.Webhook("web").ServeHTTP(w, r)
+		if w.Code != tt.want {
+			t.Errorf("%s %q: %d, want %d", tt.site, tt.contentType, w.Code, tt.want)
+		}
+	}
+}
+
+// TestDisconnect checks, over a real connection, that deltas arrive as they
+// are streamed and that a client leaving cancels only its own request.
+func TestDisconnect(t *testing.T) {
+	b := newTestBotWith(t, Config{}, chat.Concurrency{Strategy: chat.Concurrent})
+	cancelled, release := make(chan error, 1), make(chan struct{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		_, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+			if !yield(chat.TextChunk("first"), nil) {
+				return
+			}
+			if m.Text == "leave" {
+				<-ctx.Done()
+				yield(chat.StreamChunk{}, ctx.Err())
+				return
+			}
+			<-release
+			yield(chat.TextChunk(" second"), nil)
+		}, chat.StreamOptions{})
+		if m.Text == "leave" {
+			cancelled <- err
+		}
+		return err
+	})
+	srv := httptest.NewServer(b.chat.Webhook("web"))
+	defer srv.Close()
+	open := func(text string) (*http.Response, *bufio.Reader) {
+		// A body of unknown length is sent in chunks.
+		body := io.MultiReader(strings.NewReader(mustJSON(b.body("conv", text))))
+		res, err := http.Post(srv.URL, "application/json", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := bufio.NewReader(res.Body)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(line, "first") {
+				return res, r
+			}
+		}
+	}
+	stays, rest := open("stay")
+	defer stays.Body.Close()
+	leaves, _ := open("leave")
+	leaves.Body.Close()
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler was not cancelled")
+	}
+	close(release)
+	tail, err := io.ReadAll(rest)
+	if err != nil || !strings.Contains(string(tail), " second") {
+		t.Errorf("the other request got %q, %v", tail, err)
+	}
+	var texts []string
+	th, err := b.chat.Thread("web:u-test:conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for m, err := range th.AllMessages(t.Context()) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		texts = append(texts, m.Text)
+	}
+	// What reached the client that left is part of the conversation.
+	if want := []string{"stay", "leave", "first", "first second"}; !reflect.DeepEqual(texts, want) {
+		t.Errorf("history %q, want %q", texts, want)
+	}
+}
+
+func TestTextTheClientDidNotGetIsNotRecorded(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var sent *chat.PostedMessage
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		var err error
+		sent, err = th.Stream(ctx, chunks(chat.TextChunk("first"), chat.TextChunk(" second")), chat.StreamOptions{})
+		return err
+	})
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(mustJSON(b.body("conv", "go"))))
+	r.Header.Set("Content-Type", "application/json")
+	b.adapter.ServeHTTP(leavingWriter{httptest.NewRecorder(), " second"}, r)
+	if sent == nil || sent.Text != "first" {
+		t.Errorf("sent %+v", sent)
+	}
+}
+
+// leavingWriter is the response to a client that leaves when until is
+// written.
+type leavingWriter struct {
+	*httptest.ResponseRecorder
+	until string
+}
+
+func (w leavingWriter) Write(p []byte) (int, error) { return w.WriteString(string(p)) }
+
+func (w leavingWriter) WriteString(s string) (int, error) {
+	if strings.Contains(s, w.until) {
+		return 0, errors.New("broken pipe")
+	}
+	return w.ResponseRecorder.WriteString(s)
+}
+
+func TestErrorAfterClientLeft(t *testing.T) {
+	for _, tt := range []struct {
+		err   error
+		level string
+	}{
+		{context.Canceled, "level=DEBUG"},
+		{errors.New("could not save the order"), "level=ERROR"},
+	} {
+		var log strings.Builder
+		b := newTestBot(t, Config{})
+		b.adapter.host = loggingHost{b.adapter.host, slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug}))}
+		ctx, cancel := context.WithCancel(t.Context())
+		b.chat.OnDirectMessage(func(context.Context, *chat.Thread, *chat.Message) error {
+			cancel()
+			return tt.err
+		})
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", strings.NewReader(mustJSON(b.body("conv", "go"))))
+		b.adapter.ServeHTTP(httptest.NewRecorder(), r)
+		if !strings.Contains(log.String(), tt.level) {
+			t.Errorf("%v: log %q", tt.err, log.String())
+		}
+	}
+}
+
+// Users who share a thread cannot use each other's cards.
+func TestSharedThreadActions(t *testing.T) {
+	b := newTestBot(t, Config{ThreadID: func(_ User, conversationID string) string { return "web:shared:" + conversationID }})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		_, err := th.Post(ctx, chat.PostableMessage{Card: &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", Label: "OK"}}}}})
+		return err
+	})
+	ran := 0
+	b.chat.OnAction("ok", func(context.Context, *chat.ActionEvent) error { ran++; return nil })
+	id := b.send(b.body("room", "go")).parts()[0]["id"]
+	press := map[string]any{"type": "action", "conversationId": "room", "messageId": id, "actionId": "ok"}
+	b.user = User{ID: "u-guest"}
+	if res := b.send(press); res.code != http.StatusForbidden || ran != 0 {
+		t.Errorf("guest: %d, ran %d", res.code, ran)
+	}
+	b.user = testUser
+	if res := b.send(press); res.code != http.StatusOK || ran != 1 {
+		t.Errorf("owner: %d, ran %d", res.code, ran)
+	}
+}
+
 func TestHistory(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var seen []string
@@ -780,6 +1240,10 @@ func newTestBot(t *testing.T, cfg Config) *testBot {
 }
 
 func newTestBotWith(t *testing.T, cfg Config, cc chat.Concurrency) *testBot {
+	return newTestBotWithState(t, cfg, cc, memory.New())
+}
+
+func newTestBotWithState(t *testing.T, cfg Config, cc chat.Concurrency, state chat.StateStore) *testBot {
 	t.Helper()
 	b := &testBot{t: t, user: testUser}
 	cfg.UserName = "testbot"
@@ -794,7 +1258,7 @@ func newTestBotWith(t *testing.T, cfg Config, cc chat.Concurrency) *testBot {
 	c, err := chat.New(t.Context(), chat.Config{
 		UserName:    "testbot",
 		Adapters:    []chat.Adapter{b.adapter},
-		State:       memory.New(),
+		State:       state,
 		Concurrency: cc,
 		Go:          func(task func()) { task() },
 		Logger:      slog.New(slog.DiscardHandler),
@@ -807,6 +1271,31 @@ func newTestBotWith(t *testing.T, cfg Config, cc chat.Concurrency) *testBot {
 	b.chat = c
 	return b
 }
+
+// slowStore is a state store whose first save of a card's controls is
+// slow to return.
+type slowStore struct {
+	*memory.Store
+	saves            atomic.Int32
+	blocked, release chan struct{}
+}
+
+func (s *slowStore) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
+	err := s.Store.Set(ctx, key, value, ttl)
+	if strings.HasPrefix(key, "web:card-actions:") && s.saves.Add(1) == 1 {
+		close(s.blocked)
+		<-s.release
+	}
+	return err
+}
+
+// loggingHost is a chat.Host with its own logger.
+type loggingHost struct {
+	chat.Host
+	log *slog.Logger
+}
+
+func (h loggingHost) Logger() *slog.Logger { return h.log }
 
 // body is a request with one user message in the adapter's protocol.
 func (b *testBot) body(conversation, text string) map[string]any {

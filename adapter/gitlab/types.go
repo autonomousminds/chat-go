@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"encoding/json"
 	"regexp"
 	"time"
 )
@@ -149,26 +150,28 @@ func (p *webhookPayload) projectID() int64 {
 	return p.Project.ID
 }
 
-// Time is a GitLab timestamp: RFC 3339, or "2006-01-02 15:04:05 UTC" as
-// older webhook payloads send it.
+// Time is a GitLab timestamp: RFC 3339, or as some webhook payloads send it,
+// "2006-01-02 15:04:05 UTC", with an offset such as "+0100" in place of UTC
+// from an instance set to another time zone.
 type Time struct{ time.Time }
 
 // UnmarshalJSON implements json.Unmarshaler.
 func (t *Time) UnmarshalJSON(data []byte) error {
-	s := string(data)
-	if s == "null" || s == `""` {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	if s == "" {
 		t.Time = time.Time{}
 		return nil
 	}
-	if len(s) < 2 || s[0] != '"' {
-		return &time.ParseError{Layout: time.RFC3339, Value: s}
+	for _, layout := range []string{"2006-01-02 15:04:05 UTC", "2006-01-02 15:04:05 -0700"} {
+		if v, err := time.Parse(layout, s); err == nil {
+			t.Time = v
+			return nil
+		}
 	}
-	s = s[1 : len(s)-1]
-	if v, err := time.Parse("2006-01-02 15:04:05 MST", s); err == nil {
-		t.Time = v.UTC()
-		return nil
-	}
-	v, err := time.Parse(time.RFC3339Nano, s)
+	v, err := time.Parse(time.RFC3339, s)
 	t.Time = v
 	return err
 }

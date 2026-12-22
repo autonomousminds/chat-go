@@ -21,7 +21,7 @@ func (a *Adapter) verifyAction(ctx context.Context, threadID, userID string, act
 	}
 	var stored storedControls
 	if raw == nil || json.Unmarshal(raw, &stored) != nil || !stored.valid() {
-		return "Unknown or expired card action", nil
+		return "Unknown or expired card action", nil //nolint:nilerr // an unreadable record allows nothing
 	}
 	allowed := slices.ContainsFunc(stored.Controls, func(c storedControl) bool {
 		if c.ActionID != act.ActionID {
@@ -95,7 +95,7 @@ type storedControl struct {
 	Kind          string   `json:"kind"` // "button" or "select"
 	ActionID      string   `json:"actionId"`
 	Value         string   `json:"value,omitempty"`
-	AllowedValues []string `json:"allowedValues,omitempty"`
+	AllowedValues []string `json:"allowedValues,omitzero"`
 }
 
 func (s *storedControls) collect(children []card.Child) {
@@ -142,7 +142,7 @@ func (s *storedControls) valid() bool {
 		return false
 	}
 	for _, c := range s.Controls {
-		if c.ActionID == "" || (c.Kind != "button" && c.Kind != "select") {
+		if c.Kind != "button" && c.Kind != "select" {
 			return false
 		}
 	}

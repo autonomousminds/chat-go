@@ -12,6 +12,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // maxResponseSize caps how much of an API response is read.
@@ -24,13 +25,20 @@ const maxResponseSize = 16 << 20
 //
 // See https://linear.app/developers/graphql.
 func (a *Adapter) GraphQL(ctx context.Context, query string, variables map[string]any, out any) error {
+	return retry.Do(ctx, func(ctx context.Context) error {
+		return a.authorized(ctx, query, variables, out)
+	})
+}
+
+// authorized sends one request, or a second when its token was refused.
+func (a *Adapter) authorized(ctx context.Context, query string, variables map[string]any, out any) error {
 	cred, err := a.credentials(ctx)
 	if err != nil {
 		return err
 	}
 	err = a.graphQL(ctx, cred, query, variables, out)
 	var api *APIError
-	if a.cfg.ClientCredentials != nil && errors.As(err, &api) && api.StatusCode == http.StatusUnauthorized && cred.renewable {
+	if cred.renewable && errors.As(err, &api) && api.StatusCode == http.StatusUnauthorized {
 		// A client credentials token can be revoked before it expires.
 		if _, err := a.clientCredentialsToken(ctx, true); err != nil {
 			return err
@@ -61,12 +69,12 @@ func (a *Adapter) graphQL(ctx context.Context, cred credential, query string, va
 	req.Header.Set("Authorization", cred.header())
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("linear: %w", err)
+		return &unansweredError{fmt.Errorf("linear: %w", err)}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
 	if err != nil {
-		return fmt.Errorf("linear: reading response: %w", err)
+		return &unansweredError{fmt.Errorf("linear: reading response: %w", err)}
 	}
 	var result struct {
 		Data   json.RawMessage `json:"data"`
@@ -90,13 +98,16 @@ func (a *Adapter) graphQL(ctx context.Context, cred credential, query string, va
 		if resp.StatusCode == http.StatusOK {
 			api.Message = "invalid response: " + jsonErr.Error()
 		}
+		if resp.StatusCode == http.StatusOK || resp.StatusCode >= 500 {
+			return &unansweredError{api}
+		}
 		return rateLimited(resp, api)
 	}
 	if out == nil {
 		return nil
 	}
 	if err := json.Unmarshal(result.Data, out); err != nil {
-		return fmt.Errorf("linear: decoding response: %w", err)
+		return &unansweredError{fmt.Errorf("linear: decoding response: %w", err)}
 	}
 	return nil
 }
@@ -106,19 +117,20 @@ func (a *Adapter) graphQL(ctx context.Context, cred credential, query string, va
 //
 // See https://linear.app/developers/rate-limiting.
 func rateLimited(resp *http.Response, api *APIError) error {
-	if api.Code != "RATELIMITED" && resp.StatusCode != http.StatusTooManyRequests {
+	if api.Code != "RATELIMITED" && api.Type != "ratelimited" && resp.StatusCode != http.StatusTooManyRequests {
 		return api
 	}
+	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s >= 0 {
+		return &chat.RateLimitError{RetryAfter: time.Duration(s) * time.Second, Err: api}
+	}
+	// Any of the limits may be the one that was reached.
 	var wait time.Duration
 	for _, h := range []string{"X-RateLimit-Requests-Reset", "X-RateLimit-Complexity-Reset", "X-RateLimit-Endpoint-Requests-Reset"} {
 		if ms, err := strconv.ParseInt(resp.Header.Get(h), 10, 64); err == nil {
 			wait = max(wait, time.Until(time.UnixMilli(ms)))
 		}
 	}
-	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && wait == 0 {
-		wait = time.Duration(s) * time.Second
-	}
-	return &chat.RateLimitError{RetryAfter: max(wait, 0), Err: api}
+	return &chat.RateLimitError{RetryAfter: wait, Err: api}
 }
 
 // credential is how one API call authenticates.
@@ -146,6 +158,8 @@ type identity struct {
 type tenant struct {
 	identity
 	token string
+	// expiresAt is when token expires; zero when it does not.
+	expiresAt time.Time
 }
 
 type tenantKey struct{}
@@ -162,6 +176,14 @@ func tenantFrom(ctx context.Context) (tenant, bool) {
 // credentials returns the credential for a call made with ctx.
 func (a *Adapter) credentials(ctx context.Context) (credential, error) {
 	if t, ok := tenantFrom(ctx); ok && t.token != "" {
+		if a.expiring(t.expiresAt) {
+			// The work has outlived the token it started with.
+			ctx, err := a.ForOrganization(ctx, t.organizationID)
+			if err != nil {
+				return credential{}, err
+			}
+			t, _ = tenantFrom(ctx)
+		}
 		return credential{token: t.token}, nil
 	}
 	switch {

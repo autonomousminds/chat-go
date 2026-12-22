@@ -17,10 +17,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/jwt"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -156,6 +158,47 @@ func TestSyncHandsOffTheNewestEmailOfAConversation(t *testing.T) {
 	}
 }
 
+// Ann's email is being answered when Bob's, in the same conversation, is
+// queued behind it.
+func TestQueuedEmailIsAnsweredToItsSender(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		raw  bool // whether the queued message kept its Raw
+	}{{"in memory", true}, {"from the state store", false}} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, nil, func(c *chat.Config) { c.Concurrency.Strategy = chat.Queue })
+			b.api.addEmail("m1", "t1", []string{"Label_1"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "", "first")
+			b.api.addEmail("m2", "t1", []string{"Label_1"}, "Message-ID: <m2@example.com>", "From: bob@example.com", "", "second")
+			deliver := func(id string, raw bool) {
+				m, err := b.adapter.loadMessage(t.Context(), id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.IsMention, m.MentionChecked = true, true
+				if !raw {
+					m.Raw = nil
+				}
+				b.adapter.host.ProcessMessage(t.Context(), b.adapter, m.ThreadID, m)
+			}
+			b.chat.OnMention(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+				if m.Text == "first" {
+					deliver("m2", tt.raw)
+				}
+				_, err := th.Post(ctx, chat.Text("Re "+m.Text))
+				return err
+			})
+			deliver("m1", true)
+			var got []string
+			for _, s := range b.api.sent() {
+				got = append(got, s.Email.To[0].Address+" "+strings.TrimSpace(s.Email.Text))
+			}
+			if want := []string{"ann@example.com Re first", "bob@example.com Re second"}; !slices.Equal(got, want) {
+				t.Errorf("sent %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestSyncRechecksTheLabel(t *testing.T) {
 	b := newTestBot(t, nil)
 	var got int
@@ -237,6 +280,122 @@ func TestSyncNeedsACursorAndTheLock(t *testing.T) {
 	}
 }
 
+func TestSyncKeepsItsLockSafe(t *testing.T) {
+	// A sync whose first API call takes as long as call does.
+	run := func(t *testing.T, store *lockStore, call func(ctx context.Context) error) error {
+		cfg := testConfig("https://gmail.test")
+		cfg.HTTPClient = &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+			if err := call(r.Context()); err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"historyId":"200"}`)), Header: http.Header{}, Request: r}, nil
+		})}
+		a := New(cfg)
+		if err := a.Initialize(t.Context(), stubHost{store: store}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Set(t.Context(), a.syncKey("cursor"), jsonString("100"), 0); err != nil {
+			t.Fatal(err)
+		}
+		return a.Sync(t.Context())
+	}
+	slow := func(ctx context.Context) error {
+		select {
+		case <-time.After(2 * time.Minute):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	for name, extend := range map[string]func(ctx context.Context) (bool, error){
+		"lost":       func(context.Context) (bool, error) { return false, nil },
+		"store down": func(context.Context) (bool, error) { return false, errors.New("store down") },
+		"store hangs": func(ctx context.Context) (bool, error) {
+			<-ctx.Done()
+			return false, ctx.Err()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				if err := run(t, &lockStore{Store: memory.New(), extend: extend}, slow); !errors.Is(err, ErrLeaseLost) {
+					t.Errorf("Sync = %v, want ErrLeaseLost", err)
+				}
+				if d := time.Since(start); d >= syncLockTTL {
+					t.Errorf("stopped after %v, when the lock had lapsed", d)
+				}
+			})
+		})
+	}
+	t.Run("kept", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			if err := run(t, &lockStore{Store: memory.New()}, slow); err != nil {
+				t.Errorf("Sync = %v", err)
+			}
+		})
+	})
+	t.Run("panic", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := &lockStore{Store: memory.New()}
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Error("the panic was swallowed")
+					}
+				}()
+				cfg := testConfig("")
+				cfg.Token = TokenFunc(func(context.Context) (string, error) { panic("bug") })
+				a := New(cfg)
+				if err := a.Initialize(t.Context(), stubHost{store: store}); err != nil {
+					t.Fatal(err)
+				}
+				_ = store.Set(t.Context(), a.syncKey("cursor"), jsonString("100"), 0)
+				_ = a.Sync(t.Context())
+			}()
+			if lock, err := store.AcquireLock(t.Context(), New(testConfig("")).syncKey(""), time.Minute); err != nil || lock == nil {
+				t.Errorf("the lock is still held after a panic: %v", err)
+			}
+		})
+	})
+}
+
+func TestSyncRefusesAMissingCursor(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.seedCursor(t, "100")
+	b.api.history = []History{{HistoryID: ""}}
+	if err := b.adapter.Sync(t.Context()); err == nil {
+		t.Error("a history page without an ID was accepted")
+	}
+	b.api.historyStatus = http.StatusNotFound
+	b.api.profile.HistoryID = ""
+	if err := b.adapter.Sync(t.Context()); err == nil {
+		t.Error("a profile without a history ID was accepted")
+	}
+	b.api.watch.HistoryID = ""
+	b.api.profile.HistoryID = "1"
+	if _, err := b.adapter.Watch(t.Context()); err == nil {
+		t.Error("a watch without a history ID was accepted")
+	}
+	if got := b.state(t, "cursor"); got != `"100"` {
+		t.Errorf("cursor %s, want the saved one", got)
+	}
+}
+
+func TestWebhookFinishesWithoutTheClient(t *testing.T) {
+	// Pub/Sub hangs up at its deadline, 10 seconds by default. A sync that
+	// takes longer must still end, or each retry would start it over.
+	b := newTestBot(t, func(c *Config) { c.VerifyRequest = func(*http.Request, []byte) error { return nil } })
+	b.seedCursor(t, "100")
+	b.api.history = []History{{HistoryID: "101"}}
+	ctx, hangUp := context.WithCancel(t.Context())
+	hangUp()
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/webhooks/gmail", strings.NewReader(pushBody("projects/acme/subscriptions/gmail", "agent@example.com", 101)))
+	b.adapter.ServeHTTP(httptest.NewRecorder(), r)
+	if got := b.state(t, "cursor"); got != `"101"` {
+		t.Errorf("cursor %s, want 101", got)
+	}
+}
+
 func TestWebhook(t *testing.T) {
 	b := newTestBot(t, nil)
 	b.seedCursor(t, "100")
@@ -275,9 +434,17 @@ func TestWebhook(t *testing.T) {
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Errorf("GET: %d", w.Code)
 	}
+	// Authorization schemes match in any case.
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/gmail", strings.NewReader(push))
+	r.Header.Set("Authorization", "bearer "+b.idToken(t, nil))
+	w = httptest.NewRecorder()
+	b.chat.Webhook("gmail").ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("lower-case scheme: %d", w.Code)
+	}
 	// A failed synchronization asks Pub/Sub to retry.
 	b.api.historyStatus = http.StatusInternalServerError
-	r := httptest.NewRequest(http.MethodPost, "/webhooks/gmail", strings.NewReader(push))
+	r = httptest.NewRequest(http.MethodPost, "/webhooks/gmail", strings.NewReader(push))
 	r.Header.Set("Authorization", "Bearer "+b.idToken(t, nil))
 	w = httptest.NewRecorder()
 	b.chat.Webhook("gmail").ServeHTTP(w, r)
@@ -393,6 +560,11 @@ func TestStreamSendsOnce(t *testing.T) {
 	if _, err := b.adapter.Stream(t.Context(), th, failing, chat.StreamOptions{}); err == nil {
 		t.Error("a failed stream was sent")
 	}
+	// A stream without text, such as one of tool calls only, is not an email.
+	blank := func(yield func(chat.StreamChunk, error) bool) { yield(chat.TextChunk(" \n"), nil) }
+	if _, err := b.adapter.Stream(t.Context(), th, blank, chat.StreamOptions{}); err != nil {
+		t.Errorf("blank stream: %v", err)
+	}
 	if sent := b.api.sent(); len(sent) != 1 || strings.TrimSpace(sent[0].Email.Text) != "Part one, part two." {
 		t.Errorf("sent %+v", sent)
 	}
@@ -454,6 +626,16 @@ func TestAttachmentsAreRestoredFromGmail(t *testing.T) {
 	if data := readAll(t, restored); data != "%PDF" {
 		t.Errorf("restored %q", data)
 	}
+	// An index saved when another part counted as an attachment too.
+	old := att
+	old.FetchMetadata = map[string]string{"mailbox": "agent@example.com", "messageId": "m1", "index": "1"}
+	if data := readAll(t, b.adapter.RehydrateAttachment(old)); data != "%PDF" {
+		t.Errorf("restored %q by name", data)
+	}
+	old.Name, old.FetchMetadata["index"] = "notes.txt", "0"
+	if _, err := b.adapter.RehydrateAttachment(old).Fetch(t.Context()); err == nil {
+		t.Error("another file was returned as notes.txt")
+	}
 	att.FetchMetadata = map[string]string{"mailbox": "other@example.com", "messageId": "m1", "index": "0"}
 	if _, err := b.adapter.RehydrateAttachment(att).Fetch(t.Context()); !errors.Is(err, ErrOtherMailbox) {
 		t.Errorf("other mailbox: %v", err)
@@ -464,7 +646,7 @@ func TestErrors(t *testing.T) {
 	b := newTestBot(t, nil)
 	b.api.historyStatus = http.StatusTooManyRequests
 	b.api.retryAfter = "9"
-	_, err := b.adapter.Client().History(t.Context(), HistoryOptions{StartHistoryID: "1"})
+	_, err := b.adapter.Client().History(oneshot.Context(t.Context()), HistoryOptions{StartHistoryID: "1"})
 	var rl *chat.RateLimitError
 	if !errors.As(err, &rl) || rl.RetryAfter != 9*time.Second {
 		t.Errorf("rate limit: %v", err)
@@ -492,6 +674,61 @@ func TestErrors(t *testing.T) {
 	}
 }
 
+func TestTokenRefreshWaitsNoLongerThanTheCaller(t *testing.T) {
+	started, finish := make(chan struct{}), make(chan struct{})
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-finish
+		_, _ = io.WriteString(w, `{"access_token":"at","expires_in":3600}`)
+	}))
+	t.Cleanup(tokens.Close)
+	src := RefreshTokenSource(OAuthConfig{ClientID: "c", ClientSecret: "s", RefreshToken: "r", TokenURL: tokens.URL})
+	first := make(chan error, 1)
+	go func() {
+		_, err := src.Token(context.Background())
+		first <- err
+	}()
+	<-started
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	second := make(chan error, 1)
+	go func() {
+		_, err := src.Token(ctx)
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("canceled caller: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("a canceled caller waited for another caller's refresh")
+	}
+	close(finish)
+	if err := <-first; err != nil {
+		t.Error(err)
+	}
+}
+
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	var followed bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		followed = true
+		_, _ = io.WriteString(w, `{"id":"x","threadId":"y","access_token":"at","expires_in":3600}`)
+	}))
+	t.Cleanup(other.Close)
+	api := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+	t.Cleanup(api.Close)
+	c := &Client{Mailbox: "agent@example.com", Token: StaticToken("t"), BaseURL: api.URL}
+	if _, err := c.Send(t.Context(), Outgoing{To: []Address{{Address: "a@example.com"}}, Text: "secret"}); err == nil || followed {
+		t.Errorf("an email followed a redirect: %v", err)
+	}
+	src := RefreshTokenSource(OAuthConfig{ClientID: "c", ClientSecret: "s", RefreshToken: "r", TokenURL: api.URL})
+	if _, err := src.Token(t.Context()); err == nil || followed {
+		t.Errorf("the client secret followed a redirect: %v", err)
+	}
+}
+
 type testBot struct {
 	chat    *chat.Chat
 	adapter *Adapter
@@ -514,7 +751,7 @@ func testConfig(apiURL string) Config {
 	}
 }
 
-func newTestBot(t *testing.T, configure func(*Config)) *testBot {
+func newTestBot(t *testing.T, configure func(*Config), opts ...func(*chat.Config)) *testBot {
 	t.Helper()
 	api := newFakeGmail(t)
 	cfg := testConfig(api.srv.URL + "/gmail/v1")
@@ -530,14 +767,18 @@ func newTestBot(t *testing.T, configure func(*Config)) *testBot {
 	store := memory.New()
 	logs := &strings.Builder{}
 	var logMu sync.Mutex
-	c, err := chat.New(t.Context(), chat.Config{
+	chatCfg := chat.Config{
 		UserName: "agent",
 		Adapters: []chat.Adapter{a},
 		State:    store,
 		Go:       func(task func()) { task() },
 		Logger:   slog.New(slog.NewTextHandler(lockedWriter{logs, &logMu}, nil)),
 		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
-	})
+	}
+	for _, opt := range opts {
+		opt(&chatCfg)
+	}
+	c, err := chat.New(t.Context(), chatCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -595,6 +836,31 @@ func pushBody(subscription, mailbox string, historyID int) string {
 	data := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, `{"emailAddress":%q,"historyId":%d}`, mailbox, historyID))
 	return fmt.Sprintf(`{"subscription":%q,"message":{"messageId":"m-1","data":%q,"publishTime":"2026-12-21T10:00:00Z"}}`, subscription, data)
 }
+
+// stubHost is a Host for tests that need only its state store.
+type stubHost struct {
+	chat.Host
+	store chat.StateStore
+}
+
+func (h stubHost) State() chat.StateStore { return h.store }
+
+// lockStore is a store whose ExtendLock is extend, when set.
+type lockStore struct {
+	*memory.Store
+	extend func(ctx context.Context) (bool, error)
+}
+
+func (s *lockStore) ExtendLock(ctx context.Context, lock *chat.Lock, ttl time.Duration) (bool, error) {
+	if s.extend != nil {
+		return s.extend(ctx)
+	}
+	return s.Store.ExtendLock(ctx, lock, ttl)
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 type staticKeys map[string]*rsa.PublicKey
 

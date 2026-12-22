@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"regexp"
 	"strconv"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -28,7 +29,7 @@ func (a *Adapter) message(raw *RawMessage, id string) *chat.Message {
 		// turns a comment into a thread, and the API has no edit time, so
 		// edits cannot be told.
 		Metadata:       chat.MessageMetadata{DateSent: raw.Note.CreatedAt.Time},
-		IsMention:      mdcard.MentionsUser(formatted, a.UserName(), ""),
+		IsMention:      mdcard.MentionsGitLabUser(formatted, a.UserName()),
 		MentionChecked: true,
 	}
 }
@@ -57,7 +58,7 @@ func (a *Adapter) author(u User) chat.Author {
 var awardNames = map[chat.Emoji]string{
 	"thumbs_up": "thumbsup", "thumbs_down": "thumbsdown", "facepalm": "face_palm",
 	"hug": "hugging", "medal": "first_place", "memo": "pencil", "email": "e-mail",
-	"rain": "cloud_rain",
+	"rain": "cloud_rain", "thinking": "thinking", "green_circle": "green_circle", "yellow_circle": "yellow_circle",
 }
 
 // emojiOfAward is awardNames reversed.
@@ -81,8 +82,17 @@ func (a *Adapter) awardName(e chat.Emoji) string {
 	return a.emoji.Slack(e)
 }
 
-// fromAward is the emoji of a GitLab award name.
+// skinTone ends the award name of an emoji with a skin tone.
+var skinTone = regexp.MustCompile(`_tone[1-5]$`)
+
+// fromAward is the emoji of a GitLab award name. A skin tone is dropped, so
+// that a handler for thumbs up sees every thumb.
 func (a *Adapter) fromAward(name string) chat.Emoji {
+	if base := skinTone.ReplaceAllString(name, ""); base != name {
+		if e := a.fromAward(base); a.emoji.Unicode(e) != string(e) {
+			return e
+		}
+	}
 	if e, ok := emojiOfAward[name]; ok {
 		return e
 	}

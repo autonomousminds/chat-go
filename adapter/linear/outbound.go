@@ -2,6 +2,7 @@ package linear
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -28,7 +29,7 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 		if err != nil {
 			return nil, err
 		}
-		return a.sentActivity(ctx, t, threadID, act)
+		return a.sentActivity(ctx, t, threadID, act), nil
 	}
 	if strings.TrimSpace(body) == "" {
 		return nil, ErrEmptyComment
@@ -117,8 +118,24 @@ func (a *Adapter) AddReaction(ctx context.Context, threadID, messageID string, e
 	if err := a.checkInThread(ctx, t, threadID, messageID); err != nil {
 		return err
 	}
+	var resp struct {
+		ReactionCreate struct {
+			Success  bool `json:"success"`
+			Reaction struct {
+				Emoji string `json:"emoji"`
+			} `json:"reaction"`
+		} `json:"reactionCreate"`
+	}
 	input := map[string]any{"commentId": messageID, "emoji": a.reaction(e)}
-	return a.mutate(ctx, "reactionCreate", `mutation ChatReactionCreate($input: ReactionCreateInput!) { reactionCreate(input: $input) { success } }`, map[string]any{"input": input})
+	err = a.GraphQL(ctx, `mutation ChatReactionCreate($input: ReactionCreateInput!) { reactionCreate(input: $input) { success reaction { emoji } } }`, map[string]any{"input": input}, &resp)
+	if err != nil {
+		return err
+	}
+	if !resp.ReactionCreate.Success {
+		return errors.New("linear: reactionCreate failed")
+	}
+	a.reactionNames.Store(e, resp.ReactionCreate.Reaction.Emoji)
+	return nil
 }
 
 // RemoveReaction implements chat.Adapter: it removes the bot's reaction
@@ -132,13 +149,30 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string
 	if err != nil {
 		return err
 	}
-	bot, want := a.identityOf(ctx).botUserID, a.reaction(e)
+	bot, sent := a.identityOf(ctx).botUserID, a.reaction(e)
+	if bot == "" {
+		return errors.New("linear: cannot tell the bot's reactions: its user is not known")
+	}
+	stored, _ := a.reactionNames.Load(e)
+	id := ""
 	for _, r := range c.Reactions {
-		if r.User.id() == bot && (r.Emoji == want || a.fromReaction(r.Emoji) == e) {
-			return a.mutate(ctx, "reactionDelete", `mutation ChatReactionDelete($id: String!) { reactionDelete(id: $id) { success } }`, map[string]any{"id": r.ID})
+		if r.User.id() != bot {
+			continue
+		}
+		if r.Emoji == sent || r.Emoji == stored {
+			id = r.ID
+			break
+		}
+		// Several reactions can stand for one emoji: the exact one is
+		// better.
+		if id == "" && a.fromReaction(r.Emoji) == a.fromReaction(sent) {
+			id = r.ID
 		}
 	}
-	return nil
+	if id == "" {
+		return nil
+	}
+	return a.mutate(ctx, "reactionDelete", `mutation ChatReactionDelete($id: String!) { reactionDelete(id: $id) { success } }`, map[string]any{"id": id})
 }
 
 // render is a message's comment body.
@@ -176,17 +210,13 @@ func (a *Adapter) sentComment(ctx context.Context, c *Comment, t ThreadID, threa
 
 // sentActivity is the sent message of an activity the bot created: its
 // comment, when Linear made one, or the activity itself.
-func (a *Adapter) sentActivity(ctx context.Context, t ThreadID, threadID string, act *AgentActivity) (*chat.SentMessage, error) {
+func (a *Adapter) sentActivity(ctx context.Context, t ThreadID, threadID string, act *AgentActivity) *chat.SentMessage {
 	if c := act.SourceComment; c != nil {
-		raw, err := a.commentRaw(ctx, c, t.IssueID, t.AgentSessionID)
-		if err != nil {
-			return nil, err
-		}
-		return &chat.SentMessage{ID: c.ID, ThreadID: threadID, Raw: raw}, nil
+		return &chat.SentMessage{ID: c.ID, ThreadID: threadID, Raw: a.commentRaw(ctx, c, t.IssueID, t.AgentSessionID)}
 	}
 	raw := a.activityRaw(ctx, act, t.IssueID, t.AgentSessionID, "")
 	raw.Comment.User = a.botActor(ctx)
-	return &chat.SentMessage{ID: act.ID, ThreadID: threadID, Raw: raw}, nil
+	return &chat.SentMessage{ID: act.ID, ThreadID: threadID, Raw: raw}
 }
 
 // createActivity adds an activity to an agent session. An ephemeral one is

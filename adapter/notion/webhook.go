@@ -22,6 +22,8 @@ const (
 	// dedupeTTL is how long an event ID is remembered, to drop Notion's
 	// retries of an event already handled.
 	dedupeTTL = 24 * time.Hour
+	// releaseTimeout bounds how long releasing a failed event may take.
+	releaseTimeout = 5 * time.Second
 )
 
 // ServeHTTP implements http.Handler for the webhook. It answers the
@@ -37,9 +39,13 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize+1))
 	if err != nil {
 		http.Error(w, "reading body", http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxWebhookSize {
+		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	var envelope map[string]json.RawMessage
@@ -70,8 +76,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	var failed error
-	for _, ev := range events(envelope, body) {
+	evs, failed := events(envelope, body)
+	for _, ev := range evs {
 		if err := a.handleEvent(ctx, host, ev); err != nil {
 			failed = errors.Join(failed, err)
 		}
@@ -112,22 +118,27 @@ func (a *Adapter) validSignature(sig string, body []byte) bool {
 }
 
 // events returns the events of a request: one event, or a batch under
-// "events".
-func events(envelope map[string]json.RawMessage, body []byte) []*WebhookEvent {
-	var raws []json.RawMessage
+// "events". The error is for those that cannot be decoded; the others are
+// returned with it. Objects without an ID or a type are not events and are
+// left out.
+func events(envelope map[string]json.RawMessage, body []byte) ([]*WebhookEvent, error) {
+	raws := []json.RawMessage{body}
 	if batch, ok := envelope["events"]; ok {
-		_ = json.Unmarshal(batch, &raws)
-	} else {
-		raws = []json.RawMessage{body}
+		if err := json.Unmarshal(batch, &raws); err != nil {
+			return nil, fmt.Errorf("notion: decoding events: %w", err)
+		}
 	}
 	var out []*WebhookEvent
+	var failed error
 	for _, raw := range raws {
 		var ev WebhookEvent
-		if json.Unmarshal(raw, &ev) == nil && ev.ID != "" && ev.Type != "" {
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			failed = errors.Join(failed, fmt.Errorf("notion: decoding an event: %w", err))
+		} else if ev.ID != "" && ev.Type != "" {
 			out = append(out, &ev)
 		}
 	}
-	return out
+	return out, failed
 }
 
 // handleEvent handles one event unless it was handled before.
@@ -145,11 +156,14 @@ func (a *Adapter) handleEvent(ctx context.Context, host chat.Host, ev *WebhookEv
 	}
 	err = a.onCommentCreated(ctx, host, ev)
 	if errors.Is(err, ErrNotInThread) {
-		// The comment was deleted or resolved before it could be read.
+		host.Logger().InfoContext(ctx, "notion: dropping the event of a comment that is gone or out of reach", "event", ev.ID, "comment", ev.Entity.ID)
 		return nil
 	}
 	if err != nil {
-		// Let Notion's retry handle it again.
+		// Let Notion's retry handle it again, even when this request was
+		// cancelled.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+		defer cancel()
 		if derr := host.State().Delete(ctx, key); derr != nil {
 			err = errors.Join(err, derr)
 		}
@@ -173,7 +187,7 @@ func (a *Adapter) onCommentCreated(ctx context.Context, host chat.Host, ev *Webh
 	if err != nil {
 		return err
 	}
-	if err := a.rememberDiscussion(ctx, c.DiscussionID, page); err != nil {
+	if err := a.rememberDiscussion(ctx, c, page); err != nil {
 		return err
 	}
 	thread := ThreadID{PageID: page, DiscussionID: c.DiscussionID}.String()

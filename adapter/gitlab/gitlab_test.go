@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"log/slog"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -22,6 +24,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -116,6 +119,78 @@ func TestWebhookVerification(t *testing.T) {
 	}
 }
 
+func TestVerifyWebhookReplacesTheTokens(t *testing.T) {
+	b := newTestBot(t, Config{SecretToken: "s3cret", VerifyWebhook: func(r *http.Request, body []byte) error {
+		if again, err := io.ReadAll(r.Body); err != nil || string(again) != string(body) {
+			t.Errorf("request body %.20q, %v", again, err)
+		}
+		if r.Header.Get("X-Proxy") != "ok" {
+			return errors.New("not from the proxy")
+		}
+		return nil
+	}})
+	body := noteHook(10, "hi", "Issue")
+	if w := b.serve(body, http.Header{"X-Proxy": {"ok"}}); w.Code != http.StatusOK {
+		t.Errorf("accepted request: status %d", w.Code)
+	}
+	if w := b.serve(body, http.Header{"X-Gitlab-Token": {"s3cret"}}); w.Code != http.StatusUnauthorized {
+		t.Errorf("refused request: status %d", w.Code)
+	}
+}
+
+func TestWebhookPayloadsOfOtherShapes(t *testing.T) {
+	b := newTestBot(t, Config{SecretToken: "s3cret"})
+	tests := []struct {
+		name, event, body string
+		want              int
+	}{
+		{"unsupported event with other field types", "Pipeline Hook", `{"object_kind":"pipeline","object_attributes":{"id":"1","created_at":"soon"},"user":[]}`, http.StatusOK},
+		{"null", "Note Hook", `null`, http.StatusOK},
+		{"no attributes", "Note Hook", `{"object_kind":"note","project_id":42}`, http.StatusOK},
+		{"confidential note event", "Confidential Note Hook", string(noteHook(10, "hi", "Issue")), http.StatusOK},
+		{"too large", "Note Hook", `{"object_kind":"note","x":"` + strings.Repeat("a", maxWebhookSize) + `"}`, http.StatusRequestEntityTooLarge},
+	}
+	for _, tt := range tests {
+		r := httptest.NewRequest(http.MethodPost, "/gitlab", strings.NewReader(tt.body))
+		r.Header.Set("X-Gitlab-Token", "s3cret")
+		r.Header.Set("X-Gitlab-Event", tt.event)
+		w := httptest.NewRecorder()
+		b.adapter.ServeHTTP(w, r)
+		if w.Code != tt.want {
+			t.Errorf("%s: status %d, want %d", tt.name, w.Code, tt.want)
+		}
+	}
+}
+
+func TestTimeUnmarshalJSON(t *testing.T) {
+	want := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	for _, s := range []string{
+		`"2026-12-21T10:00:00Z"`,
+		`"2026-12-21T10:00:00.000Z"`,
+		`"2026-12-21T11:00:00.000+01:00"`,
+		`"2026-12-21 10:00:00 UTC"`,
+		`"2026-12-21 11:00:00 +0100"`, // an instance with another time zone
+		`"2026-12-21 11:00:00 \u002b0100"`,
+	} {
+		var got Time
+		if err := json.Unmarshal([]byte(s), &got); err != nil || !got.Equal(want) {
+			t.Errorf("%s reads as %v, %v", s, got, err)
+		}
+	}
+	for _, s := range []string{`null`, `""`} {
+		var got Time
+		if err := json.Unmarshal([]byte(s), &got); err != nil || !got.IsZero() {
+			t.Errorf("%s reads as %v, %v", s, got, err)
+		}
+	}
+	for _, s := range []string{`"soon"`, `7`, `"2026-12-21 10:00:00 CET"`} {
+		var got Time
+		if err := json.Unmarshal([]byte(s), &got); err == nil {
+			t.Errorf("%s reads as %v, want an error", s, got)
+		}
+	}
+}
+
 func TestCommentsGoToTheirDiscussion(t *testing.T) {
 	b := newTestBot(t, Config{SecretToken: "s3cret"})
 	var got []*chat.Message
@@ -142,6 +217,34 @@ func TestCommentsGoToTheirDiscussion(t *testing.T) {
 	posts := b.api.callsTo("POST", "/projects/42/merge_requests/7/discussions/abc123/notes")
 	if len(posts) != 1 || posts[0].JSON["body"] != "See !12 and #3 🚀" || posts[0].Auth != "Bearer tok" {
 		t.Errorf("posts %+v", posts)
+	}
+}
+
+func TestMentions(t *testing.T) {
+	b := newTestBot(t, Config{})
+	tests := []struct {
+		body string
+		want bool
+	}{
+		{"@review-bot please", true},
+		{"@Review-Bot please", true},
+		{"run `@review-bot review`", false},
+		{"```\n@review-bot review\n```", false},
+		{"> @review-bot review", false},
+		{"mail jane@review-bot.com", false},
+		{"@review-bot-2 please", false},
+		{"@review-bot.smith please", false},
+		{"@review-bot/backend please", false},
+		{"Thanks  \n@review-bot", true},
+		{"x<br>@review-bot", true},
+		{"@review-bot " + strings.Repeat("a", 20_000), true},
+		{"```\n" + strings.Repeat("log line\n", 3000) + "@review-bot review\n```", false},
+	}
+	for _, tt := range tests {
+		m := b.adapter.ParseRaw(&RawMessage{Note: Note{ID: 1, Body: tt.body}})
+		if m.IsMention != tt.want {
+			t.Errorf("%.40q: IsMention = %v", tt.body, m.IsMention)
+		}
 	}
 }
 
@@ -187,13 +290,47 @@ func TestCommentsWaitForTheBotsIdentity(t *testing.T) {
 		t.Fatal("delivered while the bot could not tell its own comments")
 	}
 	// After the cooldown GET /user is tried again, and works.
-	b.api.mu.Lock()
-	b.api.userFails = false
-	b.api.mu.Unlock()
+	b.api.setUserFails(false)
 	b.adapter.now = func() time.Time { return time.Now().Add(time.Minute) }
 	b.mustDeliver(noteHook(11, "@review-bot hi", "MergeRequest"))
 	if handled != 1 || b.adapter.BotUserID() != "99" {
 		t.Errorf("handled %d, bot %q", handled, b.adapter.BotUserID())
+	}
+}
+
+func TestUserNameIsLearntAfterTheID(t *testing.T) {
+	// GET /user failed at start, and the ID came from the configuration or
+	// from the bot's first comment.
+	for name, cfg := range map[string]Config{"configured ID": {BotUserID: 99}, "ID from a comment": {}} {
+		b := newTestBot(t, cfg, func(f *fakeGitLab) { f.userFails = true })
+		if cfg.BotUserID == 0 {
+			if _, err := b.adapter.PostMessage(t.Context(), "gitlab:42:issue:3", chat.Text("hi")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.api.setUserFails(false)
+		b.adapter.now = func() time.Time { return time.Now().Add(time.Minute) }
+		mentioned := 0
+		b.chat.OnMention(func(context.Context, *chat.Thread, *chat.Message) error { mentioned++; return nil })
+		b.mustDeliver(noteHook(10, "@review-bot hi", "MergeRequest"))
+		if mentioned != 1 || b.adapter.UserName() != "review-bot" {
+			t.Errorf("%s: mentioned %d, user name %q", name, mentioned, b.adapter.UserName())
+		}
+	}
+}
+
+func TestCancelledWebhookDoesNotFailTheIdentityLookup(t *testing.T) {
+	b := newTestBot(t, Config{}, func(f *fakeGitLab) { f.userFails = true })
+	b.api.setUserFails(false)
+	b.adapter.now = func() time.Time { return time.Now().Add(time.Minute) }
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/gitlab", strings.NewReader(string(noteHook(10, "hi", "Issue"))))
+	r.Header.Set("X-Gitlab-Token", "s3cret")
+	r.Header.Set("X-Gitlab-Event", "Note Hook")
+	b.adapter.ServeHTTP(httptest.NewRecorder(), r)
+	if b.adapter.BotUserID() != "99" {
+		t.Error("the bot user was not looked up")
 	}
 }
 
@@ -207,9 +344,31 @@ func TestReactionEvents(t *testing.T) {
 	b.mustDeliver(emojiHook("award", "thumbsup", 500))
 	b.mustDeliver(emojiHook("revoke", "rocket", 500))
 	b.mustDeliver(emojiHook("award", "thumbsup", 99)) // the bot's own
-	want := []string{"gitlab:42:mr:7:abc123 10 thumbs_up true", "gitlab:42:mr:7:abc123 10 rocket false"}
+	for range 2 {                                     // GitLab repeats a webhook under the same ID
+		b.serve(emojiHook("award", "tada", 500), http.Header{"X-Gitlab-Token": {"s3cret"}, "Webhook-Id": {"w1"}})
+	}
+	want := []string{"gitlab:42:mr:7:abc123 10 thumbs_up true", "gitlab:42:mr:7:abc123 10 rocket false", "gitlab:42:mr:7:abc123 10 party true"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("reactions %q, want %q", got, want)
+	}
+}
+
+func TestReactionsToPrivateCommentsAreNotDelivered(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
+		t.Errorf("delivered %+v", e)
+		return nil
+	})
+	for _, change := range []func(map[string]any){
+		func(p map[string]any) { p["note"].(map[string]any)["internal"] = true },
+		func(p map[string]any) { p["issue"] = map[string]any{"iid": 3, "confidential": true} },
+		func(p map[string]any) { attrs(p)["awardable_type"] = "MergeRequest" },
+	} {
+		var p map[string]any
+		_ = json.Unmarshal(emojiHook("award", "eyes", 500), &p)
+		change(p)
+		body, _ := json.Marshal(p)
+		b.mustDeliver(body)
 	}
 }
 
@@ -232,6 +391,88 @@ func TestPostCardsAndFiles(t *testing.T) {
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), "gitlab:42:mr:7", chat.Markdown("  ")); !errors.Is(err, ErrEmptyComment) {
 		t.Errorf("empty comment: %v", err)
+	}
+}
+
+func TestRefusedPostUploadsNothing(t *testing.T) {
+	b := newTestBot(t, Config{})
+	_, err := b.adapter.PostMessage(t.Context(), "gitlab:42:mr:7", chat.PostableMessage{
+		Markdown:    "x",
+		Files:       []chat.FileUpload{{Filename: "a.txt", Data: []byte("A")}},
+		Attachments: []chat.Attachment{{URL: "https://example.com/a"}},
+	})
+	if !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("error %v", err)
+	}
+	if n := len(b.api.callsTo("POST", "/projects/42/uploads")); n != 0 {
+		t.Errorf("%d files uploaded for a refused message", n)
+	}
+}
+
+func TestEditMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	ctx, thread := t.Context(), "gitlab:42:mr:7:abc123"
+	sent, err := b.adapter.EditMessage(ctx, thread, "900", chat.PostableMessage{
+		Markdown: "Updated ~bug",
+		Files:    []chat.FileUpload{{Filename: "a.txt", MIMEType: "text/plain", Data: []byte("A")}},
+	})
+	if err != nil || sent.ID != "900" || sent.ThreadID != thread {
+		t.Fatalf("sent %+v, %v", sent, err)
+	}
+	puts := b.api.callsTo("PUT", "/projects/42/merge_requests/7/notes/900")
+	if len(puts) != 1 || puts[0].JSON["body"] != "Updated ~bug\n\n[a.txt](/uploads/a.txt)" {
+		t.Errorf("edits %+v", puts)
+	}
+	if up := b.api.callsTo("POST", "/projects/42/uploads"); len(up) != 1 || up[0].FileType != "text/plain" {
+		t.Errorf("uploads %+v", up)
+	}
+	if _, err := b.adapter.EditMessage(ctx, thread, "900", chat.PostableMessage{Markdown: "x", Attachments: []chat.Attachment{{URL: "u"}}}); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("edit with an attachment: %v", err)
+	}
+	if _, err := b.adapter.EditMessage(ctx, thread, "mr-7", chat.Text("x")); !errors.Is(err, ErrMessageID) {
+		t.Errorf("edit of a non-note: %v", err)
+	}
+}
+
+func TestQuickActionsPostNoComment(t *testing.T) {
+	b := newTestBot(t, Config{}, func(f *fakeGitLab) {
+		f.handle = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodPost && r.Method != http.MethodPut {
+				return false
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"commands_changes":{"state_event":"close"},"summary":["Closed this issue."]}`)
+			return true
+		}
+	})
+	if _, err := b.adapter.PostMessage(t.Context(), "gitlab:42:issue:3", chat.Text("/close")); !errors.Is(err, ErrNoComment) {
+		t.Errorf("post: %v", err)
+	}
+	if _, err := b.adapter.EditMessage(t.Context(), "gitlab:42:issue:3", "900", chat.Text("/close")); !errors.Is(err, ErrNoComment) {
+		t.Errorf("edit: %v", err)
+	}
+}
+
+func TestStream(t *testing.T) {
+	b := newTestBot(t, Config{})
+	chunks := func(texts ...string) iter.Seq2[chat.StreamChunk, error] {
+		return func(yield func(chat.StreamChunk, error) bool) {
+			for _, s := range texts {
+				if !yield(chat.TextChunk(s), nil) {
+					return
+				}
+			}
+		}
+	}
+	if _, err := b.adapter.Stream(t.Context(), "gitlab:42:mr:7", chunks("Fixes ~bug, ", "see !12"), chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	posts := b.api.callsTo("POST", "/projects/42/merge_requests/7/notes")
+	if len(posts) != 1 || posts[0].JSON["body"] != "Fixes ~bug, see !12" {
+		t.Errorf("posts %+v", posts)
+	}
+	if _, err := b.adapter.Stream(t.Context(), "gitlab:42:mr:7", chunks("  ", "\n"), chat.StreamOptions{}); !errors.Is(err, ErrEmptyComment) {
+		t.Errorf("empty stream: %v", err)
 	}
 }
 
@@ -283,6 +524,30 @@ func TestReactions(t *testing.T) {
 	}
 }
 
+func TestAwardNames(t *testing.T) {
+	a := New(Config{})
+	// want is the emoji's name in GitLab's own list.
+	for e, want := range map[chat.Emoji]string{
+		"thumbs_up": "thumbsup", "+1": "thumbsup", "thinking": "thinking", "thinking_face": "thinking",
+		"cry": "sob", "party": "tada", "hug": "hugging", "memo": "pencil", "facepalm": "face_palm",
+		"email": "e-mail", "medal": "first_place", "rain": "cloud_rain", "rocket": "rocket",
+		"green_circle": "green_circle", "yellow_circle": "yellow_circle", "blue_circle": "large_blue_circle",
+	} {
+		if got := a.awardName(e); got != want {
+			t.Errorf("awardName(%q) = %q, want %q", string(e), got, want)
+		}
+	}
+	for name, want := range map[string]chat.Emoji{
+		"thumbsup": "thumbs_up", "thinking": "thinking", "pencil": "memo", "hugging": "hug",
+		"green_circle": "green_circle", "yellow_circle": "yellow_circle", "partyparrot": "partyparrot",
+		"thumbsup_tone3": "thumbs_up", "wave_tone1": "wave", "ring_tone1": "ring_tone1",
+	} {
+		if got := a.fromAward(name); got != want {
+			t.Errorf("fromAward(%q) = %q, want %q", name, string(got), string(want))
+		}
+	}
+}
+
 func TestFetchMessages(t *testing.T) {
 	b := newTestBot(t, Config{SecretToken: "s3cret"})
 	ctx := t.Context()
@@ -310,6 +575,87 @@ func TestFetchMessages(t *testing.T) {
 	}
 }
 
+func TestFetchMessagesKeepsTheOrderOfEqualTimes(t *testing.T) {
+	// A submitted review makes all its comments at once.
+	b := newTestBot(t, Config{}, func(f *fakeGitLab) {
+		f.handle = func(w http.ResponseWriter, r *http.Request) bool {
+			if !strings.HasSuffix(r.URL.Path, "/notes") {
+				return false
+			}
+			_, _ = io.WriteString(w, "["+noteJSON(3, "10:00:00")+","+noteJSON(2, "10:00:00")+","+noteJSON(1, "09:00:00")+"]")
+			return true
+		}
+	})
+	page, err := b.adapter.FetchMessages(t.Context(), "gitlab:42:mr:7", chat.FetchOptions{})
+	if err != nil || ids(page) != "[1 2 3]" {
+		t.Errorf("messages %s, %v", ids(page), err)
+	}
+}
+
+func TestFetchMessagesSkipsPagesWithoutComments(t *testing.T) {
+	b := newTestBot(t, Config{}, func(f *fakeGitLab) {
+		f.handle = func(w http.ResponseWriter, r *http.Request) bool {
+			if !strings.HasSuffix(r.URL.Path, "/notes") {
+				return false
+			}
+			switch r.URL.Query().Get("page") {
+			case "", "1":
+				w.Header().Set("X-Next-Page", "2")
+				_, _ = io.WriteString(w, `[{"id":5,"body":"added 1 commit","system":true}]`)
+			case "2":
+				w.Header().Set("X-Next-Page", "3")
+				_, _ = io.WriteString(w, `[{"id":4,"body":"secret","internal":true}]`)
+			default:
+				_, _ = io.WriteString(w, "["+noteJSON(1, "09:00:00")+"]")
+			}
+			return true
+		}
+	})
+	page, err := b.adapter.FetchMessages(t.Context(), "gitlab:42:mr:7", chat.FetchOptions{Limit: 1})
+	if err != nil || ids(page) != "[1]" || page.NextCursor != "" {
+		t.Errorf("messages %s, cursor %q, %v", ids(page), page.NextCursor, err)
+	}
+}
+
+func TestFetchMessagesPagesThroughADiscussion(t *testing.T) {
+	b := newTestBot(t, Config{}, func(f *fakeGitLab) {
+		f.handle = func(w http.ResponseWriter, r *http.Request) bool {
+			if !strings.HasSuffix(r.URL.Path, "/discussions/abc123") {
+				return false
+			}
+			var notes []string
+			for i := 1; i <= 5; i++ {
+				notes = append(notes, noteJSON(i, fmt.Sprintf("10:00:0%d", i)))
+			}
+			_, _ = io.WriteString(w, `{"id":"abc123","notes":[`+strings.Join(notes, ",")+`]}`)
+			return true
+		}
+	})
+	for dir, want := range map[chat.FetchDirection]string{
+		chat.Backward: "[4 5] [2 3] [1]",
+		chat.Forward:  "[1 2] [3 4] [5]",
+	} {
+		var got []string
+		for cursor := ""; len(got) < 10; {
+			page, err := b.adapter.FetchMessages(t.Context(), "gitlab:42:mr:7:abc123", chat.FetchOptions{Limit: 2, Direction: dir, Cursor: cursor})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, ids(page))
+			if cursor = page.NextCursor; cursor == "" {
+				break
+			}
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("direction %d: pages %v, want %s", dir, got, want)
+		}
+	}
+	page, err := b.adapter.FetchMessages(t.Context(), "gitlab:42:mr:7:abc123", chat.FetchOptions{Cursor: strconv.Itoa(math.MaxInt)})
+	if err != nil || len(page.Messages) != 0 || page.NextCursor != "" {
+		t.Errorf("past the end: %s, cursor %q, %v", ids(page), page.NextCursor, err)
+	}
+}
+
 func TestListThreads(t *testing.T) {
 	b := newTestBot(t, Config{SecretToken: "s3cret"})
 	page, err := b.adapter.ListThreads(t.Context(), "gitlab:42", "nope", 500)
@@ -319,7 +665,7 @@ func TestListThreads(t *testing.T) {
 	if len(page.Threads) != 1 || page.Threads[0].ID != "gitlab:42:mr:7" || page.Threads[0].RootMessage.ID != "mr-7" || page.Threads[0].RootMessage.Text != "Adds dark mode" {
 		t.Errorf("page %+v", page)
 	}
-	if q := b.api.callsTo("GET", "/projects/42/merge_requests")[0].Query; q != "order_by=updated_at&per_page=30&sort=desc&state=opened" {
+	if q := b.api.callsTo("GET", "/projects/42/merge_requests")[0].Query; q != "order_by=updated_at&per_page=100&sort=desc&state=opened" {
 		t.Errorf("query %q", q)
 	}
 	if _, err := b.adapter.ListThreads(t.Context(), "gitlab:acme", "", 0); !errors.Is(err, chat.ErrInvalidThreadID) {
@@ -327,9 +673,45 @@ func TestListThreads(t *testing.T) {
 	}
 }
 
+func TestFetchThreadProjectAndUser(t *testing.T) {
+	b := newTestBot(t, Config{}, func(f *fakeGitLab) {
+		f.handle = func(w http.ResponseWriter, r *http.Request) bool {
+			body, ok := map[string]string{
+				"/api/v4/projects/42/merge_requests/7": `{"iid":7,"title":"Dark mode","state":"opened","web_url":"https://gitlab.com/mr/7","references":{"full":"acme/app!7"}}`,
+				"/api/v4/projects/42/issues/3":         `{"iid":3,"title":"Bug","state":"closed"}`,
+				"/api/v4/projects/42":                  `{"id":42,"path_with_namespace":"acme/app","description":null}`,
+				"/api/v4/users/500":                    `{"id":500,"username":"alice","name":"","public_email":"alice@example.com","avatar_url":null}`,
+			}[r.URL.Path]
+			if ok {
+				_, _ = io.WriteString(w, body)
+			}
+			return ok
+		}
+	})
+	ctx := t.Context()
+	mr, err := b.adapter.FetchThread(ctx, "gitlab:42:mr:7:abc123")
+	if err != nil || mr.ChannelID != "gitlab:42" || mr.ChannelName != "acme/app!7" || mr.Metadata["title"] != "Dark mode" || mr.Metadata["discussionId"] != "abc123" {
+		t.Errorf("merge request %+v, %v", mr, err)
+	}
+	if issue, err := b.adapter.FetchThread(ctx, "gitlab:42:issue:3"); err != nil || issue.ChannelName != "#3" {
+		t.Errorf("issue %+v, %v", issue, err)
+	}
+	if p, err := b.adapter.FetchProject(ctx, "gitlab:42"); err != nil || p.PathWithNamespace != "acme/app" {
+		t.Errorf("project %+v, %v", p, err)
+	}
+	if u, err := b.adapter.FetchUser(ctx, "500"); err != nil || u.FullName != "alice" || u.Email != "alice@example.com" {
+		t.Errorf("user %+v, %v", u, err)
+	}
+	for _, id := range []string{"501", "../user", "-1"} {
+		if u, err := b.adapter.FetchUser(ctx, id); u != nil || err != nil {
+			t.Errorf("user %q: %+v, %v", id, u, err)
+		}
+	}
+}
+
 func TestAPIErrors(t *testing.T) {
 	b := newTestBot(t, Config{SecretToken: "s3cret"})
-	_, err := b.adapter.PostMessage(t.Context(), "gitlab:429:mr:1", chat.Text("x"))
+	_, err := b.adapter.PostMessage(oneshot.Context(t.Context()), "gitlab:429:mr:1", chat.Text("x"))
 	var rl *chat.RateLimitError
 	if !errors.As(err, &rl) || rl.RetryAfter != 30*time.Second {
 		t.Errorf("rate limit: %v", err)
@@ -338,6 +720,67 @@ func TestAPIErrors(t *testing.T) {
 	var api *APIError
 	if !errors.As(err, &api) || api.Message != "body is too long; note is invalid" {
 		t.Errorf("validation: %v", err)
+	}
+}
+
+func TestRateLimitedPostIsRepeated(t *testing.T) {
+	b := newTestBot(t, Config{SecretToken: "s3cret"})
+	refused := false
+	b.api.handle = func(w http.ResponseWriter, _ *http.Request) bool {
+		if refused {
+			return false
+		}
+		refused = true
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), "gitlab:42:mr:7", chat.Text("again")); err != nil {
+		t.Fatal(err)
+	}
+	// The body must be sent whole the second time.
+	posts := b.api.callsTo("POST", "/projects/42/merge_requests/7/notes")
+	if !refused || len(posts) == 0 || posts[len(posts)-1].JSON["body"] != "again" {
+		t.Errorf("refused %v, posts %+v", refused, posts)
+	}
+}
+
+func TestRedirectedWriteIsAnError(t *testing.T) {
+	// An http:// API URL is redirected to https://, and the HTTP client
+	// follows a redirected PUT or DELETE with a GET, which changes nothing.
+	b := newTestBot(t, Config{}, func(f *fakeGitLab) {
+		f.handle = func(w http.ResponseWriter, r *http.Request) bool {
+			if !strings.HasSuffix(r.URL.Path, "/notes/900") {
+				return false
+			}
+			if r.Method == http.MethodGet {
+				_, _ = io.WriteString(w, noteJSON(900, "10:00:00"))
+			} else {
+				http.Redirect(w, r, r.URL.Path, http.StatusMovedPermanently)
+			}
+			return true
+		}
+	})
+	if _, err := b.adapter.EditMessage(t.Context(), "gitlab:42:mr:7", "900", chat.Text("x")); err == nil {
+		t.Error("no error for a redirected edit")
+	}
+	if err := b.adapter.DeleteMessage(t.Context(), "gitlab:42:mr:7", "900"); err == nil {
+		t.Error("no error for a redirected delete")
+	}
+}
+
+func TestOversizedResponse(t *testing.T) {
+	b := newTestBot(t, Config{}, func(f *fakeGitLab) {
+		f.handle = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/api/v4/big" {
+				return false
+			}
+			_, _ = io.WriteString(w, strings.Repeat(" ", maxResponseSize)+"{}")
+			return true
+		}
+	})
+	var out struct{}
+	if err := b.adapter.Request(t.Context(), "GET", "/big", nil, &out); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Errorf("error %v", err)
 	}
 }
 
@@ -456,6 +899,11 @@ func emojiHook(event, name string, userID int) []byte {
 	return body
 }
 
+// noteJSON is Alice's note in an API response, made at the given time of day.
+func noteJSON(id int, at string) string {
+	return fmt.Sprintf(`{"id":%d,"body":"note %d","author":{"id":500,"username":"alice","name":"Alice"},"created_at":"2026-12-21T%s.000Z","system":false}`, id, id, at)
+}
+
 func ids(p *chat.MessagePage) string {
 	var out []string
 	for _, m := range p.Messages {
@@ -474,11 +922,17 @@ type fakeGitLab struct {
 	mu        sync.Mutex
 	calls     []apiCall
 	userFails bool
+
+	// handle, when set, answers a request first; it returns false to leave
+	// it to the fake's own answers.
+	handle func(w http.ResponseWriter, r *http.Request) bool
 }
 
 type apiCall struct {
 	Method, Path, Query, Auth string
-	JSON                      map[string]any
+	// FileType is the content type of an uploaded file.
+	FileType string
+	JSON     map[string]any
 }
 
 func newFakeGitLab(t *testing.T) *fakeGitLab {
@@ -496,7 +950,7 @@ func (f *fakeGitLab) serve(w http.ResponseWriter, r *http.Request) {
 	if mediaType == "multipart/form-data" {
 		part, err := multipart.NewReader(r.Body, params["boundary"]).NextPart()
 		if err == nil {
-			upload = part.FileName()
+			upload, call.FileType = part.FileName(), part.Header.Get("Content-Type")
 		}
 	} else {
 		body, _ := io.ReadAll(r.Body)
@@ -506,6 +960,9 @@ func (f *fakeGitLab) serve(w http.ResponseWriter, r *http.Request) {
 	f.calls = append(f.calls, call)
 	userFails := f.userFails
 	f.mu.Unlock()
+	if f.handle != nil && f.handle(w, r) {
+		return
+	}
 
 	bot := `{"id":99,"username":"review-bot","name":"Review Bot"}`
 	note := func(id int, extra string) string {
@@ -526,36 +983,42 @@ func (f *fakeGitLab) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"message":{"note":["is invalid"],"body":["is too long"]}}`)
 	case path == "/projects/42/uploads":
 		_, _ = io.WriteString(w, fmt.Sprintf(`{"markdown":"[%s](/uploads/%s)"}`, upload, upload))
-	case r.Method == "GET" && path == "/projects/42/merge_requests/7/notes":
+	case r.Method == http.MethodGet && path == "/projects/42/merge_requests/7/notes":
 		// Newest first, as asked.
 		w.Header().Set("X-Next-Page", "2")
 		_, _ = io.WriteString(w, "["+note(4, `,"internal":true`)+","+note(3, `,"system":true`)+","+note(2, "")+","+note(1, "")+"]")
-	case r.Method == "GET" && path == "/projects/42/merge_requests/7/discussions/abc123":
+	case r.Method == http.MethodGet && path == "/projects/42/merge_requests/7/discussions/abc123":
 		_, _ = io.WriteString(w, `{"id":"abc123","notes":[`+note(11, "")+","+note(10, "")+`]}`)
-	case r.Method == "GET" && path == "/projects/42/merge_requests":
+	case r.Method == http.MethodGet && path == "/projects/42/merge_requests":
 		_, _ = io.WriteString(w, `[{"id":700,"iid":7,"project_id":42,"title":"Dark mode","description":"Adds dark mode","state":"opened","author":{"id":500,"username":"alice","name":"Alice"},"created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-21T10:00:00Z"}]`)
-	case r.Method == "GET" && strings.HasSuffix(path, "/notes/11/award_emoji"):
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/notes/11/award_emoji"):
 		if r.URL.Query().Get("page") == "1" {
 			w.Header().Set("X-Next-Page", "2")
 			_, _ = io.WriteString(w, `[{"id":201,"name":"eyes","user":{"id":500,"username":"alice"}}]`)
 			return
 		}
 		_, _ = io.WriteString(w, `[{"id":202,"name":"eyes","user":`+bot+`}]`)
-	case r.Method == "POST" && strings.HasSuffix(path, "/notes/11/award_emoji"):
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/notes/11/award_emoji"):
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"message":"404 Award Emoji Name has already been taken"}`)
-	case r.Method == "POST" && strings.HasSuffix(path, "/award_emoji"):
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/award_emoji"):
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"id":1,"name":"x"}`)
-	case r.Method == "POST" || r.Method == "PUT":
+	case r.Method == http.MethodPost || r.Method == http.MethodPut:
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"id":900,"body":"x","author":`+bot+`,"created_at":"2026-12-21T11:00:00Z","updated_at":"2026-12-21T11:00:00Z","system":false}`)
-	case r.Method == "DELETE":
+	case r.Method == http.MethodDelete:
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"message":"404 Not found"}`)
 	}
+}
+
+func (f *fakeGitLab) setUserFails(fails bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.userFails = fails
 }
 
 func (f *fakeGitLab) callsTo(method, path string) []apiCall {
