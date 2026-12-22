@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	again "github.com/autonomousminds/chat-go/internal/insist"
 	"github.com/autonomousminds/chat-go/internal/once"
 	"github.com/autonomousminds/chat-go/internal/pause"
 )
@@ -140,16 +141,22 @@ func (c *Chat) lockKey(ctx context.Context, a Adapter, threadID string, traits T
 }
 
 func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey string, m *Message, d *delivery) error {
-	lock, err := c.acquireLock(ctx, a, lockKey)
+	lock, unsure, err := c.acquireLock(ctx, a, lockKey)
 	if err != nil {
 		return fmt.Errorf("chat: locking %s: %w", lockKey, err)
 	}
 	if lock == nil && c.cfg.OnLockConflict != nil && c.cfg.OnLockConflict(ctx, threadID, m) == ForceLock {
-		if err := c.state.ForceReleaseLock(ctx, lockKey); err != nil {
+		if err := insistOn(ctx, c, func() error { return c.state.ForceReleaseLock(ctx, lockKey) }); err != nil {
 			return err
 		}
-		if lock, err = c.acquireLock(ctx, a, lockKey); err != nil {
+		if lock, unsure, err = c.acquireLock(ctx, a, lockKey); err != nil {
 			return err
+		}
+	}
+	if lock == nil && unsure {
+		d.arrival.settle()
+		if lock, err = c.awaitLock(ctx, lockKey); err != nil {
+			return fmt.Errorf("chat: locking %s: %w", lockKey, err)
 		}
 	}
 	if lock == nil {
@@ -162,12 +169,34 @@ func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey stri
 	})
 }
 
-// acquireLock takes the lock on lockKey in a "chat.acquireLock" span.
-func (c *Chat) acquireLock(ctx context.Context, a Adapter, lockKey string) (*Lock, error) {
-	var lock *Lock
-	err := c.trace(ctx, "chat.acquireLock", platformAttrs(a), func(ctx context.Context) error {
+// awaitLock takes the lock on lockKey when its holder may be nobody: a call to
+// the state store failed, and may have taken the lock all the same. That lock
+// lapses after lockTTL. awaitLock returns nil if the lock is taken even then.
+func (c *Chat) awaitLock(ctx context.Context, lockKey string) (*Lock, error) {
+	for deadline := time.Now().Add(lockTTL); ; {
+		if err := sleep(ctx, watchPeriod); err != nil {
+			return nil, err
+		}
+		lock, err := c.state.AcquireLock(ctx, lockKey, lockTTL)
+		if lock != nil || !time.Now().Before(deadline) {
+			return lock, err
+		}
+		if err != nil {
+			c.reportError(ctx, fmt.Errorf("chat: trying the state store again: %w", err))
+		}
+	}
+}
+
+// acquireLock takes the lock on lockKey in a "chat.acquireLock" span. When the
+// lock is taken, unsure tells that this may be due to a call that failed.
+func (c *Chat) acquireLock(ctx context.Context, a Adapter, lockKey string) (lock *Lock, unsure bool, err error) {
+	err = c.trace(ctx, "chat.acquireLock", platformAttrs(a), func(ctx context.Context) error {
 		var err error
-		lock, err = insist(ctx, c, func() (*Lock, error) { return c.state.AcquireLock(ctx, lockKey, lockTTL) })
+		lock, err = insist(ctx, c, func() (*Lock, error) {
+			lock, err := c.state.AcquireLock(ctx, lockKey, lockTTL)
+			unsure = unsure || err != nil
+			return lock, err
+		})
 		return err
 	}, func(err error) []slog.Attr {
 		if err != nil {
@@ -175,7 +204,7 @@ func (c *Chat) acquireLock(ctx context.Context, a Adapter, lockKey string) (*Loc
 		}
 		return []slog.Attr{slog.Bool(AttrLockAcquire, lock != nil)}
 	})
-	return lock, err
+	return lock, unsure, err
 }
 
 func (c *Chat) handleConcurrent(ctx context.Context, a Adapter, threadID string, m *Message, d *delivery) error {
@@ -370,21 +399,19 @@ func (c *Chat) rehydrate(a Adapter, m *Message) *Message {
 	return m
 }
 
-// insist makes a call to the state store that a message depends on. The
-// platform does not send the message again, so a call that fails is made
-// again, twice, before insist gives up and returns the error.
+// insist makes a call to the state store that an event depends on. The
+// platform does not send the event again, so a call that fails is made again,
+// twice, before insist gives up and returns the error.
 func insist[T any](ctx context.Context, c *Chat, call func() (T, error)) (T, error) {
-	for _, d := range []time.Duration{200 * time.Millisecond, time.Second} {
-		v, err := call()
-		if err == nil || ctx.Err() != nil {
-			return v, err
-		}
+	return again.On(ctx, func(err error) {
 		c.reportError(ctx, fmt.Errorf("chat: trying the state store again: %w", err))
-		if sleep(ctx, d) != nil {
-			return v, err
-		}
-	}
-	return call()
+	}, call)
+}
+
+// insistOn is insist for a call that returns nothing but an error.
+func insistOn(ctx context.Context, c *Chat, call func() error) error {
+	_, err := insist(ctx, c, func() (struct{}, error) { return struct{}{}, call() })
+	return err
 }
 
 // sleep waits for d, or returns the cause of ctx's end if that comes first.

@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -47,27 +48,39 @@ func (c *Chat) endTurn(t *turn) {
 
 // publishTurn makes t known to AbortTurn in other processes.
 func (c *Chat) publishTurn(ctx context.Context, t *turn) error {
-	marker, err := c.state.Get(ctx, abortTurnKey(t.threadID))
+	marker, err := insist(ctx, c, func() (json.RawMessage, error) { return c.state.Get(ctx, abortTurnKey(t.threadID)) })
 	if err != nil {
 		return err
 	}
 	t.aborted = string(marker)
-	return c.state.Set(ctx, activeTurnKey(t.threadID), mustJSON(t.id), activeTurnTTL)
+	return insistOn(ctx, c, func() error { return c.state.Set(ctx, activeTurnKey(t.threadID), mustJSON(t.id), activeTurnTTL) })
 }
 
 // publishAbort leaves the marker that stops the thread's turns in other
 // processes. Any new value does; the TypeScript SDK looks for the ID of the
 // newest turn.
+//
+// When the state store fails, the next turn may start before a later try. That
+// turn is not to be stopped, so publishAbort then gives up: the turn it was
+// for is over, unless the thread's messages are handled concurrently.
 func (c *Chat) publishAbort(ctx context.Context, threadID string) error {
-	marker, err := c.state.Get(ctx, activeTurnKey(threadID))
-	if err != nil {
-		return err
-	}
-	if marker == nil {
-		// The newest turn has ended, but an older one may still run.
-		marker = mustJSON(rand.Text())
-	}
-	return c.state.Set(ctx, abortTurnKey(threadID), marker, activeTurnTTL)
+	var marker json.RawMessage // of the first try that could read the newest turn
+	return insistOn(ctx, c, func() error {
+		newest, err := c.state.Get(ctx, activeTurnKey(threadID))
+		if err != nil {
+			return err
+		}
+		switch {
+		case marker != nil && newest != nil && !bytes.Equal(newest, marker):
+			return nil
+		case marker == nil && newest != nil:
+			marker = newest
+		case marker == nil:
+			// The newest turn has ended, but an older one may still run.
+			marker = mustJSON(rand.Text())
+		}
+		return c.state.Set(ctx, abortTurnKey(threadID), marker, activeTurnTTL)
+	})
 }
 
 // watchAbort polls the state store for an abort of t from another process.
@@ -172,7 +185,7 @@ func (c *Chat) withLock(ctx context.Context, lock *Lock, fn func(*heartbeat) err
 		<-hb.done
 		// A lock left behind would keep the thread's messages waiting.
 		ctx := context.WithoutCancel(ctx)
-		if _, rerr := insist(ctx, c, func() (struct{}, error) { return struct{}{}, c.state.ReleaseLock(ctx, lock) }); rerr != nil {
+		if rerr := insistOn(ctx, c, func() error { return c.state.ReleaseLock(ctx, lock) }); rerr != nil {
 			err = errors.Join(err, fmt.Errorf("chat: releasing lock %s: %w", lock.ID, rerr))
 		}
 	}()
@@ -268,11 +281,11 @@ func (c *Chat) recordHistory(ctx context.Context, a Adapter, threadID string, m 
 	if err != nil {
 		return err
 	}
-	if err := appendHistory(ctx, c.state, threadID, m); err != nil {
+	if err := c.appendHistory(ctx, threadID, m); err != nil {
 		return err
 	}
 	if channelID != threadID {
-		return appendHistory(ctx, c.state, channelID, m)
+		return c.appendHistory(ctx, channelID, m)
 	}
 	return nil
 }

@@ -124,6 +124,13 @@ The core differs from the TypeScript SDK in these ways:
   before the message counts as failed. If the store queued a message but its
   answer got lost, and another handler takes the message before the second try,
   it is handled twice.
+- With `Drop`, a message whose first try to lock the thread failed, and that then
+  finds it locked, cannot tell another handler's lock from its own. It waits for
+  up to 30 seconds, so it may be answered after the handler before it instead of
+  being dropped.
+- When storing the stop of `AbortTurn` for other processes fails and the next
+  turn starts before the second try, the stop is given up so that it does not
+  hit that turn. With `Concurrent`, older turns in other processes then go on.
 - Messages wait in the queue for whoever has the lock. Every 5 seconds the
   process that queued them checks that somebody has it, so they are also
   answered when the holder crashed or the store was down for a while, unless
@@ -865,7 +872,9 @@ Go additions beyond the TypeScript SDK:
   belong to is looked up after the answer. The state store gets three tries
   within 1.2 seconds first, since not everyone sends an event again: Discord's
   Gateway, GitHub and GitLab do not, so what they send while the store is down
-  for longer is lost.
+  for longer is lost. What an event needs from the store after the answer, such
+  as the callback of a pressed button or the context of a modal, gets three
+  tries too.
 - `Shutdown` refuses new webhooks with a 503, and new events with
   `ErrShutdown`, while it waits for the work already accepted.
 - `Thread.Post`, `Reply` and `Stream` return the message together with the

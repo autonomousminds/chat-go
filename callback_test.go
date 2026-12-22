@@ -264,17 +264,47 @@ func TestCallbackFailuresAreReported(t *testing.T) {
 			a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: token})
 			shutdown(t, bot)
 			got := errs.all()
-			if len(got) != 1 || !strings.Contains(got[0].Error(), tt.want) {
-				t.Fatalf("reported %v, want one error with %q", got, tt.want)
+			if len(got) == 0 || !strings.Contains(got[len(got)-1].Error(), tt.want) {
+				t.Fatalf("reported %v, want %q at last", got, tt.want)
 			}
-			if strings.Contains(got[0].Error(), "secret") {
-				t.Errorf("the error shows the URL: %v", got[0])
+			if strings.Contains(errors.Join(got...).Error(), "secret") {
+				t.Errorf("an error shows the URL: %v", got)
 			}
 			left, err := state.Get(t.Context(), "chat:callback:"+strings.TrimPrefix(token, "__cb:"))
 			if err != nil || (left != nil) != tt.again {
 				t.Errorf("token left in the store: %s, %v", left, err)
 			}
+			claim, err := state.Get(t.Context(), "chat:callback-pressed:"+strings.TrimPrefix(token, "__cb:"))
+			if err != nil || (claim == nil) != tt.again {
+				t.Errorf("claim left in the store: %s, %v", claim, err)
+			}
 		})
+	}
+}
+
+// The token of a pressed button can outlive the press, when deleting it failed,
+// here or in a process that runs an earlier version.
+func TestCallbackIsMadeOnceThoughItsTokenIsLeft(t *testing.T) {
+	receiver := newReceiver(t)
+	a := chattest.New("test")
+	bot, state := newBotWith(t, a, chat.Config{})
+	c := &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", CallbackURL: receiver.URL}}}}
+	if _, err := thread(t, bot, "test:C1:T1").Post(t.Context(), chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	value := button(postedCard(a), 0, 0).Value
+	token := strings.TrimPrefix(value, "__cb:")
+	stored, err := state.Get(t.Context(), "chat:callback:"+token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Set(t.Context(), "chat:callback-pressed:"+token, stored, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: value})
+	shutdown(t, bot)
+	if calls := receiver.received(); len(calls) != 0 {
+		t.Errorf("the pressed button called back again: %v", calls)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/autonomousminds/chat-go/internal/insist"
 	"github.com/autonomousminds/chat-go/internal/jwt"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 )
@@ -188,7 +189,14 @@ func (a *Adapter) storeInstallation(ctx context.Context, owner, repo string, ins
 	if err != nil {
 		return err
 	}
-	return host.State().Set(ctx, installationKey(owner, repo), json.RawMessage(strconv.FormatInt(inst, 10)), 0)
+	// GitHub does not send a webhook again.
+	retrying := func(err error) {
+		host.Logger().WarnContext(ctx, "github: trying to record the repository's installation again", "error", err)
+	}
+	_, err = insist.On(ctx, retrying, func() (struct{}, error) {
+		return struct{}{}, host.State().Set(ctx, installationKey(owner, repo), json.RawMessage(strconv.FormatInt(inst, 10)), 0)
+	})
+	return err
 }
 
 // Installation returns the App installation that serves a thread's

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/once"
 )
 
 // A Host is what an adapter sees of the Chat it belongs to. It receives the
@@ -332,7 +333,7 @@ func (c *Chat) modalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalRespon
 	}
 	if callbackURL, claim := stored.callback(e); callbackURL != "" {
 		// The platform may send a submission twice; only one calls back.
-		first, err := c.state.SetIfNotExists(ctx, claim, json.RawMessage("true"), modalContextTTL)
+		first, err := once.Record(ctx, c.state, claim, modalContextTTL, c.reporting(ctx))
 		if err != nil {
 			return ModalResponse{}, fmt.Errorf("chat: claiming the callback of modal %q: %w", e.CallbackID, err)
 		}
@@ -478,8 +479,11 @@ func (c *Chat) followUp(ctx context.Context, e ModalSubmitEvent, resp ModalRespo
 	next.CallbackID = m.CallbackID
 	_, claim := stored.callback(next)
 	return errors.Join(
-		c.state.Delete(ctx, claim), // of an earlier modal with the same CallbackID
-		c.state.Set(ctx, modalContextKey(e.Adapter, e.ContextID), mustJSON(stored), modalContextTTL),
+		// Of an earlier modal with the same CallbackID.
+		insistOn(ctx, c, func() error { return c.state.Delete(ctx, claim) }),
+		insistOn(ctx, c, func() error {
+			return c.state.Set(ctx, modalContextKey(e.Adapter, e.ContextID), mustJSON(stored), modalContextTTL)
+		}),
 	)
 }
 
@@ -515,10 +519,10 @@ func (c *Chat) loadModalContext(ctx context.Context, a Adapter, contextID string
 	if contextID == "" {
 		return stored, nil
 	}
-	if _, err := getState(ctx, c.state, modalContextKey(a, contextID), stored); err != nil {
+	_, err := insistState(ctx, c, modalContextKey(a, contextID), stored)
+	if err != nil {
 		return nil, err
 	}
-	var err error
 	if len(stored.Thread) > 0 {
 		if *thread, err = c.ThreadFromJSON(stored.Thread); err != nil {
 			return nil, err

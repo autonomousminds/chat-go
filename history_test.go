@@ -63,8 +63,8 @@ func TestMessageIsHandledWhenItsHistoryCannotBeWritten(t *testing.T) {
 	if got := turns.all(); len(got) != 1 {
 		t.Errorf("turns = %q", got)
 	}
-	if got := errs.all(); len(got) != 1 || !errors.Is(got[0], errStore) {
-		t.Errorf("OnError got %v, want the history failure", got)
+	if got := errs.all(); len(got) != 3 || !errors.Is(got[2], errStore) {
+		t.Errorf("OnError got %v, want the history failure, of three tries", got)
 	}
 }
 

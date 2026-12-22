@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/once"
 )
 
 // A CallbackReceipt is the Chat's record of a button press it sent to the
@@ -74,10 +75,10 @@ func (c *Chat) DeleteCallbackReceipt(ctx context.Context, id string) error {
 // The callback of a button works like this. When a card is posted, each
 // button with a CallbackURL gets a random token in place of its value, and
 // the URL and value are stored under the token. Pressing the button brings
-// the token back; it is swapped for what was stored, which then moves to
-// another key, so a button calls back once and later presses still find its
-// value. The state keys and values are the TypeScript SDK's, except for
-// pressed buttons, which it forgets.
+// the token back; it is swapped for what was stored. The first press claims
+// the callback and moves that to another key, so a button calls back once and
+// later presses still find its value. The state keys and values are the
+// TypeScript SDK's, except for pressed buttons, which it forgets.
 
 // storedCallback is what a button's token stands for.
 type storedCallback struct {
@@ -190,10 +191,10 @@ func (c *Chat) takeCallback(ctx context.Context, e *ActionEvent) (*storedCallbac
 	}
 	var stored storedCallback
 	pressed := false
-	found, err := getState(ctx, c.state, callbackKey(token), &stored)
+	found, err := insistState(ctx, c, callbackKey(token), &stored)
 	if err == nil && !found {
 		pressed = true
-		found, err = getState(ctx, c.state, pressedKey(token), &stored)
+		found, err = insistState(ctx, c, pressedKey(token), &stored)
 	}
 	if err != nil || !found {
 		return nil, err
@@ -212,7 +213,11 @@ func (c *Chat) takeCallback(ctx context.Context, e *ActionEvent) (*storedCallbac
 		return nil, nil
 	}
 	// Of two presses at the same time only one gets to write this.
-	first, err := c.state.SetIfNotExists(ctx, pressedKey(token), mustJSON(stored), callbackTTL)
+	press := struct {
+		storedCallback
+		Press string `json:"press"` // tells this press from the others
+	}{stored, rand.Text()}
+	first, err := once.RecordValue(ctx, c.state, pressedKey(token), mustJSON(press), callbackTTL, c.reporting(ctx))
 	if err != nil || !first {
 		return nil, err
 	}
@@ -235,7 +240,7 @@ func (c *Chat) callBack(ctx context.Context, e ActionEvent, cb *storedCallback) 
 		receipt.MessageID = ""
 	}
 	id := newReceiptID()
-	if err := c.state.Set(ctx, receiptKey(id), mustJSON(receipt), receiptTTL); err != nil {
+	if err := insistOn(ctx, c, func() error { return c.state.Set(ctx, receiptKey(id), mustJSON(receipt), receiptTTL) }); err != nil {
 		// Without a receipt the receiver cannot check the press. Put the
 		// token back so that the user can press again, also when Shutdown has
 		// cancelled ctx.

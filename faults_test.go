@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -83,38 +85,43 @@ func TestStoreFailuresAreReported(t *testing.T) {
 				th.Subscribe(t.Context()), th.Unsubscribe(t.Context()), bot.AbortTurn(t.Context(), th.ID()))
 		}},
 	}
-	receiver := newReceiver(t)
 	for name, sc := range scenarios {
 		t.Run(name, func(t *testing.T) {
-			for n := 1; ; n++ {
-				store := &faultyStore{StateStore: memory.New(), failAt: n}
-				errs := &errorLog{}
-				a := newFullAdapter()
-				a.receiver = receiver.URL
-				a.TraitsValue = chat.Traits{PersistThreadHistory: true, TurnCancellation: true}
-				cfg := sc.cfg
-				cfg.State, cfg.OnError = store, errs.add
-				bot, _ := newFullBot(t, a, cfg)
-				bot.OnMessage(nil, func(context.Context, *chat.Thread, *chat.Message) error {
-					time.Sleep(time.Millisecond)
-					return nil
-				})
-				bot.OnAction("open", func(_ context.Context, e *chat.ActionEvent) error {
-					_, err := e.OpenModal(&card.Modal{CallbackURL: receiver.URL})
-					return err
-				})
-				err := sc.run(t, bot, a)
-				shutdown(t, bot)
-				failed := store.failedCall()
-				if failed == "" {
-					if n < 3 {
-						t.Fatalf("the scenario only made %d calls", n-1)
+			for n, more := 1, true; more; n++ {
+				synctest.Test(t, func(t *testing.T) {
+					store := &faultyStore{StateStore: memory.New(), failAt: n}
+					errs := &errorLog{}
+					a := newFullAdapter()
+					a.receiver = "https://example.com/callback"
+					a.TraitsValue = chat.Traits{PersistThreadHistory: true, TurnCancellation: true}
+					cfg := sc.cfg
+					cfg.State, cfg.OnError = store, errs.add
+					cfg.HTTPClient = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+					})}
+					bot, _ := newFullBot(t, a, cfg)
+					bot.OnMessage(nil, func(context.Context, *chat.Thread, *chat.Message) error {
+						time.Sleep(time.Millisecond)
+						return nil
+					})
+					bot.OnAction("open", func(_ context.Context, e *chat.ActionEvent) error {
+						_, err := e.OpenModal(&card.Modal{CallbackURL: a.receiver})
+						return err
+					})
+					err := sc.run(t, bot, a)
+					shutdown(t, bot)
+					failed := store.failedCall()
+					if failed == "" {
+						if n < 3 {
+							t.Fatalf("the scenario only made %d calls", n-1)
+						}
+						more = false
+						return
 					}
-					return
-				}
-				if all := errors.Join(append(errs.all(), err)...); !errors.Is(all, errStore) && !slices.ContainsFunc(logged, func(l string) bool { return len(failed) >= len(l) && failed[:len(l)] == l }) {
-					t.Errorf("nobody heard of the failure of call %d, %s; reported: %v", n, failed, all)
-				}
+					if all := errors.Join(append(errs.all(), err)...); !errors.Is(all, errStore) && !slices.ContainsFunc(logged, func(l string) bool { return len(failed) >= len(l) && failed[:len(l)] == l }) {
+						t.Errorf("nobody heard of the failure of call %d, %s; reported: %v", n, failed, all)
+					}
+				})
 			}
 		})
 	}

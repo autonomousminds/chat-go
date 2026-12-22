@@ -117,7 +117,7 @@ func (c *Chat) storedHistory(ctx context.Context, a Adapter, id string, limit in
 }
 
 // appendHistory records m in the history of id, without its raw payload.
-func appendHistory(ctx context.Context, s ListStore, id string, m *Message) error {
+func (c *Chat) appendHistory(ctx context.Context, id string, m *Message) error {
 	stored := *m
 	stored.Raw = nil
 	for p := &stored; p.ReplyTo != nil; p = p.ReplyTo {
@@ -129,7 +129,23 @@ func appendHistory(ctx context.Context, s ListStore, id string, m *Message) erro
 	if err != nil {
 		return err
 	}
-	if err := s.AppendToList(ctx, historyKeyPrefix+id, data, historyMax, historyTTL); err != nil {
+	failed := false
+	err = insistOn(ctx, c, func() error {
+		if failed && m.ID != "" {
+			// The store may have appended m before the call failed.
+			recorded, err := history(ctx, c.state, id, 0)
+			if err != nil {
+				return err
+			}
+			if slices.ContainsFunc(recorded, func(r *Message) bool { return r.ID == m.ID }) {
+				return nil
+			}
+		}
+		err := c.state.AppendToList(ctx, historyKeyPrefix+id, data, historyMax, historyTTL)
+		failed = failed || err != nil
+		return err
+	})
+	if err != nil {
 		return fmt.Errorf("chat: recording history of %s: %w", id, err)
 	}
 	return nil
