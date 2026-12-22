@@ -156,8 +156,11 @@ type Button struct {
 	// OpensModal marks a button whose handler opens a modal, so platforms that
 	// need to know in advance (Teams) can prepare.
 	OpensModal bool
-	// CallbackURL, when set, receives the action instead of the bot's
-	// handlers.
+	// CallbackURL, when set, is sent the first press of the button as a JSON
+	// POST request, besides the bot's handlers: the action's ID, value and
+	// inputs, the user, thread and message, and the ID of a receipt to check
+	// with Chat.CallbackReceipt. It works for a week after the card is
+	// posted.
 	CallbackURL string
 	// VisibleTo limits the button to these user IDs, where the platform
 	// supports it.

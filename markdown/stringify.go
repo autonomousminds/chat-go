@@ -245,7 +245,7 @@ func (w *Writer) list(n *List, alternate bool) string {
 			marker = strconv.Itoa(n.Start+i) + delimiter + " "
 		}
 		indent := strings.Repeat(" ", len(marker))
-		content := ""
+		var content string
 		if li, ok := item.(*ListItem); ok {
 			content = w.blocks(li.Children, li.Spread)
 			if strings.HasPrefix(content, "***") && li.Children[0].Kind() == "thematicBreak" {

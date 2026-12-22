@@ -119,6 +119,49 @@ func TestString(t *testing.T) {
 	}
 }
 
+// StreamRenderer looks only at the end of the text. That must not change what
+// it shows.
+func TestRenderEqualsHeal(t *testing.T) {
+	docs := []string{
+		"- a\n  ```go\n  x *y\n  ```\n- **b\n  c**",
+		"> ```\n> x\n\nafter *it*",
+		"~~~\n```\n~~~\n[a](https://b.c)",
+	}
+	for _, tt := range mdastCases(t) {
+		docs = append(docs, tt.Markdown)
+	}
+	for _, doc := range docs {
+		if strings.Contains(doc, "|") {
+			continue // tables are held back
+		}
+		var r markdown.StreamRenderer
+		for i := range len(doc) {
+			r.Push(doc[i : i+1])
+			if got, want := r.Render(), markdown.Heal(doc[:i+1]); got != want {
+				t.Errorf("Render after %q = %q, want %q", doc[:i+1], got, want)
+				break
+			}
+		}
+	}
+}
+
+func TestFinishKeepsText(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"see [l](http://x", "see [l](http://x"},
+		{"use [ to open", "use [ to open"},
+		{"**bold", "**bold**"},
+		{"```\na *b", "```\na *b\n```"},
+		{"a\n--", "a\n--"},
+	}
+	for _, tt := range tests {
+		var r markdown.StreamRenderer
+		r.Push(tt.in)
+		if got := r.Finish(); got != tt.want {
+			t.Errorf("Finish after %q = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
 // Webhooks deliver text that anyone may have written.
 func TestHostileTextIsFast(t *testing.T) {
 	for _, s := range []string{

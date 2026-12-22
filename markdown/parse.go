@@ -8,7 +8,6 @@ import (
 
 	"github.com/yuin/goldmark"
 	gast "github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/extension"
 	east "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
@@ -23,7 +22,7 @@ var gfm = goldmark.New(
 		parser.WithInlineParsers(limitedInlineParsers()...),
 		parser.WithParagraphTransformers(util.Prioritized(references{}, 100)),
 	)),
-	goldmark.WithExtensions(extension.Table, taskItems{}, bareURLs{}),
+	goldmark.WithExtensions(tables{}, taskItems{}, bareURLs{}),
 ).Parser()
 
 // Parse parses GitHub Flavored Markdown into a tree.

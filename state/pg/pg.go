@@ -479,7 +479,7 @@ func (s *Store) inTx(ctx context.Context, name string, fn func(*sql.Tx) error) e
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() // does nothing after Commit
+	defer func() { _ = tx.Rollback() }() // does nothing after Commit
 	if name != "" {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, name); err != nil {
 			return err

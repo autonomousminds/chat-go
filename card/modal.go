@@ -13,8 +13,8 @@ type Modal struct {
 	NotifyOnClose bool
 	// PrivateMetadata is returned with the submission, untouched.
 	PrivateMetadata string
-	// CallbackURL, when set, receives the submission instead of the bot's
-	// handlers.
+	// CallbackURL, when set, is sent the submission as a JSON POST request
+	// once the bot's handlers have accepted it.
 	CallbackURL string
 	Children    []ModalChild
 }

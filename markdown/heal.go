@@ -71,7 +71,7 @@ func scanBlocks(s string) blockEnd {
 		c := scanContainers(line)
 		text := strings.TrimRight(line[c.width:], " \t\r\n")
 
-		if end.fence.marker != "" && c.quotes >= end.fence.quotes {
+		if end.fence.marker != "" && end.fence.holds(line) {
 			if end.fence.closedBy(line) {
 				end.fence, para = openFence{}, false
 				end.start = next
@@ -149,7 +149,7 @@ func listMarkerLen(s string) int {
 	} else if !strings.Contains(marks, s[:1]) {
 		return 0
 	}
-	if n++; n < len(s) && !isSpaceByte(s[n]) {
+	if n++; n < len(s) && !isSpace(s[n]) {
 		return 0
 	}
 	return n
@@ -168,7 +168,7 @@ func startsUnderline(line string) bool {
 func isHeadingLine(text string) bool {
 	rest := strings.TrimLeft(text, "#")
 	n := len(text) - len(rest)
-	return 1 <= n && n <= 6 && (rest == "" || isSpaceByte(rest[0]))
+	return 1 <= n && n <= 6 && (rest == "" || isSpace(rest[0]))
 }
 
 // lastCell returns where the last cell of a table row begins.
@@ -211,9 +211,17 @@ func (f openFence) closedBy(line string) bool {
 	return len(text) >= len(f.marker) && strings.Trim(text, f.marker[:1]) == ""
 }
 
+// holds reports whether line is still inside the block quotes around f.
+func (f openFence) holds(line string) bool {
+	return f.quotes == 0 || scanContainers(line).quotes >= f.quotes
+}
+
 // close returns s, which ends inside f, with f closed.
 func (f openFence) close(s string) string {
 	line := strings.LastIndexByte(s, '\n') + 1
+	if f.closedBy(s[line:]) {
+		return s
+	}
 	if last := strings.Trim(s[line:], "> \t"); last != "" && len(last) < len(f.marker) && strings.Trim(last, f.marker[:1]) == "" {
 		s = s[:line] // the closing fence is arriving
 	}
@@ -474,29 +482,12 @@ func delimit(open []marker, s string, i, n int) []marker {
 // codeSpanLen returns the length of the inline code that starts at s[i]. Code
 // that is not closed takes the rest of s.
 func codeSpanLen(s string, i int) int {
-	n := runLen(s, i)
-	for j := i + n; j < len(s); {
-		k := strings.IndexByte(s[j:], '`')
-		if k < 0 {
-			break
-		}
-		j += k
-		run := runLen(s, j)
-		j += run
-		if run == n {
-			return j - i
-		}
+	run := leadingRun(s[i:])
+	if n := codeSpanEnd(s[i+len(run):], run); n >= 0 {
+		return len(run) + n
 	}
 	return len(s) - i
 }
 
 // runLen returns how often the byte at s[i] is repeated from there.
-func runLen(s string, i int) int {
-	n := 1
-	for i+n < len(s) && s[i+n] == s[i] {
-		n++
-	}
-	return n
-}
-
-func isSpaceByte(b byte) bool { return b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+func runLen(s string, i int) int { return len(leadingRun(s[i:])) }

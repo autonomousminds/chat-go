@@ -292,7 +292,7 @@ func TestPlainTextWithLinks(t *testing.T) {
 func TestRenderListIndentsByCharacters(t *testing.T) {
 	root := markdown.Parse("- one\n  two\n  - nested")
 	convert := func(n markdown.Node) string {
-		return markdown.RenderChildren(n, func(c markdown.Node) string { return markdown.Value(c) })
+		return markdown.RenderChildren(n, markdown.Value)
 	}
 	got := markdown.RenderList(root.Children[0].(*markdown.List), convert, markdown.ListStyle{Bullet: "•", IndentContinuation: true})
 	if want := "• one\n  two\n  • nested"; got != want {

@@ -61,9 +61,12 @@ non-test TypeScript at the time the port started (December 2026).
   there is no "conversation being handled" default. `getUser` and
   `sendDirectMessage` take an optional `adapter` argument, defaulting to the
   scope's adapter, in place of detecting it from the user ID. Tool
-  `overrides` are plain struct edits on the returned values.
+  `overrides` are plain struct edits on the returned values. `Approval`
+  can also make a reading tool ask first, and `Run` refuses a call without
+  its required arguments.
 - `toAiMessages` → `ai.Messages`, returning `ai.Message{Role, Content,
-  Files}`; a failed attachment download is an error, not a logged skip.
+  Files}`; a failed attachment download is an error, not a logged skip,
+  unless `OnAttachmentError` is set.
 - `ChatTelemetry` → `chat.Telemetry`: `StartSpan` returns the span's
   context, attributes are `slog.Attr`, and there is no `runDetached`
   (background work already runs on its own context).
@@ -76,9 +79,9 @@ non-test TypeScript at the time the port started (December 2026).
 
 Known gaps, to close before calling the core complete:
 
-- A full port of `remend` (vercel/streamdown) for healing partial Markdown.
-  `markdown.Heal` covers the common cases only.
-- Callback-URL receipts for buttons and modals.
+- `chat/workflow` (durable workflows) and the approvals built on it.
+- Per-installation isolation of state and locks, for one bot installed in
+  many workspaces.
 - Cancellation scopes beyond a single turn.
 - `ai.decide` (it needs the AI SDK's decision model). `history.channel.listThreadsWithMessages`
   is not ported (`Channel.Threads` then `Thread.Messages` does the same).
@@ -354,3 +357,51 @@ Go additions beyond the TypeScript SDK:
   caller's goroutine and return their error, for platforms whose reply is
   the response to the request (the web adapter). TypeScript's
   `processMessage` returns a promise the web adapter awaits.
+- A panic in a handler is recovered and reported as a `*PanicError`; it ends
+  that turn only. The TypeScript SDK gets this from promises.
+- `Shutdown` refuses new webhooks with a 503, and new events with
+  `ErrShutdown`, while it waits for the work already accepted.
+- `Thread.Post`, `Reply` and `Stream` return the message together with the
+  error when only part of it was sent. What goes wrong after a message is
+  out, such as recording its history, goes to `Config.OnError` instead.
+- `MessageFrom` returns the message being handled, for adapters that keep
+  request values in the context: a queued message is handled under the
+  context of the one before it.
+- An adapter can set `DeliveryID` on reactions, actions and slash commands
+  to have redelivered ones dropped, as messages are.
+- `MergeState` takes a short lock, so that concurrent calls keep each
+  other's fields.
+- `Concurrency.MaxLockLifetime` limits each handler and not the whole time
+  that a busy thread's queue is being drained.
+- A stream that fails before any text arrived removes its placeholder.
+- Paging goes on past an empty page that has a next cursor.
+
+Markdown trees are the TypeScript SDK's (`markdown/testdata/mdast.json` holds
+trees it made, and the tests compare with them), except that:
+
+- Reference links and images are resolved to plain ones, when parsing and
+  when decoding JSON, and their definitions are dropped.
+- Footnotes stay text, such as `[^1]`, and are written back unescaped, as are
+  GitHub's `[!NOTE]` alerts.
+- A line break inside inline code or a heading becomes a space, line endings
+  become `\n`, and short table rows get their missing cells.
+- `_it_😀` is emphasis, as CommonMark asks.
+- Bare addresses that contain odd punctuation, such as `www.x.co<b`, may end
+  at a different character.
+- `Parse` has no separate mode for incoming text. It always keeps to limits
+  that make hostile text safe: at most 128 levels of nesting, and beyond
+  2,048 emphasis markers or 1,024 link brackets in one block they are text.
+
+`markdown.Heal` does the work of `remend` with a CommonMark delimiter scan
+instead of its regular expressions. Unlike `remend` it closes code fences,
+shows an unfinished link as its label, leaves an unfinished HTML tag alone
+(`remend` cuts it, and with it text such as "a <b"), and looks only at the
+last block. `StreamRenderer.Finish` keeps an unfinished link as written.
+
+The state stores:
+
+- A list appended to without a TTL no longer expires, and a negative TTL
+  expires at once, in every store. TTLs under a millisecond count as one.
+- `state/pg` serialises appends, enqueues and `CreateSchema` with advisory
+  locks, so concurrent writers keep to the length limits.
+- `SetMax` refuses NaN and infinity in the memory store too.
