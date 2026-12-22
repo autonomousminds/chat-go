@@ -76,15 +76,7 @@ const hardBreak = "  "
 func renderChild(child card.Child, escapeURL func(string) string) []string {
 	switch c := child.(type) {
 	case card.Text:
-		switch {
-		case strings.TrimSpace(c.Content) == "":
-			return nil
-		case c.Style == card.Bold:
-			return []string{emphasize(c.Content, "**")}
-		case c.Style == card.Muted:
-			return []string{emphasize(c.Content, "_")}
-		}
-		return []string{c.Content}
+		return renderText(c)
 	case card.Fields:
 		lines := make([]string, len(c))
 		for i, f := range c {
@@ -95,36 +87,9 @@ func renderChild(child card.Child, escapeURL func(string) string) []string {
 		}
 		return lines
 	case card.Actions:
-		var labels []string
-		for _, action := range c {
-			if l, ok := actionLabel(action, escapeURL); ok {
-				labels = append(labels, l)
-			}
-		}
-		if len(labels) == 0 {
-			return nil
-		}
-		return []string{strings.Join(labels, " • ")}
+		return renderActions(c, escapeURL)
 	case card.Section:
-		var lines []string
-		afterBlock := false
-		for _, item := range c {
-			itemLines := renderChild(item, escapeURL)
-			if len(itemLines) == 0 {
-				continue
-			}
-			block := isBlock(item)
-			if len(lines) > 0 {
-				if block || afterBlock {
-					lines = append(lines, "")
-				} else {
-					lines[len(lines)-1] += hardBreak
-				}
-			}
-			lines = append(lines, itemLines...)
-			afterBlock = block
-		}
-		return lines
+		return renderSection(c, escapeURL)
 	case card.Image:
 		return []string{"![" + escapeLinkLabel(c.Alt) + "](" + escapeURL(c.URL) + ")"}
 	case card.Link:
@@ -145,6 +110,56 @@ func renderChild(child card.Child, escapeURL func(string) string) []string {
 		return []string{text}
 	}
 	return nil
+}
+
+func renderText(t card.Text) []string {
+	switch {
+	case strings.TrimSpace(t.Content) == "":
+		return nil
+	case t.Style == card.Bold:
+		return []string{emphasize(t.Content, "**")}
+	case t.Style == card.Muted:
+		return []string{emphasize(t.Content, "_")}
+	}
+	return []string{t.Content}
+}
+
+// renderActions renders the actions that Markdown can show, on one line.
+func renderActions(actions card.Actions, escapeURL func(string) string) []string {
+	var labels []string
+	for _, action := range actions {
+		if l, ok := actionLabel(action, escapeURL); ok {
+			labels = append(labels, l)
+		}
+	}
+	if len(labels) == 0 {
+		return nil
+	}
+	return []string{strings.Join(labels, " • ")}
+}
+
+// renderSection renders the children of a section, each on a line of its own
+// and blocks between blank lines.
+func renderSection(section card.Section, escapeURL func(string) string) []string {
+	var lines []string
+	afterBlock := false
+	for _, item := range section {
+		itemLines := renderChild(item, escapeURL)
+		if len(itemLines) == 0 {
+			continue
+		}
+		block := isBlock(item)
+		if len(lines) > 0 {
+			if block || afterBlock {
+				lines = append(lines, "")
+			} else {
+				lines[len(lines)-1] += hardBreak
+			}
+		}
+		lines = append(lines, itemLines...)
+		afterBlock = block
+	}
+	return lines
 }
 
 // emphasize puts marker around each paragraph of content, which is Markdown.

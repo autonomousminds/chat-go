@@ -1,6 +1,7 @@
 package x
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -63,6 +64,9 @@ func (a *Adapter) newTokenStore() *tokenstore.Store {
 	}
 }
 
+// tokenOp is the call that renews a token.
+const tokenOp = "POST /2/oauth2/token"
+
 // refresh trades a refresh token for a new access token and, as X rotates
 // them, a new refresh token.
 func (a *Adapter) refresh(ctx context.Context, refreshToken string) (tokenstore.Token, error) {
@@ -81,12 +85,12 @@ func (a *Adapter) refresh(ctx context.Context, refreshToken string) (tokenstore.
 	now := time.Now()
 	res, err := a.http.Do(req)
 	if err != nil {
-		return tokenstore.Token{}, fmt.Errorf("%w: %w", ErrRefreshFailed, err)
+		return tokenstore.Token{}, fmt.Errorf("%w: %w", ErrRefreshFailed, &chat.PlatformError{Adapter: "x", Op: tokenOp, Err: err})
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseSize))
 	if err != nil {
-		return tokenstore.Token{}, fmt.Errorf("%w: reading response: %w", ErrRefreshFailed, err)
+		return tokenstore.Token{}, fmt.Errorf("%w: %w", ErrRefreshFailed, &chat.PlatformError{Adapter: "x", Op: tokenOp, StatusCode: res.StatusCode, Err: err})
 	}
 	if res.StatusCode >= 300 {
 		var e struct {
@@ -94,7 +98,7 @@ func (a *Adapter) refresh(ctx context.Context, refreshToken string) (tokenstore.
 			Description string `json:"error_description"`
 		}
 		_ = json.Unmarshal(data, &e) // the status is the error; the body only describes it
-		err := fmt.Errorf("%w: HTTP %d %s", ErrRefreshFailed, res.StatusCode, firstNonEmpty(e.Description, e.Error))
+		err := fmt.Errorf("%w: %w", ErrRefreshFailed, &APIError{Op: tokenOp, StatusCode: res.StatusCode, Title: e.Error, Detail: e.Description})
 		if res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnauthorized {
 			err = fmt.Errorf("%w: %w (it may have been revoked or already rotated)", err, tokenstore.ErrRejected)
 		}
@@ -106,7 +110,7 @@ func (a *Adapter) refresh(ctx context.Context, refreshToken string) (tokenstore.
 		ExpiresIn    int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(data, &tok); err != nil {
-		return tokenstore.Token{}, fmt.Errorf("%w: decoding response: %w", ErrRefreshFailed, err)
+		return tokenstore.Token{}, fmt.Errorf("%w: %w", ErrRefreshFailed, &chat.PlatformError{Adapter: "x", Op: tokenOp, StatusCode: res.StatusCode, Err: fmt.Errorf("decoding response: %w", err)})
 	}
 	if tok.AccessToken == "" {
 		return tokenstore.Token{}, fmt.Errorf("%w: the response has no access token", ErrRefreshFailed)
@@ -117,7 +121,7 @@ func (a *Adapter) refresh(ctx context.Context, refreshToken string) (tokenstore.
 	}
 	return tokenstore.Token{
 		AccessToken:  tok.AccessToken,
-		RefreshToken: firstNonEmpty(tok.RefreshToken, refreshToken),
+		RefreshToken: cmp.Or(tok.RefreshToken, refreshToken),
 		ExpiresAt:    now.Add(lifetime),
 	}, nil
 }

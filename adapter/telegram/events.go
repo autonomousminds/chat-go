@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,13 +24,17 @@ const (
 	mediaGroupLockWait = 50 * time.Millisecond
 	maxMediaGroup      = 10
 
+	// editRecordTimeout is how long an edit waits for the state store.
+	editRecordTimeout = 10 * time.Second
+
 	// businessConnectionTTL bounds how stale a cached business connection
 	// gets if Telegram's update about a change of rights is lost.
 	businessConnectionTTL = time.Hour
 )
 
-// dispatch delivers the events of one update to the host.
-func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) {
+// dispatch delivers the events of one update to the host. An error means that
+// Telegram should send the update again.
+func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) error {
 	// Connection state is recorded before the allowlist check: the update
 	// names no customer, and dropping it would leave a revoked connection
 	// looking usable.
@@ -41,29 +46,56 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) {
 	msg := firstMessage(u.Message, u.EditedMessage, u.ChannelPost, u.EditedChannelPost)
 	business := firstMessage(u.BusinessMessage, u.EditedBusinessMessage)
 	if !a.allowedUpdate(u, msg, business) {
-		return
+		return nil
 	}
 
+	if u.EditedMessage != nil || u.EditedChannelPost != nil || u.EditedBusinessMessage != nil {
+		isNew, err := a.isNewEdit(ctx, host, u.UpdateID)
+		if err != nil || !isNew {
+			return err
+		}
+	}
+
+	var failed error
 	handled := false
 	if u.Message != nil && u.Message.MediaGroupID == "" {
-		handled = a.slashCommand(ctx, host, u.Message, threadOf(u.Message, nil).String())
+		handled, failed = a.slashCommand(ctx, host, u.Message, threadOf(u.Message, nil).String())
 	}
 	switch {
 	case msg != nil && (u.EditedMessage != nil || u.EditedChannelPost != nil):
 		a.edited(ctx, host, msg, threadOf(msg, nil).String())
 	case msg != nil && !handled:
-		a.incoming(ctx, host, msg, threadOf(msg, nil).String())
+		failed = a.incoming(ctx, host, msg, threadOf(msg, nil).String())
 	}
 	if u.CallbackQuery != nil {
-		a.callbackQuery(ctx, host, u.CallbackQuery)
+		failed = errors.Join(failed, a.callbackQuery(ctx, host, u.CallbackQuery))
 	}
 	if u.MessageReaction != nil {
-		a.reaction(ctx, host, u.UpdateID, u.MessageReaction)
+		failed = errors.Join(failed, a.reaction(ctx, host, u.UpdateID, u.MessageReaction))
 	}
 	if a.cfg.BusinessMode && business != nil {
 		isEdit := u.BusinessMessage == nil
 		host.Go(ctx, func(ctx context.Context) error { return a.businessMessage(ctx, host, business, isEdit) })
 	}
+	return failed
+}
+
+// isNewEdit records the update of an edit and reports whether it is the first
+// delivery. The Chat finds duplicates of all other events, but an edit has the
+// ID of the message it changes.
+func (a *Adapter) isNewEdit(ctx context.Context, host chat.Host, updateID int64) (bool, error) {
+	if updateID == 0 {
+		return true, nil
+	}
+	// The poller waits for this, and has no deadline of its own.
+	ctx, cancel := context.WithTimeout(ctx, editRecordTimeout)
+	defer cancel()
+	key := "telegram:edit:" + a.webhookScope() + ":" + strconv.FormatInt(updateID, 10)
+	first, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), updateTTL)
+	if err != nil {
+		return false, fmt.Errorf("telegram: deduplicating the edit of update %d: %w", updateID, err)
+	}
+	return first, nil
 }
 
 func firstMessage(msgs ...*Message) *Message {
@@ -95,20 +127,20 @@ func (a *Adapter) allowedUpdate(u *Update, msg, business *Message) bool {
 }
 
 // incoming delivers a message, or collects it when it is part of an album.
-func (a *Adapter) incoming(ctx context.Context, host chat.Host, m *Message, threadID string) {
+func (a *Adapter) incoming(ctx context.Context, host chat.Host, m *Message, threadID string) error {
 	if m.MediaGroupID != "" {
 		host.Go(ctx, func(ctx context.Context) error { return a.collectMediaGroup(ctx, host, m, threadID) })
-		return
+		return nil
 	}
 	parsed := a.parseMessage(m, threadID, nil)
 	if parsed.Text == "" && len(parsed.Attachments) == 0 && m.RichMessage == nil {
 		// Telegram's own notice, such as that someone joined or pinned a
 		// message. Nobody wrote it, so it needs no answer.
-		return
+		return nil
 	}
 	a.typeInPrivate(ctx, host, m, threadID)
 	a.cache.put(parsed)
-	host.ProcessMessage(ctx, a, threadID, parsed)
+	return host.ProcessMessage(ctx, a, threadID, parsed)
 }
 
 // edited delivers an edited message with the version it replaces, when the
@@ -132,15 +164,15 @@ func (a *Adapter) typeInPrivate(ctx context.Context, host chat.Host, m *Message,
 
 // slashCommand delivers a message that starts with a bot command as a slash
 // command, and reports whether it did.
-func (a *Adapter) slashCommand(ctx context.Context, host chat.Host, m *Message, threadID string) bool {
+func (a *Adapter) slashCommand(ctx context.Context, host chat.Host, m *Message, threadID string) (bool, error) {
 	command, text, ok := a.parseCommand(m)
 	if !ok {
-		return false
+		return false, nil
 	}
 	a.typeInPrivate(ctx, host, m, threadID)
 	parsed := a.parseMessage(m, threadID, nil)
 	a.cache.put(parsed)
-	host.ProcessSlashCommand(ctx, chat.SlashCommandEvent{
+	return true, host.ProcessSlashCommand(ctx, chat.SlashCommandEvent{
 		Adapter:   a,
 		ChannelID: threadID,
 		Command:   command,
@@ -150,7 +182,6 @@ func (a *Adapter) slashCommand(ctx context.Context, host chat.Host, m *Message, 
 		// A business chat numbers its messages apart from the bot's own.
 		DeliveryID: threadID + ":" + parsed.ID,
 	})
-	return true
 }
 
 // parseCommand finds a bot command at the start of a message's text or
@@ -182,9 +213,9 @@ func (a *Adapter) parseCommand(m *Message) (command, text string, ok bool) {
 
 // callbackQuery delivers a button press and acknowledges it, which stops
 // the button's loading spinner.
-func (a *Adapter) callbackQuery(ctx context.Context, host chat.Host, q *CallbackQuery) {
+func (a *Adapter) callbackQuery(ctx context.Context, host chat.Host, q *CallbackQuery) error {
 	if q.Message == nil {
-		return
+		return nil
 	}
 	threadID := threadOf(q.Message, &ThreadID{BusinessConnectionID: q.Message.BusinessConnectionID}).String()
 	msgID := messageID(strconv.FormatInt(q.Message.Chat.ID, 10), q.Message.MessageID)
@@ -196,7 +227,7 @@ func (a *Adapter) callbackQuery(ctx context.Context, host chat.Host, q *Callback
 		}
 	}
 	actionID, value := DecodeCallbackData(q.Data)
-	host.ProcessAction(ctx, chat.ActionEvent{
+	if err := host.ProcessAction(ctx, chat.ActionEvent{
 		Adapter:    a,
 		ThreadID:   threadID,
 		MessageID:  msgID,
@@ -205,15 +236,18 @@ func (a *Adapter) callbackQuery(ctx context.Context, host chat.Host, q *Callback
 		User:       a.author(&q.From),
 		Raw:        q,
 		DeliveryID: q.ID,
-	})
+	}); err != nil {
+		return err
+	}
 	host.Go(ctx, func(ctx context.Context) error {
 		return a.call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": q.ID}, nil)
 	})
+	return nil
 }
 
 // reaction delivers the reactions a user added to and removed from a
 // message, in the update with the given ID.
-func (a *Adapter) reaction(ctx context.Context, host chat.Host, updateID int64, r *MessageReactionUpdated) {
+func (a *Adapter) reaction(ctx context.Context, host chat.Host, updateID int64, r *MessageReactionUpdated) error {
 	chatID := strconv.FormatInt(r.Chat.ID, 10)
 	msgID := messageID(chatID, r.MessageID)
 	// The update does not say whether the message is in a topic: it goes to
@@ -229,13 +263,14 @@ func (a *Adapter) reaction(ctx context.Context, host chat.Host, updateID int64, 
 	case r.ActorChat != nil:
 		user = chatAuthor(r.ActorChat)
 	}
+	var errs []error
 	deliver := func(from, against []ReactionType, added bool) {
 		for _, rt := range from {
 			key := reactionKey(rt)
 			if slices.ContainsFunc(against, func(o ReactionType) bool { return reactionKey(o) == key }) {
 				continue
 			}
-			host.ProcessReaction(ctx, chat.ReactionEvent{
+			errs = append(errs, host.ProcessReaction(ctx, chat.ReactionEvent{
 				Adapter:    a,
 				ThreadID:   threadID,
 				MessageID:  msgID,
@@ -245,11 +280,12 @@ func (a *Adapter) reaction(ctx context.Context, host chat.Host, updateID int64, 
 				User:       user,
 				Raw:        r,
 				DeliveryID: fmt.Sprintf("%d:%s:%t", updateID, key, added),
-			})
+			}))
 		}
 	}
 	deliver(r.NewReaction, r.OldReaction, true)
 	deliver(r.OldReaction, r.NewReaction, false)
+	return errors.Join(errs...)
 }
 
 // reactionKey identifies a reaction: its emoji, "custom:{id}" or "paid".
@@ -257,7 +293,7 @@ func reactionKey(r ReactionType) string {
 	if r.Type == "custom_emoji" {
 		return "custom:" + r.CustomEmojiID
 	}
-	return firstNonEmpty(r.Emoji, r.Type) // a paid reaction has no emoji
+	return cmp.Or(r.Emoji, r.Type) // a paid reaction has no emoji
 }
 
 func (a *Adapter) reactionEmoji(r ReactionType) chat.Emoji {
@@ -384,7 +420,7 @@ func (a *Adapter) deliverMediaGroup(ctx context.Context, host chat.Host, entries
 	}
 	a.typeInPrivate(ctx, host, entries[0].Message, threadID)
 	a.cache.put(&combined)
-	host.ProcessMessage(ctx, a, threadID, &combined)
+	_ = host.ProcessMessage(ctx, a, threadID, &combined) // a failure went to Config.OnError
 }
 
 // businessMessage delivers a customer's message to a connected business
@@ -408,8 +444,11 @@ func (a *Adapter) businessMessage(ctx context.Context, host chat.Host, m *Messag
 		a.edited(ctx, host, m, threadID)
 	case m.MediaGroupID != "":
 		return a.collectMediaGroup(ctx, host, m, threadID)
-	case !a.slashCommand(ctx, host, m, threadID):
-		a.incoming(ctx, host, m, threadID)
+	default:
+		if handled, _ := a.slashCommand(ctx, host, m, threadID); !handled {
+			_ = a.incoming(ctx, host, m, threadID)
+		}
+		// What failed went to Config.OnError.
 	}
 	return nil
 }

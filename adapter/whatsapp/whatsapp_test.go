@@ -143,7 +143,7 @@ func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
 		t.Errorf("text: sent %+v, error %v", sent, err)
 	}
 	b.api.next = 0
-	sent, err = b.adapter.PostMessage(t.Context(), thread, chat.PostableMessage{Text: "both", Files: []chat.FileUpload{
+	sent, err = b.adapter.PostMessage(t.Context(), thread, chat.PostableMessage{Body: chat.TextBody("both"), Files: []chat.FileUpload{
 		{Filename: "a.pdf", Data: []byte("%PDF")}, {Filename: "b.pdf", Data: []byte("%PDF")},
 	}})
 	if err == nil || !strings.Contains(err.Error(), "file 2 of 2") || sent == nil || sent.ID != "wamid.sent1" || sent.Delivered == nil || *sent.Delivered != "both" {
@@ -422,8 +422,8 @@ func TestMediaIsDownloadedAndSent(t *testing.T) {
 	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
 		att = m.Attachments[0]
 		_, err := th.Post(ctx, chat.PostableMessage{
-			Markdown: "Here it is",
-			Files:    []chat.FileUpload{{Filename: "report.pdf", Data: []byte("%PDF")}},
+			Body:  chat.MarkdownBody("Here it is"),
+			Files: []chat.FileUpload{{Filename: "report.pdf", Data: []byte("%PDF")}},
 		})
 		return err
 	})
@@ -457,9 +457,9 @@ func TestCardCaptionKeepsItsImages(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
 		_, err := th.Post(ctx, chat.PostableMessage{
-			Card: &card.Card{Title: "Report", ImageURL: "https://x.dev/a.png", Children: []card.Child{
+			Body: chat.CardBody{Card: &card.Card{Title: "Report", ImageURL: "https://x.dev/a.png", Children: []card.Child{
 				card.Text{Content: "sales_total *final*"}, card.Image{URL: "https://x.dev/b.png", Alt: "Chart"},
-			}},
+			}}},
 			Files: []chat.FileUpload{{Filename: "report.pdf", Data: []byte("%PDF")}},
 		})
 		return err
@@ -637,9 +637,6 @@ func TestAPIErrors(t *testing.T) {
 	_, err = b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.Text("x"))
 	if !errors.As(err, &apiErr) || strings.TrimSpace(apiErr.Body) != "<html>bad gateway</html>" || errors.Is(err, chat.ErrRateLimited) {
 		t.Errorf("error = %v", err)
-	}
-	if _, err := b.adapter.EditMessage(t.Context(), "whatsapp:1:2", "m", chat.Text("x")); !errors.Is(err, chat.ErrNotSupported) {
-		t.Errorf("EditMessage error = %v", err)
 	}
 }
 

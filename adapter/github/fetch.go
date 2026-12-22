@@ -1,6 +1,7 @@
 package github
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"net/url"
@@ -285,7 +286,7 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 		root.Raw = &RawMessage{
 			Type: rawIssueComment,
 			Comment: Comment{
-				ID: int64(pr.Number), Body: firstNonEmpty(pr.Body, pr.Title), User: pr.User,
+				ID: int64(pr.Number), Body: cmp.Or(pr.Body, pr.Title), User: pr.User,
 				CreatedAt: pr.CreatedAt, UpdatedAt: pr.UpdatedAt, HTMLURL: pr.HTMLURL,
 			},
 			Repository: repositoryOf(owner, repo), Number: pr.Number, ThreadType: "pr",
@@ -332,7 +333,7 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 	return &chat.UserInfo{
 		UserID:    strconv.FormatInt(u.ID, 10),
 		UserName:  u.Login,
-		FullName:  firstNonEmpty(u.Name, u.Login),
+		FullName:  cmp.Or(u.Name, u.Login),
 		Email:     u.Email,
 		AvatarURL: u.AvatarURL,
 		IsBot:     u.Type == "Bot",

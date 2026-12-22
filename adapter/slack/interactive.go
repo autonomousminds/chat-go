@@ -1,9 +1,11 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -156,17 +158,20 @@ func (a *Adapter) serveInteraction(ctx context.Context, w http.ResponseWriter, h
 	raw := json.RawMessage(payload)
 	user := chat.Author{
 		UserID:   p.User.ID,
-		UserName: firstNonEmpty(p.User.Username, p.User.Name, "unknown"),
-		FullName: firstNonEmpty(p.User.Name, p.User.Username, "unknown"),
+		UserName: cmp.Or(p.User.Username, p.User.Name, "unknown"),
+		FullName: cmp.Or(p.User.Name, p.User.Username, "unknown"),
 		IsBot:    chat.NotBot,
 	}
 	switch p.Type {
 	case "block_actions":
-		a.blockActions(ctx, host, &p, user, raw)
+		if err := a.blockActions(ctx, host, &p, user, raw); err != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable) // Slack tells the user
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	case "block_suggestion":
-		user.UserName = firstNonEmpty(p.User.Username, p.User.Name, p.User.ID)
-		user.FullName = firstNonEmpty(p.User.Name, p.User.Username, p.User.ID)
+		user.UserName = cmp.Or(p.User.Username, p.User.Name, p.User.ID)
+		user.FullName = cmp.Or(p.User.Name, p.User.Username, p.User.ID)
 		writeJSON(w, a.loadOptions(ctx, host, chat.OptionsLoadEvent{Adapter: a, ActionID: p.ActionID, Query: p.Value, User: user, Raw: raw}))
 	case "view_submission":
 		a.viewSubmission(ctx, w, host, &p, user, raw)
@@ -207,7 +212,7 @@ func (a *Adapter) interactionWorkspace(ctx context.Context, p *interaction) (con
 }
 
 // blockActions dispatches each action of a block_actions payload.
-func (a *Adapter) blockActions(ctx context.Context, host chat.Host, p *interaction, user chat.Author, raw json.RawMessage) {
+func (a *Adapter) blockActions(ctx context.Context, host chat.Host, p *interaction, user chat.Author, raw json.RawMessage) error {
 	var channel, messageTS, threadTS string
 	isView := false
 	if p.Container != nil {
@@ -218,13 +223,13 @@ func (a *Adapter) blockActions(ctx context.Context, host chat.Host, p *interacti
 		channel = p.Channel.ID
 	}
 	if p.Message != nil {
-		messageTS = firstNonEmpty(p.Message.TS, messageTS)
-		threadTS = firstNonEmpty(p.Message.ThreadTS, threadTS)
+		messageTS = cmp.Or(p.Message.TS, messageTS)
+		threadTS = cmp.Or(p.Message.ThreadTS, threadTS)
 	}
-	threadTS = firstNonEmpty(threadTS, messageTS)
+	threadTS = cmp.Or(threadTS, messageTS)
 	if channel == "" && !isView {
 		host.Logger().WarnContext(ctx, "slack: block action without a channel")
-		return
+		return nil
 	}
 	var threadID string
 	if channel != "" && threadTS != "" {
@@ -243,6 +248,7 @@ func (a *Adapter) blockActions(ctx context.Context, host chat.Host, p *interacti
 		values = p.View.State.Values
 	}
 	single, multi, ambiguous := values.extract(true)
+	var errs []error
 	for _, action := range p.Actions {
 		value := ""
 		if v := action.single(); v != nil {
@@ -254,12 +260,13 @@ func (a *Adapter) blockActions(ctx context.Context, host chat.Host, p *interacti
 			maps.Copy(multiValues, multi)
 			multiValues[action.ActionID] = values
 		}
-		host.ProcessAction(ctx, chat.ActionEvent{
+		errs = append(errs, host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: messageID, Ephemeral: p.Container != nil && p.Container.IsEphemeral, ActionID: action.ActionID,
 			Value: value, Values: single, MultiValues: nilIfEmpty(multiValues),
 			TriggerID: p.TriggerID, User: user, Raw: raw,
-		})
+		}))
 	}
+	return errors.Join(errs...)
 }
 
 // loadOptions runs the options handlers for an external select, giving
@@ -442,15 +449,6 @@ func decodeEphemeralID(id string) (*ephemeralRef, error) {
 		return nil, fmt.Errorf("slack: message ID %q has no user or no Slack response URL", id)
 	}
 	return ref, nil
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func nilIfEmpty[M ~map[K]V, K comparable, V any](m M) M {

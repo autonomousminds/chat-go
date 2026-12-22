@@ -1,6 +1,7 @@
 package twitch
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 )
@@ -34,7 +35,7 @@ type DroppedError struct {
 }
 
 func (e *DroppedError) Error() string {
-	msg := firstNonEmpty(e.Message, "no reason given")
+	msg := cmp.Or(e.Message, "no reason given")
 	if e.Code != "" {
 		msg += " (" + e.Code + ")"
 	}

@@ -1,6 +1,7 @@
 package teams
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -154,11 +155,11 @@ func (a *Adapter) OpenDMWith(ctx context.Context, userID string, opts DMOptions)
 			return "", err
 		}
 	}
-	tenantID = firstNonEmpty(tenantID, a.cfg.AppTenantID)
+	tenantID = cmp.Or(tenantID, a.cfg.AppTenantID)
 	if tenantID == "" {
 		return "", fmt.Errorf("teams: opening a DM with %s: the user's tenant is unknown; pass it in DMOptions", userID)
 	}
-	serviceURL = firstNonEmpty(serviceURL, a.cloud.ServiceURL, a.cfg.APIURL)
+	serviceURL = cmp.Or(serviceURL, a.cloud.ServiceURL, a.cfg.APIURL)
 	if serviceURL == "" {
 		return "", fmt.Errorf("teams: opening a DM with %s: the service URL is unknown; pass it in DMOptions", userID)
 	}
@@ -197,21 +198,21 @@ func (a *Adapter) FetchThread(_ context.Context, threadID string) (*chat.ThreadI
 func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage) (Object, error) {
 	activity := Object{"type": "message"}
 	var attachments []Object
-	switch {
-	case m.Native != nil:
-		ac, ok := m.Native.(Object)
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
+		ac, ok := b.Message.(Object)
 		if !ok {
-			return nil, fmt.Errorf("teams: a Native message is %T, not a teams.Object Adaptive Card: %w", m.Native, chat.ErrNotSupported)
+			return nil, fmt.Errorf("teams: a Native message is %T, not a teams.Object Adaptive Card: %w", b.Message, chat.ErrNotSupported)
 		}
 		attachments = append(attachments, Object{"contentType": adaptiveCardType, "content": ac})
-		setIf(activity, "summary", m.FallbackText)
-	case m.Card != nil:
-		ac, err := CardToAdaptiveCard(m.Card, a.emoji)
+		setIf(activity, "summary", b.FallbackText)
+	case chat.CardBody:
+		ac, err := CardToAdaptiveCard(b.Card, a.emoji)
 		if err != nil {
 			return nil, err
 		}
 		attachments = append(attachments, Object{"contentType": adaptiveCardType, "content": ac})
-		setIf(activity, "summary", firstNonEmpty(m.FallbackText, cardSummary(m.Card, a.emoji)))
+		setIf(activity, "summary", cmp.Or(b.FallbackText, cardSummary(b.Card, a.emoji)))
 	default:
 		activity["text"] = a.renderText(m)
 		activity["textFormat"] = "markdown"
@@ -241,13 +242,14 @@ func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage) (
 // renderText renders a text message in Teams' Markdown.
 func (a *Adapter) renderText(m chat.PostableMessage) string {
 	var text string
-	switch {
-	case m.Markdown != "":
-		text = renderMarkdown(markdown.Parse(m.Markdown))
-	case m.AST != nil:
-		text = renderMarkdown(m.AST)
-	default:
-		text = m.Text
+	switch b := m.Body.(type) {
+	case chat.MarkdownBody:
+		text = renderMarkdown(markdown.Parse(string(b)))
+	case chat.ASTBody:
+		text = renderMarkdown(b.Root)
+	case chat.TextBody:
+		text = string(b)
+	case chat.CardBody, chat.NativeBody: // not text
 	}
 	return unicodeEmoji(text, a.emoji)
 }

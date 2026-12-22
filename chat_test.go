@@ -176,7 +176,7 @@ func TestSubscribeRoutesLaterMessages(t *testing.T) {
 	a.Receive(ctx, "test:C1:T1", "more")
 	shutdown(t, bot)
 	posts := a.Posts()
-	if len(posts) != 2 || posts[0].Message.Text != "listening" || posts[1].Message.Markdown != "you said: more" {
+	if len(posts) != 2 || posts[0].Message.Body != chat.TextBody("listening") || posts[1].Message.Body != chat.MarkdownBody("you said: more") {
 		t.Errorf("posts = %+v", posts)
 	}
 }
@@ -315,10 +315,10 @@ func TestStreamFallbackPostsAndEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	posts, edits := a.Posts(), a.Edits()
-	if len(posts) != 1 || posts[0].Message.Text != "..." {
+	if len(posts) != 1 || posts[0].Message.Body != chat.TextBody("...") {
 		t.Fatalf("posts = %+v, want one placeholder", posts)
 	}
-	if len(edits) == 0 || edits[len(edits)-1].Message.Markdown != "Hello **world**" {
+	if len(edits) == 0 || edits[len(edits)-1].Message.Body != chat.MarkdownBody("Hello **world**") {
 		t.Fatalf("edits = %+v, want the final text last", edits)
 	}
 	if sent.Text != "Hello world" {
@@ -342,7 +342,7 @@ func TestStreamErrorKeepsPartialText(t *testing.T) {
 		t.Fatalf("err = %v, want %v", err, boom)
 	}
 	edits := a.Edits()
-	if len(edits) == 0 || edits[len(edits)-1].Message.Markdown != "partial" {
+	if len(edits) == 0 || edits[len(edits)-1].Message.Body != chat.MarkdownBody("partial") {
 		t.Errorf("edits = %+v, want the partial text kept", edits)
 	}
 }
@@ -422,11 +422,11 @@ func TestThreadJSONRoundTrip(t *testing.T) {
 	}
 }
 
-func newBot(t *testing.T, a *chattest.Adapter, cc chat.Concurrency) (*chat.Chat, chat.StateStore) {
+func newBot(t *testing.T, a chat.Adapter, cc chat.Concurrency) (*chat.Chat, chat.StateStore) {
 	return newBotWith(t, a, chat.Config{Concurrency: cc})
 }
 
-func newBotWith(t *testing.T, a *chattest.Adapter, cfg chat.Config) (*chat.Chat, chat.StateStore) {
+func newBotWith(t *testing.T, a chat.Adapter, cfg chat.Config) (*chat.Chat, chat.StateStore) {
 	t.Helper()
 	cfg.UserName = "bot"
 	cfg.Adapters = []chat.Adapter{a}

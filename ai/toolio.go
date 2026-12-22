@@ -100,9 +100,9 @@ func (b *body) UnmarshalJSON(data []byte) error {
 func (b body) postable() chat.PostableMessage {
 	switch b.kind {
 	case bodyMarkdown:
-		return chat.PostableMessage{Markdown: b.markdown, AIGenerated: true}
+		return chat.PostableMessage{Body: chat.MarkdownBody(b.markdown), AIGenerated: true}
 	case bodyRaw:
-		return chat.PostableMessage{Text: b.raw, AIGenerated: true}
+		return chat.PostableMessage{Body: chat.TextBody(b.raw), AIGenerated: true}
 	}
 	return chat.Text(b.text)
 }

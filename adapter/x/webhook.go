@@ -2,11 +2,13 @@ package x
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 )
 
 // maxRequestSize bounds a webhook body.
@@ -41,9 +44,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestSize))
-	if err != nil {
-		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+	body, ok := httpbody.Read(w, r, maxRequestSize)
+	if !ok {
 		return
 	}
 	if !a.validSignature(body, r.Header.Get(signatureHeader)) {
@@ -56,6 +58,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return
 	}
+	var failed error
 	for _, raw := range events {
 		var e Event
 		if err := json.Unmarshal(raw, &e); err != nil {
@@ -64,7 +67,11 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			host.Logger().WarnContext(ctx, "x: skipping an unreadable event", "error", err)
 			continue
 		}
-		a.dispatch(ctx, host, &e)
+		failed = errors.Join(failed, a.dispatch(ctx, host, &e))
+	}
+	if failed != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
 	}
 	_, _ = io.WriteString(w, "OK") // the status is sent; a failed write has no one to tell
 }
@@ -184,7 +191,7 @@ func (a *Adapter) ParseMessage(raw *RawMessage) (*chat.Message, error) {
 	case raw.Kind == KindPost && raw.Post != nil:
 		m = a.postMessage(raw, postThread(raw.Post), false, false)
 	case raw.Kind == KindDM && raw.DMEvent != nil:
-		participant := firstNonEmpty(a.otherParticipant(raw.DMEvent), raw.DMEvent.ID)
+		participant := cmp.Or(a.otherParticipant(raw.DMEvent), raw.DMEvent.ID)
 		m = a.dmMessage(raw, ThreadID{Kind: KindDM, ConversationID: participant}.String())
 	default:
 		return nil, ErrInvalidRaw
@@ -194,7 +201,7 @@ func (a *Adapter) ParseMessage(raw *RawMessage) (*chat.Message, error) {
 }
 
 // dispatch hands one event to the Chat.
-func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) {
+func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) error {
 	var users []User
 	if e.Includes != nil {
 		users = e.Includes.Users
@@ -204,23 +211,24 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) {
 		post, author := ExtractPost(e.Payload, users)
 		if post == nil {
 			host.Logger().WarnContext(ctx, "x: mention without a post", "event", e.EventUUID)
-			return
+			return nil
 		}
 		if isRepost(post, e.Includes) {
 			host.Logger().DebugContext(ctx, "x: ignoring a repost of a mention", "id", post.ID)
-			return
+			return nil
 		}
 		threadID := postThread(post)
 		a.replyTo.set(threadID, post.ID)
 		m := a.postMessage(&RawMessage{Kind: KindPost, Post: post, Author: author}, threadID, false, true)
 		a.cache.put(m)
-		host.ProcessMessage(ctx, a, threadID, m)
+		return host.ProcessMessage(ctx, a, threadID, m)
 	case "dm.received", "dm.sent":
 		dms := ExtractDMs(e.Payload, users)
 		if len(dms) == 0 {
 			host.Logger().WarnContext(ctx, "x: DM event without messages", "event", e.EventUUID)
-			return
+			return nil
 		}
+		var failed error
 		for _, dm := range dms {
 			participant := a.otherParticipant(&dm.Event)
 			if participant == "" {
@@ -230,11 +238,13 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) {
 			threadID := ThreadID{Kind: KindDM, ConversationID: participant}.String()
 			m := a.dmMessage(&RawMessage{Kind: KindDM, DMEvent: &dm.Event, Sender: dm.Sender}, threadID)
 			a.cache.put(m)
-			host.ProcessMessage(ctx, a, threadID, m)
+			failed = errors.Join(failed, host.ProcessMessage(ctx, a, threadID, m))
 		}
+		return failed
 	default:
 		host.Logger().DebugContext(ctx, "x: ignoring event", "type", e.EventType)
 	}
+	return nil
 }
 
 // postMessage converts a post. Only a mention event decides IsMention; a
@@ -289,7 +299,7 @@ func (a *Adapter) otherParticipant(e *DMEvent) string {
 	if botID, _ := a.identity(); botID != "" && e.SenderID == botID {
 		return e.RecipientID
 	}
-	return firstNonEmpty(e.SenderID, e.RecipientID)
+	return cmp.Or(e.SenderID, e.RecipientID)
 }
 
 func (a *Adapter) author(userID string, u *User, isMe bool) chat.Author {
@@ -303,7 +313,7 @@ func (a *Adapter) author(userID string, u *User, isMe bool) chat.Author {
 	if u != nil {
 		name, handle = u.Name, u.Username
 	}
-	userName := firstNonEmpty(handle, name, userID)
+	userName := cmp.Or(handle, name, userID)
 	bot := chat.BotUnknown
 	if isMe {
 		_, userName = a.identity()
@@ -312,7 +322,7 @@ func (a *Adapter) author(userID string, u *User, isMe bool) chat.Author {
 	return chat.Author{
 		UserID:   userID,
 		UserName: userName,
-		FullName: firstNonEmpty(name, userName),
+		FullName: cmp.Or(name, userName),
 		IsBot:    bot,
 		IsMe:     isMe,
 	}
@@ -342,7 +352,7 @@ func isRepost(p *Post, includes *Includes) bool {
 // postThread returns the thread of a post: its conversation, which a post
 // that starts one lacks.
 func postThread(p *Post) string {
-	return ThreadID{Kind: KindPost, ConversationID: firstNonEmpty(p.ConversationID, p.ID)}.String()
+	return ThreadID{Kind: KindPost, ConversationID: cmp.Or(p.ConversationID, p.ID)}.String()
 }
 
 // Webhook signatures and CRC responses are "sha256=" and the base64

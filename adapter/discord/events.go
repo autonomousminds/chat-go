@@ -1,8 +1,10 @@
 package discord
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,26 +21,29 @@ func (a *Adapter) handleForwarded(ctx context.Context, host chat.Host, ev *Forwa
 	case "GATEWAY_MESSAGE_CREATE":
 		var m Message
 		if err := json.Unmarshal(ev.Data, &m); err != nil {
-			return fmt.Errorf("discord: forwarded message: %w", err)
+			return fmt.Errorf("%w: message: %w", errMalformedEvent, err)
 		}
 		if !m.isWritten() {
 			return nil
 		}
-		a.handleMessage(ctx, host, &m)
+		return a.handleMessage(ctx, host, &m)
 	case "GATEWAY_MESSAGE_REACTION_ADD", "GATEWAY_MESSAGE_REACTION_REMOVE":
 		var r Reaction
 		if err := json.Unmarshal(ev.Data, &r); err != nil {
-			return fmt.Errorf("discord: forwarded reaction: %w", err)
+			return fmt.Errorf("%w: reaction: %w", errMalformedEvent, err)
 		}
-		a.handleReaction(ctx, host, &r, ev.Type == "GATEWAY_MESSAGE_REACTION_ADD")
+		return a.handleReaction(ctx, host, &r, ev.Type == "GATEWAY_MESSAGE_REACTION_ADD")
 	}
 	return nil
 }
 
+// errMalformedEvent is a forwarded event that cannot be decoded.
+var errMalformedEvent = errors.New("discord: malformed forwarded event")
+
 // handleMessage delivers a new message. A mention outside a thread starts a
 // Discord thread on the message, where the conversation goes on.
-func (a *Adapter) handleMessage(ctx context.Context, host chat.Host, m *Message) {
-	guild := firstNonEmpty(m.GuildID, dmGuild)
+func (a *Adapter) handleMessage(ctx context.Context, host chat.Host, m *Message) error {
+	guild := cmp.Or(m.GuildID, dmGuild)
 	parent, thread := a.conversation(ctx, host, guild, m.ChannelID, m.Thread, m.ChannelType)
 	mentioned := a.isMentioned(m, parent)
 	own := m.Author.ID == a.cfg.ApplicationID // the Chat ignores these
@@ -57,12 +62,12 @@ func (a *Adapter) handleMessage(ctx context.Context, host chat.Host, m *Message)
 	// A ping, a role mention, @everyone or an allowlisted channel settles
 	// it; otherwise the Chat may still find "@name" in the text.
 	msg.MentionChecked = mentioned
-	host.ProcessMessage(ctx, a, threadID, msg)
+	return host.ProcessMessage(ctx, a, threadID, msg)
 }
 
 // handleReaction delivers a reaction added or removed.
-func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, r *Reaction, added bool) {
-	guild := firstNonEmpty(r.GuildID, dmGuild)
+func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, r *Reaction, added bool) error {
+	guild := cmp.Or(r.GuildID, dmGuild)
 	parent, thread := a.conversation(ctx, host, guild, r.ChannelID, r.Thread, r.ChannelType)
 	user := r.User
 	if user == nil && r.Member != nil {
@@ -79,9 +84,9 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, r *Reactio
 	}
 	if user.ID == "" {
 		host.Logger().WarnContext(ctx, "discord: reaction without a user", "message", r.MessageID)
-		return
+		return nil
 	}
-	name := firstNonEmpty(r.Emoji.Name, "unknown")
+	name := cmp.Or(r.Emoji.Name, "unknown")
 	raw := name
 	emoji := a.emoji.FromUnicode(name)
 	if r.Emoji.ID != "" {
@@ -97,7 +102,7 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, r *Reactio
 	}
 	who := a.author(user)
 	who.FullName = user.Username
-	host.ProcessReaction(ctx, chat.ReactionEvent{
+	return host.ProcessReaction(ctx, chat.ReactionEvent{
 		Adapter:   a,
 		ThreadID:  ThreadID{Guild: guild, Channel: parent, Thread: thread}.String(),
 		MessageID: r.MessageID,
@@ -209,7 +214,7 @@ func (a *Adapter) parseMessage(raw *Message, threadID string) *chat.Message {
 // attachment URLs are signed, so Fetch needs no token; they expire after a
 // day.
 func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
-	url := firstNonEmpty(att.FetchMetadata["url"], att.URL)
+	url := cmp.Or(att.FetchMetadata["url"], att.URL)
 	if !strings.HasPrefix(url, "https://") {
 		return att
 	}

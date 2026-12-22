@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 
@@ -46,7 +47,10 @@ type Store struct {
 	prefix string
 }
 
-var _ chat.StateStore = (*Store)(nil)
+var (
+	_ chat.StateStore    = (*Store)(nil)
+	_ chat.QueueRestorer = (*Store)(nil)
+)
 
 // New returns a Store that uses client, which may be a *redis.Client,
 // *redis.ClusterClient or *redis.Ring. The caller keeps ownership of client
@@ -174,6 +178,26 @@ func (s *Store) Enqueue(ctx context.Context, id string, entry chat.QueueEntry, m
 	return enqueueScript.Run(ctx, s.client, []string{s.key("queue", id)}, data, maxSize, ttl.Milliseconds()).Int()
 }
 
+// RestoreQueue implements chat.QueueRestorer. The queue lives at least as long
+// as the entries.
+func (s *Store) RestoreQueue(ctx context.Context, id string, entries []chat.QueueEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	ttl := time.Minute
+	args := []any{nil} // the ttl
+	for _, e := range slices.Backward(entries) {
+		data, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		ttl = max(ttl, time.Until(e.ExpiresAt))
+		args = append(args, data)
+	}
+	args[0] = ttl.Milliseconds()
+	return restoreScript.Run(ctx, s.client, []string{s.key("queue", id)}, args...).Err()
+}
+
 // Dequeue implements chat.StateStore.
 func (s *Store) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error) {
 	data, err := s.client.LPop(ctx, s.key("queue", id)).Bytes()
@@ -215,7 +239,7 @@ func expiry(ttl time.Duration) time.Duration {
 // lockExpiry is expiry for a lock, which always expires.
 func lockExpiry(ttl time.Duration) time.Duration { return max(expiry(ttl), time.Millisecond) }
 
-// The scripts are the TypeScript SDK's, so both SDKs agree on what a lock or
+// Most scripts are the TypeScript SDK's, so both SDKs agree on what a lock or
 // a trimmed list is. Unlike there, appending without a TTL clears the list's
 // expiry.
 var (
@@ -269,6 +293,14 @@ if maxSize > 0 and depth > maxSize then
 end
 redis.call("pexpire", KEYS[1], ARGV[3])
 return depth`)
+
+	// restoreScript has no counterpart in the TypeScript SDK.
+	restoreScript = redis.NewScript(`
+local ttl = math.max(redis.call("pttl", KEYS[1]), tonumber(ARGV[1]))
+for i = 2, #ARGV do
+  redis.call("lpush", KEYS[1], ARGV[i])
+end
+return redis.call("pexpire", KEYS[1], ttl)`)
 )
 
 // asJSON returns v, or v as a JSON string when it is not JSON. The

@@ -46,6 +46,47 @@ func TestErrors(t *testing.T) {
 	}
 }
 
+func TestErrorKinds(t *testing.T) {
+	for _, tt := range []struct {
+		err          Error
+		text         string
+		auth, denied bool
+	}{
+		{Error{Adapter: "test", Op: "send", StatusCode: 400, Code: 190, Message: "Expired"}, "test: send: HTTP 400 (code 190): Expired", true, false},
+		{Error{Adapter: "test", Op: "send", StatusCode: 401}, "test: send: HTTP 401", true, false},
+		{Error{Adapter: "test", Op: "send", StatusCode: 403, Body: "<html>"}, "test: send: HTTP 403: <html>", false, true},
+		{Error{Adapter: "test", Op: "send", StatusCode: 400, Code: 10}, "test: send: HTTP 400 (code 10)", false, true},
+		{Error{Adapter: "test", Op: "send", StatusCode: 400, Code: 230}, "test: send: HTTP 400 (code 230)", false, true},
+		{Error{Adapter: "test", Op: "send", StatusCode: 400, Code: 300}, "test: send: HTTP 400 (code 300)", false, false},
+	} {
+		if got := tt.err.Error(); got != tt.text {
+			t.Errorf("Error() = %q, want %q", got, tt.text)
+		}
+		if tt.err.AuthFailed() != tt.auth || tt.err.PermissionDenied() != tt.denied {
+			t.Errorf("%s: AuthFailed %v, PermissionDenied %v", tt.text, tt.err.AuthFailed(), tt.err.PermissionDenied())
+		}
+	}
+}
+
+func TestUnusableAnswers(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "<html>") })
+	var out struct{}
+	perr, ok := errors.AsType[*chat.PlatformError](c.PostJSON(t.Context(), "send", "/x", nil, &out))
+	if !ok || perr.StatusCode != http.StatusOK || perr.Op != "send" {
+		t.Errorf("answer that is not JSON: %+v", perr)
+	}
+	if err := c.PostJSON(t.Context(), "send", "/x", nil, nil); err != nil {
+		t.Errorf("answer nobody reads: %v", err)
+	}
+	if err := c.PostJSON(t.Context(), "send", "/x", func() {}, nil); err == nil {
+		t.Error("a body that cannot be JSON was sent")
+	}
+	c.BaseURL = "http://127.0.0.1:0"
+	if perr, ok := errors.AsType[*chat.PlatformError](c.PostJSON(t.Context(), "send", "/x", nil, nil)); !ok || perr.Err == nil {
+		t.Errorf("no connection: %+v", perr)
+	}
+}
+
 func TestUploadIsRepeatedWhole(t *testing.T) {
 	calls := 0
 	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {

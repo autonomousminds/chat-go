@@ -1,6 +1,7 @@
 package gchat
 
 import (
+	"cmp"
 	"regexp"
 	"slices"
 	"strings"
@@ -478,7 +479,7 @@ func nodeToHTML(n markdown.Node) string {
 	case *markdown.Link:
 		return htmlLink(n.URL, children())
 	case *markdown.Image:
-		return htmlLink(n.URL, escapeHTML(firstNonEmpty(n.Alt, n.URL)))
+		return htmlLink(n.URL, escapeHTML(cmp.Or(n.Alt, n.URL)))
 	case *markdown.Break:
 		return "<br>"
 	case *markdown.ThematicBreak:

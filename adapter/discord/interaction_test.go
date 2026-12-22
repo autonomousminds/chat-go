@@ -136,7 +136,7 @@ func TestSentMessageIsReturnedWhenItsFormatIsNotRecorded(t *testing.T) {
 func TestNativePayloadIsNotChanged(t *testing.T) {
 	a, _ := newScriptedAPI(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"id":"900"}`) })
 	native := &MessagePayload{Flags: flagIsComponentsV2, Components: []Component{{Type: ComponentContainer, Components: []Component{textDisplay("Report")}}}}
-	m := chat.PostableMessage{Native: native, Files: []chat.FileUpload{{Filename: "a.csv", Data: []byte("a")}}}
+	m := chat.PostableMessage{Body: chat.NativeBody{Message: native}, Files: []chat.FileUpload{{Filename: "a.csv", Data: []byte("a")}}}
 	if _, err := a.PostMessage(t.Context(), "discord:111:222", m); err != nil {
 		t.Fatal(err)
 	}

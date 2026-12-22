@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 )
 
 const (
@@ -36,13 +38,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize+1))
-	if err != nil {
-		http.Error(w, "reading body", http.StatusBadRequest)
-		return
-	}
-	if len(body) > maxWebhookSize {
-		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+	body, ok := httpbody.Read(w, r, maxWebhookSize)
+	if !ok {
 		return
 	}
 	if !a.verify(r, body) {
@@ -69,30 +66,34 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	switch {
 	case event == "Note Hook" && p.ObjectKind == "note":
-		a.note(ctx, host, &p)
+		err = a.note(ctx, host, &p)
 	case event == "Emoji Hook" && p.ObjectKind == "emoji":
-		a.award(ctx, host, &p, deliveryID(r.Header))
+		err = a.award(ctx, host, &p, deliveryID(r.Header))
+	}
+	if err != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
 
 // note delivers a newly created public comment that the bot did not write.
-func (a *Adapter) note(ctx context.Context, host chat.Host, p *webhookPayload) {
+func (a *Adapter) note(ctx context.Context, host chat.Host, p *webhookPayload) error {
 	attrs := &p.ObjectAttributes
 	if attrs.Action != "" && attrs.Action != "create" || attrs.System {
-		return
+		return nil
 	}
 	// A reply to an internal note or a confidential issue could show it
 	// to people who cannot see it.
 	if attrs.Internal || attrs.Confidential || p.EventType == "confidential_note" || p.Issue != nil && p.Issue.Confidential {
-		return
+		return nil
 	}
 	t, ok := noteable(attrs.NoteableType, p)
 	if !ok {
-		return
+		return nil
 	}
 	if !a.identify(ctx, host) || a.isSelf(p.User) {
-		return
+		return nil
 	}
 	t.DiscussionID = attrs.DiscussionID
 	raw := &RawMessage{
@@ -105,23 +106,23 @@ func (a *Adapter) note(ctx context.Context, host chat.Host, p *webhookPayload) {
 		ProjectID: t.ProjectID, NoteableType: t.noteableType(), NoteableIID: t.IID, DiscussionID: t.DiscussionID,
 	}
 	m := a.ParseRaw(raw)
-	host.ProcessMessage(ctx, a, m.ThreadID, m)
+	return host.ProcessMessage(ctx, a, m.ThreadID, m)
 }
 
 // award delivers a reaction given to or taken from a public comment by
 // someone other than the bot.
-func (a *Adapter) award(ctx context.Context, host chat.Host, p *webhookPayload, deliveryID string) {
+func (a *Adapter) award(ctx context.Context, host chat.Host, p *webhookPayload, deliveryID string) error {
 	attrs := &p.ObjectAttributes
 	n := p.Note
 	if attrs.AwardableType != "Note" || n == nil || n.Internal || n.Confidential || p.Issue != nil && p.Issue.Confidential {
-		return
+		return nil
 	}
 	t, ok := noteable(n.NoteableType, p)
 	if !ok || !a.identify(ctx, host) || a.isSelf(p.User) {
-		return
+		return nil
 	}
 	t.DiscussionID = n.DiscussionID
-	host.ProcessReaction(ctx, chat.ReactionEvent{
+	return host.ProcessReaction(ctx, chat.ReactionEvent{
 		Adapter:    a,
 		ThreadID:   t.String(),
 		MessageID:  strconv.FormatInt(n.ID, 10),
@@ -139,7 +140,7 @@ func (a *Adapter) award(ctx context.Context, host chat.Host, p *webhookPayload, 
 //
 // See https://docs.gitlab.com/user/project/integrations/webhooks/#delivery-headers
 func deliveryID(h http.Header) string {
-	return firstNonEmpty(h.Get("Webhook-Id"), h.Get("Idempotency-Key"))
+	return cmp.Or(h.Get("Webhook-Id"), h.Get("Idempotency-Key"))
 }
 
 // identify makes sure the bot can tell its own comments before one is

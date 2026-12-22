@@ -1,6 +1,7 @@
 package gchat
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -32,9 +34,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
-	if err != nil {
-		http.Error(w, "cannot read body", http.StatusBadRequest)
+	body, ok := httpbody.Read(w, r, maxBodySize)
+	if !ok {
 		return
 	}
 	ctx := r.Context()
@@ -70,7 +71,10 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e != nil {
-		a.handleEvent(ctx, host, e)
+		if err := a.handleEvent(ctx, host, e); err != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	// An empty object acknowledges the event without a synchronous reply.
 	writeJSON(w, struct{}{})
@@ -148,9 +152,9 @@ func (a *Adapter) learnEndpoint(r *http.Request) {
 }
 
 // handleEvent dispatches a direct Google Chat event.
-func (a *Adapter) handleEvent(ctx context.Context, host chat.Host, e *Event) {
+func (a *Adapter) handleEvent(ctx context.Context, host chat.Host, e *Event) error {
 	if e.Chat == nil && e.CommonEventObject == nil {
-		return
+		return nil
 	}
 	if e.Chat != nil && e.Chat.AddedToSpacePayload != nil {
 		space := e.Chat.AddedToSpacePayload.Space.Name
@@ -158,8 +162,7 @@ func (a *Adapter) handleEvent(ctx context.Context, host chat.Host, e *Event) {
 	}
 	clicked := e.Chat != nil && e.Chat.ButtonClickedPayload != nil
 	if clicked || e.CommonEventObject != nil && e.CommonEventObject.InvokedFunction != "" {
-		a.handleClick(ctx, host, e)
-		return
+		return a.handleClick(ctx, host, e)
 	}
 	if e.Chat != nil && e.Chat.MessagePayload != nil {
 		p := e.Chat.MessagePayload
@@ -170,23 +173,24 @@ func (a *Adapter) handleEvent(ctx context.Context, host chat.Host, e *Event) {
 		if err := a.users.set(ctx, p.Message.Sender); err != nil {
 			host.Logger().WarnContext(ctx, "gchat: caching the sender", "error", err)
 		}
-		host.ProcessMessage(ctx, a, threadID, a.parseMessage(&p.Message, threadID, p.Message.senderName(), p.Message.senderEmail(), e))
+		return host.ProcessMessage(ctx, a, threadID, a.parseMessage(&p.Message, threadID, p.Message.senderName(), p.Message.senderEmail(), e))
 	}
+	return nil
 }
 
 // handleClick delivers a card button press or selection as an action. For
 // an HTTP endpoint app the action's ID is in the "actionId" parameter,
 // since the function is the endpoint; otherwise it is the function.
-func (a *Adapter) handleClick(ctx context.Context, host chat.Host, e *Event) {
+func (a *Adapter) handleClick(ctx context.Context, host chat.Host, e *Event) error {
 	var params map[string]string
 	var invoked string
 	if c := e.CommonEventObject; c != nil {
 		params, invoked = c.Parameters, c.InvokedFunction
 	}
-	actionID := firstNonEmpty(params["actionId"], invoked)
+	actionID := cmp.Or(params["actionId"], invoked)
 	if actionID == "" {
 		host.Logger().DebugContext(ctx, "gchat: card click without an action ID")
-		return
+		return nil
 	}
 	var space *Space
 	var msg *Message
@@ -202,7 +206,7 @@ func (a *Adapter) handleClick(ctx context.Context, host chat.Host, e *Event) {
 	}
 	if space == nil || space.Name == "" {
 		host.Logger().WarnContext(ctx, "gchat: card click without a space", "action", actionID)
-		return
+		return nil
 	}
 	values, multi := formValues(e)
 	value, ok := params["value"]
@@ -222,7 +226,7 @@ func (a *Adapter) handleClick(ctx context.Context, host chat.Host, e *Event) {
 	if msg != nil {
 		ev.MessageID = msg.Name
 	}
-	host.ProcessAction(ctx, ev)
+	return host.ProcessAction(ctx, ev)
 }
 
 // formValues returns the card's inputs: each input's first value, and all
@@ -260,8 +264,8 @@ var pushEventTypes = map[string]string{
 
 // handlePush dispatches a Workspace Events notification. A push that cannot
 // be decoded is logged and acknowledged, since Pub/Sub would only send it
-// again. An error means that nothing was dispatched and the push should be
-// sent again.
+// again. An error means that the push should be sent again: what was dispatched
+// already is then a duplicate.
 func (a *Adapter) handlePush(ctx context.Context, host chat.Host, push *PubSubPush) error {
 	if t := push.Message.Attributes["ce-type"]; t == subscriptionReminder || t == subscriptionSuspended {
 		name := strings.TrimPrefix(push.Message.Attributes["ce-subject"], "//workspaceevents.googleapis.com/")
@@ -297,15 +301,16 @@ func (a *Adapter) handlePush(ctx context.Context, host chat.Host, push *PubSubPu
 			return err
 		}
 	}
+	var failed error
 	for i, n := range events {
 		if n.Message != nil {
-			a.handlePushedMessage(ctx, host, n, dms[i])
+			failed = errors.Join(failed, a.handlePushedMessage(ctx, host, n, dms[i]))
 		}
 		if n.Reaction != nil {
 			host.Go(ctx, func(ctx context.Context) error { return a.handleReaction(ctx, host, n) })
 		}
 	}
-	return nil
+	return failed
 }
 
 // completeMessage returns a pushed message, fetching it when the push has
@@ -332,7 +337,7 @@ func (a *Adapter) completeMessage(ctx context.Context, m *Message) (*Message, er
 
 // handlePushedMessage delivers a message from a Workspace Events
 // notification. dm says whether it is in a direct message.
-func (a *Adapter) handlePushedMessage(ctx context.Context, host chat.Host, n *Notification, dm bool) {
+func (a *Adapter) handlePushedMessage(ctx context.Context, host chat.Host, n *Notification, dm bool) error {
 	space := n.spaceName()
 	if space != "" {
 		host.Go(ctx, func(ctx context.Context) error { return a.EnsureSpaceSubscription(ctx, space) })
@@ -345,7 +350,7 @@ func (a *Adapter) handlePushedMessage(ctx context.Context, host chat.Host, n *No
 		host.Logger().WarnContext(ctx, "gchat: looking up the sender", "error", err)
 		name = strings.Replace(n.Message.senderID(), "users/", "User ", 1)
 	}
-	host.ProcessMessage(ctx, a, threadID, a.parseMessage(n.Message, threadID, name, firstNonEmpty(n.Message.senderEmail(), email), n))
+	return host.ProcessMessage(ctx, a, threadID, a.parseMessage(n.Message, threadID, name, cmp.Or(n.Message.senderEmail(), email), n))
 }
 
 // handleReaction delivers a reaction. It fetches the message to find its
@@ -373,7 +378,7 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 			thread = msg.Thread.Name
 		}
 		msgSpace = msg.Space
-		space = firstNonEmpty(space, spaceOf(msg))
+		space = cmp.Or(space, spaceOf(msg))
 	}
 	if n.Space.saysType() {
 		msgSpace = n.Space
@@ -386,7 +391,7 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 	var user User
 	if r.User != nil {
 		user = *r.User
-		userID = firstNonEmpty(user.Name, userID)
+		userID = cmp.Or(user.Name, userID)
 	}
 	who := author(&user, a.isSelf(&user))
 	if cached, err := a.users.get(ctx, userID); err != nil {
@@ -394,19 +399,32 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 	} else if cached != nil {
 		who.Email = cached.Email
 	}
-	host.ProcessReaction(ctx, chat.ReactionEvent{
+	emoji, raw := a.reactionEmoji(r)
+	_ = host.ProcessReaction(ctx, chat.ReactionEvent{
 		Adapter:   a,
 		ThreadID:  conversationID(space, thread, dm),
 		MessageID: messageName,
-		Emoji:     a.emoji.FromUnicode(r.Emoji.Unicode),
-		RawEmoji:  r.Emoji.Unicode,
+		Emoji:     emoji,
+		RawEmoji:  raw,
 		Added:     strings.HasSuffix(n.EventType, ".created"),
 		User:      who,
 		Raw:       n,
 
 		DeliveryID: n.EventID,
-	})
+	}) // a failure went to Config.OnError
 	return nil
+}
+
+// reactionEmoji returns the emoji of r and its form in Google Chat. For an
+// organization's own emoji that is its name between colons, or its resource
+// name when Google Chat leaves the first out.
+func (a *Adapter) reactionEmoji(r *Reaction) (emoji chat.Emoji, raw string) {
+	c := r.Emoji.CustomEmoji
+	if c == nil {
+		return a.emoji.FromUnicode(r.Emoji.Unicode), r.Emoji.Unicode
+	}
+	raw = cmp.Or(c.EmojiName, c.Name)
+	return chat.Emoji(strings.Trim(raw, ":")), raw
 }
 
 // decodeEvents decodes the events a Pub/Sub push carries: one, or each of a
@@ -475,9 +493,9 @@ func DecodePush(push *PubSubPush) (*Notification, error) {
 	return &Notification{
 		Subscription:   push.Subscription,
 		TargetResource: attrs["ce-subject"],
-		EventID:        firstNonEmpty(attrs["ce-id"], push.Message.MessageID),
+		EventID:        cmp.Or(attrs["ce-id"], push.Message.MessageID),
 		EventType:      attrs["ce-type"],
-		EventTime:      firstNonEmpty(attrs["ce-time"], push.Message.PublishTime),
+		EventTime:      cmp.Or(attrs["ce-time"], push.Message.PublishTime),
 		Message:        payload.Message,
 		Reaction:       payload.Reaction,
 		Space:          payload.Space,
@@ -501,7 +519,7 @@ func (a *Adapter) parseMessage(m *Message, threadID, name, email string, raw any
 	formatted := ParseMessage(a.normalizeMentions(m))
 	isMention, checked := a.mentionsBot(m)
 	sender := author(m.Sender, a.isSelf(m.Sender))
-	sender.UserName, sender.FullName = firstNonEmpty(name, "unknown"), firstNonEmpty(name, "unknown")
+	sender.UserName, sender.FullName = cmp.Or(name, "unknown"), cmp.Or(name, "unknown")
 	sender.Email = email
 	out := &chat.Message{
 		ID:             m.Name,
@@ -639,13 +657,13 @@ func author(u *User, isMe bool) chat.Author {
 	if u == nil {
 		u = &User{}
 	}
-	name := firstNonEmpty(u.DisplayName, "unknown")
+	name := cmp.Or(u.DisplayName, "unknown")
 	bot := chat.NotBot
 	if u.Type == "BOT" {
 		bot = chat.Bot
 	}
 	return chat.Author{
-		UserID:   firstNonEmpty(u.Name, "unknown"),
+		UserID:   cmp.Or(u.Name, "unknown"),
 		UserName: name,
 		FullName: name,
 		Email:    u.Email,
@@ -667,7 +685,7 @@ func (m *Message) senderID() string {
 	if m.Sender == nil {
 		return "unknown"
 	}
-	return firstNonEmpty(m.Sender.Name, "unknown")
+	return cmp.Or(m.Sender.Name, "unknown")
 }
 
 func (m *Message) senderName() string {

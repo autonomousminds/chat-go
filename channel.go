@@ -61,8 +61,8 @@ func (ch *Channel) post(ctx context.Context, m PostableMessage) (*PostedMessage,
 
 // PostEphemeral posts m so that only the user sees it; see
 // Thread.PostEphemeral.
-func (ch *Channel) PostEphemeral(ctx context.Context, userID string, m PostableMessage, fallbackToDM bool) (*SentMessage, bool, error) {
-	return ch.asThread().PostEphemeral(ctx, userID, m, fallbackToDM)
+func (ch *Channel) PostEphemeral(ctx context.Context, userID string, m PostableMessage, opts EphemeralOptions) (*EphemeralMessage, error) {
+	return ch.asThread().PostEphemeral(ctx, userID, m, opts)
 }
 
 // Schedule delivers m to the channel at the given time.
@@ -70,9 +70,10 @@ func (ch *Channel) Schedule(ctx context.Context, m PostableMessage, at time.Time
 	return ch.asThread().Schedule(ctx, m, at)
 }
 
-// StartTyping shows a typing indicator in the channel.
+// StartTyping shows a typing indicator in the channel; see
+// Thread.StartTyping.
 func (ch *Channel) StartTyping(ctx context.Context, status string) error {
-	return ch.adapter.StartTyping(ctx, ch.id, TypingOptions{Status: status})
+	return ch.asThread().StartTyping(ctx, status)
 }
 
 // MentionUser returns the markup that @-mentions a user.

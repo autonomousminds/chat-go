@@ -64,28 +64,6 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	return poststream.Post(ctx, threadID, chunks, a.PostMessage)
 }
 
-// EditMessage returns an error wrapping chat.ErrNotSupported: Messenger
-// messages cannot be edited.
-func (a *Adapter) EditMessage(context.Context, string, string, chat.PostableMessage) (*chat.SentMessage, error) {
-	return nil, chat.NotSupported("messenger", "editing messages")
-}
-
-// DeleteMessage returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) DeleteMessage(context.Context, string, string) error {
-	return chat.NotSupported("messenger", "deleting messages")
-}
-
-// AddReaction returns an error wrapping chat.ErrNotSupported: a Page
-// cannot react through the API.
-func (a *Adapter) AddReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("messenger", "reactions")
-}
-
-// RemoveReaction returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) RemoveReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("messenger", "reactions")
-}
-
 // StartTyping shows the typing indicator. Messenger hides it after 20
 // seconds or when the Page's next message arrives.
 func (a *Adapter) StartTyping(ctx context.Context, threadID string, _ chat.TypingOptions) error {
@@ -112,21 +90,21 @@ func (a *Adapter) messages(m chat.PostableMessage) ([]map[string]any, error) {
 	if len(m.Files) > 0 || len(m.Attachments) > 0 {
 		return nil, chat.NotSupported("messenger", "files and attachments")
 	}
-	if m.Native != nil {
-		tmpl, ok := m.Native.(*Template)
+	var messages []map[string]any
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
+		tmpl, ok := b.Message.(*Template)
 		if !ok {
 			return nil, chat.NotSupported("messenger", "native messages other than *messenger.Template")
 		}
 		return []map[string]any{templateMessage(tmpl)}, nil
-	}
-	var messages []map[string]any
-	if m.Card != nil {
-		c := cardmap.Text(m.Card, a.unicodeEmoji)
+	case chat.CardBody:
+		c := cardmap.Text(b.Card, a.unicodeEmoji)
 		if tmpl, ok := CardToTemplate(c); ok {
 			return append(textMessages(overflowText(c, tmpl)), templateMessage(tmpl)), nil
 		}
 		messages = textMessages(CardToText(c))
-	} else {
+	default:
 		messages = textMessages(a.unicodeEmoji(a.renderText(m)))
 	}
 	if len(messages) == 0 {
@@ -176,15 +154,16 @@ func templateMessage(t *Template) map[string]any {
 }
 
 func (a *Adapter) renderText(m chat.PostableMessage) string {
-	switch {
-	case m.Text != "":
-		return m.Text
-	case m.Markdown != "":
-		return a.RenderMarkdown(markdown.Parse(m.Markdown))
-	case m.AST != nil:
-		return a.RenderMarkdown(m.AST)
+	switch b := m.Body.(type) {
+	case chat.TextBody:
+		return string(b)
+	case chat.MarkdownBody:
+		return a.RenderMarkdown(markdown.Parse(string(b)))
+	case chat.ASTBody:
+		return a.RenderMarkdown(b.Root)
+	default: // not text
+		return ""
 	}
-	return ""
 }
 
 func (a *Adapter) unicodeEmoji(s string) string {

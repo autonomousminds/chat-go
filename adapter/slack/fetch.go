@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -27,34 +28,50 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	if err != nil {
 		return nil, err
 	}
-	limit := pageLimit(opts.Limit)
+	var replies []*event
+	var next string
 	if opts.Direction == chat.Forward {
-		var resp historyResponse
-		if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": t.ThreadTS, "limit": limit, "cursor": nilIfEmptyString(opts.Cursor)}, &resp); err != nil {
-			return nil, err
-		}
-		msgs := resp.Messages
-		if opts.Cursor != "" {
-			// Slack repeats the parent at the top of every page.
-			msgs = slices.DeleteFunc(msgs, func(m *event) bool { return m.TS == t.ThreadTS })
-		}
-		return a.page(ctx, host, msgs, func(*event) string { return threadID }, resp.ResponseMetadata.NextCursor)
+		replies, next, err = a.repliesAfter(ctx, t, pageLimit(opts.Limit), opts.Cursor)
+	} else {
+		replies, next, err = a.repliesBefore(ctx, t, pageLimit(opts.Limit), opts.Cursor)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return a.page(ctx, host, replies, func(*event) string { return threadID }, next)
+}
+
+// repliesAfter returns the page of a thread's messages at Slack's cursor, and
+// the cursor of the next page.
+func (a *Adapter) repliesAfter(ctx context.Context, t ThreadID, limit int, cursor string) ([]*event, string, error) {
+	var resp historyResponse
+	if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": t.ThreadTS, "limit": limit, "cursor": nilIfEmptyString(cursor)}, &resp); err != nil {
+		return nil, "", err
+	}
+	msgs := resp.Messages
+	if cursor != "" {
+		// Slack repeats the parent at the top of every page.
+		msgs = slices.DeleteFunc(msgs, func(m *event) bool { return m.TS == t.ThreadTS })
+	}
+	return msgs, resp.ResponseMetadata.NextCursor, nil
+}
+
+// repliesBefore returns the newest limit messages of a thread before the
+// timestamp latest, or its newest when that is empty, and the timestamp to
+// continue before.
+func (a *Adapter) repliesBefore(ctx context.Context, t ThreadID, limit int, latest string) ([]*event, string, error) {
 	// Slack pages replies oldest first, so collect them all, keeping the
-	// newest limit+1 before the cursor.
+	// newest limit+1.
 	var kept []*event
+	args := Args{"channel": t.Channel, "ts": t.ThreadTS, "limit": 1000, "inclusive": false}
+	if latest != "" {
+		args["latest"] = latest
+	}
 	parentSeen := false
-	for cursor := ""; ; {
-		args := Args{"channel": t.Channel, "ts": t.ThreadTS, "limit": 1000, "inclusive": false}
-		if opts.Cursor != "" {
-			args["latest"] = opts.Cursor
-		}
-		if cursor != "" {
-			args["cursor"] = cursor
-		}
+	for {
 		var resp historyResponse
 		if err := a.client.Call(ctx, "conversations.replies", args, &resp); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		for _, m := range resp.Messages {
 			if m.TS == t.ThreadTS {
@@ -64,23 +81,24 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 				}
 				parentSeen = true
 			}
-			if opts.Cursor == "" || m.TS < opts.Cursor {
+			if latest == "" || m.TS < latest {
 				kept = append(kept, m)
 			}
 		}
 		if len(kept) > limit+1 {
 			kept = kept[len(kept)-limit-1:]
 		}
-		if cursor = resp.ResponseMetadata.NextCursor; cursor == "" {
+		cursor := resp.ResponseMetadata.NextCursor
+		if cursor == "" {
 			break
 		}
+		args["cursor"] = cursor
 	}
-	next := ""
-	if len(kept) > limit {
-		kept = kept[len(kept)-limit:]
-		next = kept[0].TS
+	if len(kept) <= limit {
+		return kept, "", nil
 	}
-	return a.page(ctx, host, kept, func(*event) string { return threadID }, next)
+	kept = kept[len(kept)-limit:]
+	return kept, kept[0].TS, nil
 }
 
 // FetchMessage implements chat.MessageFetcher. It returns nil when the
@@ -95,7 +113,7 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 		return nil, err
 	}
 	var resp historyResponse
-	ts := firstNonEmpty(t.ThreadTS, messageID)
+	ts := cmp.Or(t.ThreadTS, messageID)
 	// The thread's parent comes along with a reply.
 	if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": ts, "oldest": messageID, "inclusive": true, "limit": 2}, &resp); err != nil {
 		if platformCode(err) == "thread_not_found" {
@@ -157,7 +175,7 @@ func (a *Adapter) FetchChannelMessages(ctx context.Context, channelID string, op
 		if strings.HasPrefix(channel, "D") && !a.cfg.AgentView {
 			return ThreadID{Channel: channel}.String()
 		}
-		return ThreadID{Channel: channel, ThreadTS: firstNonEmpty(m.ThreadTS, m.TS)}.String()
+		return ThreadID{Channel: channel, ThreadTS: cmp.Or(m.ThreadTS, m.TS)}.String()
 	})
 }
 
@@ -200,7 +218,7 @@ func (a *Adapter) history(ctx context.Context, channel string, opts chat.FetchOp
 // channel back to after.
 func (a *Adapter) historyAfter(ctx context.Context, channel, after string, limit int) (msgs []*event, next string, err error) {
 	// Without a start, begin before any message.
-	args := Args{"channel": channel, "limit": limit, "oldest": firstNonEmpty(after, "1"), "inclusive": false}
+	args := Args{"channel": channel, "limit": limit, "oldest": cmp.Or(after, "1"), "inclusive": false}
 	more := false
 	for {
 		var resp historyResponse

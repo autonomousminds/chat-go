@@ -13,6 +13,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/apierr"
 	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
@@ -45,6 +46,11 @@ func (e *APIError) Error() string {
 		s += ": " + e.Message
 	}
 	return s
+}
+
+// As lets errors.As read e as a *chat.PlatformError.
+func (e *APIError) As(target any) bool {
+	return apierr.As(target, chat.PlatformError{Adapter: "gchat", Op: e.Op, Code: e.Status, StatusCode: e.StatusCode}, e.Message)
 }
 
 // identity is who a call is made as.

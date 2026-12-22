@@ -3,10 +3,11 @@ package telegram
 import (
 	"crypto/subtle"
 	"encoding/json"
-	"io"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 )
 
 const (
@@ -38,9 +39,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "webhook verification is not configured", http.StatusUnauthorized)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxUpdateSize))
-	if err != nil {
-		http.Error(w, "reading body", http.StatusBadRequest)
+	body, ok := httpbody.Read(w, r, maxUpdateSize)
+	if !ok {
 		return
 	}
 	var id struct {
@@ -64,6 +64,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	var key string
 	if id.UpdateID != nil {
 		if a.webhookScope() == "" {
 			if err := a.ensureIdentity(ctx); err != nil {
@@ -72,18 +73,30 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		key := "telegram:webhook-update:" + a.webhookScope() + ":" + strconv.FormatInt(*id.UpdateID, 10)
-		claimed, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), updateTTL)
+		key = "telegram:webhook-update:" + a.webhookScope() + ":" + strconv.FormatInt(*id.UpdateID, 10)
+		seen, err := host.State().Get(ctx, key)
 		if err != nil {
-			host.Logger().Warn("telegram: could not record webhook update", "update_id", *id.UpdateID, "error", err)
+			host.Logger().WarnContext(ctx, "telegram: could not look up a webhook update", "update_id", *id.UpdateID, "error", err)
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if !claimed {
+		if seen != nil {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 	}
-	a.dispatch(ctx, host, &u)
+	if err := a.dispatch(ctx, host, &u); err != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	// Only now: were the update recorded before it is delivered, one that
+	// fails while the store is down would count as delivered on Telegram's
+	// next try. Two deliveries at the same time are told apart by the Chat,
+	// and by isNewEdit.
+	if key != "" {
+		if err := host.State().Set(ctx, key, json.RawMessage("true"), updateTTL); err != nil {
+			host.Logger().WarnContext(ctx, "telegram: could not record a webhook update", "update_id", *id.UpdateID, "error", err)
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 }

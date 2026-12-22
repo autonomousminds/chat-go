@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -70,7 +71,7 @@ func (a *Adapter) callForm(ctx context.Context, method string, fields map[string
 	for _, f := range files {
 		h := textproto.MIMEHeader{}
 		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, f.field, f.name))
-		h.Set("Content-Type", firstNonEmpty(f.mimeType, "application/octet-stream"))
+		h.Set("Content-Type", cmp.Or(f.mimeType, "application/octet-stream"))
 		part, err := w.CreatePart(h)
 		if err != nil {
 			return err
@@ -130,7 +131,7 @@ func (a *Adapter) doOnce(ctx context.Context, client *http.Client, method string
 			Method:      method,
 			StatusCode:  resp.StatusCode,
 			Code:        envelope.ErrorCode,
-			Description: firstNonEmpty(envelope.Description, "Telegram API "+method+" failed"),
+			Description: cmp.Or(envelope.Description, "Telegram API "+method+" failed"),
 		}
 		if e.Code == 0 {
 			e.Code = resp.StatusCode

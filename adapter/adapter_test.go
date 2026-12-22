@@ -13,6 +13,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -117,6 +119,16 @@ func TestPlatformFailures(t *testing.T) {
 				case name == "rate limit" && !errors.Is(err, chat.ErrRateLimited):
 					t.Errorf("not ErrRateLimited: %v", err)
 				}
+				platformErr, ok := errors.AsType[*chat.PlatformError](err)
+				if !ok {
+					t.Fatalf("not a PlatformError: %#v", err)
+				}
+				if platformErr.Adapter != b.adapter.Name() || platformErr.Op == "" {
+					t.Errorf("PlatformError = %+v", platformErr)
+				}
+				if status, ok := strings.CutPrefix(name, "HTTP "); ok && strconv.Itoa(platformErr.StatusCode) != status {
+					t.Errorf("status %d in %v, want %s", platformErr.StatusCode, err, status)
+				}
 			})
 		})
 	}
@@ -136,18 +148,54 @@ func TestCanceledContext(t *testing.T) {
 	})
 }
 
+// The README says what each platform can do, as its adapter's interfaces do.
+func TestFeatureTable(t *testing.T) {
+	readme, err := os.ReadFile("../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forEach(t, func(t *testing.T, b *bot) {
+		row := "| `" + b.adapter.Name() + "` |"
+		for _, ok := range []bool{
+			is[chat.MessageEditor](b), is[chat.MessageDeleter](b), is[chat.Reactor](b), is[chat.TypingStarter](b), is[chat.Replier](b),
+			is[chat.DMOpener](b), is[chat.EphemeralPoster](b), is[chat.Scheduler](b), is[chat.ModalOpener](b),
+		} {
+			if ok {
+				row += " ✓ |"
+			} else {
+				row += " |"
+			}
+		}
+		if !strings.Contains(string(readme), "\n"+row+"\n") {
+			t.Errorf("README.md lacks this row:\n%s", row)
+		}
+	})
+}
+
+func is[T any](b *bot) bool {
+	_, ok := b.adapter.(T)
+	return ok
+}
+
 // threadCalls returns the Adapter methods that take a thread ID.
 func threadCalls(a chat.Adapter, id string) map[string]func(context.Context) error {
-	return map[string]func(context.Context) error{
-		"ChannelID":      func(context.Context) error { _, err := a.ChannelID(id); return err },
-		"PostMessage":    func(ctx context.Context) error { _, err := a.PostMessage(ctx, id, chat.Text("hi")); return err },
-		"EditMessage":    func(ctx context.Context) error { _, err := a.EditMessage(ctx, id, "1", chat.Text("hi")); return err },
-		"DeleteMessage":  func(ctx context.Context) error { return a.DeleteMessage(ctx, id, "1") },
-		"AddReaction":    func(ctx context.Context) error { return a.AddReaction(ctx, id, "1", chat.EmojiThumbsUp) },
-		"RemoveReaction": func(ctx context.Context) error { return a.RemoveReaction(ctx, id, "1", chat.EmojiThumbsUp) },
-		"FetchMessages":  func(ctx context.Context) error { _, err := a.FetchMessages(ctx, id, chat.FetchOptions{}); return err },
-		"FetchThread":    func(ctx context.Context) error { _, err := a.FetchThread(ctx, id); return err },
+	calls := map[string]func(context.Context) error{
+		"ChannelID":     func(context.Context) error { _, err := a.ChannelID(id); return err },
+		"PostMessage":   func(ctx context.Context) error { _, err := a.PostMessage(ctx, id, chat.Text("hi")); return err },
+		"FetchMessages": func(ctx context.Context) error { _, err := a.FetchMessages(ctx, id, chat.FetchOptions{}); return err },
+		"FetchThread":   func(ctx context.Context) error { _, err := a.FetchThread(ctx, id); return err },
 	}
+	if e, ok := a.(chat.MessageEditor); ok {
+		calls["EditMessage"] = func(ctx context.Context) error { _, err := e.EditMessage(ctx, id, "1", chat.Text("hi")); return err }
+	}
+	if d, ok := a.(chat.MessageDeleter); ok {
+		calls["DeleteMessage"] = func(ctx context.Context) error { return d.DeleteMessage(ctx, id, "1") }
+	}
+	if r, ok := a.(chat.Reactor); ok {
+		calls["AddReaction"] = func(ctx context.Context) error { return r.AddReaction(ctx, id, "1", chat.EmojiThumbsUp) }
+		calls["RemoveReaction"] = func(ctx context.Context) error { return r.RemoveReaction(ctx, id, "1", chat.EmojiThumbsUp) }
+	}
+	return calls
 }
 
 // bot is a Chat with one adapter on a fake platform.
@@ -285,6 +333,7 @@ const everything = `{
 	"ok": true, "id": "1", "user_id": "U1", "bot_id": "B1", "team_id": "T1", "username": "bot", "access_token": "t", "token": "t",
 	"expires_in": 3600, "login": "bot", "name": "bot", "client_id": "c", "scopes": [], "emailAddress": "bot@example.com", "historyId": "1",
 	"result": {"id": 1, "is_bot": true, "username": "bot"},
+	"discussion_id": "22222222-2222-2222-2222-222222222222", "created_by": {"id": "u"}, "rich_text": [{"plain_text": "hi @bot"}],
 	"data": {"viewer": {"id": "1", "displayName": "bot", "organization": {"id": "o"}}}
 }`
 

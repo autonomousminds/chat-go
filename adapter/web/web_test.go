@@ -464,11 +464,11 @@ func TestCards(t *testing.T) {
 		if _, err := th.Post(ctx, chat.Text("Here:")); err != nil {
 			return err
 		}
-		sent, err := th.Post(ctx, chat.PostableMessage{Card: approve})
+		sent, err := th.Post(ctx, chat.PostableMessage{Body: chat.CardBody{Card: approve}})
 		if err != nil {
 			return err
 		}
-		_, err = sent.Edit(ctx, chat.PostableMessage{Card: &card.Card{Title: "Deploying"}})
+		_, err = sent.Edit(ctx, chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Title: "Deploying"}}})
 		return err
 	})
 	res := b.send(b.body("conv", "deploy"))
@@ -503,7 +503,7 @@ func TestCardInterruptsStream(t *testing.T) {
 			if !yield(chat.TextChunk("one {"), nil) {
 				return
 			}
-			if _, err := th.Post(ctx, chat.PostableMessage{Card: &card.Card{Title: "Mid"}}); err != nil {
+			if _, err := th.Post(ctx, chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Title: "Mid"}}}); err != nil {
 				yield(chat.StreamChunk{}, err)
 				return
 			}
@@ -542,7 +542,7 @@ func TestOutsideTheRequest(t *testing.T) {
 		if _, err := b.adapter.EditMessage(ctx, th.ID(), "m", chat.Text("x")); !errors.Is(err, chat.ErrNotSupported) {
 			t.Errorf("text edit: %v", err)
 		}
-		if _, err := b.adapter.PostMessage(ctx, th.ID(), chat.PostableMessage{Text: "x", Files: []chat.FileUpload{{Filename: "a.txt"}}}); !errors.Is(err, chat.ErrNotSupported) {
+		if _, err := b.adapter.PostMessage(ctx, th.ID(), chat.PostableMessage{Body: chat.TextBody("x"), Files: []chat.FileUpload{{Filename: "a.txt"}}}); !errors.Is(err, chat.ErrNotSupported) {
 			t.Errorf("file: %v", err)
 		}
 		if sent, err := b.adapter.PostMessage(ctx, th.ID(), chat.Text("")); err != nil || sent.ID == "" {
@@ -554,7 +554,7 @@ func TestOutsideTheRequest(t *testing.T) {
 	if len(res.parts()) != 0 {
 		t.Errorf("wrote %v", res.parts())
 	}
-	if _, err := b.adapter.EditMessage(later, "web:u-test:conv", "m", chat.PostableMessage{Card: &card.Card{Title: "late"}}); !errors.Is(err, ErrNoRequest) {
+	if _, err := b.adapter.EditMessage(later, "web:u-test:conv", "m", chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Title: "late"}}}); !errors.Is(err, ErrNoRequest) {
 		t.Errorf("after the request: %v", err)
 	}
 	if _, err := b.adapter.PostMessage(later, "web:u-test:conv", chat.Text("late")); !errors.Is(err, ErrNoRequest) {
@@ -565,7 +565,7 @@ func TestOutsideTheRequest(t *testing.T) {
 func TestCardActions(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
-		_, err := th.Post(ctx, chat.PostableMessage{Card: &card.Card{Title: "Order", Children: []card.Child{
+		_, err := th.Post(ctx, chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Title: "Order", Children: []card.Child{
 			card.TextInput{ID: "notes", Label: "Notes"},
 			card.Section{card.Actions{
 				card.Button{ID: "approve", Label: "Approve", Value: "yes"},
@@ -573,7 +573,7 @@ func TestCardActions(t *testing.T) {
 				card.Button{ID: "admin", Label: "Admin", VisibleTo: []string{"u-admin"}},
 				card.Select{ID: "size", Label: "Size", Options: []card.Option{{Label: "S", Value: "s"}, {Label: "M", Value: "m"}}},
 			}},
-		}}})
+		}}}})
 		return err
 	})
 	var got []*chat.ActionEvent
@@ -582,7 +582,7 @@ func TestCardActions(t *testing.T) {
 		if _, err := e.Thread.Post(ctx, chat.Text("Approved")); err != nil {
 			return err
 		}
-		_, err := e.Thread.Adapter().EditMessage(ctx, e.ThreadID, e.MessageID, chat.PostableMessage{Card: &card.Card{Title: "Done"}})
+		_, err := e.Thread.Posted(&chat.Message{ID: e.MessageID, ThreadID: e.ThreadID}).Edit(ctx, chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Title: "Done"}}})
 		return err
 	}
 	b.chat.OnAction("approve", handle)
@@ -657,9 +657,9 @@ func TestCardActions(t *testing.T) {
 func TestSelectAction(t *testing.T) {
 	b := newTestBot(t, Config{Protocol: AGUI})
 	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
-		_, err := th.Post(ctx, chat.PostableMessage{Card: &card.Card{Children: []card.Child{card.Actions{
+		_, err := th.Post(ctx, chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Children: []card.Child{card.Actions{
 			card.RadioSelect{ID: "size", Options: []card.Option{{Label: "S", Value: "s"}}},
-		}}}})
+		}}}}})
 		return err
 	})
 	var value string
@@ -732,7 +732,7 @@ func TestOverlappingTurns(t *testing.T) {
 func TestTurnCloses(t *testing.T) {
 	b := newTestBot(t, Config{})
 	const thread, cardID = "web:u-test:conv", "card-1"
-	card1 := chat.PostableMessage{Card: &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", Label: "OK"}}}}}
+	card1 := chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", Label: "OK"}}}}}}
 	var later context.Context
 	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
 		later = ctx
@@ -755,7 +755,7 @@ func TestTurnCloses(t *testing.T) {
 		if _, err := b.adapter.PostMessage(later, thread, chat.Text("")); !errors.Is(err, ErrNoRequest) {
 			t.Errorf("%s: empty post: %v", how, err)
 		}
-		if _, err := b.adapter.EditMessage(later, thread, cardID, chat.PostableMessage{Card: &card.Card{Title: "late"}}); !errors.Is(err, ErrNoRequest) {
+		if _, err := b.adapter.EditMessage(later, thread, cardID, chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Title: "late"}}}); !errors.Is(err, ErrNoRequest) {
 			t.Errorf("%s: edit: %v", how, err)
 		}
 		pulled := false
@@ -929,7 +929,7 @@ func TestConcurrentCardEdits(t *testing.T) {
 	store := &slowStore{Store: memory.New(), blocked: make(chan struct{}), release: make(chan struct{})}
 	b := newTestBotWithState(t, Config{}, chat.Concurrency{}, store)
 	button := func(id string) chat.PostableMessage {
-		return chat.PostableMessage{Card: &card.Card{Title: id, Children: []card.Child{card.Actions{card.Button{ID: id, Label: id}}}}}
+		return chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Title: id, Children: []card.Child{card.Actions{card.Button{ID: id, Label: id}}}}}}
 	}
 	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
 		var wg sync.WaitGroup
@@ -963,11 +963,11 @@ func TestConcurrentCardEdits(t *testing.T) {
 func TestIncompleteControls(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
-		_, err := th.Post(ctx, chat.PostableMessage{Card: &card.Card{Children: []card.Child{card.Actions{
+		_, err := th.Post(ctx, chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Children: []card.Child{card.Actions{
 			card.Button{Label: "No ID"},
 			card.Select{ID: "empty"},
 			card.Button{ID: "ok", Label: "OK"},
-		}}}})
+		}}}}})
 		return err
 	})
 	id := b.send(b.body("conv", "go")).parts()[0]["id"].(string)
@@ -984,12 +984,12 @@ func TestIncompleteControls(t *testing.T) {
 func TestUnencodableCard(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
-		sent, err := th.Post(ctx, chat.PostableMessage{Card: &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", Label: "OK"}}}}})
+		sent, err := th.Post(ctx, chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", Label: "OK"}}}}}})
 		if err != nil {
 			return err
 		}
 		bad := &card.Card{Children: []card.Child{card.Actions{&card.Button{ID: "ptr", CallbackURL: "https://internal"}}}}
-		if _, err := sent.Edit(ctx, chat.PostableMessage{Card: bad}); err == nil {
+		if _, err := sent.Edit(ctx, chat.PostableMessage{Body: chat.CardBody{Card: bad}}); err == nil {
 			t.Error("a pointer element was accepted")
 		}
 		return nil
@@ -1259,7 +1259,7 @@ func TestErrorAfterClientLeft(t *testing.T) {
 func TestSharedThreadActions(t *testing.T) {
 	b := newTestBot(t, Config{ThreadID: func(_ User, conversationID string) string { return "web:shared:" + conversationID }})
 	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
-		_, err := th.Post(ctx, chat.PostableMessage{Card: &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", Label: "OK"}}}}})
+		_, err := th.Post(ctx, chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", Label: "OK"}}}}}})
 		return err
 	})
 	ran := 0

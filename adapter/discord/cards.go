@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -445,9 +446,9 @@ func (r *cardRenderer) button(action card.Action) (Component, bool) {
 		case card.Danger:
 			style = buttonDanger
 		}
-		return Component{Type: ComponentButton, Style: style, Label: utf16.Truncate(r.text(firstNonEmpty(b.Label, b.ID)), maxButtonLabel), CustomID: r.customID(b.ID, b.Value), Disabled: b.Disabled}, true
+		return Component{Type: ComponentButton, Style: style, Label: utf16.Truncate(r.text(cmp.Or(b.Label, b.ID)), maxButtonLabel), CustomID: r.customID(b.ID, b.Value), Disabled: b.Disabled}, true
 	case card.LinkButton:
-		return Component{Type: ComponentButton, Style: buttonLink, Label: utf16.Truncate(r.text(firstNonEmpty(b.Label, b.URL)), maxButtonLabel), URL: b.URL}, true
+		return Component{Type: ComponentButton, Style: buttonLink, Label: utf16.Truncate(r.text(cmp.Or(b.Label, b.URL)), maxButtonLabel), URL: b.URL}, true
 	}
 	return Component{}, false
 }
@@ -477,7 +478,7 @@ func (r *cardRenderer) selectMenu(action card.Action) (Component, bool) {
 		return Component{}, false
 	}
 	options = options[:min(len(options), maxSelectOptions)]
-	c := Component{Type: ComponentStringSelect, CustomID: r.customID(id, ""), Placeholder: utf16.Truncate(r.text(firstNonEmpty(placeholder, label)), maxPlaceholder)}
+	c := Component{Type: ComponentStringSelect, CustomID: r.customID(id, ""), Placeholder: utf16.Truncate(r.text(cmp.Or(placeholder, label)), maxPlaceholder)}
 	for _, o := range options {
 		if utf16.Len(o.Value) > maxOptionLength && r.err == nil {
 			r.err = fmt.Errorf("%w: %q", ErrCustomIDTooLong, o.Value)

@@ -99,9 +99,7 @@ message and edits it, or posts the finished reply where messages can't be edited
 ```go
 bot.OnMention(func(ctx context.Context, t *chat.Thread, m *chat.Message) error {
 	var tokens iter.Seq2[string, error] = model.Stream(ctx, m.Text) // your model
-	_, err := t.Stream(ctx, chat.TextChunks(tokens), chat.StreamOptions{
-		RecipientUserID: m.Author.UserID, // needed for native streaming in Slack channels
-	})
+	_, err := t.Stream(ctx, chat.TextChunks(tokens), chat.StreamOptions{})
 	return err
 })
 ```
@@ -221,6 +219,30 @@ The package documentation covers setup, thread IDs and the platform's limits.
 | [`adapter/notion`](https://pkg.go.dev/github.com/autonomousminds/chat-go/adapter/notion) | Notion comments |
 | [`adapter/gmail`](https://pkg.go.dev/github.com/autonomousminds/chat-go/adapter/gmail) | Gmail |
 | [`adapter/web`](https://pkg.go.dev/github.com/autonomousminds/chat-go/adapter/web) | A chat UI in the browser, for AI SDK and AG-UI clients |
+
+What a bot can do beyond posting and reading messages depends on the platform.
+A call that the platform has nothing for returns an error wrapping
+`chat.ErrNotSupported`; a typing indicator is just not shown.
+
+| Adapter | Edit | Delete | React | Typing | Quote reply | Open a DM | Ephemeral | Schedule | Modals |
+|---|---|---|---|---|---|---|---|---|---|
+| `slack` | ✓ | ✓ | ✓ | ✓ | | ✓ | ✓ | ✓ | ✓ |
+| `teams` | ✓ | ✓ | ✓ | ✓ | | ✓ | | | ✓ |
+| `gchat` | ✓ | ✓ | ✓ | | | ✓ | ✓ | | |
+| `discord` | ✓ | ✓ | ✓ | ✓ | | ✓ | | | |
+| `telegram` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | | | |
+| `whatsapp` | | | ✓ | ✓ | ✓ | ✓ | | | |
+| `twilio` | | ✓ | | ✓ | | ✓ | | | |
+| `messenger` | | | | ✓ | | ✓ | | | |
+| `instagram` | | | | ✓ | | ✓ | | | |
+| `x` | ✓ | ✓ | ✓ | | | ✓ | | | |
+| `twitch` | | ✓ | | | ✓ | ✓ | | | |
+| `github` | ✓ | ✓ | ✓ | | | | | | |
+| `gitlab` | ✓ | ✓ | ✓ | | | | | | |
+| `linear` | ✓ | ✓ | ✓ | ✓ | | | | | |
+| `notion` | ✓ | ✓ | | | | | | | |
+| `gmail` | | | | | ✓ | ✓ | | | |
+| `web` | ✓ | | | | | | | | |
 
 For another platform, implement `chat.Adapter`; see
 [CONTRIBUTING.md](CONTRIBUTING.md#writing-an-adapter).

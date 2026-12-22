@@ -388,7 +388,7 @@ func (b toolBuilder) editMessage(ctx context.Context, in postInput) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	sent, err := th.Adapter().EditMessage(ctx, th.ID(), in.MessageID, in.Message.postable())
+	sent, err := posted(th, in.MessageID).Edit(ctx, in.Message.postable())
 	if err != nil {
 		return nil, err
 	}
@@ -400,7 +400,7 @@ func (b toolBuilder) deleteMessage(ctx context.Context, in postInput) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	if err := th.Adapter().DeleteMessage(ctx, th.ID(), in.MessageID); err != nil {
+	if err := posted(th, in.MessageID).Delete(ctx); err != nil {
 		return nil, err
 	}
 	return map[string]any{"deleted": true, "messageId": in.MessageID, "threadId": in.ThreadID}, nil
@@ -411,7 +411,7 @@ func (b toolBuilder) addReaction(ctx context.Context, in reactionInput) (any, er
 	if err != nil {
 		return nil, err
 	}
-	if err := th.Adapter().AddReaction(ctx, th.ID(), in.MessageID, chat.Emoji(in.Emoji)); err != nil {
+	if err := posted(th, in.MessageID).AddReaction(ctx, chat.Emoji(in.Emoji)); err != nil {
 		return nil, err
 	}
 	return map[string]any{"added": true, "emoji": in.Emoji, "messageId": in.MessageID, "threadId": in.ThreadID}, nil
@@ -422,7 +422,7 @@ func (b toolBuilder) removeReaction(ctx context.Context, in reactionInput) (any,
 	if err != nil {
 		return nil, err
 	}
-	if err := th.Adapter().RemoveReaction(ctx, th.ID(), in.MessageID, chat.Emoji(in.Emoji)); err != nil {
+	if err := posted(th, in.MessageID).RemoveReaction(ctx, chat.Emoji(in.Emoji)); err != nil {
 		return nil, err
 	}
 	return map[string]any{"removed": true, "emoji": in.Emoji, "messageId": in.MessageID, "threadId": in.ThreadID}, nil
@@ -489,6 +489,11 @@ func (b toolBuilder) thread(id string) (*chat.Thread, error) {
 		return nil, err
 	}
 	return b.chat.Thread(id)
+}
+
+// posted returns a message of the thread that the bot can change.
+func posted(t *chat.Thread, messageID string) *chat.PostedMessage {
+	return t.Posted(&chat.Message{ID: messageID, ThreadID: t.ID()})
 }
 
 // channel returns the channel named by a tool call, after the scope check.

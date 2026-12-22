@@ -26,22 +26,22 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	if err != nil {
 		return nil, err
 	}
-	switch {
-	case m.Native != nil:
-		return nil, chat.NotSupported("web", "native messages")
-	case len(m.Files) > 0 || len(m.Attachments) > 0:
+	if len(m.Files) > 0 || len(m.Attachments) > 0 {
 		return nil, chat.NotSupported("web", "files")
 	}
 	id := newID()
-	if m.Card != nil {
-		return a.writeCard(ctx, t, id, m.Card)
-	}
-	text := m.Text
-	switch {
-	case m.Markdown != "":
-		text = m.Markdown
-	case m.AST != nil:
-		text = markdown.String(m.AST)
+	var text string
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
+		return nil, chat.NotSupported("web", "native messages")
+	case chat.CardBody:
+		return a.writeCard(ctx, t, id, b.Card)
+	case chat.TextBody:
+		text = string(b)
+	case chat.MarkdownBody:
+		text = string(b)
+	case chat.ASTBody:
+		text = markdown.String(b.Root)
 	}
 	text = a.unicodeEmoji(text)
 	sent := &chat.SentMessage{ID: id, ThreadID: threadID, Raw: assistantText(id, text)}
@@ -61,14 +61,15 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 // being served: an edit in the request that sent it, or in an action
 // request on it. Other edits return an error wrapping chat.ErrNotSupported.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
-	if m.Card == nil {
+	b, ok := m.Body.(chat.CardBody)
+	if !ok {
 		return nil, chat.NotSupported("web", "editing messages other than cards")
 	}
 	t, err := turnFor(ctx, threadID)
 	if err != nil {
 		return nil, err
 	}
-	return a.writeCard(ctx, t, messageID, m.Card)
+	return a.writeCard(ctx, t, messageID, b.Card)
 }
 
 // Stream streams text, reasoning, task and plan updates into the response

@@ -4,7 +4,7 @@ name: TypeScript
 
 on:
   pull_request:
-    paths: ["*.go", "card/**", "markdown/**", "internal/tscompare/**", ".github/workflows/typescript.yml"]
+    paths: ["*.go", "go.mod", "go.sum", "card/**", "markdown/**", "internal/tscompare/**", ".github/workflows/typescript.yml"]
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:

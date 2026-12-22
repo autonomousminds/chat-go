@@ -3,7 +3,11 @@ package telegram
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/apierr"
 )
 
 // Errors the adapter returns. Compare with errors.Is.
@@ -45,6 +49,15 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("telegram: %s: %d %s", e.Method, e.Code, e.Description)
+}
+
+// As lets errors.As read e as a *chat.PlatformError.
+func (e *APIError) As(target any) bool {
+	code := ""
+	if e.Code != 0 {
+		code = strconv.Itoa(e.Code)
+	}
+	return apierr.As(target, chat.PlatformError{Adapter: "telegram", Op: e.Method, Code: code, StatusCode: e.StatusCode}, e.Description)
 }
 
 // parseError reports whether err is Telegram refusing a message's

@@ -7,9 +7,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
 )
 
 func TestPickerValuesReachTheHandler(t *testing.T) {
@@ -63,6 +65,43 @@ func TestPickerValuesReachTheHandler(t *testing.T) {
 		})
 	}
 }
+
+func TestModalResponses(t *testing.T) {
+	next := &card.Modal{CallbackID: "next", Title: "Step 2", PrivateMetadata: "mine", Children: []card.ModalChild{card.Text{Content: "hi"}}}
+	tests := []struct {
+		name     string
+		response chat.ModalResponse
+		err      error
+		want     string // the answer to Slack; "" closes the modal
+	}{
+		{"close", chat.ModalResponse{Action: chat.ModalClose}, nil, ""},
+		{"clear", chat.ModalResponse{Action: chat.ModalClear}, nil, `{"response_action":"clear"}`},
+		{"update", chat.ModalResponse{Action: chat.ModalUpdate, Modal: next}, nil, `{"response_action":"update","view":` + nextView + `}`},
+		{"push", chat.ModalResponse{Action: chat.ModalPush, Modal: next}, nil, `{"response_action":"push","view":` + nextView + `}`},
+		{"update without a modal", chat.ModalResponse{Action: chat.ModalUpdate}, nil, ""},
+		{"a modal Slack cannot show", chat.ModalResponse{Action: chat.ModalPush, Modal: &card.Modal{
+			Children: []card.ModalChild{card.Checkboxes{Options: make([]card.Option, 11)}},
+		}}, nil, ""},
+		{"handler error", chat.ModalResponse{}, errors.New("database is down"), ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			b.chat.OnModalSubmit("form", func(context.Context, *chat.ModalSubmitEvent) (chat.ModalResponse, error) {
+				return tt.response, tt.err
+			})
+			w := b.mustServe(b.signedForm(url.Values{"payload": {`{"type":"view_submission","user":{"id":"U1"},"view":{"id":"V1","callback_id":"form","private_metadata":"{\"c\":\"ctx\"}"}}`}}))
+			if got := strings.TrimSpace(w.Body.String()); got != tt.want {
+				t.Errorf("response\n got %s\nwant %s", got, tt.want)
+			}
+		})
+	}
+}
+
+// nextView keeps the context ID of the modal it follows.
+const nextView = `{"blocks":[{"text":{"text":"hi","type":"mrkdwn"},"type":"section"}],"callback_id":"next",` +
+	`"close":{"text":"Cancel","type":"plain_text"},"private_metadata":"{\"c\":\"ctx\",\"m\":\"mine\"}",` +
+	`"submit":{"text":"Submit","type":"plain_text"},"title":{"text":"Step 2","type":"plain_text"},"type":"modal"}`
 
 // A 200 would tell the user that all is well.
 func TestInstallationStoreFailureIsReportedToSlack(t *testing.T) {

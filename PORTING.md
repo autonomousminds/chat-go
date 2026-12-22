@@ -71,8 +71,8 @@ non-test TypeScript at the time the port started (December 2026).
   context, attributes are `slog.Attr`, and there is no `runDetached`
   (background work already runs on its own context).
 - `new StreamingPlan(stream, opts)` → `Thread.Stream(ctx, chunks,
-  StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` is
-  `EndWith`, `sessionStatus` is `SessionStatus`.
+  StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` and
+  `sessionStatus` are in `slack.StreamOptions`, set as `StreamOptions.Platform`.
 - Events only Slack has (assistant threads, agent sessions, App Home) are
   types of `adapter/slack`, handled with `chat.On` instead of a method each.
 - What only adapters call (`processMessage`, `getState`, …) is `chat.Host`,
@@ -107,6 +107,8 @@ The core differs from the TypeScript SDK in these ways:
 - `queueEntryTtlMs` does not count the wait of `debounce` and `burst`.
 - When a handler outlives its lock, the messages of other threads that were
   taken from the same queue wait until the lock is free again.
+- Messages that a cut-short `Shutdown` had taken from the queue go back to its
+  front, in stores that implement `QueueRestorer`, as all three here do.
 - A cancelled stream ends at once, not at the source's next chunk.
 - When the last edit of a streamed reply fails, other than for a rate limit,
   the reply is posted as a new message and the unfinished one deleted. Slack
@@ -225,7 +227,7 @@ Teams, not yet ported:
 - Agent 365 (Entra-issued) inbound tokens, and certificate credentials.
 - Targeted (ephemeral) messages and the post-ephemeral fallback.
 - The dependency-free `cards-primitives` subpath. Raw Adaptive Cards are
-  posted with `PostableMessage.Native`.
+  posted with `chat.NativeMessage`.
 - Deleted messages (`messageDelete`), which the TypeScript adapter ignores
   too.
 
@@ -331,7 +333,7 @@ Google Chat, not yet ported or different on purpose:
 - Channel message and thread pages use a `pageToken|skip` cursor, so a page
   never skips what did not fit on the one before; forward channel fetches
   read one page. Channel info has no member count.
-- `PostableMessage.Native` takes `[]gchat.CardV2`.
+- `chat.NativeMessage` takes `[]gchat.CardV2`.
 
 Discord, not yet ported or different on purpose:
 
@@ -350,7 +352,7 @@ Discord, not yet ported or different on purpose:
   multi-value selects), and select picks fill `Values` and `MultiValues`.
 - Links written `<url>` or `[text](<url>)` keep that form for Markdown
   postables only; the parsed tree does not keep it, so suppression is by URL.
-- `ListThreads` pages by offset; `PostableMessage.Native` takes a
+- `ListThreads` pages by offset; `chat.NativeMessage` takes a
   `discord.MessagePayload`; attachments by URL return `ErrNotSupported`.
 - Discord's own notices (joins, pins, boosts) are left out of events and of
   history.
@@ -631,7 +633,7 @@ Telegram, not yet ported or different on purpose:
   getMe fails, and the identity is fetched again before the first update.
 - Splitting has no reference or footnote definitions to carry, as the Go
   Markdown tree has none.
-- `PostableMessage.Native` is not supported.
+- `chat.NativeMessage` is not supported.
 - Service messages (joins, pins, title changes) are ignored.
 - `RunPolling` confirms the updates it delivered as it returns, and skips an
   update it cannot read.
@@ -660,6 +662,19 @@ Telegram, not yet ported or different on purpose:
 
 Go additions beyond the TypeScript SDK:
 
+- `PostableMessage.Body` is one of five types where TypeScript has a union of
+  objects, and a linter checks that adapters handle all of them.
+- Editing, deleting, reactions and typing are optional interfaces
+  (`MessageEditor`, `MessageDeleter`, `Reactor`, `TypingStarter`) instead of
+  adapter methods that throw. A streamed reply is posted once, when it is
+  complete, where messages cannot be edited.
+- An edit that gives a message a new ID, as on X, is followed by the
+  `PostedMessage` and `Plan`.
+- `StateStore` is made of five smaller interfaces.
+- `errors.As` reads every adapter's API and network errors as a
+  `*PlatformError`, whatever type of its own the adapter has.
+- `Host.Do` runs an adapter's own fetching as work that `Shutdown` waits for,
+  so Gmail's `Sync` never marks an email as delivered that the Chat refused.
 - Task lists keep their `[x]` and `[ ]` on every platform.
 - URLs found in plain text (X, Twitch) leave out the punctuation that follows
   them and keep balanced parentheses.
@@ -667,7 +682,7 @@ Go additions beyond the TypeScript SDK:
   card's `TextInput` as an input block (TypeScript shows only its label).
   A button pressed on the card gets every input's choice in `Values` and
   `MultiValues`, on Slack and Teams.
-- `PostableMessage.Native` sends Block Kit blocks (Slack) or an Adaptive
+- `chat.NativeMessage` sends Block Kit blocks (Slack) or an Adaptive
   Card (Teams) as they are.
 - Slack: files and their text go out as one message whose ts is returned;
   Markdown over 12,000 characters is split over several messages (an edit
@@ -700,6 +715,12 @@ Go additions beyond the TypeScript SDK:
   `processMessage` returns a promise the web adapter awaits.
 - A panic in a handler is recovered and reported as a `*PanicError`; it ends
   that turn only. The TypeScript SDK gets this from promises.
+- `Host.ProcessMessage`, `ProcessReaction`, `ProcessAction` and
+  `ProcessSlashCommand` record the event in the state store before they return,
+  and return an error when that fails or the Chat was shut down. The adapter
+  answers 503, or fetches the event again, so a message that arrives while the
+  store is down is delivered later. TypeScript's adapters acknowledge it, and
+  it is lost.
 - `Shutdown` refuses new webhooks with a 503, and new events with
   `ErrShutdown`, while it waits for the work already accepted.
 - `Thread.Post`, `Reply` and `Stream` return the message together with the

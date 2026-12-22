@@ -1,6 +1,7 @@
 package linear
 
 import (
+	"cmp"
 	"encoding/json"
 	"time"
 )
@@ -165,7 +166,7 @@ func (c ActivityContent) text() string {
 	if c.Typename != "AgentActivityActionContent" {
 		return c.Body
 	}
-	text := firstNonEmpty(trim(c.Action), "Action")
+	text := cmp.Or(trim(c.Action), "Action")
 	if p := trim(c.Parameter); p != "" {
 		text += ": " + p
 	}

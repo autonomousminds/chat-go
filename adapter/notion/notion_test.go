@@ -484,7 +484,7 @@ func TestPostTargets(t *testing.T) {
 	// A discussion recorded on another page is refused without listing.
 	foreign := newTestBot(t, Config{})
 	_ = foreign.adapter.host.State().Set(t.Context(), "notion:discussion-page:"+discussionID, json.RawMessage(`"`+otherPageID+`"`), 0)
-	if _, err := foreign.adapter.PostMessage(t.Context(), disc, chat.PostableMessage{Text: "x", Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}); !errors.Is(err, ErrNotInThread) {
+	if _, err := foreign.adapter.PostMessage(t.Context(), disc, chat.PostableMessage{Body: chat.TextBody("x"), Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}); !errors.Is(err, ErrNotInThread) {
 		t.Errorf("foreign discussion: %v", err)
 	}
 	if n := len(foreign.api.calls("POST /file_uploads")) + len(foreign.api.calls("GET /comments?")); n != 0 {
@@ -516,7 +516,7 @@ func TestPostTargets(t *testing.T) {
 func TestFiles(t *testing.T) {
 	b := newTestBot(t, Config{ExternalURLPollDelays: []time.Duration{0, 5 * time.Second, 10 * time.Second}})
 	_, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{
-		Text:        "report",
+		Body:        chat.TextBody("report"),
 		Files:       []chat.FileUpload{{Filename: "r.csv", MIMEType: "text/csv", Data: []byte("a,b")}},
 		Attachments: []chat.Attachment{{URL: "https://example.com/ok.png", Name: "ok.png"}, {URL: "https://example.com/slow.png"}, {URL: "https://example.com/bad.png"}},
 	})
@@ -541,12 +541,12 @@ func TestFiles(t *testing.T) {
 		t.Errorf("four files: %v", err)
 	}
 	b.api.setComment(fixtureComment(nil))
-	if _, err := b.adapter.EditMessage(t.Context(), "notion:"+pageID, commentID, chat.PostableMessage{Text: "x", Files: []chat.FileUpload{{Filename: "f"}}}); !errors.Is(err, chat.ErrNotSupported) {
+	if _, err := b.adapter.EditMessage(t.Context(), "notion:"+pageID, commentID, chat.PostableMessage{Body: chat.TextBody("x"), Files: []chat.FileUpload{{Filename: "f"}}}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("files in an edit: %v", err)
 	}
 
 	noWait := newTestBot(t, Config{ExternalURLPollDelays: []time.Duration{}})
-	if _, err := noWait.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{{URL: "https://example.com/slow.png"}}}); err != nil {
+	if _, err := noWait.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Body: chat.TextBody("x"), Attachments: []chat.Attachment{{URL: "https://example.com/slow.png"}}}); err != nil {
 		t.Fatal(err)
 	}
 	if len(noWait.api.calls("GET /file_uploads/")) != 0 || noWait.api.calls("POST /comments")[0].body["markdown"] != "x\n\nhttps://example.com/slow.png" {
@@ -569,7 +569,7 @@ func TestImportedFilename(t *testing.T) {
 	for _, tt := range tests {
 		b := newTestBot(t, Config{})
 		tt.att.URL = "https://e.com/a%20b.jpg?sig=x.y"
-		if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{tt.att}}); err != nil {
+		if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Body: chat.TextBody("x"), Attachments: []chat.Attachment{tt.att}}); err != nil {
 			t.Fatal(err)
 		}
 		if got := mustString(t, b.api.calls("POST /file_uploads")[0].body); got != tt.want {
@@ -581,19 +581,20 @@ func TestImportedFilename(t *testing.T) {
 func TestRateLimits(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.setComment(fixtureComment(nil))
-	b.api.failNext("PATCH /comments/"+commentID, http.StatusTooManyRequests, "2")
-	b.api.failNext("PATCH /comments/"+commentID, 529, b.clock.Now().Add(-time.Minute).Format(http.TimeFormat))
+	b.api.failNext("PATCH /comments/"+commentID, http.StatusTooManyRequests, "0.02")
+	b.api.failNext("PATCH /comments/"+commentID, 529, "0.01")
+	start := time.Now()
 	if _, err := b.adapter.EditMessage(t.Context(), "notion:"+pageID, commentID, chat.Text("ok")); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(b.clock.slept, []time.Duration{2 * time.Second, time.Second}) {
-		t.Errorf("waits %v", b.clock.slept)
+	if calls, took := len(b.api.calls("PATCH /comments/"+commentID)), time.Since(start); calls != 3 || took < 30*time.Millisecond {
+		t.Errorf("%d calls in %v, want 3 after the 30ms that Notion asked for", calls, took)
 	}
-	for range 4 {
-		b.api.failNext("GET /comments/"+commentID, http.StatusTooManyRequests, "1")
+	for range 6 {
+		b.api.failNext("GET /comments/"+commentID, http.StatusTooManyRequests, "0.01")
 	}
 	var rl *chat.RateLimitError
-	if err := b.adapter.DeleteMessage(t.Context(), "notion:"+pageID, commentID); !errors.As(err, &rl) || rl.RetryAfter != time.Second {
+	if err := b.adapter.DeleteMessage(t.Context(), "notion:"+pageID, commentID); !errors.As(err, &rl) || rl.RetryAfter != 10*time.Millisecond {
 		t.Errorf("exhausted retries: %v", err)
 	}
 
@@ -916,16 +917,15 @@ func TestDiscussionPageIsNotABlock(t *testing.T) {
 }
 
 // Notion's request may be cancelled while the comment is fetched; the event
-// must still be released for the retry.
-func TestEventReleasedAfterCancel(t *testing.T) {
+// must still be handled on the retry.
+func TestCancelledEventIsNotRecorded(t *testing.T) {
 	b := newTestBot(t, Config{MentionMode: MentionAll})
 	host := stubHost{state: ctxStore{b.adapter.host.State()}}
 	ctx, cancel := context.WithCancel(t.Context())
-	b.adapter.sleep = func(ctx context.Context, _ time.Duration) error {
+	b.adapter.cfg.TokenSource = func(ctx context.Context) (string, error) {
 		cancel()
-		return ctx.Err()
+		return "", ctx.Err()
 	}
-	b.api.failNext("GET /comments/"+commentID, http.StatusTooManyRequests, "1")
 	var ev WebhookEvent
 	if err := json.Unmarshal(mustJSON(t, commentEvent("evt-1", nil)), &ev); err != nil {
 		t.Fatal(err)
@@ -934,7 +934,7 @@ func TestEventReleasedAfterCancel(t *testing.T) {
 		t.Fatalf("handleEvent = %v", err)
 	}
 	if v, _ := b.adapter.host.State().Get(t.Context(), "notion:event:evt-1"); v != nil {
-		t.Error("the event is still claimed")
+		t.Error("the event is recorded as handled")
 	}
 }
 
@@ -1038,7 +1038,7 @@ func TestFetchedAttachment(t *testing.T) {
 	att := chat.Attachment{Name: "a.txt", MIMEType: "text/plain", Fetch: func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(strings.NewReader("data")), nil
 	}}
-	m := chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{att}}
+	m := chat.PostableMessage{Body: chat.TextBody("x"), Attachments: []chat.Attachment{att}}
 	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, m); err != nil {
 		t.Fatal(err)
 	}
@@ -1207,6 +1207,20 @@ func TestPartlyPostedMessage(t *testing.T) {
 	}
 }
 
+func TestRequest(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.setComment(fixtureComment(nil))
+	b.api.failNext("GET /comments/"+commentID, http.StatusTooManyRequests, "0.01")
+	var got struct{ ID string }
+	if err := b.adapter.Request(t.Context(), http.MethodGet, "/comments/"+commentID, nil, &got); err != nil || got.ID != commentID {
+		t.Errorf("Request = %v with comment %q, want %q", err, got.ID, commentID)
+	}
+	err := b.adapter.Request(t.Context(), http.MethodPost, "/comments", map[string]any{"bad": func() {}}, nil)
+	if !errors.As(err, new(*json.UnsupportedTypeError)) {
+		t.Errorf("a body that is not JSON: %v", err)
+	}
+}
+
 func TestLongRateLimitIsReturned(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.failNext("GET /comments", http.StatusTooManyRequests, "3600")
@@ -1221,26 +1235,6 @@ func TestLongErrorBodyIsCut(t *testing.T) {
 	err := apiError(http.MethodGet, "/x", http.StatusBadGateway, []byte(strings.Repeat("<p>é", 10_000)))
 	if len(err.Error()) > 2000 || !strings.HasPrefix(err.Message, "<p>é") {
 		t.Errorf("error of %d bytes", len(err.Error()))
-	}
-}
-
-func TestRetryAfter(t *testing.T) {
-	now := time.Date(2026, 1, 1, 0, 0, 0, 400e6, time.UTC)
-	tests := map[string]time.Duration{
-		"":                              time.Second,
-		"2.5":                           2500 * time.Millisecond,
-		"-1":                            time.Second,
-		"NaN":                           time.Second,
-		"Inf":                           time.Second,
-		"1e30":                          time.Second,
-		"soon":                          time.Second,
-		"Thu, 01 Jan 2026 00:00:02 GMT": 2 * time.Second, // never earlier than the date
-		"Wed, 31 Dec 2025 00:00:00 GMT": time.Second,
-	}
-	for h, want := range tests {
-		if got := retryAfter(h, now); got != want {
-			t.Errorf("retryAfter(%q) = %v, want %v", h, got, want)
-		}
 	}
 }
 

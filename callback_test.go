@@ -48,7 +48,7 @@ func TestButtonCallbackURL(t *testing.T) {
 	if b := button(c, 1, 0); b.Value != "build-7" || b.CallbackURL == "" {
 		t.Errorf("Post changed the caller's card: %+v", b)
 	}
-	posted := a.Posts()[0].Message.Card
+	posted := postedCard(a)
 	token := button(posted, 1, 0).Value
 	if button(posted, 1, 0).CallbackURL != "" || !strings.HasPrefix(token, "__cb:") {
 		t.Errorf("posted button = %+v, want a token for its value and no URL", button(posted, 1, 0))
@@ -135,7 +135,7 @@ func TestDoubleClickCallsBackOnce(t *testing.T) {
 	if _, err := thread(t, bot, "test:C1:T1").Post(t.Context(), chat.CardMessage(c)); err != nil {
 		t.Fatal(err)
 	}
-	token := button(a.Posts()[0].Message.Card, 0, 0).Value
+	token := button(postedCard(a), 0, 0).Value
 	for range 20 {
 		a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: token})
 	}
@@ -158,7 +158,7 @@ func TestCallbackSurvivesAFailedCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: button(a.Posts()[0].Message.Card, 0, 0).Value})
+		a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: button(postedCard(a), 0, 0).Value})
 	}
 	shutdown(t, bot)
 	if n, got := len(receiver.received()), errs.all(); n != 1 || len(got) != 1 || !errors.Is(got[0], errStore) {
@@ -178,7 +178,7 @@ func TestChannelCallbackWorksInTheThreadItStarts(t *testing.T) {
 	if _, err := ch.Post(t.Context(), chat.CardMessage(c)); err != nil {
 		t.Fatal(err)
 	}
-	a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T9", ActionID: "ok", Value: button(a.Posts()[0].Message.Card, 0, 0).Value})
+	a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T9", ActionID: "ok", Value: button(postedCard(a), 0, 0).Value})
 	shutdown(t, bot)
 	if n := len(receiver.received()); n != 1 {
 		t.Errorf("callback URL called %d times, want once", n)
@@ -200,7 +200,7 @@ func TestCallbackInAnOpenedDM(t *testing.T) {
 	}
 	a.Host().ProcessAction(t.Context(), chat.ActionEvent{
 		Adapter: a, ThreadID: "test:DU1:T9", MessageID: "secret", Ephemeral: true, ActionID: "ok",
-		Value:       button(a.Posts()[0].Message.Card, 0, 0).Value,
+		Value:       button(postedCard(a.Adapter), 0, 0).Value,
 		MultiValues: map[string][]string{"days": {"mon", "tue"}},
 	})
 	shutdown(t, bot)
@@ -242,7 +242,7 @@ func TestCallbackFailuresAreReported(t *testing.T) {
 			if _, err := th.Post(t.Context(), chat.CardMessage(c)); err != nil {
 				t.Fatal(err)
 			}
-			token := button(a.Posts()[0].Message.Card, 0, 0).Value
+			token := button(postedCard(a), 0, 0).Value
 			a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: token})
 			shutdown(t, bot)
 			got := errs.all()
@@ -346,6 +346,11 @@ func TestFollowUpModalsHaveTheirOwnCallbacks(t *testing.T) {
 	if a, b := len(first.received()), len(second.received()); a != 1 || b != 2 {
 		t.Errorf("%d calls for the first modal and %d for the next two, want 1 and 2", a, b)
 	}
+}
+
+// postedCard returns the card of the bot's first message.
+func postedCard(a *chattest.Adapter) *card.Card {
+	return a.Posts()[0].Message.Body.(chat.CardBody).Card
 }
 
 // button returns a button of the card's child, which is a row of actions or

@@ -2,6 +2,7 @@ package linear
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -69,12 +70,12 @@ func (a *Adapter) graphQL(ctx context.Context, cred credential, query string, va
 	req.Header.Set("Authorization", cred.header())
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return &unansweredError{fmt.Errorf("linear: %w", err)}
+		return &unansweredError{&chat.PlatformError{Adapter: "linear", Op: "graphql", Err: err}}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
 	if err != nil {
-		return &unansweredError{fmt.Errorf("linear: reading response: %w", err)}
+		return &unansweredError{&chat.PlatformError{Adapter: "linear", Op: "graphql", StatusCode: resp.StatusCode, Err: fmt.Errorf("reading response: %w", err)}}
 	}
 	var result struct {
 		Data   json.RawMessage `json:"data"`
@@ -90,7 +91,7 @@ func (a *Adapter) graphQL(ctx context.Context, cred credential, query string, va
 	jsonErr := json.Unmarshal(data, &result)
 	if len(result.Errors) > 0 {
 		e := result.Errors[0]
-		api := &APIError{StatusCode: resp.StatusCode, Type: e.Extensions.Type, Code: e.Extensions.Code, Message: firstNonEmpty(e.Message, e.Extensions.UserPresentableMessage)}
+		api := &APIError{StatusCode: resp.StatusCode, Type: e.Extensions.Type, Code: e.Extensions.Code, Message: cmp.Or(e.Message, e.Extensions.UserPresentableMessage)}
 		return rateLimited(resp, api)
 	}
 	if resp.StatusCode != http.StatusOK || jsonErr != nil {
@@ -107,7 +108,7 @@ func (a *Adapter) graphQL(ctx context.Context, cred credential, query string, va
 		return nil
 	}
 	if err := json.Unmarshal(result.Data, out); err != nil {
-		return &unansweredError{fmt.Errorf("linear: decoding response: %w", err)}
+		return &unansweredError{&chat.PlatformError{Adapter: "linear", Op: "graphql", StatusCode: resp.StatusCode, Err: fmt.Errorf("decoding response: %w", err)}}
 	}
 	return nil
 }

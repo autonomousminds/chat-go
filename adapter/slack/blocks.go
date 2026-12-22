@@ -366,55 +366,53 @@ func (r *blockRenderer) dataVisualization(c card.Chart) Block {
 	if n := textLen(title); n == 0 || n > chartTitleMax {
 		return nil
 	}
+	var chart Block
 	if c.Kind == card.Pie {
-		if len(c.Segments) == 0 || len(c.Segments) > chartSegmentsMax {
+		chart = pieChart(c)
+	} else {
+		chart = seriesChart(c)
+	}
+	if chart == nil {
+		return nil
+	}
+	return Block{"type": "data_visualization", "title": title, "chart": chart}
+}
+
+// pieChart returns c as a Slack pie chart, or nil when Slack would refuse it.
+func pieChart(c card.Chart) Block {
+	if len(c.Segments) == 0 || len(c.Segments) > chartSegmentsMax {
+		return nil
+	}
+	segments := make([]Block, len(c.Segments))
+	for i, s := range c.Segments {
+		if !validChartLabel(s.Label) || s.Value <= 0 {
 			return nil
 		}
-		segments := make([]Block, len(c.Segments))
-		for i, s := range c.Segments {
-			if !validChartLabel(s.Label) || s.Value <= 0 {
-				return nil
-			}
-			segments[i] = Block{"label": s.Label, "value": s.Value}
-		}
-		return Block{"type": "data_visualization", "title": title, "chart": Block{"type": "pie", "segments": segments}}
+		segments[i] = Block{"label": s.Label, "value": s.Value}
 	}
+	return Block{"type": "pie", "segments": segments}
+}
+
+// seriesChart returns c as a Slack chart with axes, or nil when Slack would
+// refuse it.
+func seriesChart(c card.Chart) Block {
 	if len(c.Categories) == 0 || len(c.Categories) > chartDataPointsMax || hasDuplicates(c.Categories) ||
 		len(c.Series) == 0 || len(c.Series) > chartSeriesMax ||
 		textLen(c.XLabel) > chartTitleMax || textLen(c.YLabel) > chartTitleMax {
 		return nil
 	}
 	names := make([]string, len(c.Series))
-	for i, s := range c.Series {
-		names[i] = s.Name
-	}
-	if hasDuplicates(names) {
-		return nil
-	}
-	for _, label := range append(slices.Clone(c.Categories), names...) {
-		if !validChartLabel(label) {
-			return nil
-		}
-	}
-	// Each series needs one point per category, in category order.
 	series := make([]Block, len(c.Series))
 	for i, s := range c.Series {
-		if len(s.Data) != len(c.Categories) {
+		names[i] = s.Name
+		data := seriesData(s, c.Categories)
+		if data == nil {
 			return nil
 		}
-		byLabel := make(map[string]float64, len(s.Data))
-		for _, p := range s.Data {
-			byLabel[p.Label] = p.Value
-		}
-		data := make([]Block, len(c.Categories))
-		for j, category := range c.Categories {
-			v, ok := byLabel[category]
-			if !ok {
-				return nil
-			}
-			data[j] = Block{"label": category, "value": v}
-		}
 		series[i] = Block{"name": s.Name, "data": data}
+	}
+	if hasDuplicates(names) || !validChartLabels(names) || !validChartLabels(c.Categories) {
+		return nil
 	}
 	axis := Block{"categories": c.Categories}
 	if c.XLabel != "" {
@@ -423,11 +421,32 @@ func (r *blockRenderer) dataVisualization(c card.Chart) Block {
 	if c.YLabel != "" {
 		axis["y_label"] = c.YLabel
 	}
-	return Block{
-		"type":  "data_visualization",
-		"title": title,
-		"chart": Block{"type": string(c.Kind), "series": series, "axis_config": axis},
+	return Block{"type": string(c.Kind), "series": series, "axis_config": axis}
+}
+
+// seriesData returns the points of s in the order of categories, or nil when
+// it does not have one for each.
+func seriesData(s card.Series, categories []string) []Block {
+	if len(s.Data) != len(categories) {
+		return nil
 	}
+	values := make(map[string]float64, len(s.Data))
+	for _, p := range s.Data {
+		values[p.Label] = p.Value
+	}
+	data := make([]Block, len(categories))
+	for i, category := range categories {
+		v, ok := values[category]
+		if !ok {
+			return nil
+		}
+		data[i] = Block{"label": category, "value": v}
+	}
+	return data
+}
+
+func validChartLabels(labels []string) bool {
+	return !slices.ContainsFunc(labels, func(l string) bool { return !validChartLabel(l) })
 }
 
 func (r *blockRenderer) convertEmoji(s string) string { return emojiToSlack(s, r.emoji) }

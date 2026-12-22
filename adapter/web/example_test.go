@@ -18,12 +18,11 @@ func Example() {
 	adapter := web.New(web.Config{
 		UserName: "mybot",
 		User: func(r *http.Request) (*web.User, error) {
-			// Look the session up as the rest of the site does.
 			cookie, _ := r.Cookie("session")
 			if cookie == nil {
 				return nil, nil // not signed in: 401
 			}
-			return &web.User{ID: cookie.Value}, nil
+			return sessionUser(r.Context(), cookie.Value)
 		},
 	})
 	bot, err := chat.New(context.Background(), chat.Config{
@@ -48,4 +47,12 @@ func ExampleAdapter_RenderMarkdown() {
 	fmt.Println(adapter.RenderMarkdown(markdown.Parse("**Deployed** _v2_ to `prod`, see [the log](https://example.com/log).")))
 	// Output:
 	// **Deployed** *v2* to `prod`, see [the log](https://example.com/log).
+}
+
+// sessionUser stands for the site's own check of a session. It returns nil for
+// a session that the site did not start or that has ended: whoever it returns
+// is who the bot believes it is talking to.
+func sessionUser(_ context.Context, session string) (*web.User, error) {
+	sessions := map[string]*web.User{} // such as a table in the site's database
+	return sessions[session], nil
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/apierr"
 	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
@@ -49,6 +50,15 @@ func (e *APIError) Error() string {
 		s += ": " + e.Message
 	}
 	return s
+}
+
+// As lets errors.As read e as a *chat.PlatformError.
+func (e *APIError) As(target any) bool {
+	code := ""
+	if e.Code != 0 {
+		code = strconv.Itoa(e.Code)
+	}
+	return apierr.As(target, chat.PlatformError{Adapter: "twilio", Op: e.Op, Code: code, StatusCode: e.StatusCode}, e.Message)
 }
 
 // Message is a Twilio Message resource, the Raw of messages the bot sends

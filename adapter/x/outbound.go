@@ -2,6 +2,7 @@ package x
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -186,9 +187,6 @@ func (a *Adapter) isLike(e chat.Emoji) bool {
 	return u == "❤️" || u == "♥️" || u == "❤"
 }
 
-// StartTyping does nothing: X has no typing indicator for bots.
-func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error { return nil }
-
 // Stream posts a streamed reply once it is complete. Editing a public post
 // as text arrives is rate-limited, limited by plan and reads as noisy
 // automation under X's rules. A stream that fails posts nothing, so half an
@@ -223,17 +221,17 @@ func (a *Adapter) prepare(ctx context.Context, m chat.PostableMessage, kind Kind
 // render renders m as plain text, with emoji placeholders replaced.
 func (a *Adapter) render(m chat.PostableMessage) (string, error) {
 	var text string
-	switch {
-	case m.Native != nil:
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
 		return "", chat.NotSupported("x", "native messages")
-	case m.Card != nil:
-		text = CardText(m.Card)
-	case m.Text != "":
-		text = m.Text
-	case m.Markdown != "":
-		text = RenderMarkdown(markdown.Parse(m.Markdown))
-	case m.AST != nil:
-		text = RenderMarkdown(m.AST)
+	case chat.CardBody:
+		text = CardText(b.Card)
+	case chat.TextBody:
+		text = string(b)
+	case chat.MarkdownBody:
+		text = RenderMarkdown(markdown.Parse(string(b)))
+	case chat.ASTBody:
+		text = RenderMarkdown(b.Root)
 	}
 	return chat.ReplaceEmojiPlaceholders(text, a.emoji.Unicode), nil
 }
@@ -346,7 +344,7 @@ func (a *Adapter) uploadMedia(ctx context.Context, m chat.PostableMessage, kind 
 	}
 	for _, att := range m.Attachments {
 		if att.Fetch == nil {
-			return nil, fmt.Errorf("%w: %q", ErrNoMediaSource, firstNonEmpty(att.Name, att.URL))
+			return nil, fmt.Errorf("%w: %q", ErrNoMediaSource, cmp.Or(att.Name, att.URL))
 		}
 		uploads = append(uploads, upload{name: att.Name, mimeType: att.MIMEType, fetch: att.Fetch})
 	}
@@ -476,7 +474,7 @@ func mediaType(mimeType, name string) (string, error) {
 	}
 	mt, _, err := mime.ParseMediaType(mimeType)
 	if err != nil || !supportedImage(mt) {
-		return "", fmt.Errorf("%w: %q (%s); X takes PNG, JPEG and WebP images", ErrUnsupportedMedia, name, firstNonEmpty(mimeType, "unknown type"))
+		return "", fmt.Errorf("%w: %q (%s); X takes PNG, JPEG and WebP images", ErrUnsupportedMedia, name, cmp.Or(mimeType, "unknown type"))
 	}
 	return mt, nil
 }

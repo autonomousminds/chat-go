@@ -1,12 +1,12 @@
 package teams
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"slices"
@@ -15,6 +15,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -32,9 +33,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestSize))
-	if err != nil {
-		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+	body, ok := httpbody.Read(w, r, maxRequestSize)
+	if !ok {
 		return
 	}
 	var act Activity
@@ -88,12 +88,11 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, act *Activity) (
 		var submit map[string]any
 		if json.Unmarshal(act.Value, &submit) == nil {
 			if id, _ := submit["actionId"].(string); id != "" {
-				a.cardAction(ctx, host, act, submit)
-				return nil, nil
+				return nil, a.cardAction(ctx, host, act, submit)
 			}
 		}
 		threadID := act.threadID()
-		host.ProcessMessage(ctx, a, threadID, a.message(act, threadID))
+		return nil, host.ProcessMessage(ctx, a, threadID, a.message(act, threadID))
 	case "messageUpdate":
 		if act.channelData().EventType != "editMessage" {
 			return nil, nil // undeletes and other updates
@@ -104,7 +103,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, act *Activity) (
 		m.Metadata.Edited, m.Metadata.EditedAt = true, m.Metadata.DateSent
 		host.ProcessMessageUpdated(ctx, a, threadID, m, nil)
 	case "messageReaction":
-		a.reactions(ctx, host, act)
+		return nil, a.reactions(ctx, host, act)
 	case "invoke":
 		return a.invoke(ctx, host, act)
 	case "conversationUpdate":
@@ -124,7 +123,9 @@ func (a *Adapter) invoke(ctx context.Context, host chat.Host, act *Activity) (an
 		action, _ := value["action"].(map[string]any)
 		data, _ := action["data"].(map[string]any)
 		if id, _ := data["actionId"].(string); id != "" {
-			a.cardAction(ctx, host, act, data)
+			if err := a.cardAction(ctx, host, act, data); err != nil {
+				return nil, err
+			}
 		}
 		// An empty value makes Teams show "Unable to reach app" and retry.
 		return map[string]any{"statusCode": 200, "type": "application/vnd.microsoft.activity.message", "value": "OK"}, nil
@@ -132,7 +133,7 @@ func (a *Adapter) invoke(ctx context.Context, host chat.Host, act *Activity) (an
 		return a.search(ctx, host, act, value), nil
 	case "message/submitAction":
 		if value["actionName"] == "feedback" {
-			a.feedback(ctx, host, act, value)
+			return nil, a.feedback(ctx, host, act, value)
 		}
 		return nil, nil
 	case "task/fetch":
@@ -148,11 +149,11 @@ func (a *Adapter) invoke(ctx context.Context, host chat.Host, act *Activity) (an
 // cardAction delivers an Action.Submit: a button press, or for the added
 // Submit button one action per input, in the order of their IDs. The choices
 // of an input that takes several are in MultiValues only.
-func (a *Adapter) cardAction(ctx context.Context, host chat.Host, act *Activity, data map[string]any) {
+func (a *Adapter) cardAction(ctx context.Context, host chat.Host, act *Activity, data map[string]any) error {
 	e := chat.ActionEvent{
 		Adapter:   a,
 		ThreadID:  act.threadID(),
-		MessageID: firstNonEmpty(act.ReplyToID, act.ID),
+		MessageID: cmp.Or(act.ReplyToID, act.ID),
 		User:      a.author(act),
 		Raw:       act,
 	}
@@ -163,11 +164,11 @@ func (a *Adapter) cardAction(ctx context.Context, host chat.Host, act *Activity,
 		e.Value, _ = submitValue(data["value"])
 		e.MultiValues = cardMultiValues(data)
 		e.Values = singleValues(cardInputValues(data, buttonSubmitKeys), e.MultiValues)
-		host.ProcessAction(ctx, e)
-		return
+		return host.ProcessAction(ctx, e)
 	}
 	e.MultiValues = cardMultiValues(data)
 	e.Values = singleValues(cardInputValues(data, autoSubmitKeys), e.MultiValues)
+	var errs []error
 	for _, key := range slices.Sorted(maps.Keys(data)) {
 		if slices.Contains(autoSubmitKeys, key) {
 			continue
@@ -178,14 +179,15 @@ func (a *Adapter) cardAction(ctx context.Context, host chat.Host, act *Activity,
 		if _, multi := e.MultiValues[key]; !multi {
 			each.Value, _ = submitValue(data[key])
 		}
-		host.ProcessAction(ctx, each)
+		errs = append(errs, host.ProcessAction(ctx, each))
 	}
+	return errors.Join(errs...)
 }
 
 // feedback delivers a press of Teams' thumbs-up or thumbs-down buttons as
 // the action "message_feedback", valued "positive" or "negative", with any
 // comment as the input "feedback".
-func (a *Adapter) feedback(ctx context.Context, host chat.Host, act *Activity, value map[string]any) {
+func (a *Adapter) feedback(ctx context.Context, host chat.Host, act *Activity, value map[string]any) error {
 	actionValue, _ := value["actionValue"].(map[string]any)
 	var v string
 	switch actionValue["reaction"] {
@@ -195,7 +197,7 @@ func (a *Adapter) feedback(ctx context.Context, host chat.Host, act *Activity, v
 		v = "negative"
 	default:
 		host.Logger().WarnContext(ctx, "teams: feedback with an unknown reaction")
-		return
+		return nil
 	}
 	e := chat.ActionEvent{
 		Adapter:   a,
@@ -220,7 +222,7 @@ func (a *Adapter) feedback(ctx context.Context, host chat.Host, act *Activity, v
 			host.Logger().WarnContext(ctx, "teams: feedback comment in an unknown format", "length", len(raw))
 		}
 	}
-	host.ProcessAction(ctx, e)
+	return host.ProcessAction(ctx, e)
 }
 
 // FeedbackActionID is the action ID of presses of Teams' feedback buttons.
@@ -240,8 +242,8 @@ func (a *Adapter) dialogOpen(ctx context.Context, host chat.Host, act *Activity,
 	e := chat.ActionEvent{
 		Adapter:     a,
 		ThreadID:    act.threadID(),
-		MessageID:   firstNonEmpty(act.ReplyToID, act.ID),
-		ActionID:    firstNonEmpty(actionID, "dialog.open"),
+		MessageID:   cmp.Or(act.ReplyToID, act.ID),
+		ActionID:    cmp.Or(actionID, "dialog.open"),
 		Value:       value,
 		Values:      singleValues(cardInputValues(data, buttonSubmitKeys), multi),
 		MultiValues: multi,
@@ -365,7 +367,7 @@ const (
 )
 
 // reactions delivers the reactions added and removed in an activity.
-func (a *Adapter) reactions(ctx context.Context, host chat.Host, act *Activity) {
+func (a *Adapter) reactions(ctx context.Context, host chat.Host, act *Activity) error {
 	threadID := act.threadID()
 	user := a.author(act)
 	messageID := act.ReplyToID
@@ -374,13 +376,14 @@ func (a *Adapter) reactions(ctx context.Context, host chat.Host, act *Activity) 
 		// the conversation ID.
 		_, messageID, _ = strings.Cut(act.Conversation.ID, ";messageid=")
 	}
+	var errs []error
 	deliver := func(rs []Reaction, added bool) {
 		kind := "removed"
 		if added {
 			kind = "added"
 		}
 		for _, r := range rs {
-			host.ProcessReaction(ctx, chat.ReactionEvent{
+			errs = append(errs, host.ProcessReaction(ctx, chat.ReactionEvent{
 				Adapter:   a,
 				ThreadID:  threadID,
 				MessageID: messageID,
@@ -391,11 +394,12 @@ func (a *Adapter) reactions(ctx context.Context, host chat.Host, act *Activity) 
 				Raw:       act,
 
 				DeliveryID: act.deliveryID(kind, r.Type),
-			})
+			}))
 		}
 	}
 	deliver(act.ReactionsAdded, true)
 	deliver(act.ReactionsRemoved, false)
+	return errors.Join(errs...)
 }
 
 // conversationUpdate delivers the bot being added to a channel or group
@@ -482,9 +486,9 @@ func (a *Adapter) message(act *Activity, threadID string) *chat.Message {
 // author describes an activity's sender.
 func (a *Adapter) author(act *Activity) chat.Author {
 	author := chat.Author{
-		UserID:   firstNonEmpty(act.From.ID, "unknown"),
-		UserName: firstNonEmpty(act.From.Name, "unknown"),
-		FullName: firstNonEmpty(act.From.Name, "unknown"),
+		UserID:   cmp.Or(act.From.ID, "unknown"),
+		UserName: cmp.Or(act.From.Name, "unknown"),
+		FullName: cmp.Or(act.From.Name, "unknown"),
 		IsMe:     a.isBot(act.From.ID),
 	}
 	if strings.EqualFold(act.From.Role, "bot") || strings.HasPrefix(act.From.ID, botIDPrefix) || author.IsMe {
@@ -549,7 +553,7 @@ func serviceURLKey(userID string) string { return "teams:serviceUrl:" + userID }
 func tenantKey(userID string) string     { return "teams:tenantId:" + userID }
 
 // stateString reads a JSON string from the state store; a missing key is "".
-func stateString(ctx context.Context, s chat.StateStore, key string) (string, error) {
+func stateString(ctx context.Context, s chat.ValueStore, key string) (string, error) {
 	raw, err := s.Get(ctx, key)
 	if err != nil || raw == nil {
 		return "", err

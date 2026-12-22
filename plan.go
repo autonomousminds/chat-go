@@ -218,8 +218,14 @@ func (p *Plan) edit(ctx context.Context) error {
 		_, err := pp.EditPlan(ctx, at.threadID, at.messageID, model)
 		return err
 	}
-	_, err := at.adapter.EditMessage(ctx, at.threadID, at.messageID, Text(model.fallbackText()))
-	return err
+	sent, err := editMessage(ctx, at.adapter, at.threadID, at.messageID, Text(model.fallbackText()))
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.posted.threadID, p.posted.messageID = afterEdit(sent, at.threadID, at.messageID)
+	return nil
 }
 
 // post sends the plan with send, natively when the adapter has plans, and
@@ -262,7 +268,7 @@ func (t *Thread) PostPlan(ctx context.Context, p *Plan) error {
 	err := p.post(t.adapter, t.id,
 		func(pp PlanPoster, m PlanModel) (*SentMessage, error) { return pp.PostPlan(ctx, t.id, m) },
 		func(m PostableMessage) (*SentMessage, error) { return t.adapter.PostMessage(ctx, t.id, m) })
-	t.finishTyping(ctx, SessionActive)
+	t.finishTyping(ctx, nil)
 	return err
 }
 

@@ -414,20 +414,11 @@ func TestSenderActions(t *testing.T) {
 	}
 }
 
-func TestUnsupportedOperations(t *testing.T) {
+func TestFilesAreRefused(t *testing.T) {
 	b := newTestBot(t, Config{})
-	th := "messenger:USER1"
-	_, editErr := b.adapter.EditMessage(t.Context(), th, "m1", chat.Text("x"))
-	_, fileErr := b.adapter.PostMessage(t.Context(), th, chat.PostableMessage{Text: "x", Files: []chat.FileUpload{{Filename: "a.txt"}}})
-	for name, err := range map[string]error{
-		"edit":     editErr,
-		"delete":   b.adapter.DeleteMessage(t.Context(), th, "m1"),
-		"reaction": b.adapter.AddReaction(t.Context(), th, "m1", chat.EmojiThumbsUp),
-		"files":    fileErr,
-	} {
-		if !errors.Is(err, chat.ErrNotSupported) {
-			t.Errorf("%s: %v", name, err)
-		}
+	_, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.PostableMessage{Body: chat.TextBody("x"), Files: []chat.FileUpload{{Filename: "a.txt"}}})
+	if !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("error = %v", err)
 	}
 }
 

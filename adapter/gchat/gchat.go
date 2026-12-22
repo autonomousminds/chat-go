@@ -25,6 +25,7 @@
 package gchat
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -37,6 +38,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/jwt"
+	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -176,12 +178,12 @@ func New(cfg Config) *Adapter {
 	}
 	a := &Adapter{
 		cfg:    cfg,
-		api:    strings.TrimRight(firstNonEmpty(cfg.APIURL, "https://chat.googleapis.com"), "/"),
-		events: strings.TrimRight(firstNonEmpty(cfg.WorkspaceEventsURL, "https://workspaceevents.googleapis.com"), "/"),
+		api:    strings.TrimRight(cmp.Or(cfg.APIURL, "https://chat.googleapis.com"), "/"),
+		events: strings.TrimRight(cmp.Or(cfg.WorkspaceEventsURL, "https://workspaceevents.googleapis.com"), "/"),
 		http:   httpClient,
 		emoji:  emoji,
 		now:    time.Now,
-		sleep:  sleep,
+		sleep:  pause.For,
 	}
 	now := func() time.Time { return a.now() }
 	a.oidcKeys = &jwt.KeySet{URL: googleOIDCKeysURL, Format: jwt.JWKS, Adapter: "gchat", HTTP: httpClient, MaxAge: time.Hour, Now: now}
@@ -194,7 +196,7 @@ func New(cfg Config) *Adapter {
 func (a *Adapter) Name() string { return "gchat" }
 
 // UserName implements chat.Adapter.
-func (a *Adapter) UserName() string { return firstNonEmpty(a.cfg.UserName, "bot") }
+func (a *Adapter) UserName() string { return cmp.Or(a.cfg.UserName, "bot") }
 
 // BotUserID implements chat.Adapter.
 func (a *Adapter) BotUserID() string { return a.cfg.BotUserID }
@@ -354,25 +356,4 @@ func (a *Adapter) buttonEndpoint() string {
 
 func trimTargetResource(s string) string {
 	return strings.TrimPrefix(s, "//chat.googleapis.com/")
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-// sleep waits for d, or until ctx is done.
-func sleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }

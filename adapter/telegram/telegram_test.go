@@ -13,10 +13,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
@@ -146,10 +148,10 @@ func TestCardButtonsBecomeAKeyboardAndPressesActions(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.adapter.richOff.Store(true)
 	th, _ := b.chat.Thread("telegram:-100")
-	_, err := th.Post(t.Context(), chat.PostableMessage{Card: &card.Card{
+	_, err := th.Post(t.Context(), chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{
 		Title:    "Deploy?",
 		Children: []card.Child{card.Actions{card.Button{ID: "approve", Label: "Approve", Value: "v1.2", Style: card.Primary}}},
-	}})
+	}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +249,7 @@ func TestMediaGroupIsOneMessage(t *testing.T) {
 	// Time runs ten times faster, so the album settles in 100ms.
 	start := time.Now()
 	b.adapter.now = func() time.Time { return start.Add(10 * time.Since(start)) }
-	b.adapter.sleep = func(ctx context.Context, d time.Duration) error { return sleep(ctx, d/10) }
+	b.adapter.sleep = func(ctx context.Context, d time.Duration) error { return pause.For(ctx, d/10) }
 	for i, extra := range []string{`"caption":"Holiday"`, `"document":{"file_id":"d2","file_unique_id":"u2","file_name":"b.pdf"}`} {
 		media := `"photo":[{"file_id":"p1","file_unique_id":"u1","width":90,"height":90}]`
 		if i == 1 {
@@ -320,7 +322,7 @@ func TestEmojiPlaceholdersInMarkdownV2(t *testing.T) {
 	b.adapter.richOff.Store(true)
 	for _, m := range []chat.PostableMessage{
 		chat.Markdown("Done! **{{emoji:thumbs_up}}** {{emoji:party-parrot}} {{emoji:team\\parrot}} `{{emoji:rocket}}`"),
-		{AST: markdown.Parse("Done! **{{emoji:thumbs_up}}** {{emoji:party-parrot}} {{emoji:team\\parrot}} `{{emoji:rocket}}`")},
+		chat.FromAST(markdown.Parse("Done! **{{emoji:thumbs_up}}** {{emoji:party-parrot}} {{emoji:team\\parrot}} `{{emoji:rocket}}`")),
 	} {
 		if _, err := b.adapter.PostMessage(t.Context(), "telegram:-100", m); err != nil {
 			t.Fatal(err)
@@ -482,6 +484,11 @@ func TestEditsReachTheUpdateHandler(t *testing.T) {
 	})
 	b.mustPost([]byte(`{"update_id":1,"message":` + groupMessage(10, "deploy east") + `}`))
 	b.mustPost([]byte(`{"update_id":2,"edited_message":` + groupMessage(10, "deploy west") + `}`))
+	// Telegram sends the edit again before the first delivery is recorded.
+	if err := b.adapter.host.State().Delete(t.Context(), "telegram:webhook-update:"+b.adapter.webhookScope()+":2"); err != nil {
+		t.Fatal(err)
+	}
+	b.mustPost([]byte(`{"update_id":2,"edited_message":` + groupMessage(10, "deploy west") + `}`))
 	customer := `"chat":{"id":800,"type":"private","first_name":"Carol"},"from":{"id":800,"is_bot":false,"first_name":"Carol"}`
 	b.mustPost([]byte(`{"update_id":3,"business_message":{"message_id":5,"date":1,"business_connection_id":"conn",` + customer + `,"text":"red"}}`))
 	b.mustPost([]byte(`{"update_id":4,"edited_business_message":{"message_id":5,"date":1,"edit_date":2,"business_connection_id":"conn",` + customer + `,"text":"blue"}}`))
@@ -491,6 +498,18 @@ func TestEditsReachTheUpdateHandler(t *testing.T) {
 	if !slices.Equal(edits, want) {
 		t.Errorf("edits %q, want %q", edits, want)
 	}
+}
+
+// Polling waits for the record of an edit, so a store that hangs must not
+// hold it up for good.
+func TestRecordingAnEditHasALimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		_, err := New(Config{}).isNewEdit(t.Context(), hangingHost{}, 1)
+		if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > editRecordTimeout {
+			t.Errorf("isNewEdit = %v after %v, want a timeout within %v", err, took, editRecordTimeout)
+		}
+	})
 }
 
 func TestCacheKeepsABusinessChatApartFromTheBotChat(t *testing.T) {
@@ -573,6 +592,7 @@ type testBot struct {
 	adapter *Adapter
 	api     *fakeTelegram
 	tasks   *sync.WaitGroup
+	onError func(error) // for the Chat's errors, which fail the test by default
 }
 
 // asyncTasks runs the Chat's background tasks on goroutines.
@@ -580,7 +600,7 @@ func asyncTasks(b *testBot) { b.tasks = &sync.WaitGroup{} }
 
 func newTestBot(t *testing.T, cfg Config, opts ...func(*testBot)) *testBot {
 	t.Helper()
-	b := &testBot{t: t, api: newFakeTelegram(t)}
+	b := &testBot{t: t, api: newFakeTelegram(t), onError: func(err error) { t.Errorf("chat error: %v", err) }}
 	for _, opt := range opts {
 		opt(b)
 	}
@@ -597,7 +617,7 @@ func newTestBot(t *testing.T, cfg Config, opts ...func(*testBot)) *testBot {
 		State:    memory.New(),
 		Go:       run,
 		Logger:   slog.New(slog.DiscardHandler),
-		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
+		OnError:  func(_ context.Context, err error) { b.onError(err) },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -635,6 +655,18 @@ func (b *testBot) mustPost(body []byte) {
 	if w := b.post(body, secret); w.Code != http.StatusOK {
 		b.t.Fatalf("status %d: %s", w.Code, w.Body.String())
 	}
+}
+
+// hangingHost has a state store that never answers a write.
+type hangingHost struct{ chat.Host }
+
+func (hangingHost) State() chat.StateStore { return hangingStore{} }
+
+type hangingStore struct{ chat.StateStore }
+
+func (hangingStore) SetIfNotExists(ctx context.Context, _ string, _ json.RawMessage, _ time.Duration) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
 }
 
 // groupMessage is a message from Alice in supergroup -100.

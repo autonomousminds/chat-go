@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -111,7 +112,7 @@ func (a *Adapter) webhookPath(c *commandReply) string {
 	return "/webhooks/" + a.cfg.ApplicationID + "/" + url.PathEscape(c.token)
 }
 
-// EditMessage implements chat.Adapter. Text replaces a card and a card
+// EditMessage implements chat.MessageEditor. Text replaces a card and a card
 // replaces text.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	if len(m.Files) > 0 {
@@ -134,7 +135,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	case payload.Flags&flagIsComponentsV2 != 0:
 		body["content"] = nil
 		body["flags"] = payload.Flags
-	case m.Card != nil || m.Native != nil:
+	case isCard(m.Body):
 		body["content"] = payload.Content
 		if payload.Flags != 0 {
 			body["flags"] = payload.Flags
@@ -201,7 +202,7 @@ const componentsV2KeyPrefix = "discord:components-v2:"
 // edit a bot makes to its own message.
 const componentsV2TTL = 30 * 24 * time.Hour
 
-// DeleteMessage implements chat.Adapter.
+// DeleteMessage implements chat.MessageDeleter.
 func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string) error {
 	return a.changeMessage(ctx, threadID, messageID, http.MethodDelete, nil, nil)
 }
@@ -224,12 +225,12 @@ func (a *Adapter) changeMessage(ctx context.Context, threadID, messageID, method
 	})
 }
 
-// AddReaction implements chat.Adapter.
+// AddReaction implements chat.Reactor.
 func (a *Adapter) AddReaction(ctx context.Context, threadID, messageID string, e chat.Emoji) error {
 	return a.react(ctx, threadID, messageID, e, http.MethodPut)
 }
 
-// RemoveReaction implements chat.Adapter.
+// RemoveReaction implements chat.Reactor.
 func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string, e chat.Emoji) error {
 	return a.react(ctx, threadID, messageID, e, http.MethodDelete)
 }
@@ -246,7 +247,7 @@ func (a *Adapter) react(ctx context.Context, threadID, messageID string, e chat.
 	})
 }
 
-// StartTyping implements chat.Adapter. Discord shows the indicator for ten
+// StartTyping implements chat.TypingStarter. Discord shows the indicator for ten
 // seconds or until the bot posts.
 func (a *Adapter) StartTyping(ctx context.Context, threadID string, _ chat.TypingOptions) error {
 	t, err := DecodeThreadID(threadID)
@@ -338,43 +339,58 @@ func (a *Adapter) payload(m chat.PostableMessage) (*MessagePayload, []upload, er
 		return nil, nil, chat.NotSupported("discord", "attachments by URL")
 	}
 	var p *MessagePayload
-	switch {
-	case m.Native != nil:
-		switch n := m.Native.(type) {
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
+		switch n := b.Message.(type) {
 		case *MessagePayload:
 			p = n.clone()
 		case MessagePayload:
 			p = n.clone()
 		default:
-			return nil, nil, chat.NotSupported("discord", fmt.Sprintf("native messages of type %T", m.Native))
+			return nil, nil, chat.NotSupported("discord", fmt.Sprintf("native messages of type %T", b.Message))
 		}
-	case m.Card != nil:
+	case chat.CardBody:
 		var err error
-		if p, err = RenderCard(m.Card, a.cfg.ContentFormat, a.emoji); err != nil {
+		if p, err = RenderCard(b.Card, a.cfg.ContentFormat, a.emoji); err != nil {
 			return nil, nil, err
 		}
 	default:
-		var text string
-		switch {
-		case m.Markdown != "":
-			text = renderMarkdownSource(m.Markdown)
-		case m.AST != nil:
-			text = RenderMarkdown(m.AST)
-		default:
-			text = mention.ReplaceBare(m.Text, func(_, name string) string { return "<@" + name + ">" })
-		}
-		p = &MessagePayload{Content: truncate(chat.ReplaceEmojiPlaceholders(text, a.emoji.Unicode))}
+		p = &MessagePayload{Content: truncate(chat.ReplaceEmojiPlaceholders(renderText(b), a.emoji.Unicode))}
 	}
 	files := make([]upload, len(m.Files))
 	for i, f := range m.Files {
 		// Without a name, Discord takes the part for a field, not a file.
-		name := firstNonEmpty(f.Filename, "file-"+strconv.Itoa(i+1))
+		name := cmp.Or(f.Filename, "file-"+strconv.Itoa(i+1))
 		files[i] = upload{name: name, mimeType: f.MIMEType, data: f.Data}
 	}
 	if err := attachFilesV2(p, files); err != nil {
 		return nil, nil, err
 	}
 	return p, files, nil
+}
+
+// isCard reports whether b is a card or a payload of the caller's own.
+func isCard(b chat.Body) bool {
+	switch b.(type) {
+	case chat.CardBody, chat.NativeBody:
+		return true
+	default:
+		return false
+	}
+}
+
+// renderText renders a text body as Discord's Markdown.
+func renderText(b chat.Body) string {
+	switch b := b.(type) {
+	case chat.MarkdownBody:
+		return renderMarkdownSource(string(b))
+	case chat.ASTBody:
+		return RenderMarkdown(b.Root)
+	case chat.TextBody:
+		return mention.ReplaceBare(string(b), func(_, name string) string { return "<@" + name + ">" })
+	default:
+		return ""
+	}
 }
 
 // attachFilesV2 shows uploaded files inside a Components v2 message, which

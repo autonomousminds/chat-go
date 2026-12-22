@@ -356,7 +356,7 @@ func (g *subscriptionGroup) do(ctx context.Context, key string, fn func(context.
 // panicked.
 var errAttemptPanicked = errors.New("gchat: subscribing the space panicked")
 
-func readSpaceSubscription(ctx context.Context, state chat.StateStore, key string) (*spaceSubscription, error) {
+func readSpaceSubscription(ctx context.Context, state chat.ValueStore, key string) (*spaceSubscription, error) {
 	raw, err := state.Get(ctx, key)
 	if err != nil || raw == nil {
 		return nil, err

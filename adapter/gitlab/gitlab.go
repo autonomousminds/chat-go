@@ -19,6 +19,7 @@
 package gitlab
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -116,7 +117,7 @@ func New(cfg Config) *Adapter {
 	}
 	a := &Adapter{
 		cfg:      cfg,
-		api:      strings.TrimRight(firstNonEmpty(cfg.APIURL, "https://gitlab.com/api/v4"), "/"),
+		api:      strings.TrimRight(cmp.Or(cfg.APIURL, "https://gitlab.com/api/v4"), "/"),
 		http:     httpClient,
 		emoji:    emoji,
 		userName: cfg.UserName,
@@ -133,7 +134,7 @@ func (a *Adapter) Name() string { return "gitlab" }
 func (a *Adapter) UserName() string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return firstNonEmpty(a.userName, "gitlab-bot")
+	return cmp.Or(a.userName, "gitlab-bot")
 }
 
 // BotUserID implements chat.Adapter. It is "" until the ID is known.
@@ -195,9 +196,6 @@ func (a *Adapter) IsDM(string) bool { return false }
 func (a *Adapter) RenderMarkdown(root *markdown.Root) string {
 	return strings.TrimSpace(markdown.String(root))
 }
-
-// StartTyping implements chat.Adapter. GitLab has no typing indicator.
-func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error { return nil }
 
 // Stream implements chat.Streamer. GitLab refuses empty comments, so the
 // reply is posted once, when the stream ends.
@@ -347,13 +345,4 @@ func decodeChannelID(id string) (int64, error) {
 		return 0, fmt.Errorf("%w: channel %q", chat.ErrInvalidThreadID, id)
 	}
 	return strconv.ParseInt(m[1], 10, 64)
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

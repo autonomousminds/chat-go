@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -94,7 +95,7 @@ func (t *Thread) post(ctx context.Context, m PostableMessage) (*PostedMessage, e
 		return nil, err
 	}
 	sent, err := t.adapter.PostMessage(ctx, t.id, m)
-	t.finishTyping(ctx, SessionActive)
+	t.finishTyping(ctx, nil)
 	return t.sent(ctx, sent, m, nil, err)
 }
 
@@ -126,8 +127,10 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 	if opts.Placeholder == nil {
 		opts.Placeholder = t.chat.cfg.StreamingPlaceholder
 	}
-	if t.current != nil && opts.RecipientUserID == "" {
-		opts.RecipientUserID = t.current.Author.UserID
+	if t.current != nil {
+		// The adapter may need to know whom the stream answers, whatever
+		// context the handler streams under.
+		ctx = context.WithValue(ctx, messageKey{}, t.current)
 	}
 	if !t.chat.traits(t.adapter).ReasoningChunks {
 		chunks = withoutReasoning(chunks)
@@ -146,16 +149,16 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 	if s, ok := t.adapter.(Streamer); ok {
 		sent, err := s.Stream(ctx, t.id, tapped, opts)
 		if sent != nil {
-			t.finishTyping(ctx, opts.SessionStatus)
-			return t.posted(ctx, sent, PostableMessage{Markdown: text.String(), AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons}, nil), err
+			t.finishTyping(ctx, opts.Platform)
+			return t.posted(ctx, sent, PostableMessage{Body: MarkdownBody(text.String()), AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons}, nil), err
 		}
 		if err != nil {
-			t.finishTyping(ctx, opts.SessionStatus)
+			t.finishTyping(ctx, opts.Platform)
 			return nil, err
 		}
 	}
 	sent, m, err := t.fallbackStream(ctx, tapped, opts)
-	t.finishTyping(ctx, opts.SessionStatus)
+	t.finishTyping(ctx, opts.Platform)
 	if sent == nil {
 		return nil, err
 	}
@@ -177,44 +180,66 @@ func (t *Thread) Reply(ctx context.Context, target *Message, m PostableMessage) 
 		return nil, err
 	}
 	sent, err := r.Reply(ctx, t.id, target.ID, m)
-	t.finishTyping(ctx, SessionActive)
+	t.finishTyping(ctx, nil)
 	return t.sent(ctx, sent, m, target, err)
 }
 
-// PostEphemeral posts m so that only the user sees it. Where the platform
-// has no such messages and fallbackToDM is true, it sends m as a direct
-// message instead and reports usedDM. Otherwise it returns an error wrapping
-// ErrNotSupported.
-func (t *Thread) PostEphemeral(ctx context.Context, userID string, m PostableMessage, fallbackToDM bool) (sent *SentMessage, usedDM bool, err error) {
-	if err := m.validate(); err != nil {
-		return nil, false, err
+// PostEphemeral posts m so that only the user sees it. On platforms without
+// such messages it returns an error wrapping ErrNotSupported, unless opts asks
+// for a direct message instead.
+func (t *Thread) PostEphemeral(ctx context.Context, userID string, m PostableMessage, opts EphemeralOptions) (*EphemeralMessage, error) {
+	m, err := m.normalize()
+	if err != nil {
+		return nil, err
 	}
 	if p, ok := t.adapter.(EphemeralPoster); ok {
 		if m, err = t.prepare(ctx, m); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		sent, err := p.PostEphemeral(ctx, t.id, userID, m)
-		t.finishTyping(ctx, SessionActive)
-		return sent, false, err
+		t.finishTyping(ctx, nil)
+		return ephemeral(sent, false), err
 	}
 	opener, ok := t.adapter.(DMOpener)
-	if !fallbackToDM || !ok {
-		return nil, false, NotSupported(t.adapter.Name(), "ephemeral messages")
+	if !opts.FallbackToDM || !ok {
+		return nil, NotSupported(t.adapter.Name(), "ephemeral messages")
 	}
 	dm, err := opener.OpenDM(ctx, userID)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	// A press in the new conversation may come from any thread in it.
 	scope := callbackScope{ID: dm, Type: "channel"}
 	if scope.ID, err = t.adapter.ChannelID(dm); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if m, err = t.chat.withCallbacks(ctx, m, scope, 0); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	sent, err = t.adapter.PostMessage(ctx, dm, m)
-	return sent, true, err
+	sent, err := t.adapter.PostMessage(ctx, dm, m)
+	return ephemeral(sent, true), err
+}
+
+// EphemeralOptions changes how Thread.PostEphemeral posts.
+type EphemeralOptions struct {
+	// FallbackToDM sends a direct message where the platform has no ephemeral
+	// messages.
+	FallbackToDM bool
+}
+
+// EphemeralMessage is a message that only one user sees.
+type EphemeralMessage struct {
+	SentMessage
+	// UsedDM reports that it was sent as a direct message, in the thread
+	// ThreadID.
+	UsedDM bool
+}
+
+func ephemeral(sent *SentMessage, usedDM bool) *EphemeralMessage {
+	if sent == nil {
+		return nil
+	}
+	return &EphemeralMessage{SentMessage: *sent, UsedDM: usedDM}
 }
 
 // Schedule delivers m at the given time. It returns an error wrapping
@@ -224,10 +249,11 @@ func (t *Thread) Schedule(ctx context.Context, m PostableMessage, at time.Time) 
 	if !ok {
 		return nil, NotSupported(t.adapter.Name(), "scheduled messages")
 	}
-	if err := m.validate(); err != nil {
+	m, err := m.normalize()
+	if err != nil {
 		return nil, err
 	}
-	m, err := t.chat.withCallbacks(ctx, m, t.callbackScope(), time.Until(at))
+	m, err = t.chat.withCallbacks(ctx, m, t.callbackScope(), time.Until(at))
 	if err != nil {
 		return nil, err
 	}
@@ -279,13 +305,18 @@ func (t *Thread) MergeState(ctx context.Context, fields map[string]any) error {
 }
 
 // StartTyping shows a typing indicator, with a status such as "Searching…"
-// where the platform shows one. The next post clears it.
+// where the platform shows one. The next post clears it. On platforms
+// without an indicator it does nothing.
 func (t *Thread) StartTyping(ctx context.Context, status string) error {
+	s, ok := t.adapter.(TypingStarter)
+	if !ok {
+		return nil
+	}
 	opts := TypingOptions{Status: status}
 	if t.current != nil {
 		opts.MessageID, opts.InitiatorUserID = t.current.ID, t.current.Author.UserID
 	}
-	if err := t.adapter.StartTyping(ctx, t.id, opts); err != nil {
+	if err := s.StartTyping(ctx, t.id, opts); err != nil {
 		return err
 	}
 	t.typing.Store(true)
@@ -436,33 +467,46 @@ type PostedMessage struct {
 	thread *Thread
 }
 
-// Edit replaces the message's content.
+// Edit replaces the message's content. It returns an error wrapping
+// ErrNotSupported on platforms where messages cannot be edited.
 func (p *PostedMessage) Edit(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
 	m, err := p.thread.prepare(ctx, m)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.thread.adapter.EditMessage(ctx, p.ThreadID, p.ID, m); err != nil {
+	sent, err := editMessage(ctx, p.thread.adapter, p.ThreadID, p.ID, m)
+	if err != nil {
 		return nil, err
 	}
-	edited := p.thread.sentMessage(&SentMessage{ID: p.ID, ThreadID: p.ThreadID}, m, p.ReplyTo)
+	threadID, id := afterEdit(sent, p.ThreadID, p.ID)
+	edited := p.thread.sentMessage(&SentMessage{ID: id, ThreadID: threadID}, m, p.ReplyTo)
 	edited.Metadata = MessageMetadata{DateSent: p.Metadata.DateSent, Edited: true, EditedAt: time.Now()}
 	return &PostedMessage{Message: *edited, thread: p.thread}, nil
 }
 
-// Delete deletes the message.
+// Delete deletes the message. It returns an error wrapping ErrNotSupported
+// on platforms where messages cannot be deleted.
 func (p *PostedMessage) Delete(ctx context.Context) error {
-	return p.thread.adapter.DeleteMessage(ctx, p.ThreadID, p.ID)
+	return deleteMessage(ctx, p.thread.adapter, p.ThreadID, p.ID)
 }
 
-// AddReaction adds the bot's reaction.
+// AddReaction adds the bot's reaction. It returns an error wrapping
+// ErrNotSupported on platforms without reactions.
 func (p *PostedMessage) AddReaction(ctx context.Context, e Emoji) error {
-	return p.thread.adapter.AddReaction(ctx, p.ThreadID, p.ID, e)
+	r, ok := p.thread.adapter.(Reactor)
+	if !ok {
+		return NotSupported(p.thread.adapter.Name(), "reactions")
+	}
+	return r.AddReaction(ctx, p.ThreadID, p.ID, e)
 }
 
 // RemoveReaction removes the bot's reaction.
 func (p *PostedMessage) RemoveReaction(ctx context.Context, e Emoji) error {
-	return p.thread.adapter.RemoveReaction(ctx, p.ThreadID, p.ID, e)
+	r, ok := p.thread.adapter.(Reactor)
+	if !ok {
+		return NotSupported(p.thread.adapter.Name(), "reactions")
+	}
+	return r.RemoveReaction(ctx, p.ThreadID, p.ID, e)
 }
 
 // Posted wraps a message from the thread so the bot can edit or delete it,
@@ -471,7 +515,8 @@ func (t *Thread) Posted(m *Message) *PostedMessage { return &PostedMessage{Messa
 
 // prepare checks m and makes the callbacks of its buttons work.
 func (t *Thread) prepare(ctx context.Context, m PostableMessage) (PostableMessage, error) {
-	if err := m.validate(); err != nil {
+	m, err := m.normalize()
+	if err != nil {
 		return m, err
 	}
 	return t.chat.withCallbacks(ctx, m, t.callbackScope(), 0)
@@ -520,7 +565,7 @@ func (t *Thread) sentMessage(sent *SentMessage, m PostableMessage, replyTo *Mess
 		threadID = t.id
 	}
 	if sent.Delivered != nil {
-		m = PostableMessage{Markdown: *sent.Delivered}
+		m = Markdown(*sent.Delivered)
 	}
 	text, formatted := m.content()
 	name := t.adapter.UserName()
@@ -537,9 +582,10 @@ func (t *Thread) sentMessage(sent *SentMessage, m PostableMessage, replyTo *Mess
 	}
 }
 
-// finishTyping clears the typing indicator that StartTyping showed. A
-// failure goes to Config.OnError, as for posted.
-func (t *Thread) finishTyping(ctx context.Context, status SessionStatus) {
+// finishTyping clears the typing indicator that StartTyping showed, after a
+// post or a stream with the given options. A failure goes to Config.OnError,
+// as for posted.
+func (t *Thread) finishTyping(ctx context.Context, opts PlatformOptions) {
 	if !t.typing.Swap(false) {
 		return
 	}
@@ -547,46 +593,82 @@ func (t *Thread) finishTyping(ctx context.Context, status SessionStatus) {
 	if !ok {
 		return
 	}
-	if status == "" {
-		status = SessionActive
-	}
-	if err := s.StopTyping(context.WithoutCancel(ctx), t.id, status); err != nil {
+	if err := s.StopTyping(context.WithoutCancel(ctx), t.id, opts); err != nil {
 		t.chat.reportError(ctx, fmt.Errorf("chat: clearing the typing indicator of %s: %w", t.id, err))
 	}
 }
 
-// validate checks that exactly one body field is set.
-func (m PostableMessage) validate() error {
-	n := 0
-	for _, set := range []bool{m.Text != "", m.Markdown != "", m.AST != nil, m.Card != nil, m.Native != nil} {
-		if set {
-			n++
-		}
+func editMessage(ctx context.Context, a Adapter, threadID, messageID string, m PostableMessage) (*SentMessage, error) {
+	e, ok := a.(MessageEditor)
+	if !ok {
+		return nil, NotSupported(a.Name(), "editing messages")
 	}
-	if n != 1 && !(n == 0 && len(m.Files) > 0) {
-		return fmt.Errorf("chat: a PostableMessage needs exactly one of Text, Markdown, AST, Card or Native; %d are set", n)
+	return e.EditMessage(ctx, threadID, messageID, m)
+}
+
+func deleteMessage(ctx context.Context, a Adapter, threadID, messageID string) error {
+	d, ok := a.(MessageDeleter)
+	if !ok {
+		return NotSupported(a.Name(), "deleting messages")
 	}
-	return nil
+	return d.DeleteMessage(ctx, threadID, messageID)
+}
+
+// afterEdit returns the thread and ID of a message after an edit that
+// returned sent. They belong together: a platform that gives the message a new
+// ID may only know that ID in the thread it names with it.
+func afterEdit(sent *SentMessage, threadID, id string) (newThreadID, newID string) {
+	if sent == nil || sent.ID == "" {
+		return threadID, id
+	}
+	return cmp.Or(sent.ThreadID, threadID), sent.ID
+}
+
+// normalize returns m without a body that says nothing, such as a CardBody
+// with a nil Card, or an error if that leaves nothing to send.
+func (m PostableMessage) normalize() (PostableMessage, error) {
+	empty := false
+	switch b := m.Body.(type) {
+	case nil:
+		empty = true
+	case TextBody:
+		empty = b == ""
+	case MarkdownBody:
+		empty = b == ""
+	case ASTBody:
+		empty = b.Root == nil
+	case CardBody:
+		empty = b.Card == nil
+	case NativeBody:
+		empty = b.Message == nil
+	}
+	if !empty {
+		return m, nil
+	}
+	if len(m.Files) == 0 {
+		return m, errors.New("chat: a PostableMessage needs a Body or Files")
+	}
+	m.Body = nil
+	return m, nil
 }
 
 // content returns the plain text and Markdown tree of m.
 func (m PostableMessage) content() (string, *markdown.Root) {
-	switch {
-	case m.Markdown != "":
-		root := markdown.Parse(m.Markdown)
+	var text string
+	switch b := m.Body.(type) {
+	case MarkdownBody:
+		root := markdown.Parse(string(b))
 		return markdown.PlainText(root), root
-	case m.AST != nil:
-		return markdown.PlainText(m.AST), m.AST
-	case m.Card != nil:
-		text := m.FallbackText
-		if text == "" {
-			text = card.FallbackText(m.Card)
-		}
-		return text, markdown.Doc(markdown.P(markdown.T(text)))
-	case m.Native != nil:
-		return m.FallbackText, markdown.Doc(markdown.P(markdown.T(m.FallbackText)))
+	case ASTBody:
+		return markdown.PlainText(b.Root), b.Root
+	case CardBody:
+		text = cmp.Or(b.FallbackText, card.FallbackText(b.Card))
+	case NativeBody:
+		text = b.FallbackText
+	case TextBody:
+		text = string(b)
 	}
-	return m.Text, markdown.Doc(markdown.P(markdown.T(m.Text)))
+	return text, markdown.Doc(markdown.P(markdown.T(text)))
 }
 
 // How MergeState locks the state it changes.
@@ -598,7 +680,7 @@ const (
 func threadStateKey(id string) string  { return "thread-state:" + id }
 func channelStateKey(id string) string { return "channel-state:" + id }
 
-func getState(ctx context.Context, s StateStore, key string, dst any) (bool, error) {
+func getState(ctx context.Context, s ValueStore, key string, dst any) (bool, error) {
 	raw, err := s.Get(ctx, key)
 	if err != nil || raw == nil || string(raw) == "null" {
 		return false, err
@@ -609,7 +691,7 @@ func getState(ctx context.Context, s StateStore, key string, dst any) (bool, err
 	return true, nil
 }
 
-func setState(ctx context.Context, s StateStore, key string, v any) error {
+func setState(ctx context.Context, s ValueStore, key string, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err

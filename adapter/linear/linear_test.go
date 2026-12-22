@@ -375,7 +375,7 @@ func TestPostEditDeleteComments(t *testing.T) {
 	if input := call.vars["input"].(map[string]any); input["parentId"] != nil || input["body"] != "**Status**\n\nAll good" {
 		t.Errorf("issue comment input %v", input)
 	}
-	if _, err := th.Post(t.Context(), chat.PostableMessage{Text: "x", Files: []chat.FileUpload{{Filename: "a.txt"}}}); !errors.Is(err, chat.ErrNotSupported) {
+	if _, err := th.Post(t.Context(), chat.PostableMessage{Body: chat.TextBody("x"), Files: []chat.FileUpload{{Filename: "a.txt"}}}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("files: %v", err)
 	}
 
@@ -684,6 +684,25 @@ func TestFetchAgentSession(t *testing.T) {
 	}
 }
 
+func TestParseRawRebuildsTheMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.commentPage = []any{botComment("c1", "issue-123", "**First**", "2025-01-01T00:00:00Z")}
+	page, err := b.adapter.FetchMessages(t.Context(), "linear:issue-123", chat.FetchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := page.Messages[0]
+	stored := mustJSON(t, want.Raw)
+	var raw RawMessage
+	if err := json.Unmarshal(stored, &raw); err != nil {
+		t.Fatal(err)
+	}
+	got := b.adapter.ParseRaw(t.Context(), &raw)
+	if got.ID != want.ID || got.ThreadID != want.ThreadID || got.Text != "First" || got.Author != want.Author {
+		t.Errorf("ParseRaw = %+v, want %+v", got, want)
+	}
+}
+
 func TestFetchThreadAndUser(t *testing.T) {
 	b := newTestBot(t, Config{})
 	info, err := b.adapter.FetchThread(t.Context(), "linear:issue-123:s:session-1")
@@ -835,6 +854,21 @@ func TestMultiTenant(t *testing.T) {
 	b.deliver(map[string]any{"type": "OAuthApp", "action": "revoked", "organizationId": "org-123", "webhookTimestamp": time.Now().UnixMilli()})
 	if inst, err := b.adapter.Installation(t.Context(), "org-123"); inst != nil || err != nil {
 		t.Errorf("revoked installation %+v, %v", inst, err)
+	}
+}
+
+func TestRefusedTokenRequestNamesItsOperation(t *testing.T) {
+	refuses := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+	}))
+	defer refuses.Close()
+	a := New(Config{ClientID: "cid", ClientSecret: "csecret", WebhookSecret: "s", TokenURL: refuses.URL})
+	_, err := a.HandleOAuthCallback(t.Context(), httptest.NewRequest(http.MethodGet, "/oauth?code=expired", nil), "https://app.example/oauth")
+	if api, ok := errors.AsType[*APIError](err); !ok || api.StatusCode != http.StatusBadRequest {
+		t.Errorf("err = %v, want an APIError with status 400", err)
+	}
+	if platform, ok := errors.AsType[*chat.PlatformError](err); !ok || platform.Op != "token" || platform.StatusCode != http.StatusBadRequest {
+		t.Errorf("err = %v, want a PlatformError of the token request", err)
 	}
 }
 

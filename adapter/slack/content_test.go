@@ -161,6 +161,41 @@ func TestRichTextBody(t *testing.T) {
 }
 
 // What someone types in Slack is not Markdown.
+func TestElementText(t *testing.T) {
+	tests := []struct{ element, want string }{
+		{`{"type":"raw_text","text":"a < b"}`, "a &lt; b"},
+		{`{"type":"raw_number","value":2.5}`, "2.5"},
+		{`{"type":"link","url":"https://x.com"}`, "<https://x.com>"},
+		{`{"type":"link","url":"https://x.com","text":"A & B"}`, "<https://x.com|A &amp; B>"},
+		{`{"type":"link","text":"no address"}`, "no address"},
+		{`{"type":"emoji","name":"wave"}`, ":wave:"},
+		{`{"type":"emoji"}`, ""},
+		{`{"type":"user","user_id":"U1"}`, "<@U1>"},
+		{`{"type":"broadcast","range":"here"}`, "@here"},
+		{`{"type":"channel","channel_id":"C1"}`, "<#C1>"},
+		{`{"type":"usergroup","usergroup_id":"S1"}`, "<!subteam^S1>"},
+		{`{"type":"date","timestamp":1700000000,"fallback":"last year"}`, "last year"},
+		{`{"type":"date","timestamp":1700000000}`, "2023-11-14"},
+		{`{"type":"date"}`, ""},
+		{`{"type":"color","value":"#ff0000"}`, "#ff0000"},
+		{`{"type":"team","team_id":"T1"}`, "T1"},
+		{`{"type":"new_kind","label":"shown"}`, "shown"},
+		{`{"type":"rich_text","elements":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}`, "one\ntwo"},
+		{`{"type":"rich_text_section","elements":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}`, "onetwo"},
+		{`{}`, ""},
+		{`null`, ""},
+	}
+	for _, tt := range tests {
+		var element Block
+		if err := json.Unmarshal([]byte(tt.element), &element); err != nil {
+			t.Fatal(err)
+		}
+		if got := elementText(element); got != tt.want {
+			t.Errorf("elementText(%s) = %q, want %q", tt.element, got, tt.want)
+		}
+	}
+}
+
 func TestTypedTextIsKept(t *testing.T) {
 	for _, text := range []string{"2.", "1986. A great year", "# 1", "__init__", `C:\_tmp\*`, "[ref]: http://x", "- x\n- y", "a | b\n--|--", "&copy; <b>"} {
 		b, _ := json.Marshal(map[string]any{"text": Escape(text), "blocks": []any{map[string]any{"type": "rich_text", "elements": []any{

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -100,6 +101,72 @@ func TestEncryptionAndExpiry(t *testing.T) {
 	if _, err := plain.AccessToken(t.Context()); err == nil {
 		t.Error("read an encrypted token without the key")
 	}
+}
+
+func TestAnotherInstanceReadsTheEncryptedToken(t *testing.T) {
+	state := memory.New()
+	key := make([]byte, 32)
+	first := newStore(state, &refresher{})
+	first.EncryptionKey = key
+	if _, err := first.AccessToken(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r := &refresher{}
+	second := newStore(state, r)
+	second.EncryptionKey = key
+	if got, err := second.AccessToken(t.Context()); got != "access-1" || err != nil || r.calls != 0 {
+		t.Errorf("AccessToken = %q, %v (%d refreshes)", got, err, r.calls)
+	}
+	for name, key := range map[string][]byte{"wrong key": append(make([]byte, 31), 1), "impossible key": {1}} {
+		s := newStore(state, &refresher{})
+		s.EncryptionKey = key
+		if got, err := s.AccessToken(t.Context()); err == nil {
+			t.Errorf("%s: AccessToken = %q", name, got)
+		}
+	}
+	unsealable := newStore(memory.New(), &refresher{})
+	unsealable.EncryptionKey = []byte{1}
+	if got, err := unsealable.AccessToken(t.Context()); err == nil {
+		t.Errorf("AccessToken = %q with a token that could not be saved", got)
+	}
+}
+
+func TestDamagedSavedTokens(t *testing.T) {
+	for _, raw := range []string{`[]`, `{"accessToken":1}`, `{"accessToken":"a","refreshToken":{}}`} {
+		state := memory.New()
+		save(t, state, raw)
+		if got, err := newStore(state, &refresher{}).AccessToken(t.Context()); err == nil {
+			t.Errorf("%s: AccessToken = %q", raw, got)
+		}
+	}
+	down := errors.New("no state")
+	s := newStore(nil, &refresher{})
+	s.State = func() (chat.StateStore, error) { return nil, down }
+	if _, err := s.AccessToken(t.Context()); !errors.Is(err, down) {
+		t.Errorf("without a state store: %v", err)
+	}
+}
+
+// While one instance refreshes the token, the others wait for the result and
+// give up after a while.
+func TestWaitsForAnotherInstance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		state := memory.New()
+		r := &refresher{}
+		s := newStore(state, r)
+		if _, err := state.AcquireLock(t.Context(), "key:refresh", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AccessToken(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the other instance hangs: %v", err)
+		}
+		time.AfterFunc(time.Second, func() {
+			save(t, state, fmt.Sprintf(`{"accessToken":"theirs","expiresAt":%d}`, time.Now().Add(time.Hour).UnixMilli()))
+		})
+		if got, err := s.AccessToken(t.Context()); got != "theirs" || err != nil || r.calls != 0 {
+			t.Errorf("AccessToken = %q, %v (%d refreshes)", got, err, r.calls)
+		}
+	})
 }
 
 func TestFailures(t *testing.T) {

@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -84,13 +85,13 @@ func (a *Adapter) loadUser(ctx context.Context, host chat.Host, userID string) (
 		return nil, err
 	}
 	p := resp.User
-	display := firstNonEmpty(p.Profile.DisplayName, p.Profile.RealName, p.RealName, p.Name, userID)
+	display := cmp.Or(p.Profile.DisplayName, p.Profile.RealName, p.RealName, p.Name, userID)
 	u := &cachedUser{
 		AvatarURL:   p.Profile.Image192,
 		DisplayName: display,
 		Email:       p.Profile.Email,
 		IsBot:       p.IsBot,
-		RealName:    firstNonEmpty(p.RealName, p.Profile.RealName, display),
+		RealName:    cmp.Or(p.RealName, p.Profile.RealName, display),
 		TimeZone:    p.TZ,
 	}
 	raw, _ := json.Marshal(u) // strings and a bool always encode

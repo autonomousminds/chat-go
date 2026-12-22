@@ -28,8 +28,8 @@ func TestFilesAndTextGoOutAsOneMessage(t *testing.T) {
 		}}}
 	})
 	sent, err := b.adapter.PostMessage(t.Context(), "slack:C1:1700000000.000100", chat.PostableMessage{
-		Markdown: "Here is the **report**",
-		Files:    []chat.FileUpload{{Filename: "report.csv", Data: []byte("a,b\n1,2\n")}},
+		Body:  chat.MarkdownBody("Here is the **report**"),
+		Files: []chat.FileUpload{{Filename: "report.csv", Data: []byte("a,b\n1,2\n")}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestLongMarkdownIsSplit(t *testing.T) {
 	para := strings.Repeat("word ", 1000) // 5,000 characters
 	code := "```go\n" + strings.Repeat("x := 1\n", 800) + "```"
 	md := para + "\n\n" + para + "\n\n" + code
-	if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:1700000000.000100", chat.PostableMessage{Markdown: md}); err != nil {
+	if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:1700000000.000100", chat.PostableMessage{Body: chat.MarkdownBody(md)}); err != nil {
 		t.Fatal(err)
 	}
 	posts := b.api.callsTo("chat.postMessage")
@@ -101,7 +101,7 @@ func TestLongMarkdownIsSplit(t *testing.T) {
 			t.Errorf("piece %d is not in the thread", i)
 		}
 	}
-	if _, err := b.adapter.EditMessage(t.Context(), "slack:C1:1700000000.000100", "1700000000.000500", chat.PostableMessage{Markdown: md}); !errors.Is(err, ErrTooLong) {
+	if _, err := b.adapter.EditMessage(t.Context(), "slack:C1:1700000000.000100", "1700000000.000500", chat.PostableMessage{Body: chat.MarkdownBody(md)}); !errors.Is(err, ErrTooLong) {
 		t.Errorf("editing to %d characters: err = %v, want ErrTooLong", len(md), err)
 	}
 }
@@ -150,6 +150,26 @@ func TestSplitMarkdownKeepsCodeBlocksWhole(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestForEnterprise(t *testing.T) {
+	b := newMultiWorkspaceBot(t, installations{"E1": {BotToken: "xoxe-e1"}})
+	ctx, err := b.adapter.ForEnterprise(t.Context(), "E1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := EnterpriseFrom(ctx); id != "E1" || !ok {
+		t.Errorf("EnterpriseFrom = %q, %t", id, ok)
+	}
+	if token, ok := TokenFrom(ctx); token != "xoxe-e1" || !ok {
+		t.Errorf("TokenFrom = %q, %t", token, ok)
+	}
+	if id, ok := EnterpriseFrom(t.Context()); id != "" || ok {
+		t.Errorf("EnterpriseFrom without a workspace = %q, %t", id, ok)
+	}
+	if _, err := b.adapter.ForEnterprise(t.Context(), "E9"); !errors.Is(err, ErrNoInstallation) {
+		t.Errorf("ForEnterprise(E9): err = %v, want ErrNoInstallation", err)
 	}
 }
 
@@ -206,14 +226,14 @@ func TestForWorkspaceScopesCallsAndCaches(t *testing.T) {
 func TestNativeBlocksAreSentAsTheyAre(t *testing.T) {
 	b := newTestBot(t, Config{})
 	blocks := []Block{{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": "raw *blocks*"}}}
-	if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.PostableMessage{Native: blocks, FallbackText: "raw blocks"}); err != nil {
+	if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.PostableMessage{Body: chat.NativeBody{Message: blocks, FallbackText: "raw blocks"}}); err != nil {
 		t.Fatal(err)
 	}
 	posts := b.api.callsTo("chat.postMessage")
 	if len(posts) != 1 || !strings.Contains(posts[0].Args.Get("blocks"), "raw *blocks*") || posts[0].Args.Get("text") != "raw blocks" {
 		t.Errorf("posts = %+v", posts)
 	}
-	if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.PostableMessage{Native: "nope"}); !errors.Is(err, chat.ErrNotSupported) {
+	if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.PostableMessage{Body: chat.NativeBody{Message: "nope"}}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("a Native string: err = %v, want ErrNotSupported", err)
 	}
 }
@@ -345,8 +365,8 @@ func TestNamesInCodeAreNoMentions(t *testing.T) {
 
 func TestFilesThatCannotBeSentAreErrors(t *testing.T) {
 	b := newTestBot(t, Config{})
-	files := chat.PostableMessage{Text: "see", Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}
-	byURL := chat.PostableMessage{Text: "see", Attachments: []chat.Attachment{{URL: "https://x.com/a.png"}}}
+	files := chat.PostableMessage{Body: chat.TextBody("see"), Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}
+	byURL := chat.PostableMessage{Body: chat.TextBody("see"), Attachments: []chat.Attachment{{URL: "https://x.com/a.png"}}}
 	const thread = "slack:C1:1700000000.000100"
 	_, post := b.adapter.PostMessage(t.Context(), thread, byURL)
 	_, edit := b.adapter.EditMessage(t.Context(), thread, "1700000000.000200", files)
@@ -366,7 +386,7 @@ func TestScheduleMessage(t *testing.T) {
 	if _, err := b.adapter.ScheduleMessage(t.Context(), "slack:C1:", chat.Text("hi"), now.Add(900*time.Millisecond)); err == nil {
 		t.Error("scheduled a message for the current second")
 	}
-	if _, err := b.adapter.ScheduleMessage(t.Context(), "slack:C1:", chat.PostableMessage{Markdown: strings.Repeat("x", maxMarkdownText+1)}, now.Add(time.Hour)); !errors.Is(err, ErrTooLong) {
+	if _, err := b.adapter.ScheduleMessage(t.Context(), "slack:C1:", chat.PostableMessage{Body: chat.MarkdownBody(strings.Repeat("x", maxMarkdownText+1))}, now.Add(time.Hour)); !errors.Is(err, ErrTooLong) {
 		t.Errorf("a long message: err = %v, want ErrTooLong", err)
 	}
 	if _, err := b.adapter.ScheduleMessage(t.Context(), "slack:C1:", chat.Text("hi"), now.Add(time.Hour)); err != nil {
@@ -430,7 +450,7 @@ func TestUploadIsNotAnErrorOnceTheFileIsShared(t *testing.T) {
 				return map[string]any{"ok": true, "upload_url": b.api.srv.URL + "/upload", "file_id": "F1"}
 			})
 			b.api.respond("files.info", func(url.Values) any { return info })
-			m := chat.PostableMessage{Text: "report", Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}
+			m := chat.PostableMessage{Body: chat.TextBody("report"), Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}
 			sent, err := b.adapter.PostMessage(t.Context(), "slack:C1:1.1", m)
 			if err != nil || sent.ID != "file-F1" {
 				t.Errorf("sent %+v, %v; want file-F1", sent, err)

@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -52,7 +53,7 @@ func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m ch
 }
 
 func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMessage, replyTo string) (*chat.SentMessage, error) {
-	if m.Native != nil {
+	if _, ok := m.Body.(chat.NativeBody); ok {
 		return nil, chat.NotSupported("telegram", "native messages")
 	}
 	if a.cfg.LongMessages != LongMessagesSplit {
@@ -324,13 +325,15 @@ func (a *Adapter) sendPart(ctx context.Context, threadID string, s *splitState, 
 // a regular message and its plain-text fallback. It returns nil when the
 // message fits as it would be sent, or is not text.
 func (a *Adapter) splitLong(m chat.PostableMessage, rich bool) []chat.PostableMessage {
-	if m.Card != nil || len(m.Files) > 0 || len(m.Attachments) > 0 {
+	if len(m.Files) > 0 || len(m.Attachments) > 0 {
 		return nil
 	}
-	if m.Text != "" {
+	var ast *markdown.Root
+	switch body := m.Body.(type) {
+	case chat.TextBody:
 		// Placeholders are resolved first, so a break can't land inside one
 		// and each part's length is its length as sent.
-		source := a.unicode(m.Text)
+		source := a.unicode(string(body))
 		if iutf16.Len(source) <= MessageLimit {
 			return nil
 		}
@@ -342,18 +345,17 @@ func (a *Adapter) splitLong(m chat.PostableMessage, rich bool) []chat.PostableMe
 			}
 		}
 		return parts
-	}
-	if m.Markdown == "" && m.AST == nil {
+	case chat.MarkdownBody:
+		// Re-rendering parts would escape the underscores of a placeholder
+		// such as {{emoji:thumbs_up}}, so they are resolved in the source.
+		ast = markdown.Parse(a.unicode(string(body)))
+	case chat.ASTBody:
+		ast = body.Root
+	default:
 		return nil
 	}
 	if rich && fitsRich(a.richMarkdown(m)) || !rich && fitsRegular(a.bodies(m)) {
 		return nil
-	}
-	ast := m.AST
-	if m.Markdown != "" {
-		// Re-rendering parts would escape the underscores of a placeholder
-		// such as {{emoji:thumbs_up}}, so they are resolved in the source.
-		ast = markdown.Parse(a.unicode(m.Markdown))
 	}
 	fits := func(r *markdown.Root) bool { return fitsRegular(a.bodies(chat.FromAST(r))) }
 	if rich {
@@ -382,7 +384,7 @@ func fitsRegular(b bodies) bool {
 // modeOf is how a message's text is sent: chat.Text as written, anything
 // rendered by the adapter as MarkdownV2.
 func modeOf(m chat.PostableMessage) parseMode {
-	if m.Card == nil && m.Text != "" {
+	if _, ok := m.Body.(chat.TextBody); ok {
 		return modePlain
 	}
 	return modeMarkdownV2
@@ -392,22 +394,23 @@ func modeOf(m chat.PostableMessage) parseMode {
 // with emoji placeholders resolved.
 func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 	var b bodies
-	switch {
-	case m.Card != nil:
+	switch body := m.Body.(type) {
+	case chat.CardBody:
 		b = bodies{
-			a.markdownV2(markdown.Parse(firstNonEmpty(m.FallbackText, cardMarkdown(m.Card)))),
-			firstNonEmpty(m.FallbackText, card.FallbackText(m.Card)),
+			a.markdownV2(markdown.Parse(cmp.Or(body.FallbackText, cardMarkdown(body.Card)))),
+			cmp.Or(body.FallbackText, card.FallbackText(body.Card)),
 		}
-	case m.Text != "":
-		b = bodies{m.Text, m.Text}
-	case m.Markdown != "":
-		plain := plainWithLinks(markdown.Parse(m.Markdown))
+	case chat.TextBody:
+		b = bodies{string(body), string(body)}
+	case chat.MarkdownBody:
+		plain := plainWithLinks(markdown.Parse(string(body)))
 		if strings.TrimSpace(plain) == "" {
-			plain = m.Markdown
+			plain = string(body)
 		}
-		b = bodies{a.markdownV2(markdown.Parse(m.Markdown)), plain}
-	case m.AST != nil:
-		b = bodies{a.markdownV2(m.AST), plainWithLinks(m.AST)}
+		b = bodies{a.markdownV2(markdown.Parse(string(body))), plain}
+	case chat.ASTBody:
+		b = bodies{a.markdownV2(body.Root), plainWithLinks(body.Root)}
+	case chat.NativeBody: // post and EditMessage refuse it
 	}
 	return bodies{a.unicode(b.text), a.unicode(b.plain)}
 }
@@ -439,44 +442,47 @@ type richContent struct {
 // one: rich messages are unavailable, or m is a card, has files or is text
 // to send as written.
 func (a *Adapter) richContent(m chat.PostableMessage) *richContent {
-	if a.richOff.Load() || m.Card != nil || len(m.Files) > 0 || len(m.Attachments) > 0 || m.Text != "" {
+	if a.richOff.Load() || len(m.Files) > 0 || len(m.Attachments) > 0 {
 		return nil
 	}
-	switch {
-	case m.Markdown != "":
-		f := markdown.Parse(m.Markdown)
+	switch body := m.Body.(type) {
+	case chat.MarkdownBody:
+		f := markdown.Parse(string(body))
 		return &richContent{truncateRich(a.richMarkdown(m)), markdown.PlainText(f), f}
-	case m.AST != nil:
-		return &richContent{truncateRich(a.richMarkdown(m)), markdown.PlainText(m.AST), m.AST}
+	case chat.ASTBody:
+		return &richContent{truncateRich(a.richMarkdown(m)), markdown.PlainText(body.Root), body.Root}
+	default:
+		return nil
 	}
-	return nil
 }
 
 // richMarkdown is the untruncated Markdown of a rich message, with emoji
 // placeholders resolved.
 func (a *Adapter) richMarkdown(m chat.PostableMessage) string {
-	if m.Markdown != "" {
-		return a.unicode(m.Markdown)
+	switch body := m.Body.(type) {
+	case chat.MarkdownBody:
+		return a.unicode(string(body))
+	case chat.ASTBody:
+		return a.unicode(markdown.String(body.Root))
+	default:
+		return ""
 	}
-	if m.AST != nil {
-		return a.unicode(markdown.String(m.AST))
-	}
-	return ""
 }
 
 // keyboard renders the buttons of a card message.
 func (a *Adapter) keyboard(m chat.PostableMessage) (*InlineKeyboard, error) {
-	if m.Card == nil {
+	body, ok := m.Body.(chat.CardBody)
+	if !ok {
 		return nil, nil
 	}
-	return RenderKeyboard(m.Card, a.unicode)
+	return RenderKeyboard(body.Card, a.unicode)
 }
 
-// EditMessage implements chat.Adapter. Editing a card replaces its
+// EditMessage implements chat.MessageEditor. Editing a card replaces its
 // buttons; editing anything else removes them. A message sent with a file has
 // its caption replaced and keeps the file.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m chat.PostableMessage) (*chat.SentMessage, error) {
-	if m.Native != nil {
+	if _, ok := m.Body.(chat.NativeBody); ok {
 		return nil, chat.NotSupported("telegram", "native messages")
 	}
 	if len(m.Files) > 0 || len(m.Attachments) > 0 {
@@ -553,26 +559,16 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	if rich != nil {
 		content = &sentContent{text: rich.text, formatted: rich.formatted}
 	}
-	if unchanged || string(result) == "true" {
-		// Telegram did not return the message.
-		composite := messageID(thread.ChatID, id)
-		existing := a.cache.get(thread.String(), composite)
-		if existing == nil {
-			return &chat.SentMessage{ID: composite, ThreadID: thread.String()}, nil
-		}
-		if unchanged {
-			return &chat.SentMessage{ID: existing.ID, ThreadID: existing.ThreadID, Raw: existing.Raw}, nil
-		}
-		if content == nil {
+	if unchanged || string(result) == "true" { // Telegram did not return the message
+		switch {
+		case unchanged:
+			content = nil
+		case content == nil && mode == modePlain:
+			content = &sentContent{text: b.plain, formatted: markdown.Doc(markdown.P(markdown.T(b.plain)))}
+		case content == nil:
 			content = &sentContent{text: b.plain, formatted: parseIncoming(b.plain)}
-			if mode == modePlain {
-				content.formatted = markdown.Doc(markdown.P(markdown.T(b.plain)))
-			}
 		}
-		existing.Text, existing.Formatted = content.text, content.formatted
-		existing.Metadata.Edited, existing.Metadata.EditedAt = true, a.now()
-		a.cache.put(existing)
-		return &chat.SentMessage{ID: existing.ID, ThreadID: existing.ThreadID, Raw: existing.Raw}, nil
+		return a.editCached(thread, id, content), nil
 	}
 	var raw Message
 	if err := json.Unmarshal(result, &raw); err != nil {
@@ -583,7 +579,23 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	return &chat.SentMessage{ID: parsed.ID, ThreadID: parsed.ThreadID, Raw: &raw}, nil
 }
 
-// DeleteMessage implements chat.Adapter. In a business chat it needs the
+// editCached gives the cached copy of an edited message its new content, or
+// leaves it as it is when content is nil, and returns the message.
+func (a *Adapter) editCached(thread ThreadID, id int64, content *sentContent) *chat.SentMessage {
+	composite := messageID(thread.ChatID, id)
+	m := a.cache.get(thread.String(), composite)
+	if m == nil {
+		return &chat.SentMessage{ID: composite, ThreadID: thread.String()}
+	}
+	if content != nil {
+		m.Text, m.Formatted = content.text, content.formatted
+		m.Metadata.Edited, m.Metadata.EditedAt = true, a.now()
+		a.cache.put(m)
+	}
+	return &chat.SentMessage{ID: m.ID, ThreadID: m.ThreadID, Raw: m.Raw}
+}
+
+// DeleteMessage implements chat.MessageDeleter. In a business chat it needs the
 // right to delete sent messages.
 func (a *Adapter) DeleteMessage(ctx context.Context, threadID, msgID string) error {
 	thread, err := resolveThreadID(threadID)
@@ -611,14 +623,14 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, msgID string) err
 	return nil
 }
 
-// AddReaction implements chat.Adapter. Bots can set one reaction per
+// AddReaction implements chat.Reactor. Bots can set one reaction per
 // message, from Telegram's fixed set of emoji, or a custom emoji written
 // as "custom:{id}".
 func (a *Adapter) AddReaction(ctx context.Context, threadID, msgID string, e chat.Emoji) error {
 	return a.setReaction(ctx, threadID, msgID, []ReactionType{a.reactionType(e)})
 }
 
-// RemoveReaction implements chat.Adapter. It removes the bot's reaction,
+// RemoveReaction implements chat.Reactor. It removes the bot's reaction,
 // whichever emoji it is.
 func (a *Adapter) RemoveReaction(ctx context.Context, threadID, msgID string, _ chat.Emoji) error {
 	return a.setReaction(ctx, threadID, msgID, []ReactionType{})
@@ -647,7 +659,7 @@ func (a *Adapter) reactionType(e chat.Emoji) ReactionType {
 	return ReactionType{Type: "emoji", Emoji: a.emoji.Unicode(chat.Emoji(strings.ToLower(string(e))))}
 }
 
-// StartTyping implements chat.Adapter. The indicator lasts five seconds or
+// StartTyping implements chat.TypingStarter. The indicator lasts five seconds or
 // until the bot's next message.
 func (a *Adapter) StartTyping(ctx context.Context, threadID string, _ chat.TypingOptions) error {
 	thread, err := resolveThreadID(threadID)
@@ -683,7 +695,7 @@ func (a *Adapter) sendDocument(ctx context.Context, thread ThreadID, f chat.File
 		if reply != nil {
 			fields["reply_parameters"] = reply
 		}
-		return a.callForm(ctx, "sendDocument", fields, []formFile{{"document", firstNonEmpty(f.Filename, "file"), f.MIMEType, f.Data}}, &out)
+		return a.callForm(ctx, "sendDocument", fields, []formFile{{"document", cmp.Or(f.Filename, "file"), f.MIMEType, f.Data}}, &out)
 	})
 	if err != nil {
 		return nil, err
@@ -725,7 +737,7 @@ func (a *Adapter) sendAttachment(ctx context.Context, thread ThreadID, att chat.
 			fields[field] = att.URL
 			return a.call(ctx, method, fields, &out)
 		}
-		return a.callForm(ctx, method, fields, []formFile{{field, firstNonEmpty(att.Name, "attachment"), att.MIMEType, data}}, &out)
+		return a.callForm(ctx, method, fields, []formFile{{field, cmp.Or(att.Name, "attachment"), att.MIMEType, data}}, &out)
 	})
 	if err != nil {
 		return nil, err
@@ -749,7 +761,7 @@ func (a *Adapter) sendDocumentGroup(ctx context.Context, thread ThreadID, files 
 			return nil, fmt.Errorf("telegram: file %q is over the 50 MiB upload limit", f.Filename)
 		}
 		name := "media" + strconv.Itoa(i)
-		items[i] = groupItem{kind: "document", media: "attach://" + name, file: &formFile{name, firstNonEmpty(f.Filename, "file-"+strconv.Itoa(i)), f.MIMEType, f.Data}}
+		items[i] = groupItem{kind: "document", media: "attach://" + name, file: &formFile{name, cmp.Or(f.Filename, "file-"+strconv.Itoa(i)), f.MIMEType, f.Data}}
 	}
 	return a.sendGroup(ctx, thread, items, b, mode, keyboard, reply)
 }
@@ -786,7 +798,7 @@ func (a *Adapter) sendAttachmentGroup(ctx context.Context, thread ThreadID, atts
 		if data != nil {
 			name := "media" + strconv.Itoa(i)
 			item.media = "attach://" + name
-			item.file = &formFile{name, firstNonEmpty(att.Name, "attachment-"+strconv.Itoa(i)), att.MIMEType, data}
+			item.file = &formFile{name, cmp.Or(att.Name, "attachment-"+strconv.Itoa(i)), att.MIMEType, data}
 		}
 		items[i] = item
 	}

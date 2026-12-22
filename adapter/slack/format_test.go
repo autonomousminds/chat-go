@@ -105,12 +105,32 @@ func TestMrkdwnToMarkdownIsLinear(t *testing.T) {
 }
 
 func TestMrkdwnFallback(t *testing.T) {
-	root, text := mrkdwnFallback("hi <@U1|jane>, see <https://example.com|docs> &amp; *stay* <!date^1^{date}|today>")
-	if text != "hi @jane, see docs & *stay* today" {
-		t.Errorf("text = %q", text)
+	tests := []struct{ in, text, tree string }{
+		{
+			"hi <@U1|jane>, see <https://example.com|docs> &amp; *stay* <!date^1^{date}|today>",
+			"hi @jane, see docs & *stay* today",
+			"hi @jane, see [docs](https://example.com) & \\*stay\\* today",
+		},
+		{"<@U1> <#C1> <#C1|general>", "@U1 #C1 #general (C1)", "@U1 #C1 #general (C1)"},
+		{"<!here> <!subteam^S1> <!subteam^S1|@ops>", "@here @S1 @ops", ""},
+		{"<https://example.com>", "https://example.com", ""},
+		{"<mailto:a@example.com> <tel:123|call>", "a@example.com call", "<a@example.com> [call](tel:123)"},
+		{"<https://example.com/a b|docs>", "[docs](https://example.com/a b)", ""},
+		{"<https://>", "https://", ""},
+		{"<other> <U1|>", "<other> <U1|>", ""},
 	}
-	if got := markdown.String(root); got != "hi @jane, see [docs](https://example.com) & \\*stay\\* today\n" {
-		t.Errorf("tree = %q", got)
+	for _, tt := range tests {
+		root, text := mrkdwnFallback(tt.in)
+		if text != tt.text {
+			t.Errorf("mrkdwnFallback(%q) text = %q, want %q", tt.in, text, tt.text)
+		}
+		if got := strings.TrimSpace(markdown.String(root)); tt.tree != "" && got != tt.tree {
+			t.Errorf("mrkdwnFallback(%q) tree = %q, want %q", tt.in, got, tt.tree)
+		}
+	}
+	long := strings.Repeat("a", maxParseLength) + " *b* <https://example.com|docs>"
+	if got := markdown.PlainText(ParseMrkdwn(long)); !strings.HasSuffix(got, " *b* docs") {
+		t.Errorf("a very long text ends with %q", got[len(got)-20:])
 	}
 }
 

@@ -7,12 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"strconv"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 )
 
 // maxWebhookSize caps the body of a webhook request; GitHub sends at most
@@ -29,13 +29,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookSize))
-	if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
-		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
-		return
-	}
-	if err != nil {
-		http.Error(w, "reading body", http.StatusBadRequest)
+	body, ok := httpbody.Read(w, r, maxWebhookSize)
+	if !ok {
 		return
 	}
 	if !a.verify(r, body) {
@@ -97,7 +92,10 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// The bot's own comments are not delivered, so it never answers itself.
 	if m != nil && !a.isBot(p.Sender) {
-		host.ProcessMessage(ctx, a, m.ThreadID, m)
+		if err := host.ProcessMessage(ctx, a, m.ThreadID, m); err != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 }

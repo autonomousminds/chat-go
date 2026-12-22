@@ -200,7 +200,7 @@ func TestCards(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			b := newTestBot(t, Config{UserName: "bot"})
-			if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{Card: tt.card}); err != nil {
+			if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{Body: chat.CardBody{Card: tt.card}}); err != nil {
 				t.Fatal(err)
 			}
 			sends := b.api.callsTo("/v26.0/ACCT/messages")
@@ -230,7 +230,7 @@ func TestDisabledButtonsCannotBePressed(t *testing.T) {
 	}
 	b := newTestBot(t, Config{})
 	c.Children = []card.Child{card.Actions{card.Button{ID: "off", Label: "Off", Disabled: true}}}
-	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{Card: c}); err != nil {
+	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.CardMessage(c)); err != nil {
 		t.Errorf("a card with only a disabled button: %v", err)
 	}
 }
@@ -457,7 +457,7 @@ func TestLongTextIsSplitWithoutBreakingAURL(t *testing.T) {
 func TestFilesAreUploadedFirst(t *testing.T) {
 	b := newTestBot(t, Config{UserName: "bot"})
 	sent, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{
-		Text:        "Here you go",
+		Body:        chat.TextBody("Here you go"),
 		Files:       []chat.FileUpload{{Filename: "chart.png", Data: []byte("png")}},
 		Attachments: []chat.Attachment{{Type: chat.AttachmentVideo, URL: "https://cdn.example/v.mp4"}},
 	})
@@ -559,7 +559,7 @@ func TestStreamSendsOnce(t *testing.T) {
 	}
 }
 
-func TestTypingAndUnsupported(t *testing.T) {
+func TestTyping(t *testing.T) {
 	b := newTestBot(t, Config{UserName: "bot"})
 	th := "instagram:ACCT:USER1"
 	if err := b.adapter.StartTyping(t.Context(), th, chat.TypingOptions{}); err != nil {
@@ -567,16 +567,6 @@ func TestTypingAndUnsupported(t *testing.T) {
 	}
 	if s := b.api.callsTo("/v26.0/ACCT/messages"); len(s) != 1 || s[0].Body["sender_action"] != "typing_on" {
 		t.Errorf("sends %+v", s)
-	}
-	_, editErr := b.adapter.EditMessage(t.Context(), th, "m1", chat.Text("x"))
-	for name, err := range map[string]error{
-		"edit":     editErr,
-		"delete":   b.adapter.DeleteMessage(t.Context(), th, "m1"),
-		"reaction": b.adapter.AddReaction(t.Context(), th, "m1", chat.EmojiThumbsUp),
-	} {
-		if !errors.Is(err, chat.ErrNotSupported) {
-			t.Errorf("%s: %v", name, err)
-		}
 	}
 }
 
@@ -598,6 +588,23 @@ func TestFetchThreadUsesTheProfile(t *testing.T) {
 	info, err = b.adapter.FetchThread(t.Context(), "instagram:ACCT:HIDDEN")
 	if err != nil || info.ChannelName != "HIDDEN" {
 		t.Errorf("hidden profile: %+v, %v", info, err)
+	}
+}
+
+func TestOpenDM(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	id, err := b.adapter.OpenDM(t.Context(), "USER1")
+	if err != nil || id != "instagram:ACCT:USER1" {
+		t.Errorf("OpenDM = %q, %v", id, err)
+	}
+	if _, err := b.adapter.OpenDM(t.Context(), ""); err == nil {
+		t.Error("a DM with nobody was opened")
+	}
+	if page, err := b.adapter.FetchMessages(t.Context(), id, chat.FetchOptions{}); err != nil || len(page.Messages) != 0 {
+		t.Errorf("FetchMessages = %+v, %v, want an empty page", page, err)
+	}
+	if _, err := b.adapter.FetchMessages(t.Context(), "slack:C1:1", chat.FetchOptions{}); err == nil {
+		t.Error("another platform's thread was read")
 	}
 }
 

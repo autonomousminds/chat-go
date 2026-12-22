@@ -1,6 +1,7 @@
 package x
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -94,8 +95,8 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 	u := r.Data
 	return &chat.UserInfo{
 		UserID:    u.ID,
-		UserName:  firstNonEmpty(u.Username, u.ID),
-		FullName:  firstNonEmpty(u.Name, u.Username, u.ID),
+		UserName:  cmp.Or(u.Username, u.ID),
+		FullName:  cmp.Or(u.Name, u.Username, u.ID),
 		AvatarURL: u.ProfileImageURL,
 	}, nil
 }

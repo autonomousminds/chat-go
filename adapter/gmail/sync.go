@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	chat "github.com/autonomousminds/chat-go"
 )
 
 // Lock timings of a synchronization: the lock lives a minute and is
@@ -89,42 +91,12 @@ func (a *Adapter) Sync(ctx context.Context) error {
 		if raw == nil || json.Unmarshal(raw, &start) != nil || !validHistoryID(start) {
 			return ErrNotWatched
 		}
-		var refs []Reference
-		seen := map[string]bool{}
-		add := func(r Reference) {
-			if !seen[r.ID] {
-				seen[r.ID] = true
-				refs = append(refs, r)
-			}
+		refs, cursor, err := a.changed(ctx, start)
+		if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.NotFound() {
+			refs, cursor, err = a.labelled(ctx)
 		}
-		var cursor, pageToken string
-		pages := map[string]bool{}
-		for {
-			h, err := a.client.History(ctx, HistoryOptions{StartHistoryID: start, PageToken: pageToken, LabelID: a.cfg.LabelID})
-			if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.NotFound() {
-				return a.rescan(ctx)
-			}
-			if err != nil {
-				return err
-			}
-			for _, change := range h.History {
-				for _, m := range change.MessagesAdded {
-					add(m.Message)
-				}
-				for _, l := range change.LabelsAdded {
-					if slices.Contains(l.LabelIDs, a.cfg.LabelID) {
-						add(l.Message)
-					}
-				}
-			}
-			cursor, pageToken = h.HistoryID, h.NextPageToken
-			if pageToken == "" {
-				break
-			}
-			if pages[pageToken] {
-				return errors.New("gmail: history paging repeated a page token")
-			}
-			pages[pageToken] = true
+		if err != nil {
+			return err
 		}
 		if err := a.handoff(ctx, refs); err != nil {
 			return err
@@ -136,49 +108,78 @@ func (a *Adapter) Sync(ctx context.Context) error {
 	})
 }
 
-// rescan hands off every message that has the label now, for a cursor
-// Gmail's history no longer reaches, and saves the cursor from before the
-// scan.
-func (a *Adapter) rescan(ctx context.Context) error {
+// changed returns the messages that got the label since start, each once, and
+// the cursor after them.
+func (a *Adapter) changed(ctx context.Context, start string) (refs []Reference, cursor string, err error) {
+	seen := map[string]bool{}
+	add := func(r Reference) {
+		if !seen[r.ID] {
+			seen[r.ID] = true
+			refs = append(refs, r)
+		}
+	}
+	err = eachPage(func(token string) (string, error) {
+		h, err := a.client.History(ctx, HistoryOptions{StartHistoryID: start, PageToken: token, LabelID: a.cfg.LabelID})
+		if err != nil {
+			return "", err
+		}
+		for _, change := range h.History {
+			for _, m := range change.MessagesAdded {
+				add(m.Message)
+			}
+			for _, l := range change.LabelsAdded {
+				if slices.Contains(l.LabelIDs, a.cfg.LabelID) {
+					add(l.Message)
+				}
+			}
+		}
+		cursor = h.HistoryID
+		return h.NextPageToken, nil
+	})
+	return refs, cursor, err
+}
+
+// labelled returns every message that has the label now, for a cursor that
+// Gmail's history no longer reaches, and the cursor from before it looked.
+func (a *Adapter) labelled(ctx context.Context) (refs []Reference, cursor string, err error) {
 	p, err := a.client.Profile(ctx)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	var refs []Reference
-	pageToken := ""
-	pages := map[string]bool{}
-	for {
-		l, err := a.client.ListMessages(ctx, ListOptions{LabelID: a.cfg.LabelID, PageToken: pageToken})
+	err = eachPage(func(token string) (string, error) {
+		l, err := a.client.ListMessages(ctx, ListOptions{LabelID: a.cfg.LabelID, PageToken: token})
 		if err != nil {
-			return err
+			return "", err
 		}
 		refs = append(refs, l.Messages...)
-		if pageToken = l.NextPageToken; pageToken == "" {
-			break
+		return l.NextPageToken, nil
+	})
+	return refs, p.HistoryID, err
+}
+
+// eachPage calls fetch for each page of a list, with the token of that page,
+// until fetch returns no token for a next one.
+func eachPage(fetch func(token string) (next string, err error)) error {
+	seen := map[string]bool{}
+	token := ""
+	for {
+		next, err := fetch(token)
+		if err != nil || next == "" {
+			return err
 		}
-		if pages[pageToken] {
-			return errors.New("gmail: message paging repeated a page token")
+		if seen[next] {
+			return errors.New("gmail: paging repeated a page token")
 		}
-		pages[pageToken] = true
+		seen[next] = true
+		token = next
 	}
-	if err := a.handoff(ctx, refs); err != nil {
-		return err
-	}
-	if err := a.guard(ctx); err != nil {
-		return err
-	}
-	host, err := a.hostOf()
-	if err != nil {
-		return err
-	}
-	return host.State().Set(ctx, a.syncKey("cursor"), jsonString(p.HistoryID), 0)
 }
 
 // handoff delivers the newest deliverable message of each conversation
 // among refs, and marks the older selected ones as delivered.
 func (a *Adapter) handoff(ctx context.Context, refs []Reference) error {
-	var order []string
-	selected := map[string]map[string]bool{}
+	var threads []string
+	selected := map[string][]string{} // message IDs by thread
 	for _, r := range refs {
 		if err := a.guard(ctx); err != nil {
 			return err
@@ -187,59 +188,73 @@ func (a *Adapter) handoff(ctx context.Context, refs []Reference) error {
 		if err != nil {
 			return err
 		}
-		if handled {
+		if handled || slices.Contains(selected[r.ThreadID], r.ID) {
 			continue
 		}
 		if selected[r.ThreadID] == nil {
-			selected[r.ThreadID] = map[string]bool{}
-			order = append(order, r.ThreadID)
+			threads = append(threads, r.ThreadID)
 		}
-		selected[r.ThreadID][r.ID] = true
+		selected[r.ThreadID] = append(selected[r.ThreadID], r.ID)
 	}
+	for _, threadID := range threads {
+		ids, err := a.oldestFirst(ctx, threadID, selected[threadID])
+		if err != nil {
+			return err
+		}
+		if err := a.deliverNewest(ctx, threadID, ids); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// oldestFirst puts the messages ids of a thread in the order of the
+// conversation: history has them in the order of mailbox changes. Messages
+// that are gone are left out.
+func (a *Adapter) oldestFirst(ctx context.Context, threadID string, ids []string) ([]string, error) {
+	if len(ids) < 2 {
+		return ids, nil
+	}
+	th, err := a.client.Thread(ctx, threadID)
+	if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.NotFound() {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ordered []string
+	for _, m := range th.Messages {
+		if slices.Contains(ids, m.ID) {
+			ordered = append(ordered, m.ID)
+		}
+	}
+	return ordered, nil
+}
+
+// deliverNewest delivers the last of a thread's messages ids that can be
+// delivered, and marks those before it as delivered.
+func (a *Adapter) deliverNewest(ctx context.Context, threadID string, ids []string) error {
 	host, err := a.hostOf()
 	if err != nil {
 		return err
 	}
-	for _, threadID := range order {
-		ids := make([]string, 0, len(selected[threadID]))
-		for id := range selected[threadID] {
-			ids = append(ids, id)
+	for i, id := range slices.Backward(ids) {
+		done, err := a.deliver(ctx, Reference{ID: id, ThreadID: threadID})
+		if err != nil {
+			return err
 		}
-		if len(ids) > 1 {
-			// History is in the order of mailbox changes, not of the
-			// conversation, so read the thread's order.
-			th, err := a.client.Thread(ctx, threadID)
-			if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.NotFound() {
-				continue
-			}
-			if err != nil {
+		if !done {
+			continue
+		}
+		for _, older := range ids[:i] {
+			if err := a.guard(ctx); err != nil {
 				return err
 			}
-			ids = ids[:0]
-			for _, m := range th.Messages {
-				if selected[threadID][m.ID] {
-					ids = append(ids, m.ID)
-				}
-			}
-		}
-		for i := len(ids) - 1; i >= 0; i-- {
-			done, err := a.deliver(ctx, Reference{ID: ids[i], ThreadID: threadID})
-			if err != nil {
+			if err := host.State().Set(ctx, a.syncKey("delivered:"+older), json.RawMessage("true"), 0); err != nil {
 				return err
 			}
-			if !done {
-				continue
-			}
-			for _, older := range ids[:i] {
-				if err := a.guard(ctx); err != nil {
-					return err
-				}
-				if err := host.State().Set(ctx, a.syncKey("delivered:"+older), json.RawMessage("true"), 0); err != nil {
-					return err
-				}
-			}
-			break
 		}
+		return nil
 	}
 	return nil
 }
@@ -298,7 +313,9 @@ func (a *Adapter) deliver(ctx context.Context, ref Reference) (bool, error) {
 	}
 	msg := a.parseMessage(e)
 	msg.IsMention, msg.MentionChecked = true, true
-	host.ProcessMessage(ctx, a, msg.ThreadID, msg)
+	if err := host.ProcessMessage(ctx, a, msg.ThreadID, msg); err != nil {
+		return false, err
+	}
 	if err := a.guard(ctx); err != nil {
 		return false, err
 	}
@@ -353,12 +370,16 @@ func (r Reference) hasLabel(labels []string) bool {
 // exclusive runs fn holding the mailbox's synchronization lock, renewed
 // while fn runs. If a renewal fails, fn's context is canceled and the error
 // wraps ErrLeaseLost.
-func (a *Adapter) exclusive(ctx context.Context, fn func(ctx context.Context) error) (err error) {
+func (a *Adapter) exclusive(ctx context.Context, fn func(ctx context.Context) error) error {
 	host, err := a.hostOf()
 	if err != nil {
 		return err
 	}
-	state := host.State()
+	return host.Do(ctx, func(ctx context.Context) error { return a.locked(ctx, host.State(), fn) })
+}
+
+// locked runs fn while it holds the mailbox's lock.
+func (a *Adapter) locked(ctx context.Context, state chat.LockStore, fn func(ctx context.Context) error) (err error) {
 	lock, err := state.AcquireLock(ctx, a.syncKey(""), syncLockTTL)
 	if err != nil {
 		return err

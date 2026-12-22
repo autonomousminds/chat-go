@@ -324,7 +324,7 @@ func TestPostingRules(t *testing.T) {
 	if _, err := b.adapter.PostMessage(ctx, "twitch:1234", chat.Markdown("---")); !errors.Is(err, ErrEmptyMessage) {
 		t.Errorf("empty render: %v", err)
 	}
-	if _, err := b.adapter.PostMessage(ctx, "twitch:1234", chat.PostableMessage{Markdown: "pic", Files: []chat.FileUpload{{Filename: "x.png"}}}); !errors.Is(err, chat.ErrNotSupported) {
+	if _, err := b.adapter.PostMessage(ctx, "twitch:1234", chat.PostableMessage{Body: chat.MarkdownBody("pic"), Files: []chat.FileUpload{{Filename: "x.png"}}}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("file: %v", err)
 	}
 	if _, err := b.adapter.PostMessage(ctx, "twitch:1234", chat.Text("one \r two\r\nthree")); err != nil {
@@ -341,18 +341,8 @@ func TestPostingRules(t *testing.T) {
 	if _, err := b.adapter.PostMessage(ctx, "twitch:1234", chat.Text("hi")); !errors.As(err, &dropped) || dropped.Code != "msg_duplicate" {
 		t.Errorf("dropped: %v", err)
 	}
-	for name, err := range map[string]error{
-		"edit":         second(b.adapter.EditMessage(ctx, "twitch:1234", "m", chat.Text("x"))),
-		"reaction":     b.adapter.AddReaction(ctx, "twitch:1234", "m", chat.EmojiHeart),
-		"unreaction":   b.adapter.RemoveReaction(ctx, "twitch:1234", "m", chat.EmojiHeart),
-		"whisper gone": b.adapter.DeleteMessage(ctx, "twitch:whisper:1", "m"),
-	} {
-		if !errors.Is(err, chat.ErrNotSupported) {
-			t.Errorf("%s: %v", name, err)
-		}
-	}
-	if err := b.adapter.StartTyping(ctx, "twitch:1234", chat.TypingOptions{}); err != nil {
-		t.Errorf("typing: %v", err)
+	if err := b.adapter.DeleteMessage(ctx, "twitch:whisper:1", "m"); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("deleting a whisper: %v", err)
 	}
 }
 
@@ -821,8 +811,6 @@ func (f *fakeAPI) refreshes() []apiCall {
 	}
 	return out
 }
-
-func second[T any](_ T, err error) error { return err }
 
 func mustJSON(v any) string {
 	data, err := json.Marshal(v)

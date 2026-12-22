@@ -254,7 +254,7 @@ func TestRepliesWithoutAMentionAnswerTheConversation(t *testing.T) {
 	if _, err := b.adapter.PostMessage(t.Context(), "x:post:500", chat.Text("  ")); !errors.Is(err, ErrEmptyMessage) {
 		t.Errorf("empty message: %v", err)
 	}
-	if _, err := b.adapter.PostMessage(t.Context(), "x:post:500", chat.PostableMessage{Native: map[string]any{}}); !errors.Is(err, chat.ErrNotSupported) {
+	if _, err := b.adapter.PostMessage(t.Context(), "x:post:500", chat.PostableMessage{Body: chat.NativeBody{Message: map[string]any{}}}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("native message: %v", err)
 	}
 }
@@ -328,7 +328,7 @@ func TestMedia(t *testing.T) {
 	b := newTestBot(t, Config{})
 	png := []byte("\x89PNG fake image")
 	_, err := b.adapter.PostMessage(t.Context(), "x:post:500", chat.PostableMessage{
-		Text:  "chart",
+		Body:  chat.TextBody("chart"),
 		Files: []chat.FileUpload{{Filename: "chart.png", Data: png}},
 	})
 	if err != nil {

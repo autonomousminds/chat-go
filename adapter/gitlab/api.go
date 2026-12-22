@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -81,7 +82,7 @@ func (a *Adapter) upload(ctx context.Context, projectID int64, f chat.FileUpload
 	w := multipart.NewWriter(&buf)
 	header := textproto.MIMEHeader{
 		"Content-Disposition": {multipart.FileContentDisposition("file", f.Filename)},
-		"Content-Type":        {firstNonEmpty(f.MIMEType, "application/octet-stream")},
+		"Content-Type":        {cmp.Or(f.MIMEType, "application/octet-stream")},
 	}
 	part, err := w.CreatePart(header)
 	if err != nil {

@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -15,37 +16,17 @@ import (
 // what Slack's previews say about them. A link to a Slack message can fetch
 // it.
 func (a *Adapter) links(ev *event) []chat.LinkPreview {
-	var urls []string
+	urls := bodyLinks(ev)
 	add := func(url string) {
 		if url != "" && !slices.Contains(urls, url) {
 			urls = append(urls, url)
-		}
-	}
-	for _, b := range ev.Blocks {
-		if b["type"] == "rich_text" {
-			for _, u := range linkElements(b) {
-				add(u)
-			}
-		}
-	}
-	if len(urls) == 0 {
-		// The text also says what rich_text blocks do, and stands in for
-		// blocks this package cannot read.
-		body := layoutParts(ev.Blocks)
-		if body == nil {
-			body = []part{{mrkdwn: ev.Text}}
-		}
-		for _, p := range body {
-			for _, u := range linkTokens(p.mrkdwn) {
-				add(u)
-			}
 		}
 	}
 	previews := map[string]Block{}
 	for _, att := range ev.Attachments {
 		if isPreview(att) {
 			u := unfurledURL(att)
-			if u == "" || firstNonEmpty(str(att["title"]), str(att["text"])) == "" {
+			if u == "" || cmp.Or(str(att["title"]), str(att["text"])) == "" {
 				continue
 			}
 			bare := strings.TrimSuffix(u, "/")
@@ -63,12 +44,43 @@ func (a *Adapter) links(ev *event) []chat.LinkPreview {
 		link := chat.LinkPreview{URL: u, FetchMessage: a.messageFetcher(u)}
 		if att, ok := previews[strings.TrimSuffix(u, "/")]; ok {
 			link.Title, link.Description = str(att["title"]), str(att["text"])
-			link.ImageURL = firstNonEmpty(str(att["image_url"]), str(att["thumb_url"]))
+			link.ImageURL = cmp.Or(str(att["image_url"]), str(att["thumb_url"]))
 			link.SiteName = str(att["service_name"])
 		}
 		links = append(links, link)
 	}
 	return links
+}
+
+// bodyLinks returns the addresses that a message's own text links to, in order
+// and without repeats.
+func bodyLinks(ev *event) []string {
+	var urls []string
+	add := func(found []string) {
+		for _, u := range found {
+			if u != "" && !slices.Contains(urls, u) {
+				urls = append(urls, u)
+			}
+		}
+	}
+	for _, b := range ev.Blocks {
+		if b["type"] == "rich_text" {
+			add(linkElements(b))
+		}
+	}
+	if len(urls) > 0 {
+		return urls
+	}
+	// The text also says what rich_text blocks do, and stands in for blocks
+	// this package cannot read.
+	body := layoutParts(ev.Blocks)
+	if body == nil {
+		body = []part{{mrkdwn: ev.Text}}
+	}
+	for _, p := range body {
+		add(linkTokens(p.mrkdwn))
+	}
+	return urls
 }
 
 // linkElements returns the addresses of the link elements in a rich_text

@@ -18,6 +18,7 @@
 package telegram
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -175,14 +177,14 @@ func New(cfg Config) *Adapter {
 	}
 	a := &Adapter{
 		cfg:      cfg,
-		api:      strings.TrimRight(firstNonEmpty(cfg.APIURL, "https://api.telegram.org"), "/"),
+		api:      strings.TrimRight(cmp.Or(cfg.APIURL, "https://api.telegram.org"), "/"),
 		http:     httpClient,
 		emoji:    emoji,
 		allowed:  allowed,
 		userName: normalizeUserName(cfg.UserName),
 		cache:    newMessageCache(defaultCachePerThread, defaultCacheTotal),
 		now:      time.Now,
-		sleep:    sleep,
+		sleep:    pause.For,
 	}
 	a.draftID.Store(max(1, time.Now().UnixMilli()%2147483647))
 	return a
@@ -425,28 +427,4 @@ func normalizeUserName(s string) string {
 		return "bot"
 	}
 	return s
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-// sleep waits for d or until ctx is done.
-func sleep(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }

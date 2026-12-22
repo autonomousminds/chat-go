@@ -17,6 +17,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/apierr"
 	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
@@ -417,7 +418,7 @@ func (c *Client) send(ctx context.Context, op, method, path string, body, out an
 	}
 	res, err := httpClient(c.HTTP).Do(req)
 	if err != nil {
-		return fmt.Errorf("gmail: %s: %w", op, err)
+		return &chat.PlatformError{Adapter: "gmail", Op: op, Err: err}
 	}
 	defer res.Body.Close()
 	return readJSON(res, op, out)
@@ -441,6 +442,11 @@ func (e *APIError) Error() string {
 		s += " (" + e.Reason + ")"
 	}
 	return s
+}
+
+// As lets errors.As read e as a *chat.PlatformError.
+func (e *APIError) As(target any) bool {
+	return apierr.As(target, chat.PlatformError{Adapter: "gmail", Op: e.Op, Code: e.Reason, StatusCode: e.StatusCode}, "")
 }
 
 // RateLimited reports whether Google refused the request for being over a
@@ -477,13 +483,13 @@ func readJSON(res *http.Response, op string, out any) error {
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseSize+1))
 	if err != nil {
-		return fmt.Errorf("gmail: %s: %w", op, err)
+		return &chat.PlatformError{Adapter: "gmail", Op: op, StatusCode: res.StatusCode, Err: fmt.Errorf("reading response: %w", err)}
 	}
 	if len(data) > maxResponseSize {
 		return fmt.Errorf("%w: %s: the response is over 40 MiB", ErrTooLarge, op)
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("gmail: %s: invalid JSON: %w", op, err)
+		return &chat.PlatformError{Adapter: "gmail", Op: op, StatusCode: res.StatusCode, Err: fmt.Errorf("invalid JSON: %w", err)}
 	}
 	return nil
 }
@@ -595,7 +601,7 @@ func (r *refresher) Token(ctx context.Context) (string, error) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	res, err := httpClient(r.cfg.HTTP).Do(req)
 	if err != nil {
-		return "", fmt.Errorf("gmail: refresh token: %w", err)
+		return "", &chat.PlatformError{Adapter: "gmail", Op: "refresh token", Err: err}
 	}
 	defer res.Body.Close()
 	var t struct {

@@ -2,6 +2,7 @@ package twitch
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/apierr"
 	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/tokenstore"
 )
@@ -33,6 +35,11 @@ func (e *APIError) Error() string {
 		s += ": " + e.Message
 	}
 	return s
+}
+
+// As lets errors.As read e as a *chat.PlatformError.
+func (e *APIError) As(target any) bool {
+	return apierr.As(target, chat.PlatformError{Adapter: "twitch", Op: e.Op, StatusCode: e.StatusCode}, e.Message)
 }
 
 // User is a Twitch user, as Get Users returns it.
@@ -62,7 +69,7 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 	return &chat.UserInfo{
 		UserID:    u.ID,
 		UserName:  u.Login,
-		FullName:  firstNonEmpty(u.DisplayName, u.Login),
+		FullName:  cmp.Or(u.DisplayName, u.Login),
 		AvatarURL: u.ProfileImageURL,
 		IsBot:     a.isBot(u.ID),
 	}, nil
@@ -124,7 +131,7 @@ func helix[T any](ctx context.Context, a *Adapter, kind tokenKind, method, path 
 	var out list[T]
 	if len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, &out); err != nil {
-			return nil, fmt.Errorf("twitch: %s %s: decoding response: %w", method, path, err)
+			return nil, &chat.PlatformError{Adapter: "twitch", Op: method + " " + path, StatusCode: http.StatusOK, Err: fmt.Errorf("decoding response: %w", err)}
 		}
 	}
 	return &out, nil
@@ -157,12 +164,12 @@ func (a *Adapter) sendOnce(ctx context.Context, method, path, target string, bod
 	}
 	res, err := a.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("twitch: %s: %w", op, err)
+		return nil, &chat.PlatformError{Adapter: "twitch", Op: op, Err: err}
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseSize))
 	if err != nil {
-		return nil, fmt.Errorf("twitch: %s: reading response: %w", op, err)
+		return nil, &chat.PlatformError{Adapter: "twitch", Op: op, StatusCode: res.StatusCode, Err: fmt.Errorf("reading response: %w", err)}
 	}
 	if res.StatusCode < 300 {
 		return data, nil
@@ -172,7 +179,7 @@ func (a *Adapter) sendOnce(ctx context.Context, method, path, target string, bod
 		Message string `json:"message"`
 	}
 	_ = json.Unmarshal(data, &e) // the status is the error; the body only describes it
-	apiErr := &APIError{Op: op, StatusCode: res.StatusCode, Message: firstNonEmpty(e.Message, e.Error)}
+	apiErr := &APIError{Op: op, StatusCode: res.StatusCode, Message: cmp.Or(e.Message, e.Error)}
 	if res.StatusCode == http.StatusTooManyRequests {
 		return nil, &chat.RateLimitError{RetryAfter: retryAfter(res.Header, time.Now()), Err: apiErr}
 	}
@@ -235,36 +242,38 @@ func (a *Adapter) requestToken(ctx context.Context, what string, form map[string
 	for k, v := range form {
 		values.Set(k, v)
 	}
-	fail := func(format string, args ...any) (tokenstore.Token, error) {
-		return tokenstore.Token{}, fmt.Errorf("%w: %s: "+format, append([]any{ErrTokenFailed, what}, args...)...)
+	fail := func(err error) (tokenstore.Token, error) {
+		return tokenstore.Token{}, fmt.Errorf("%w: %s: %w", ErrTokenFailed, what, err)
 	}
+	const op = "POST /oauth2/token"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.authURL+"/token", strings.NewReader(values.Encode()))
 	if err != nil {
-		return fail("%w", err)
+		return fail(err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	now := time.Now()
 	res, err := a.http.Do(req)
 	if err != nil {
-		return fail("%w", err)
+		return fail(&chat.PlatformError{Adapter: "twitch", Op: op, Err: err})
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseSize))
 	if err != nil {
-		return fail("reading response: %w", err)
+		return fail(&chat.PlatformError{Adapter: "twitch", Op: op, StatusCode: res.StatusCode, Err: fmt.Errorf("reading response: %w", err)})
 	}
 	if res.StatusCode >= 300 {
 		var e struct {
 			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(data, &e) // the status is the error; the body only describes it
-		if res.StatusCode == http.StatusTooManyRequests {
-			return fail("%w", &chat.RateLimitError{RetryAfter: retryAfter(res.Header, now), Err: fmt.Errorf("HTTP %d %s", res.StatusCode, e.Message)})
+		apiErr := &APIError{Op: op, StatusCode: res.StatusCode, Message: e.Message}
+		switch res.StatusCode {
+		case http.StatusTooManyRequests:
+			return fail(&chat.RateLimitError{RetryAfter: retryAfter(res.Header, now), Err: apiErr})
+		case http.StatusBadRequest, http.StatusUnauthorized:
+			return fail(fmt.Errorf("%w: %w", apiErr, tokenstore.ErrRejected))
 		}
-		if res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnauthorized {
-			return fail("HTTP %d %s: %w", res.StatusCode, e.Message, tokenstore.ErrRejected)
-		}
-		return fail("HTTP %d %s (check the client ID and client secret)", res.StatusCode, e.Message)
+		return fail(fmt.Errorf("%w (check the client ID and client secret)", apiErr))
 	}
 	var tok struct {
 		AccessToken  string `json:"access_token"`
@@ -272,10 +281,10 @@ func (a *Adapter) requestToken(ctx context.Context, what string, form map[string
 		ExpiresIn    int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(data, &tok); err != nil {
-		return fail("decoding response: %w", err)
+		return fail(&chat.PlatformError{Adapter: "twitch", Op: op, StatusCode: res.StatusCode, Err: fmt.Errorf("decoding response: %w", err)})
 	}
 	if tok.AccessToken == "" {
-		return fail("the response has no access token")
+		return fail(errors.New("the response has no access token"))
 	}
 	lifetime := defaultLifetime
 	if tok.ExpiresIn > 0 {

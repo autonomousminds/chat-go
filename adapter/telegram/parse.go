@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -59,7 +60,7 @@ func (a *Adapter) parseMessage(raw *Message, threadID string, content *sentConte
 		m.Text, m.Formatted = content.text, content.formatted
 	default:
 		m.Text = ApplyEntities(plain, entities)
-		m.Formatted = parseIncoming(firstNonEmpty(richMarkdown, m.Text))
+		m.Formatted = parseIncoming(cmp.Or(richMarkdown, m.Text))
 	}
 	if raw.ReplyToMessage != nil {
 		m.ReplyTo = a.parseMessage(raw.ReplyToMessage, threadID, nil)
@@ -71,11 +72,11 @@ func (a *Adapter) parseMessage(raw *Message, threadID string, content *sentConte
 // description of content that has none, so a sticker or a shared location
 // never arrives as an empty message.
 func messageText(raw *Message) string {
-	if s := firstNonEmpty(raw.Text, raw.Caption); s != "" {
+	if s := cmp.Or(raw.Text, raw.Caption); s != "" {
 		return s
 	}
 	if raw.Sticker != nil {
-		return firstNonEmpty(raw.Sticker.Emoji, raw.Sticker.SetName, "sticker")
+		return cmp.Or(raw.Sticker.Emoji, raw.Sticker.SetName, "sticker")
 	}
 	if s := describeContent(raw); s != "" {
 		return s
@@ -142,7 +143,7 @@ func (a *Adapter) messageAuthor(raw *Message) chat.Author {
 	case raw.SenderChat != nil:
 		return chatAuthor(raw.SenderChat)
 	}
-	name := firstNonEmpty(chatName(&raw.Chat), strconv.FormatInt(raw.Chat.ID, 10))
+	name := cmp.Or(chatName(&raw.Chat), strconv.FormatInt(raw.Chat.ID, 10))
 	return chat.Author{UserID: strconv.FormatInt(raw.Chat.ID, 10), UserName: name, FullName: name, IsBot: chat.BotUnknown}
 }
 
@@ -156,8 +157,8 @@ func (a *Adapter) author(u *User) chat.Author {
 	full := strings.TrimSpace(u.FirstName + " " + u.LastName)
 	return chat.Author{
 		UserID:   id,
-		UserName: firstNonEmpty(u.Username, u.FirstName, id),
-		FullName: firstNonEmpty(full, u.Username, id),
+		UserName: cmp.Or(u.Username, u.FirstName, id),
+		FullName: cmp.Or(full, u.Username, id),
 		IsBot:    isBot,
 		IsMe:     id == a.BotUserID(),
 	}
@@ -166,13 +167,13 @@ func (a *Adapter) author(u *User) chat.Author {
 // chatAuthor is the author of a message or reaction sent on behalf of a
 // chat, such as a channel or an anonymous group admin.
 func chatAuthor(c *Chat) chat.Author {
-	name := firstNonEmpty(chatName(c), strconv.FormatInt(c.ID, 10))
+	name := cmp.Or(chatName(c), strconv.FormatInt(c.ID, 10))
 	return chat.Author{UserID: "chat:" + strconv.FormatInt(c.ID, 10), UserName: name, FullName: name, IsBot: chat.BotUnknown}
 }
 
 // chatName is a chat's title, or a private chat's person's name.
 func chatName(c *Chat) string {
-	return firstNonEmpty(c.Title, strings.TrimSpace(c.FirstName+" "+c.LastName), c.Username)
+	return cmp.Or(c.Title, strings.TrimSpace(c.FirstName+" "+c.LastName), c.Username)
 }
 
 // mentioned reports whether a message addresses the bot: an @mention of its

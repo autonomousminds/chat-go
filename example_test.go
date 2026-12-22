@@ -62,7 +62,7 @@ func Example_testing() {
 		log.Fatal(err)
 	}
 	for _, p := range platform.Posts() {
-		fmt.Println(p.ThreadID, p.Message.Text)
+		fmt.Println(p.ThreadID, p.Message.Body)
 	}
 	// Output: test:C1:T1 Hello!
 }
@@ -113,7 +113,7 @@ func ExampleCardMessage() {
 		},
 	})
 	// Platforms without cards, and notifications, show its text.
-	fmt.Println(card.FallbackText(m.Card))
+	fmt.Println(card.FallbackText(m.Body.(chat.CardBody).Card))
 	// Output:
 	// **Deploy finished**
 	// Build 1234 is live.

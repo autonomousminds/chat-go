@@ -63,39 +63,17 @@ type StreamOptions struct {
 	// AIGenerated and FeedbackButtons are as in PostableMessage.
 	AIGenerated     bool
 	FeedbackButtons bool
-	// RecipientUserID and RecipientTeamID address the stream to a user, on
-	// platforms whose streaming API needs one (Slack).
-	RecipientUserID string
-	RecipientTeamID string
 	// TaskDisplay chooses how task updates are drawn, on platforms that draw
 	// them.
 	TaskDisplay TaskDisplay
-	// EndWith is content in the platform's own format added to the message
-	// when the stream ends, such as Slack blocks with buttons. Platforms
-	// that cannot add it, or streams that fall back to post-and-edit,
-	// leave it out.
-	EndWith any
-	// SessionStatus is the state an agent session is left in when the
-	// stream ends, on platforms with agent sessions (Slack's agent view).
-	// Empty means SessionActive.
-	SessionStatus SessionStatus
+	// Platform holds options that only one platform has, such as
+	// slack.StreamOptions, or is nil. Adapters ignore another platform's.
+	Platform PlatformOptions
 }
 
-// SessionStatus is the lifecycle state of an agent session, such as a
-// conversation in Slack's agent view.
-type SessionStatus string
-
-// Session states.
-const (
-	// SessionActive is a session waiting for the user.
-	SessionActive SessionStatus = "active"
-	// SessionProcessing is a session whose agent is working.
-	SessionProcessing SessionStatus = "processing"
-	// SessionSuspended is a session paused until something resumes it.
-	SessionSuspended SessionStatus = "suspended"
-	// SessionClosed is a finished session.
-	SessionClosed SessionStatus = "closed"
-)
+// PlatformOptions are options that only one platform has. Its adapter defines
+// them as a type with this method, which does nothing.
+type PlatformOptions interface{ PlatformOptions() }
 
 // TaskDisplay chooses how task updates are drawn.
 type TaskDisplay string
@@ -121,15 +99,17 @@ func TextChunks(text iter.Seq2[string, error]) iter.Seq2[StreamChunk, error] {
 }
 
 // fallbackStream streams by posting a message and editing it as text
-// arrives, for adapters without native streaming. It returns the message and
+// arrives, for adapters without native streaming. Where messages cannot be
+// edited, it posts the reply once it is complete. It returns the message and
 // its final content; the message is nil when nothing was left in the thread.
 func (t *Thread) fallbackStream(ctx context.Context, chunks iter.Seq2[StreamChunk, error], opts StreamOptions) (*SentMessage, PostableMessage, error) {
-	s := &editedStream{thread: t, opts: opts}
+	_, canEdit := t.adapter.(MessageEditor)
+	s := &editedStream{thread: t, opts: opts, canEdit: canEdit}
 	placeholder := "..."
 	if opts.Placeholder != nil {
 		placeholder = *opts.Placeholder
 	}
-	if placeholder != "" {
+	if placeholder != "" && canEdit {
 		if err := s.post(ctx, Text(placeholder)); err != nil {
 			return nil, PostableMessage{}, err
 		}
@@ -138,15 +118,32 @@ func (t *Thread) fallbackStream(ctx context.Context, chunks iter.Seq2[StreamChun
 	if s.failed != nil {
 		err = errors.Join(err, s.failed)
 	}
-	// Write the final text even when the stream failed or was cancelled
-	// part-way, so the reader sees what arrived; the error is still returned.
-	return s.finish(context.WithoutCancel(ctx), err)
+	if err == nil && ctx.Err() != nil && !canEdit {
+		err = context.Cause(ctx)
+	}
+	switch {
+	case err != nil:
+		// Write the text even when the stream failed or was cancelled
+		// part-way, so the reader sees what arrived; the error is still
+		// returned.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), abandonTimeout)
+		defer cancel()
+	case canEdit:
+		// Part of the reply is showing, so it must be completed.
+		ctx = context.WithoutCancel(ctx)
+	}
+	return s.finish(ctx, err)
 }
+
+// abandonTimeout bounds showing the text of a stream that failed.
+const abandonTimeout = 30 * time.Second
 
 // editedStream is a reply streamed by editing one message.
 type editedStream struct {
-	thread *Thread
-	opts   StreamOptions
+	thread  *Thread
+	opts    StreamOptions
+	canEdit bool
 
 	mu       sync.Mutex // guards renderer while the edit loop runs
 	renderer markdown.StreamRenderer
@@ -170,7 +167,7 @@ func (s *editedStream) consume(ctx context.Context, chunks iter.Seq2[StreamChunk
 		s.mu.Lock()
 		s.renderer.Push(c.Markdown)
 		s.mu.Unlock()
-		if s.msg != nil {
+		if s.msg != nil || !s.canEdit {
 			continue
 		}
 		// A lone "#" or "```" is markup that shows nothing yet, which
@@ -192,7 +189,9 @@ func (s *editedStream) post(ctx context.Context, m PostableMessage) error {
 		return err
 	}
 	s.msg, s.stop, s.stopped = sent, make(chan struct{}), make(chan struct{})
-	s.shown = m.Markdown
+	if b, ok := m.Body.(MarkdownBody); ok {
+		s.shown = string(b)
+	}
 	go s.editLoop(oneshot.Context(ctx))
 	return nil
 }
@@ -255,9 +254,10 @@ func (s *editedStream) stopEditing() {
 // message without an ID.
 func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessage, PostableMessage, error) {
 	t := s.thread
-	m := s.message(s.renderer.Text())
+	text := s.renderer.Text()
+	m := s.message(text)
 	m.FeedbackButtons = s.opts.FeedbackButtons
-	empty := strings.TrimSpace(m.Markdown) == ""
+	empty := strings.TrimSpace(text) == ""
 	switch {
 	case s.cut:
 		return s.msg, m, streamErr // sending the text again would repeat what arrived
@@ -265,30 +265,34 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 		// Nothing arrived. A placeholder left behind would look like a
 		// reply that never comes.
 		if s.msg != nil {
-			if err := t.adapter.DeleteMessage(ctx, s.threadID(), s.msg.ID); err != nil {
+			if err := deleteMessage(ctx, t.adapter, s.threadID(), s.msg.ID); err != nil {
 				streamErr = errors.Join(streamErr, fmt.Errorf("chat: deleting the stream placeholder: %w", err))
 			}
 		}
 		return nil, PostableMessage{}, streamErr
 	case empty:
-		m.Markdown = " "
+		if !s.canEdit {
+			return &SentMessage{ThreadID: t.id}, m, nil // there is no placeholder to replace
+		}
+		text = " "
+		m.Body = MarkdownBody(text)
 	}
 	if s.msg == nil {
 		sent, err := t.adapter.PostMessage(ctx, t.id, m)
 		return sent, m, errors.Join(streamErr, err)
 	}
-	if m.Markdown == s.shown && !m.FeedbackButtons {
+	if text == s.shown && !m.FeedbackButtons {
 		return s.msg, m, streamErr // some platforms refuse an edit that changes nothing
 	}
 	err := guard(ctx, func(ctx context.Context) error { return s.edit(ctx, m) })
 	if err != nil {
-		if m.Markdown == s.shown {
+		if text == s.shown {
 			// Only the buttons are missing, which is no reason to answer again.
 			t.chat.reportError(ctx, fmt.Errorf("chat: adding feedback buttons in %s: %w", t.id, err))
 			return s.msg, m, streamErr
 		}
 		if empty {
-			if derr := t.adapter.DeleteMessage(ctx, s.threadID(), s.msg.ID); derr != nil {
+			if derr := deleteMessage(ctx, t.adapter, s.threadID(), s.msg.ID); derr != nil {
 				return s.msg, m, errors.Join(err, fmt.Errorf("chat: deleting the stream placeholder: %w", derr))
 			}
 			return &SentMessage{ThreadID: s.threadID()}, m, nil
@@ -321,15 +325,19 @@ func (s *editedStream) repost(ctx context.Context, m PostableMessage) (sent *Sen
 	if sent == nil || err != nil && s.shown != "" {
 		return nil, err
 	}
-	if derr := a.DeleteMessage(ctx, s.threadID(), s.msg.ID); derr != nil {
+	if derr := deleteMessage(ctx, a, s.threadID(), s.msg.ID); derr != nil {
 		s.thread.chat.reportError(ctx, fmt.Errorf("chat: deleting the unfinished stream %s: %w", s.msg.ID, derr))
 	}
 	return sent, err
 }
 
 func (s *editedStream) edit(ctx context.Context, m PostableMessage) error {
-	_, err := s.thread.adapter.EditMessage(ctx, s.threadID(), s.msg.ID, m)
-	return err
+	sent, err := editMessage(ctx, s.thread.adapter, s.threadID(), s.msg.ID, m)
+	if err != nil {
+		return err
+	}
+	s.msg.ThreadID, s.msg.ID = afterEdit(sent, s.msg.ThreadID, s.msg.ID)
+	return nil
 }
 
 // threadID is where the message was posted, which on some platforms is a
@@ -348,7 +356,7 @@ func (s *editedStream) render() string {
 }
 
 func (s *editedStream) message(content string) PostableMessage {
-	return PostableMessage{Markdown: content, AIGenerated: s.opts.AIGenerated}
+	return PostableMessage{Body: MarkdownBody(content), AIGenerated: s.opts.AIGenerated}
 }
 
 // withoutReasoning drops reasoning chunks, for adapters that cannot show

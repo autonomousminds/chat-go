@@ -214,25 +214,6 @@ func (a *Adapter) FetchMessages(_ context.Context, threadID string, _ chat.Fetch
 // RenderMarkdown returns root as Markdown, which the browser renders.
 func (a *Adapter) RenderMarkdown(root *markdown.Root) string { return markdown.String(root) }
 
-// StartTyping does nothing: the client shows that a reply is coming while
-// its response streams.
-func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error { return nil }
-
-// DeleteMessage returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) DeleteMessage(context.Context, string, string) error {
-	return chat.NotSupported("web", "deleting messages")
-}
-
-// AddReaction returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) AddReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("web", "reactions")
-}
-
-// RemoveReaction returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) RemoveReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("web", "reactions")
-}
-
 func defaultErrorMessage(err error) string {
 	if errors.Is(err, chat.ErrLocked) {
 		return "A reply in this conversation is still being written. Try again when it has finished."

@@ -136,8 +136,8 @@ func TestToolsRun(t *testing.T) {
 		}
 	}
 	posts := a.Posts()
-	if len(posts) != 3 || posts[0].Message.Text != "plain" || posts[0].Message.AIGenerated ||
-		posts[1].Message.Markdown != "**bold**" || !posts[1].Message.AIGenerated || posts[2].Message.Text != "*raw*" {
+	if len(posts) != 3 || posts[0].Message.Body != chat.TextBody("plain") || posts[0].Message.AIGenerated ||
+		posts[1].Message.Body != chat.MarkdownBody("**bold**") || !posts[1].Message.AIGenerated || posts[2].Message.Body != chat.TextBody("*raw*") {
 		t.Errorf("posts %+v", posts)
 	}
 	if _, err := run(t, tools, PostMessage, map[string]any{"threadId": "test:C1:T1", "message": map[string]any{"html": "x"}}); err == nil {
@@ -362,15 +362,15 @@ func (p *platform) did(format string, args ...any) error {
 }
 
 func (p *platform) PostMessage(_ context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
-	return &chat.SentMessage{ID: "s1", ThreadID: threadID}, p.did("post %s %s", threadID, m.Text)
+	return &chat.SentMessage{ID: "s1", ThreadID: threadID}, p.did("post %s %s", threadID, m.Body)
 }
 
 func (p *platform) PostChannelMessage(_ context.Context, channelID string, m chat.PostableMessage) (*chat.SentMessage, error) {
-	return &chat.SentMessage{ID: "s1", ThreadID: channelID + ":new"}, p.did("post %s %s", channelID, m.Text)
+	return &chat.SentMessage{ID: "s1", ThreadID: channelID + ":new"}, p.did("post %s %s", channelID, m.Body)
 }
 
 func (p *platform) EditMessage(_ context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
-	return &chat.SentMessage{ID: messageID, ThreadID: threadID}, p.did("edit %s %s %s", threadID, messageID, m.Text)
+	return &chat.SentMessage{ID: messageID, ThreadID: threadID}, p.did("edit %s %s %s", threadID, messageID, m.Body)
 }
 
 func (p *platform) DeleteMessage(_ context.Context, threadID, messageID string) error {

@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -130,7 +131,7 @@ func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m ch
 	return sent, err
 }
 
-// EditMessage implements chat.Adapter. An ephemeral message is replaced
+// EditMessage implements chat.MessageEditor. An ephemeral message is replaced
 // through its interaction's response URL.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
@@ -179,10 +180,10 @@ func (a *Adapter) update(ctx context.Context, t ThreadID, ts string, args Args) 
 	if err := a.client.Call(ctx, "chat.update", args, &resp); err != nil {
 		return nil, err
 	}
-	return &chat.SentMessage{ID: firstNonEmpty(resp.TS, ts), ThreadID: t.String(), Raw: resp.raw()}, nil
+	return &chat.SentMessage{ID: cmp.Or(resp.TS, ts), ThreadID: t.String(), Raw: resp.raw()}, nil
 }
 
-// DeleteMessage implements chat.Adapter.
+// DeleteMessage implements chat.MessageDeleter.
 func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string) error {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
@@ -198,12 +199,12 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string)
 	return a.client.Call(ctx, "chat.delete", Args{"channel": t.Channel, "ts": messageID}, nil)
 }
 
-// AddReaction implements chat.Adapter.
+// AddReaction implements chat.Reactor.
 func (a *Adapter) AddReaction(ctx context.Context, threadID, messageID string, e chat.Emoji) error {
 	return a.react(ctx, "reactions.add", threadID, messageID, e)
 }
 
-// RemoveReaction implements chat.Adapter.
+// RemoveReaction implements chat.Reactor.
 func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string, e chat.Emoji) error {
 	return a.react(ctx, "reactions.remove", threadID, messageID, e)
 }
@@ -343,7 +344,7 @@ func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
 	return ThreadID{Channel: resp.Channel.ID}.String(), nil
 }
 
-// StartTyping implements chat.Adapter with an assistant thread status, the
+// StartTyping implements chat.TypingStarter with an assistant thread status, the
 // "is thinking…" line Slack shows under a thread. It needs a thread and the
 // assistant:write scope; outside a thread it does nothing. Under
 // Config.AgentView, typing without a status sets the thread's agent session
@@ -358,7 +359,7 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.Ty
 		return nil
 	}
 	if a.cfg.AgentView && status == "" {
-		return a.SetSessionStatus(ctx, threadID, chat.SessionProcessing, opts.InitiatorUserID)
+		return a.SetSessionStatus(ctx, threadID, SessionProcessing, opts.InitiatorUserID)
 	}
 	if status == "" {
 		status = "Typing..."
@@ -413,65 +414,67 @@ func (a *Adapter) PublishHomeView(ctx context.Context, userID string, blocks []B
 
 // messageArgs renders a message's content as chat.postMessage arguments.
 func (a *Adapter) messageArgs(m chat.PostableMessage) (Args, error) {
-	if m.Native != nil {
-		blocks, ok := m.Native.([]Block)
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
+		blocks, ok := b.Message.([]Block)
 		if !ok {
-			return nil, fmt.Errorf("slack: a Native message is %T, not []slack.Block: %w", m.Native, chat.ErrNotSupported)
+			return nil, fmt.Errorf("slack: a Native message is %T, not []slack.Block: %w", b.Message, chat.ErrNotSupported)
 		}
-		return Args{"blocks": blocks, "text": finalize(m.FallbackText, a.emoji)}, nil
-	}
-	if m.Card != nil {
-		blocks, err := CardToBlocks(m.Card, a.emoji)
+		return Args{"blocks": blocks, "text": finalize(b.FallbackText, a.emoji)}, nil
+	case chat.CardBody:
+		blocks, err := CardToBlocks(b.Card, a.emoji)
 		if err != nil {
 			return nil, err
 		}
-		fallback := m.FallbackText
-		if fallback == "" {
-			fallback = card.FallbackText(m.Card)
-		}
+		fallback := cmp.Or(b.FallbackText, card.FallbackText(b.Card))
 		return Args{"blocks": blocks, "text": emojiToSlack(fallback, a.emoji)}, nil
+	case chat.MarkdownBody:
+		return Args{"markdown_text": finalizeMarkdown(string(b), a.emoji)}, nil
+	case chat.ASTBody:
+		return Args{"markdown_text": finalizeMarkdown(markdown.String(b.Root), a.emoji)}, nil
+	case chat.TextBody:
+		return Args{"text": finalize(string(b), a.emoji)}, nil
 	}
-	switch {
-	case m.Markdown != "":
-		return Args{"markdown_text": finalizeMarkdown(m.Markdown, a.emoji)}, nil
-	case m.AST != nil:
-		return Args{"markdown_text": finalizeMarkdown(markdown.String(m.AST), a.emoji)}, nil
-	}
-	return Args{"text": finalize(m.Text, a.emoji)}, nil
+	return Args{"text": ""}, nil
 }
 
 // responseURLPayload renders a message for a response_url, which takes
 // mrkdwn text but not markdown_text.
 func (a *Adapter) responseURLPayload(m chat.PostableMessage) (map[string]any, error) {
-	if m.Card != nil || m.Native != nil {
+	switch b := m.Body.(type) {
+	case chat.MarkdownBody:
+		return map[string]any{"text": renderMrkdwn(markdown.Parse(string(b)), a.emoji)}, nil
+	case chat.ASTBody:
+		return map[string]any{"text": renderMrkdwn(b.Root, a.emoji)}, nil
+	default:
 		args, err := a.messageArgs(m)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any(args), nil
+		return map[string]any(args), err
 	}
-	switch {
-	case m.Markdown != "":
-		return map[string]any{"text": renderMrkdwn(markdown.Parse(m.Markdown), a.emoji)}, nil
-	case m.AST != nil:
-		return map[string]any{"text": renderMrkdwn(m.AST, a.emoji)}, nil
-	}
-	return map[string]any{"text": finalize(m.Text, a.emoji)}, nil
 }
 
 // resolveMentions turns bare @name mentions in a message's text into
 // Slack mentions of the users of that name the adapter has seen. A name
 // shared by several users resolves only if one of them is in the thread.
 func (a *Adapter) resolveMentions(ctx context.Context, threadID string, m chat.PostableMessage) (chat.PostableMessage, error) {
-	if m.Card != nil || m.AST != nil || m.Native != nil {
-		return m, nil
+	var text string
+	var err error
+	switch b := m.Body.(type) {
+	case chat.TextBody:
+		text, err = a.resolveNames(ctx, threadID, string(b), mapText)
+		m.Body = chat.TextBody(text)
+	case chat.MarkdownBody:
+		text, err = a.resolveNames(ctx, threadID, string(b), mapProse)
+		m.Body = chat.MarkdownBody(text)
+	default: // written in the platform's own mentions
 	}
-	replace := func(f func(mention, name string) string) {
-		if m.Markdown == "" {
-			m.Text = mention.ReplaceBare(m.Text, f)
-			return
-		}
-		m.Markdown = mapProse(m.Markdown, func(s string) string { return mention.ReplaceBare(s, f) })
+	return m, err
+}
+
+// resolveNames is resolveMentions for the parts of text that apply gives its
+// function: mapText or mapProse.
+func (a *Adapter) resolveNames(ctx context.Context, threadID, text string, apply func(text string, f func(string) string) string) (string, error) {
+	replace := func(f func(mention, name string) string) string {
+		return apply(text, func(s string) string { return mention.ReplaceBare(s, f) })
 	}
 	names := map[string][]string{}
 	replace(func(mention, name string) string {
@@ -481,17 +484,17 @@ func (a *Adapter) resolveMentions(ctx context.Context, threadID string, m chat.P
 		return mention
 	})
 	if len(names) == 0 {
-		return m, nil
+		return text, nil
 	}
 	host, err := a.hostOf()
 	if err != nil {
-		return m, err
+		return text, err
 	}
 	ambiguous := false
 	for name := range names {
 		ids, err := stringList(ctx, host.State(), "slack:user-by-name:"+cacheScope(ctx)+name)
 		if err != nil {
-			return m, err
+			return text, err
 		}
 		names[name] = ids
 		ambiguous = ambiguous || len(ids) > 1
@@ -499,10 +502,10 @@ func (a *Adapter) resolveMentions(ctx context.Context, threadID string, m chat.P
 	var participants []string
 	if ambiguous {
 		if participants, err = stringList(ctx, host.State(), "slack:thread-participants:"+threadID); err != nil {
-			return m, err
+			return text, err
 		}
 	}
-	replace(func(mention, name string) string {
+	return replace(func(mention, name string) string {
 		ids := names[strings.ToLower(name)]
 		if len(ids) > 1 {
 			var inThread []string
@@ -517,9 +520,11 @@ func (a *Adapter) resolveMentions(ctx context.Context, threadID string, m chat.P
 			return "<@" + ids[0] + ">"
 		}
 		return mention
-	})
-	return m, nil
+	}), nil
 }
+
+// mapText returns text with f applied to all of it.
+func mapText(text string, f func(string) string) string { return f(text) }
 
 // userIDPattern matches a Slack user ID, which needs no resolving.
 var userIDPattern = regexp.MustCompile(`^[UW][A-Z0-9]+$`)
@@ -699,7 +704,7 @@ func (r *postResponse) raw() map[string]any {
 }
 
 func hasContent(m chat.PostableMessage) bool {
-	return m.Text != "" || m.Markdown != "" || m.AST != nil || m.Card != nil || m.Native != nil
+	return m.Body != nil && m.Body != chat.Body(chat.TextBody(""))
 }
 
 func uploads(files []chat.FileUpload) []uploadFile {
@@ -711,7 +716,7 @@ func uploads(files []chat.FileUpload) []uploadFile {
 }
 
 // stringList reads a state list of JSON strings, without repeats.
-func stringList(ctx context.Context, s chat.StateStore, key string) ([]string, error) {
+func stringList(ctx context.Context, s chat.ListStore, key string) ([]string, error) {
 	raw, err := s.List(ctx, key)
 	if err != nil {
 		return nil, err

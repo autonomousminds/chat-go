@@ -88,7 +88,10 @@ type Store struct {
 	prefix string
 }
 
-var _ chat.StateStore = (*Store)(nil)
+var (
+	_ chat.StateStore    = (*Store)(nil)
+	_ chat.QueueRestorer = (*Store)(nil)
+)
 
 // New returns a Store that uses db. The caller keeps ownership of db and
 // closes it when done.
@@ -368,6 +371,32 @@ func (s *Store) Enqueue(ctx context.Context, id string, entry chat.QueueEntry, m
 		return tx.QueryRowContext(ctx, queueDepthQuery, s.prefix, id).Scan(&depth)
 	})
 	return depth, err
+}
+
+// RestoreQueue implements chat.QueueRestorer.
+func (s *Store) RestoreQueue(ctx context.Context, id string, entries []chat.QueueEntry) error {
+	return s.inTx(ctx, s.prefix+":queue:"+id, func(tx *sql.Tx) error {
+		// The sequence that numbers new entries starts at 1, so zero and
+		// below come before all of them.
+		var first int64
+		if err := tx.QueryRowContext(ctx, `
+			SELECT least(min(seq), 1) FROM chat_state_queues
+			WHERE key_prefix = $1 AND thread_id = $2`, s.prefix, id).Scan(&first); err != nil {
+			return err
+		}
+		for i, e := range entries {
+			data, err := json.Marshal(e)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO chat_state_queues (key_prefix, thread_id, seq, value, expires_at)
+				VALUES ($1, $2, $3, $4, $5)`, s.prefix, id, first-int64(len(entries)-i), string(data), e.ExpiresAt); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // Dequeue implements chat.StateStore.

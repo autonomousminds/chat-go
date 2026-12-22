@@ -293,6 +293,30 @@ func TestReactionIsDeliveredInItsThread(t *testing.T) {
 	}
 }
 
+func TestCustomEmojiReaction(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got []string
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
+		got = append(got, string(e.Emoji)+" "+e.RawEmoji)
+		return nil
+	})
+	var batch []any
+	for i, emoji := range []map[string]any{
+		{"name": "customEmojis/E1", "emojiName": ":party-parrot:"},
+		{"name": "customEmojis/E1"},
+	} {
+		batch = append(batch, map[string]any{"reaction": map[string]any{
+			"name":  "spaces/S1/messages/M1/reactions/R" + strconv.Itoa(i),
+			"user":  map[string]any{"name": "users/alice", "type": "HUMAN"},
+			"emoji": map[string]any{"customEmoji": emoji},
+		}})
+	}
+	b.mustServe(pushBody("google.workspace.chat.reaction.v1.batchCreated", map[string]any{"reactions": batch}))
+	if want := []string{"party-parrot :party-parrot:", "customEmojis/E1 customEmojis/E1"}; !slices.Equal(got, want) {
+		t.Errorf("reactions %q, want %q", got, want)
+	}
+}
+
 func TestBatchedWorkspaceEvents(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var messages, reactions []string
@@ -515,7 +539,7 @@ func TestCardWithoutATitleIsAccepted(t *testing.T) {
 		{ImageURL: "https://example.com/a.png"},
 		{Subtitle: "Both", ImageURL: "https://example.com/a.png"},
 	} {
-		if _, err := b.adapter.PostMessage(t.Context(), "gchat:spaces/S1", chat.PostableMessage{Card: c}); err != nil {
+		if _, err := b.adapter.PostMessage(t.Context(), "gchat:spaces/S1", chat.PostableMessage{Body: chat.CardBody{Card: c}}); err != nil {
 			t.Errorf("card %+v: %v", c, err)
 		}
 	}
@@ -524,8 +548,9 @@ func TestCardWithoutATitleIsAccepted(t *testing.T) {
 func TestCardHasFallbackText(t *testing.T) {
 	b := newTestBot(t, Config{})
 	thread := ThreadID{Space: "spaces/A"}.String()
-	m := chat.CardMessage(&card.Card{Title: "CI", Children: []card.Child{card.Text{Content: "**Build** failed"}}})
-	for _, want := range []string{"CI\nBuild failed", "CI is red"} {
+	c := &card.Card{Title: "CI", Children: []card.Child{card.Text{Content: "**Build** failed"}}}
+	for fallback, want := range map[string]string{"": "CI\nBuild failed", "CI is red": "CI is red"} {
+		m := chat.PostableMessage{Body: chat.CardBody{Card: c, FallbackText: fallback}}
 		if _, err := b.adapter.PostMessage(t.Context(), thread, m); err != nil {
 			t.Fatal(err)
 		}
@@ -533,7 +558,6 @@ func TestCardHasFallbackText(t *testing.T) {
 		if got := calls[len(calls)-1].JSON["fallbackText"]; got != want {
 			t.Errorf("fallbackText = %q, want %q", got, want)
 		}
-		m.FallbackText = "CI is red"
 	}
 }
 

@@ -194,7 +194,7 @@ func (a *Adapter) markRead(ctx context.Context, phoneNumberID, messageID string,
 
 // send sends a message, as a reply to replyTo when it is set.
 func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMessage, replyTo string) (*chat.SentMessage, error) {
-	if m.Native != nil {
+	if _, ok := m.Body.(chat.NativeBody); ok {
 		return nil, chat.NotSupported("whatsapp", "Native messages")
 	}
 	thread, err := outboundThread(threadID)
@@ -205,8 +205,8 @@ func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMess
 	if len(m.Files) > 0 || len(m.Attachments) > 0 {
 		return a.sendWithMedia(ctx, thread, to, m, replyTo)
 	}
-	if m.Card != nil {
-		interactive, text := renderCard(m.Card, CardOptions{Emoji: a.unicodeEmoji})
+	if b, ok := m.Body.(chat.CardBody); ok {
+		interactive, text := renderCard(b.Card, CardOptions{Emoji: a.unicodeEmoji})
 		if interactive != nil {
 			return a.sendInteractive(ctx, thread, to, replyTo, interactive)
 		}
@@ -222,10 +222,10 @@ func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMess
 func (a *Adapter) sendWithMedia(ctx context.Context, thread ThreadID, to recipient, m chat.PostableMessage, replyTo string) (*chat.SentMessage, error) {
 	var text string
 	var interactive *Interactive
-	if m.Card != nil {
+	if b, ok := m.Body.(chat.CardBody); ok {
 		// A card captioning media stays text: a call-to-action message would
 		// be a second send without the caption.
-		interactive, text = renderCard(m.Card, CardOptions{NoCTAURL: true, Emoji: a.unicodeEmoji})
+		interactive, text = renderCard(b.Card, CardOptions{NoCTAURL: true, Emoji: a.unicodeEmoji})
 	} else {
 		text = a.unicodeEmoji(a.renderText(m))
 	}
@@ -380,15 +380,16 @@ func SplitText(text string) []string { return wamarkup.Split(text, maxTextLength
 
 // renderText renders the text of m in WhatsApp markup.
 func (a *Adapter) renderText(m chat.PostableMessage) string {
-	switch {
-	case m.Text != "":
-		return m.Text
-	case m.Markdown != "":
-		return RenderMarkdown(markdown.Parse(m.Markdown))
-	case m.AST != nil:
-		return RenderMarkdown(m.AST)
+	switch b := m.Body.(type) {
+	case chat.TextBody:
+		return string(b)
+	case chat.MarkdownBody:
+		return RenderMarkdown(markdown.Parse(string(b)))
+	case chat.ASTBody:
+		return RenderMarkdown(b.Root)
+	default: // not text
+		return ""
 	}
-	return ""
 }
 
 func (a *Adapter) unicodeEmoji(s string) string {

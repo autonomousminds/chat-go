@@ -1,6 +1,7 @@
 package gchat
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -85,7 +86,7 @@ func (a *Adapter) create(ctx context.Context, t ThreadID, threadID string, body 
 // threadNamePattern matches a thread's resource name.
 var threadNamePattern = regexp.MustCompile(`^spaces/[A-Za-z0-9_-]+/threads/[A-Za-z0-9_-]+$`)
 
-// EditMessage implements chat.Adapter. Text replaces a card and a card
+// EditMessage implements chat.MessageEditor. Text replaces a card and a card
 // replaces text.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	if _, err := checkMessageInSpace(threadID, messageID); err != nil {
@@ -109,7 +110,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	return &chat.SentMessage{ID: updated.Name, ThreadID: threadID, Raw: &updated}, nil
 }
 
-// DeleteMessage implements chat.Adapter.
+// DeleteMessage implements chat.MessageDeleter.
 func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string) error {
 	if _, err := checkMessageInSpace(threadID, messageID); err != nil {
 		return err
@@ -117,7 +118,7 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string)
 	return a.call(ctx, asBot, "spaces.messages.delete", http.MethodDelete, a.api, resourcePath(messageID), nil, nil, nil)
 }
 
-// AddReaction implements chat.Adapter.
+// AddReaction implements chat.Reactor.
 func (a *Adapter) AddReaction(ctx context.Context, threadID, messageID string, e chat.Emoji) error {
 	if _, err := checkMessageInSpace(threadID, messageID); err != nil {
 		return err
@@ -126,7 +127,7 @@ func (a *Adapter) AddReaction(ctx context.Context, threadID, messageID string, e
 	return a.call(ctx, asBot, "spaces.messages.reactions.create", http.MethodPost, a.api, resourcePath(messageID)+"/reactions", nil, body, nil)
 }
 
-// RemoveReaction implements chat.Adapter. Google Chat deletes a reaction by
+// RemoveReaction implements chat.Reactor. Google Chat deletes a reaction by
 // its name, so the message's reactions are listed to find it; removing a
 // reaction that is not there does nothing.
 func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string, e chat.Emoji) error {
@@ -155,10 +156,6 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string
 		query.Set("pageToken", list.NextPageToken)
 	}
 }
-
-// StartTyping implements chat.Adapter. Google Chat has no typing indicator
-// for apps, so it does nothing.
-func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error { return nil }
 
 // OpenDM implements chat.DMOpener for a user, "users/{id}". It finds the
 // app's direct message with the user. When there is none yet, it sets one
@@ -203,25 +200,23 @@ func (a *Adapter) messageBody(m chat.PostableMessage) (*Message, error) {
 	if len(m.Files) > 0 || len(m.Attachments) > 0 {
 		return nil, chat.NotSupported("gchat", "files and attachments")
 	}
-	switch {
-	case m.Native != nil:
-		cards, ok := m.Native.([]CardV2)
-		if !ok {
-			return nil, fmt.Errorf("gchat: a Native message is %T, not []gchat.CardV2: %w", m.Native, chat.ErrNotSupported)
-		}
-		return &Message{CardsV2: cards, FallbackText: m.FallbackText}, nil
-	case m.Card != nil:
-		c := RenderCard(m.Card, CardOptions{CardID: newCardID(), EndpointURL: a.buttonEndpoint(), Emoji: a.emoji})
-		return &Message{CardsV2: []CardV2{c}, FallbackText: firstNonEmpty(m.FallbackText, markdown.PlainText(markdown.Parse(CardText(m.Card, a.emoji))))}, nil
-	}
 	var text string
-	switch {
-	case m.Markdown != "":
-		text = RenderMarkdown(markdown.Parse(m.Markdown))
-	case m.AST != nil:
-		text = RenderMarkdown(m.AST)
-	default:
-		text = m.Text
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
+		cards, ok := b.Message.([]CardV2)
+		if !ok {
+			return nil, fmt.Errorf("gchat: a Native message is %T, not []gchat.CardV2: %w", b.Message, chat.ErrNotSupported)
+		}
+		return &Message{CardsV2: cards, FallbackText: b.FallbackText}, nil
+	case chat.CardBody:
+		c := RenderCard(b.Card, CardOptions{CardID: newCardID(), EndpointURL: a.buttonEndpoint(), Emoji: a.emoji})
+		return &Message{CardsV2: []CardV2{c}, FallbackText: cmp.Or(b.FallbackText, markdown.PlainText(markdown.Parse(CardText(b.Card, a.emoji))))}, nil
+	case chat.MarkdownBody:
+		text = RenderMarkdown(markdown.Parse(string(b)))
+	case chat.ASTBody:
+		text = RenderMarkdown(b.Root)
+	case chat.TextBody:
+		text = string(b)
 	}
 	return &Message{Text: chat.ReplaceEmojiPlaceholders(text, a.emoji.Unicode)}, nil
 }

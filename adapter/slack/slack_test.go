@@ -67,7 +67,7 @@ func TestMentionRepliesInThread(t *testing.T) {
 	b.chat.OnMention(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
 		got = m
 		team, _ = TeamFrom(ctx)
-		_, err := th.Post(ctx, chat.PostableMessage{Markdown: "Hi **there**"})
+		_, err := th.Post(ctx, chat.PostableMessage{Body: chat.MarkdownBody("Hi **there**")})
 		return err
 	})
 	event := mentionEvent("Ev1", "<@UBOT> hello")
@@ -156,8 +156,11 @@ func TestStreamAppendsToANativeStream(t *testing.T) {
 	b := newTestBot(t, Config{})
 	text := strings.Repeat("Streaming words go here. ", 30) + "\n\nThe end."
 	sent, err := b.adapter.Stream(t.Context(), "slack:C1:1700000000.000100", words(text), chat.StreamOptions{
-		RecipientUserID: "U1", RecipientTeamID: "T0", FeedbackButtons: true,
-		EndWith: []Block{{"type": "context", "elements": []any{map[string]any{"type": "mrkdwn", "text": "AI answer"}}}},
+		FeedbackButtons: true,
+		Platform: StreamOptions{
+			RecipientUserID: "U1", RecipientTeamID: "T0",
+			EndWith: []Block{{"type": "context", "elements": []any{map[string]any{"type": "mrkdwn", "text": "AI answer"}}}},
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -181,13 +184,24 @@ func TestStreamAppendsToANativeStream(t *testing.T) {
 	}
 }
 
-func TestStreamRefusesForeignEndBlocks(t *testing.T) {
+// A stream in a channel is for the author of the message it answers, whatever
+// context the handler streams under and whatever other platforms are told.
+func TestStreamIsForTheAuthorOfTheMessage(t *testing.T) {
 	b := newTestBot(t, Config{})
-	_, err := b.adapter.Stream(t.Context(), "slack:C1:1700000000.000100", words("hi"), chat.StreamOptions{RecipientUserID: "U1", RecipientTeamID: "T0", EndWith: "nope"})
-	if !errors.Is(err, chat.ErrNotSupported) || len(b.api.callsTo("chat.startStream")) != 0 {
-		t.Errorf("err = %v", err)
+	b.chat.OnMention(func(_ context.Context, th *chat.Thread, _ *chat.Message) error {
+		_, err := th.Stream(context.Background(), words("hi"), chat.StreamOptions{Platform: otherOptions{}})
+		return err
+	})
+	b.mustServe(b.signedJSON(eventJSON("Ev1", `{"type":"app_mention","user":"U1","team":"T0","channel":"C1","ts":"1.1","text":"<@UBOT> hi"}`)))
+	starts := b.api.callsTo("chat.startStream")
+	if len(starts) != 1 || starts[0].Args.Get("recipient_user_id") != "U1" {
+		t.Errorf("startStream calls = %v, want one for U1", starts)
 	}
 }
+
+type otherOptions struct{}
+
+func (otherOptions) PlatformOptions() {}
 
 func TestStreamSendsTasksAsChunks(t *testing.T) {
 	b := newTestBot(t, Config{})
@@ -395,7 +409,7 @@ func TestStreamResolvesAMentionSplitAcrossChunks(t *testing.T) {
 	chunks := func(yield func(chat.StreamChunk, error) bool) {
 		_ = yield(chat.TextChunk("Thanks @al"), nil) && yield(chat.TextChunk("ice for this"), nil)
 	}
-	if _, err := b.adapter.Stream(t.Context(), "slack:C1:1700000000.000100", chunks, chat.StreamOptions{RecipientUserID: "U1", RecipientTeamID: "T0"}); err != nil {
+	if _, err := b.adapter.Stream(t.Context(), "slack:C1:1700000000.000100", chunks, chat.StreamOptions{Platform: StreamOptions{RecipientUserID: "U1", RecipientTeamID: "T0"}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := b.api.streamedText(); got != "Thanks <@U1> for this" {

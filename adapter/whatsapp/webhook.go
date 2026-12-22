@@ -10,12 +10,12 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"slices"
 	"strconv"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/callback"
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/internal/wamarkup"
 )
@@ -51,9 +51,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestSize))
-	if err != nil {
-		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+	body, ok := httpbody.Read(w, r, maxRequestSize)
+	if !ok {
 		return
 	}
 	if !meta.VerifySignature(body, r.Header.Get("X-Hub-Signature-256"), a.cfg.AppSecret) {
@@ -66,28 +65,33 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return
 	}
-	a.dispatch(ctx, host, &payload)
+	if err := a.dispatch(ctx, host, &payload); err != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	_, _ = io.WriteString(w, "ok") // the status is sent; a failed write has no one to tell
 }
 
 // dispatch hands the changes of a webhook to the Chat, and the delivery
-// statuses to Config.OnStatus in the background.
-func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p *webhookPayload) {
+// statuses to Config.OnStatus in the background. When it returns an error,
+// WhatsApp should send the whole webhook again.
+func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p *webhookPayload) error {
 	type statusUpdate struct {
 		phoneNumberID string
 		status        Status
 	}
 	var statuses []statusUpdate
+	var failed error
 	for _, entry := range p.Entry {
 		for _, change := range entry.Changes {
 			v := &change.Value
 			phoneNumberID := v.Metadata.PhoneNumberID
 			switch change.Field {
 			case "user_id_update":
-				a.applyUserIDUpdates(ctx, host, phoneNumberID, v.UserIDUpdate)
+				failed = errors.Join(failed, a.applyUserIDUpdates(ctx, host, phoneNumberID, v.UserIDUpdate))
 			case "messages":
 				for i := range v.Messages {
-					a.receive(ctx, host, phoneNumberID, &v.Messages[i], findContact(v, &v.Messages[i]))
+					failed = errors.Join(failed, a.receive(ctx, host, phoneNumberID, &v.Messages[i], findContact(v, &v.Messages[i])))
 				}
 				for _, s := range v.Statuses {
 					statuses = append(statuses, statusUpdate{phoneNumberID, s})
@@ -95,8 +99,11 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p *webhookPayloa
 			}
 		}
 	}
+	if failed != nil {
+		return failed // with the statuses, which come again too
+	}
 	if len(statuses) == 0 || a.cfg.OnStatus == nil {
-		return
+		return nil
 	}
 	host.Go(ctx, func(ctx context.Context) error {
 		var errs []error
@@ -107,18 +114,19 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p *webhookPayloa
 		}
 		return errors.Join(errs...)
 	})
+	return nil
 }
 
 // receive delivers one inbound message: a reaction, a button press or a
 // message.
-func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID string, in *InboundMessage, contact *Contact) {
+func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID string, in *InboundMessage, contact *Contact) error {
 	user, ok := a.resolve(ctx, host, phoneNumberID, in, contact)
 	if !ok {
 		host.Logger().WarnContext(ctx, "whatsapp: message has no user identifier", "messageId", in.ID)
-		return
+		return nil
 	}
 	if in.Type == "system" {
-		return // resolve has linked the user's new identifiers
+		return nil // resolve has linked the user's new identifiers
 	}
 	threadID := ThreadID{PhoneNumberID: phoneNumberID, UserID: user.userID}.String()
 	author := a.author(user, contact)
@@ -126,7 +134,7 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 	switch {
 	case in.Type == "reaction" && in.Reaction != nil:
 		added := in.Reaction.Emoji != ""
-		host.ProcessReaction(ctx, chat.ReactionEvent{
+		return host.ProcessReaction(ctx, chat.ReactionEvent{
 			Adapter:    a,
 			ThreadID:   threadID,
 			MessageID:  in.Reaction.MessageID,
@@ -137,7 +145,6 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 			Raw:        in,
 			DeliveryID: in.ID + ":" + in.Reaction.Emoji,
 		})
-		return
 	case in.Type == "interactive" && in.Interactive != nil:
 		var data, title string
 		switch {
@@ -146,33 +153,31 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 		case in.Interactive.ListReply != nil:
 			data, title = in.Interactive.ListReply.ID, in.Interactive.ListReply.Title
 		default:
-			return
+			return nil
 		}
 		actionID, value, ok := callback.Decode(data, "whatsapp_callback")
 		if !ok {
 			value = title
 		}
 		a.rememberPress(ctx, host, in)
-		host.ProcessAction(ctx, chat.ActionEvent{
+		return host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: repliedTo(in),
 			ActionID: actionID, Value: value, User: author, Raw: in, DeliveryID: in.ID,
 		})
-		return
 	case in.Type == "button" && in.Button != nil:
 		a.rememberPress(ctx, host, in)
-		host.ProcessAction(ctx, chat.ActionEvent{
+		return host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: repliedTo(in),
 			ActionID: in.Button.Payload, Value: in.Button.Text, User: author, Raw: in, DeliveryID: in.ID,
 		})
-		return
 	}
 
 	text, ok := messageText(in)
 	if !ok {
 		host.Logger().DebugContext(ctx, "whatsapp: ignoring unsupported message", "type", in.Type, "messageId", in.ID)
-		return
+		return nil
 	}
-	host.ProcessMessage(ctx, a, threadID, &chat.Message{
+	return host.ProcessMessage(ctx, a, threadID, &chat.Message{
 		ID:          in.ID,
 		ThreadID:    threadID,
 		Text:        wamarkup.PlainText(text),
@@ -376,7 +381,8 @@ func (a *Adapter) resolve(ctx context.Context, host chat.Host, phoneNumberID str
 // number change rotated their business-scoped user ID.
 //
 // See https://developers.facebook.com/documentation/business-messaging/whatsapp/business-scoped-user-ids
-func (a *Adapter) applyUserIDUpdates(ctx context.Context, host chat.Host, phoneNumberID string, updates []userIDUpdate) {
+func (a *Adapter) applyUserIDUpdates(ctx context.Context, host chat.Host, phoneNumberID string, updates []userIDUpdate) error {
+	var errs []error
 	for _, up := range updates {
 		ids := nonEmpty(up.UserID.Previous, up.ParentUserID.Previous, up.UserID.Current, up.ParentUserID.Current, up.WaID)
 		if len(ids) == 0 {
@@ -389,8 +395,10 @@ func (a *Adapter) applyUserIDUpdates(ctx context.Context, host chat.Host, phoneN
 		})
 		if err != nil {
 			host.Logger().WarnContext(ctx, "whatsapp: applying user ID update", "error", err)
+			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // link finds the canonical user of a set of equivalent identifiers, the
@@ -404,62 +412,35 @@ func (a *Adapter) applyUserIDUpdates(ctx context.Context, host chat.Host, phoneN
 // own, keyed by their business-scoped user ID when they have one.
 func (a *Adapter) link(ctx context.Context, s chat.StateStore, phoneNumberID string, ids []string, fallback, retire string, merge func(route) route) (identity, error) {
 	aliases := make([]string, len(ids))
-	userID := ""
 	for i, id := range ids {
-		raw, err := s.Get(ctx, identityKey("alias", phoneNumberID, id))
-		if err != nil {
+		if err := getJSON(ctx, s, identityKey("alias", phoneNumberID, id), &aliases[i]); err != nil {
 			return identity{}, err
-		}
-		if raw != nil {
-			if err := json.Unmarshal(raw, &aliases[i]); err != nil {
-				return identity{}, fmt.Errorf("whatsapp: decoding alias of %s: %w", id, err)
-			}
-		}
-		if userID == "" {
-			userID = aliases[i]
 		}
 	}
-	claimed := false // fallback is a retired number taken by a new user
+	userID, claimed := cmp.Or(aliases...), false
 	if userID == "" {
-		userID = fallback
-		retired, err := s.Get(ctx, identityKey("retired", phoneNumberID, fallback))
-		if err != nil {
+		var err error
+		if userID, claimed, err = newUserID(ctx, s, phoneNumberID, ids, fallback); err != nil {
 			return identity{}, err
-		}
-		if retired != nil {
-			claimed = true
-			userID = fallback + "~" + rand.Text()[:8]
-			if i := slices.IndexFunc(ids, func(id string) bool { return id != fallback }); i >= 0 {
-				userID = ids[i]
-			}
 		}
 	}
 
 	routeKey := identityKey("route", phoneNumberID, userID)
 	var old route
-	raw, err := s.Get(ctx, routeKey)
-	if err != nil {
+	if err := getJSON(ctx, s, routeKey, &old); err != nil {
 		return identity{}, err
-	}
-	if raw != nil {
-		if err := json.Unmarshal(raw, &old); err != nil {
-			return identity{}, fmt.Errorf("whatsapp: decoding route of %s: %w", userID, err)
-		}
 	}
 	updated := merge(old)
 	if old.Phone != "" && old.Phone != updated.Phone {
 		retire = old.Phone
 	}
 
-	alias, _ := json.Marshal(userID) // a string always marshals
 	for i, id := range ids {
-		if id == retire {
+		if id == retire || aliases[i] == userID {
 			continue
 		}
-		if aliases[i] != userID {
-			if err := s.Set(ctx, identityKey("alias", phoneNumberID, id), alias, 0); err != nil {
-				return identity{}, err
-			}
+		if err := setJSON(ctx, s, identityKey("alias", phoneNumberID, id), userID); err != nil {
+			return identity{}, err
 		}
 	}
 	if claimed {
@@ -472,17 +453,54 @@ func (a *Adapter) link(ctx context.Context, s chat.StateStore, phoneNumberID str
 		if err := s.Delete(ctx, identityKey("alias", phoneNumberID, retire)); err != nil {
 			return identity{}, err
 		}
-		if err := s.Set(ctx, identityKey("retired", phoneNumberID, retire), json.RawMessage("true"), 0); err != nil {
+		if err := setJSON(ctx, s, identityKey("retired", phoneNumberID, retire), true); err != nil {
 			return identity{}, err
 		}
 	}
 	if updated != old {
-		data, _ := json.Marshal(updated) // strings always marshal
-		if err := s.Set(ctx, routeKey, data, 0); err != nil {
+		if err := setJSON(ctx, s, routeKey, updated); err != nil {
 			return identity{}, err
 		}
 	}
 	return identity{bsuid: updated.BSUID, parent: updated.Parent, phone: updated.Phone, userID: userID}, nil
+}
+
+// newUserID returns the canonical ID of a user whom none of ids leads to yet:
+// fallback, unless that is a retired number. A retired number is claimed, and
+// its new user gets another of ids or else an ID made for them.
+func newUserID(ctx context.Context, s chat.StateStore, phoneNumberID string, ids []string, fallback string) (userID string, claimed bool, err error) {
+	retired, err := s.Get(ctx, identityKey("retired", phoneNumberID, fallback))
+	if err != nil || retired == nil {
+		return fallback, false, err
+	}
+	for _, id := range ids {
+		if id != fallback {
+			return id, true, nil
+		}
+	}
+	return fallback + "~" + rand.Text()[:8], true, nil
+}
+
+// getJSON decodes the value at key into v, which it leaves alone when there is
+// none.
+func getJSON(ctx context.Context, s chat.ValueStore, key string, v any) error {
+	raw, err := s.Get(ctx, key)
+	if err != nil || raw == nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		return fmt.Errorf("whatsapp: decoding %s: %w", key, err)
+	}
+	return nil
+}
+
+// setJSON stores v at key until it is deleted.
+func setJSON(ctx context.Context, s chat.ValueStore, key string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("whatsapp: encoding %s: %w", key, err)
+	}
+	return s.Set(ctx, key, raw, 0)
 }
 
 // recipient is whom a message goes to: a phone number, a business-scoped
@@ -500,11 +518,8 @@ var bsuidPattern = regexp.MustCompile(`^[A-Z]{2}\.(?:ENT\.)?[A-Za-z0-9]{1,128}$`
 // the route is logged and the thread's user ID used.
 func (a *Adapter) recipientOf(ctx context.Context, t ThreadID) recipient {
 	if host, err := a.hostOf(); err == nil {
-		raw, err := host.State().Get(ctx, identityKey("route", t.PhoneNumberID, t.UserID))
 		var r route
-		if err == nil && raw != nil {
-			err = json.Unmarshal(raw, &r)
-		}
+		err := getJSON(ctx, host.State(), identityKey("route", t.PhoneNumberID, t.UserID), &r)
 		if err != nil {
 			host.Logger().WarnContext(ctx, "whatsapp: reading recipient", "threadId", t.String(), "error", err)
 		} else if r.Phone != "" || r.BSUID != "" || r.Parent != "" {

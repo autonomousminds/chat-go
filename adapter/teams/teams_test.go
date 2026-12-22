@@ -100,7 +100,7 @@ func TestMessageRepliesInConversation(t *testing.T) {
 	var got *chat.Message
 	b.chat.OnMention(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
 		got = m
-		_, err := th.Post(ctx, chat.PostableMessage{Markdown: "Hi **there** {{emoji:wave}}", AIGenerated: true})
+		_, err := th.Post(ctx, chat.PostableMessage{Body: chat.MarkdownBody("Hi **there** {{emoji:wave}}"), AIGenerated: true})
 		return err
 	})
 	b.mustServe(b.activity(messageActivity("<at>Bot</at> hello <b>world</b>")))
@@ -234,7 +234,7 @@ func TestQuestionCardWithCheckboxes(t *testing.T) {
 func TestNativeAdaptiveCard(t *testing.T) {
 	b := newTestBot(t, Config{})
 	ac := Object{"type": "AdaptiveCard", "version": "1.5", "body": []Object{{"type": "TextBlock", "text": "raw card"}}}
-	if _, err := b.adapter.PostMessage(t.Context(), ThreadID{ConversationID: "a:1xyz", ServiceURL: b.api.srv.URL, ConversationType: Personal}.String(), chat.PostableMessage{Native: ac, FallbackText: "raw", Attachments: []chat.Attachment{{URL: "https://example.com/report.pdf", Name: "report.pdf"}}}); err != nil {
+	if _, err := b.adapter.PostMessage(t.Context(), ThreadID{ConversationID: "a:1xyz", ServiceURL: b.api.srv.URL, ConversationType: Personal}.String(), chat.PostableMessage{Body: chat.NativeBody{Message: ac, FallbackText: "raw"}, Attachments: []chat.Attachment{{URL: "https://example.com/report.pdf", Name: "report.pdf"}}}); err != nil {
 		t.Fatal(err)
 	}
 	all := b.api.all()
@@ -798,7 +798,7 @@ func TestReceivedAttachmentIsSentInline(t *testing.T) {
 		return func(context.Context) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(data)), nil }
 	}
 	image := chat.Attachment{Type: chat.AttachmentImage, MIMEType: "image/*", Name: "a.png", URL: "https://smba.trafficmanager.net/x", Fetch: fetch(pngImage(t, 1, 1))}
-	sent, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.PostableMessage{Text: "see", Attachments: []chat.Attachment{image}})
+	sent, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.PostableMessage{Body: chat.TextBody("see"), Attachments: []chat.Attachment{image}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -806,7 +806,7 @@ func TestReceivedAttachmentIsSentInline(t *testing.T) {
 	if got := mustJSON(t, body["attachments"]); !strings.Contains(got, `"contentUrl":"data:image/png;base64,iVBORw0KGgo`) || strings.Contains(got, "smba") {
 		t.Errorf("attachments = %s, want the bytes inline", got)
 	}
-	if _, err := b.adapter.EditMessage(t.Context(), b.personalThread(), sent.ID, chat.PostableMessage{Text: "seen", Attachments: []chat.Attachment{image}}); err != nil {
+	if _, err := b.adapter.EditMessage(t.Context(), b.personalThread(), sent.ID, chat.PostableMessage{Body: chat.TextBody("seen"), Attachments: []chat.Attachment{image}}); err != nil {
 		t.Errorf("edit: %v", err)
 	}
 	if got := mustJSON(t, b.api.all()[1].Body["attachments"]); !strings.Contains(got, "data:image/png") {
@@ -842,7 +842,7 @@ func TestFilesMustBeImagesTeamsTakesInline(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			b := newTestBot(t, Config{})
-			m := chat.PostableMessage{Text: "see", Files: []chat.FileUpload{tt.file}}
+			m := chat.PostableMessage{Body: chat.TextBody("see"), Files: []chat.FileUpload{tt.file}}
 			_, postErr := b.adapter.PostMessage(t.Context(), b.personalThread(), m)
 			_, editErr := b.adapter.EditMessage(t.Context(), b.personalThread(), "act-1", m)
 			calls := b.api.all()
