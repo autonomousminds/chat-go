@@ -146,8 +146,8 @@ Twilio, not yet ported or different on purpose:
   sends them standard Markdown.
 - Each WhatsApp message holds one media file, and text goes with it only
   when it is an image, since WhatsApp drops the text of other media.
-- Rich cards keep their attachments, tables, links and every row of buttons,
-  and a template deleted from the account is made again.
+- Rich cards keep their title, attachments, images, tables, links and every
+  row of buttons, and a template deleted from the account is made again.
 - A card sent as text lists the URLs of its link buttons, and keeps stars
   that are not emphasis.
 - A webhook signature is accepted for the URL with and without its port, as

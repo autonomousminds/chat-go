@@ -445,6 +445,43 @@ func TestDeletedTemplateIsMadeAgain(t *testing.T) {
 	}
 }
 
+func TestCardsLoseNothing(t *testing.T) {
+	image := card.Image{URL: "https://x.dev/b.png", Alt: "Chart"}
+	var manyLinks card.Actions
+	for i := range 12 {
+		manyLinks = append(manyLinks, card.LinkButton{Label: fmt.Sprint("L", i), URL: fmt.Sprint("https://x.dev/", i)})
+	}
+	docs := card.Actions{card.LinkButton{Label: "Docs", URL: "https://x.dev"}}
+	tests := []struct {
+		name, kind string
+		card       *card.Card
+		want       string // body of the template
+	}{
+		{"title, image and text of a link card", "twilio/call-to-action",
+			&card.Card{Title: "Order", ImageURL: "https://x.dev/a.png", Children: []card.Child{card.Text{Content: "Shipped"}, image, docs}},
+			"Order\nhttps://x.dev/a.png\nShipped\nChart: https://x.dev/b.png"},
+		{"links there is no room for", "twilio/card",
+			&card.Card{Title: "Pick", Children: []card.Child{card.Section{image}, card.Actions{card.Button{ID: "a", Label: "A"}}, manyLinks}},
+			"Chart: https://x.dev/b.png\nL10: https://x.dev/10\nL11: https://x.dev/11"},
+	}
+	for _, tt := range tests {
+		data, err := json.Marshal(RenderRichCard(tt.card).Types[tt.kind])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ Body string }
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Body != tt.want {
+			t.Errorf("%s: body = %q, want %q", tt.name, got.Body, tt.want)
+		}
+	}
+	if got, want := CardText(tests[0].card), "Order\nhttps://x.dev/a.png\nShipped\nChart: https://x.dev/b.png\nDocs: https://x.dev"; got != want {
+		t.Errorf("CardText = %q, want %q", got, want)
+	}
+}
+
 func TestCardText(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"**Bold** and *soft*, ***both***", "Bold and soft, both"},

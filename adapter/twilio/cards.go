@@ -2,6 +2,7 @@ package twilio
 
 import (
 	"cmp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -24,8 +25,8 @@ const (
 const emptyCardText = "Message from bot"
 
 // CardText renders a card as plain text, for SMS and senders without RCS:
-// its title, subtitle and text, without formatting, and the URLs of its link
-// buttons. Other buttons cannot be pressed in a text and are left out.
+// its title, subtitle and text, without formatting, and the URLs of its
+// images and link buttons. Other buttons cannot be pressed in a text and are left out.
 func CardText(c *card.Card) string {
 	var parts []string
 	if c.Title != "" {
@@ -34,10 +35,13 @@ func CardText(c *card.Card) string {
 	if c.Subtitle != "" {
 		parts = append(parts, c.Subtitle)
 	}
+	if c.ImageURL != "" {
+		parts = append(parts, c.ImageURL)
+	}
 	for _, child := range c.Children {
 		if _, ok := child.(card.Divider); ok {
 			parts = append(parts, "---")
-		} else if t := card.ChildFallbackText(child); t != "" {
+		} else if t := childText(child); t != "" {
 			parts = append(parts, t)
 		}
 	}
@@ -46,7 +50,7 @@ func CardText(c *card.Card) string {
 		if text != "" {
 			text += "\n"
 		}
-		text += l.Label + ": " + l.URL
+		text += linkLine(l)
 	}
 	return text
 }
@@ -98,7 +102,8 @@ type (
 // Buttons become quick replies ("twilio/quick-reply"), or a rich card
 // ("twilio/card") when the card has a title or image or mixes in link
 // buttons; link buttons alone become a call-to-action ("twilio/call-to-
-// action") with at most two links, the rest listed in the body.
+// action") with at most two links. Links there is no room for are listed in
+// the body.
 func RenderRichCard(c *card.Card) *Content {
 	all := actions(c.Children)
 	links := links(all)
@@ -116,21 +121,22 @@ func RenderRichCard(c *card.Card) *Content {
 
 	switch {
 	case len(buttons) > 0 && (c.ImageURL != "" || c.Title != "" || len(links) > 0):
+		shown := links[:min(len(links), maxQuickReplies-len(buttons))]
 		var acts []contentAction
 		for _, b := range buttons {
 			acts = append(acts, quickReply(b))
 		}
-		for _, l := range links {
-			acts = append(acts, contentAction{Title: utf16.Truncate(l.Label, maxButtonTitle), Type: "URL", URL: l.URL})
+		for _, l := range shown {
+			acts = append(acts, urlAction(l))
 		}
-		body := bodyText(c)
+		body := joinNonEmpty(bodyText(c), linkLines(links[len(shown):]))
 		if utf16.Len(c.Title) > maxCardTitle {
-			body = strings.TrimSuffix(c.Title+"\n"+body, "\n") // the title is cut
+			body = joinNonEmpty(c.Title, body) // the title is cut
 		}
 		rc := cardContent{
 			Title:   utf16.Truncate(cmp.Or(c.Title, "Menu"), maxCardTitle),
 			Body:    cmp.Or(body, " "),
-			Actions: acts[:min(len(acts), maxQuickReplies)],
+			Actions: acts,
 		}
 		if c.ImageURL != "" {
 			rc.Media = []string{c.ImageURL}
@@ -142,26 +148,27 @@ func RenderRichCard(c *card.Card) *Content {
 			acts[i] = quickReply(b)
 		}
 		return content("twilio/quick-reply", quickReplyContent{
-			Body:    cmp.Or(bodyText(c), c.Title, "Choose an option"),
+			Body:    cmp.Or(bodyText(c), "Choose an option"),
 			Actions: acts,
 		})
 	case len(links) > 0:
 		shown := links[:min(len(links), maxCTAButtons)]
-		lines := []string{cmp.Or(bodyText(c), c.Title, "See link")}
-		for _, l := range links[len(shown):] {
-			lines = append(lines, l.Label+": "+l.URL)
-		}
+		text := cmp.Or(joinNonEmpty(c.Title, c.ImageURL, bodyText(c)), "See link")
 		acts := make([]contentAction, len(shown))
 		for i, l := range shown {
-			acts[i] = contentAction{Title: utf16.Truncate(l.Label, maxButtonTitle), Type: "URL", URL: l.URL}
+			acts[i] = urlAction(l)
 		}
-		return content("twilio/call-to-action", callToActionContent{Body: strings.Join(lines, "\n"), Actions: acts})
+		return content("twilio/call-to-action", callToActionContent{Body: joinNonEmpty(text, linkLines(links[len(shown):])), Actions: acts})
 	}
 	return nil
 }
 
 func quickReply(b card.Button) contentAction {
 	return contentAction{ID: callback.Encode(b.ID, b.Value), Title: utf16.Truncate(b.Label, maxButtonTitle), Type: "quick_reply"}
+}
+
+func urlAction(l card.LinkButton) contentAction {
+	return contentAction{Title: utf16.Truncate(l.Label, maxButtonTitle), Type: "URL", URL: l.URL}
 }
 
 // smsText is a card's text, never empty.
@@ -174,11 +181,45 @@ func bodyText(c *card.Card) string {
 		parts = append(parts, c.Subtitle)
 	}
 	for _, child := range c.Children {
-		if t := card.ChildFallbackText(child); t != "" {
+		if t := childText(child); t != "" {
 			parts = append(parts, t)
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// childText is the text of an element, with images as their URLs.
+func childText(child card.Child) string {
+	switch c := child.(type) {
+	case card.Image:
+		if c.Alt != "" {
+			return c.Alt + ": " + c.URL
+		}
+		return c.URL
+	case card.Section:
+		parts := make([]string, len(c))
+		for i, sc := range c {
+			parts[i] = childText(sc)
+		}
+		return joinNonEmpty(parts...)
+	}
+	return card.ChildFallbackText(child)
+}
+
+// linkLines lists links, one to a line.
+func linkLines(links []card.LinkButton) string {
+	lines := make([]string, len(links))
+	for i, l := range links {
+		lines[i] = linkLine(l)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func linkLine(l card.LinkButton) string { return l.Label + ": " + l.URL }
+
+// joinNonEmpty puts each part that is not empty on a line of its own.
+func joinNonEmpty(parts ...string) string {
+	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), "\n")
 }
 
 // actions returns the actions of all rows, in order.
