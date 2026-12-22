@@ -407,7 +407,7 @@ func TestEveryKindOfPostClearsTheTypingIndicator(t *testing.T) {
 			return err
 		},
 		"ephemeral": func(th *chat.Thread) error {
-			_, _, err := th.PostEphemeral(t.Context(), "U1", chat.Text("hi"), false)
+			_, err := th.PostEphemeral(t.Context(), "U1", chat.Text("hi"), chat.EphemeralOptions{})
 			return err
 		},
 	} {
@@ -416,7 +416,7 @@ func TestEveryKindOfPostClearsTheTypingIndicator(t *testing.T) {
 		if err := errors.Join(th.StartTyping(t.Context(), ""), post(th)); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(a.calls, "stop typing test:C1:T1 active") {
+		if !slices.Contains(a.calls, "stop typing test:C1:T1") {
 			t.Errorf("%s: calls = %q, want the indicator cleared", name, a.calls)
 		}
 	}
@@ -456,7 +456,7 @@ func TestInvalidMessagesAreRefused(t *testing.T) {
 		_, postErr := th.Post(ctx, m)
 		_, replyErr := th.Reply(ctx, &chat.Message{ID: "m1"}, m)
 		_, channelErr := ch.Post(ctx, m)
-		_, _, ephemeralErr := th.PostEphemeral(ctx, "U1", m, true)
+		_, ephemeralErr := th.PostEphemeral(ctx, "U1", m, chat.EphemeralOptions{FallbackToDM: true})
 		_, scheduleErr := th.Schedule(ctx, m, time.Now().Add(time.Hour))
 		_, editErr := th.Posted(&chat.Message{ID: "m1"}).Edit(ctx, m)
 		for _, err := range []error{postErr, replyErr, channelErr, ephemeralErr, scheduleErr, editErr} {
@@ -512,25 +512,26 @@ func TestPostedMessage(t *testing.T) {
 
 func TestPostEphemeral(t *testing.T) {
 	ctx := t.Context()
+	orDM := chat.EphemeralOptions{FallbackToDM: true}
 	full := newFullAdapter()
 	bot, _ := newFullBot(t, full, chat.Config{})
 	ch, _ := bot.Channel("test:C1")
-	if sent, dm, err := ch.PostEphemeral(ctx, "U1", chat.Text("psst"), true); err != nil || dm || sent.ID != "eph" {
-		t.Errorf("PostEphemeral = %v, %v, %v", sent, dm, err)
+	if sent, err := ch.PostEphemeral(ctx, "U1", chat.Text("psst"), orDM); err != nil || sent.UsedDM || sent.ID != "eph" {
+		t.Errorf("PostEphemeral = %v, %v", sent, err)
 	}
 
 	a := &dmAdapter{Adapter: chattest.New("test")}
 	bot, _ = newBotWithAdapter(t, a)
 	th := thread(t, bot, "test:C1:T1")
-	if _, _, err := th.PostEphemeral(ctx, "U1", chat.Text("psst"), false); !errors.Is(err, chat.ErrNotSupported) {
+	if _, err := th.PostEphemeral(ctx, "U1", chat.Text("psst"), chat.EphemeralOptions{}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("without a fallback: %v", err)
 	}
 	c := chat.CardMessage(&card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", CallbackURL: "https://example.com"}}}})
-	_, dm, err := th.PostEphemeral(ctx, "U1", c, true)
-	if posts := a.Posts(); err != nil || !dm || len(posts) != 1 || posts[0].ThreadID != "test:DU1:" {
-		t.Errorf("fallback: dm=%v, %v, posts %v", dm, err, posts)
+	sent, err := th.PostEphemeral(ctx, "U1", c, orDM)
+	if posts := a.Posts(); err != nil || !sent.UsedDM || sent.ThreadID != "test:DU1:" || len(posts) != 1 || posts[0].ThreadID != "test:DU1:" {
+		t.Errorf("fallback: %+v, %v, posts %v", sent, err, posts)
 	}
-	if _, _, err := th.PostEphemeral(ctx, "nobody", c, true); !errors.Is(err, errPlatform) {
+	if _, err := th.PostEphemeral(ctx, "nobody", c, orDM); !errors.Is(err, errPlatform) {
 		t.Errorf("unknown user: %v", err)
 	}
 }
@@ -543,7 +544,7 @@ func TestOptionalFeatures(t *testing.T) {
 		th := thread(t, bot, "test:C1:T1")
 		ch, _ := bot.Channel("test:C1")
 		_, reply := th.Reply(ctx, &chat.Message{ID: "m1"}, chat.Text("x"))
-		_, _, ephemeral := th.PostEphemeral(ctx, "U1", chat.Text("x"), false)
+		_, ephemeral := th.PostEphemeral(ctx, "U1", chat.Text("x"), chat.EphemeralOptions{})
 		_, schedule := ch.Schedule(ctx, chat.Text("x"), at)
 		_, threads := ch.ListThreads(ctx, "", 0)
 		_, dm := bot.OpenDM(ctx, "test", "U1")
@@ -1085,8 +1086,8 @@ func (a *fullAdapter) MarkAsRead(_ context.Context, threadID, messageID string) 
 	return nil
 }
 
-func (a *fullAdapter) StopTyping(_ context.Context, threadID string, status chat.SessionStatus) error {
-	a.call("stop typing %s %s", threadID, status)
+func (a *fullAdapter) StopTyping(_ context.Context, threadID string, _ chat.PlatformOptions) error {
+	a.call("stop typing %s", threadID)
 	return a.stopTypingErr
 }
 
