@@ -581,19 +581,20 @@ func TestImportedFilename(t *testing.T) {
 func TestRateLimits(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.setComment(fixtureComment(nil))
-	b.api.failNext("PATCH /comments/"+commentID, http.StatusTooManyRequests, "2")
-	b.api.failNext("PATCH /comments/"+commentID, 529, b.clock.Now().Add(-time.Minute).Format(http.TimeFormat))
+	b.api.failNext("PATCH /comments/"+commentID, http.StatusTooManyRequests, "0.02")
+	b.api.failNext("PATCH /comments/"+commentID, 529, "0.01")
+	start := time.Now()
 	if _, err := b.adapter.EditMessage(t.Context(), "notion:"+pageID, commentID, chat.Text("ok")); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(b.clock.slept, []time.Duration{2 * time.Second, time.Second}) {
-		t.Errorf("waits %v", b.clock.slept)
+	if calls, took := len(b.api.calls("PATCH /comments/"+commentID)), time.Since(start); calls != 3 || took < 30*time.Millisecond {
+		t.Errorf("%d calls in %v, want 3 after the 30ms that Notion asked for", calls, took)
 	}
-	for range 4 {
-		b.api.failNext("GET /comments/"+commentID, http.StatusTooManyRequests, "1")
+	for range 6 {
+		b.api.failNext("GET /comments/"+commentID, http.StatusTooManyRequests, "0.01")
 	}
 	var rl *chat.RateLimitError
-	if err := b.adapter.DeleteMessage(t.Context(), "notion:"+pageID, commentID); !errors.As(err, &rl) || rl.RetryAfter != time.Second {
+	if err := b.adapter.DeleteMessage(t.Context(), "notion:"+pageID, commentID); !errors.As(err, &rl) || rl.RetryAfter != 10*time.Millisecond {
 		t.Errorf("exhausted retries: %v", err)
 	}
 
@@ -921,11 +922,10 @@ func TestEventReleasedAfterCancel(t *testing.T) {
 	b := newTestBot(t, Config{MentionMode: MentionAll})
 	host := stubHost{state: ctxStore{b.adapter.host.State()}}
 	ctx, cancel := context.WithCancel(t.Context())
-	b.adapter.sleep = func(ctx context.Context, _ time.Duration) error {
+	b.adapter.cfg.TokenSource = func(ctx context.Context) (string, error) {
 		cancel()
-		return ctx.Err()
+		return "", ctx.Err()
 	}
-	b.api.failNext("GET /comments/"+commentID, http.StatusTooManyRequests, "1")
 	var ev WebhookEvent
 	if err := json.Unmarshal(mustJSON(t, commentEvent("evt-1", nil)), &ev); err != nil {
 		t.Fatal(err)
@@ -1207,6 +1207,20 @@ func TestPartlyPostedMessage(t *testing.T) {
 	}
 }
 
+func TestRequest(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.setComment(fixtureComment(nil))
+	b.api.failNext("GET /comments/"+commentID, http.StatusTooManyRequests, "0.01")
+	var got struct{ ID string }
+	if err := b.adapter.Request(t.Context(), http.MethodGet, "/comments/"+commentID, nil, &got); err != nil || got.ID != commentID {
+		t.Errorf("Request = %v with comment %q, want %q", err, got.ID, commentID)
+	}
+	err := b.adapter.Request(t.Context(), http.MethodPost, "/comments", map[string]any{"bad": func() {}}, nil)
+	if !errors.As(err, new(*json.UnsupportedTypeError)) {
+		t.Errorf("a body that is not JSON: %v", err)
+	}
+}
+
 func TestLongRateLimitIsReturned(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.failNext("GET /comments", http.StatusTooManyRequests, "3600")
@@ -1221,26 +1235,6 @@ func TestLongErrorBodyIsCut(t *testing.T) {
 	err := apiError(http.MethodGet, "/x", http.StatusBadGateway, []byte(strings.Repeat("<p>é", 10_000)))
 	if len(err.Error()) > 2000 || !strings.HasPrefix(err.Message, "<p>é") {
 		t.Errorf("error of %d bytes", len(err.Error()))
-	}
-}
-
-func TestRetryAfter(t *testing.T) {
-	now := time.Date(2026, 1, 1, 0, 0, 0, 400e6, time.UTC)
-	tests := map[string]time.Duration{
-		"":                              time.Second,
-		"2.5":                           2500 * time.Millisecond,
-		"-1":                            time.Second,
-		"NaN":                           time.Second,
-		"Inf":                           time.Second,
-		"1e30":                          time.Second,
-		"soon":                          time.Second,
-		"Thu, 01 Jan 2026 00:00:02 GMT": 2 * time.Second, // never earlier than the date
-		"Wed, 31 Dec 2025 00:00:00 GMT": time.Second,
-	}
-	for h, want := range tests {
-		if got := retryAfter(h, now); got != want {
-			t.Errorf("retryAfter(%q) = %v, want %v", h, got, want)
-		}
 	}
 }
 

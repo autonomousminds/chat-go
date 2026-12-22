@@ -684,6 +684,25 @@ func TestFetchAgentSession(t *testing.T) {
 	}
 }
 
+func TestParseRawRebuildsTheMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.commentPage = []any{botComment("c1", "issue-123", "**First**", "2025-01-01T00:00:00Z")}
+	page, err := b.adapter.FetchMessages(t.Context(), "linear:issue-123", chat.FetchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := page.Messages[0]
+	stored := mustJSON(t, want.Raw)
+	var raw RawMessage
+	if err := json.Unmarshal(stored, &raw); err != nil {
+		t.Fatal(err)
+	}
+	got := b.adapter.ParseRaw(t.Context(), &raw)
+	if got.ID != want.ID || got.ThreadID != want.ThreadID || got.Text != "First" || got.Author != want.Author {
+		t.Errorf("ParseRaw = %+v, want %+v", got, want)
+	}
+}
+
 func TestFetchThreadAndUser(t *testing.T) {
 	b := newTestBot(t, Config{})
 	info, err := b.adapter.FetchThread(t.Context(), "linear:issue-123:s:session-1")

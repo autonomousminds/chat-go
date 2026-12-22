@@ -3,10 +3,11 @@ package telegram
 import (
 	"crypto/subtle"
 	"encoding/json"
-	"io"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 )
 
 const (
@@ -38,9 +39,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "webhook verification is not configured", http.StatusUnauthorized)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxUpdateSize))
-	if err != nil {
-		http.Error(w, "reading body", http.StatusBadRequest)
+	body, ok := httpbody.Read(w, r, maxUpdateSize)
+	if !ok {
 		return
 	}
 	var id struct {
