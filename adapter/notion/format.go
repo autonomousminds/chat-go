@@ -155,7 +155,7 @@ func escapeDollars(md string) string {
 // dollars matches an equation or a lone dollar sign, and what a dollar sign
 // needs no escape in: another escape, inline code and URLs.
 var dollars = regexp.MustCompile("\\\\.|`+[^`]*`+|\\]\\([^)\\s]*\\)|https?://[^\\s)]+" +
-	`|\$\$[^$\n]+\$\$|\$[^\s$](?:[^$\n]*[^\s$])?\$|\$`)
+	`|\$\$(?:\\.|[^$\\\n])+\$\$|\$(?:\\.|[^\s$\\])(?:(?:\\.|[^$\\\n])*(?:\\.|[^\s$\\]))?\$|\$`)
 
 var paragraphBreak = regexp.MustCompile(`\n{2,}`)
 

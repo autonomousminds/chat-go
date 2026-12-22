@@ -500,7 +500,7 @@ func TestCardInterruptsStream(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
 		_, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
-			if !yield(chat.TextChunk("one"), nil) {
+			if !yield(chat.TextChunk("one {"), nil) {
 				return
 			}
 			if _, err := th.Post(ctx, chat.PostableMessage{Card: &card.Card{Title: "Mid"}}); err != nil {
@@ -513,9 +513,14 @@ func TestCardInterruptsStream(t *testing.T) {
 	})
 	var types []string
 	for _, e := range b.send(b.body("conv", "go")).parts() {
-		types = append(types, e["type"].(string))
+		typ := e["type"].(string)
+		if d, ok := e["delta"]; ok {
+			typ += fmt.Sprint(" ", d)
+		}
+		types = append(types, typ)
 	}
-	want := []string{"text-start", "text-delta", "text-end", "data-card", "text-start", "text-delta", "text-end"}
+	// The brace may start an emoji placeholder, but must not follow the card.
+	want := []string{"text-start", "text-delta one ", "text-delta {", "text-end", "data-card", "text-start", "text-delta two", "text-end"}
 	if !reflect.DeepEqual(types, want) {
 		t.Errorf("events %q", types)
 	}
@@ -1127,6 +1132,9 @@ func TestStreamedEmojiPlaceholders(t *testing.T) {
 		{"whole", []chat.StreamChunk{chat.TextChunk("a {{emoji:wave}} b")}, "a 👋 b"},
 		{"byte by byte", bytewise("a {{emoji:wave}}{{{emoji:fire}}} b"), "a 👋{🔥} b"},
 		{"other braces", bytewise("{{name}} {x} {{emoji:no good}} {{emo"), "{{name}} {x} {{emoji:no good}} {{emo"},
+		{"around an empty chunk", []chat.StreamChunk{chat.TextChunk("{{emoji:"), {}, {Task: &chat.TaskUpdate{Title: "no ID"}}, chat.TextChunk("wave}}")}, "👋"},
+		{"around a task's update", []chat.StreamChunk{task, chat.TextChunk("{{emoji:"), task, chat.TextChunk("wave}}")}, "||👋"},
+		{"held back only", []chat.StreamChunk{chat.TextChunk("{"), task, chat.TextChunk("{")}, "{|{"},
 		{"before a task", []chat.StreamChunk{chat.TextChunk("if x {"), task, chat.TextChunk("y")}, "if x {|y"},
 	} {
 		b := newTestBot(t, Config{})

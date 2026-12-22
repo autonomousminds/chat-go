@@ -112,7 +112,8 @@ type stream struct {
 	// bytes are still to come: JSON cannot carry half of one.
 	partial map[string]string
 	// emoji replaces the emoji placeholders of a text. held is the end of the
-	// text so far that may be the start of one.
+	// open text part that may be the start of one: it is written once more
+	// text shows that it is not, or before the part ends.
 	emoji func(string) string
 	held  string
 }
@@ -121,13 +122,9 @@ type stream struct {
 func (s *stream) add(c chat.StreamChunk) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if c.Markdown != "" {
-		return s.delta("text", c.Markdown)
-	}
-	if err := s.release(); err != nil {
-		return err
-	}
 	switch {
+	case c.Markdown != "":
+		return s.delta("text", c.Markdown)
 	case c.Reasoning != "":
 		return s.delta("reasoning", c.Reasoning)
 	case c.Task != nil:
@@ -159,22 +156,6 @@ type planData struct {
 
 func (s *stream) delta(kind, text string) error {
 	text, s.partial[kind] = cutPartialRune(s.partial[kind] + text)
-	if kind == "text" {
-		text, s.held = cutPartialEmoji(s.held + text)
-		text = s.emoji(text)
-	}
-	return s.write(kind, text)
-}
-
-// release writes the text held back, which was no placeholder after all.
-func (s *stream) release() error {
-	text := s.held
-	s.held = ""
-	return s.write("text", text)
-}
-
-// write writes text to the open part of its kind, or to a new one.
-func (s *stream) write(kind, text string) error {
 	if text == "" {
 		return nil
 	}
@@ -183,7 +164,26 @@ func (s *stream) write(kind, text string) error {
 			return err
 		}
 	}
-	if err := s.emit(event{Type: kind + "-delta", ID: s.openID, Delta: text}); err != nil {
+	if kind == "text" {
+		text, s.held = cutPartialEmoji(s.held + text)
+		text = s.emoji(text)
+	}
+	return s.write(text)
+}
+
+// release writes the text held back, which was no placeholder after all.
+func (s *stream) release() error {
+	text := s.held
+	s.held = ""
+	return s.write(text)
+}
+
+// write writes text to the open part.
+func (s *stream) write(text string) error {
+	if text == "" {
+		return nil
+	}
+	if err := s.emit(event{Type: s.open.Type + "-delta", ID: s.openID, Delta: text}); err != nil {
 		return err
 	}
 	s.open.Text += text
@@ -217,6 +217,7 @@ func (s *stream) end() {
 	if s.open == nil {
 		return
 	}
+	_ = s.release()                                             // a client that left fails the next event too
 	_ = s.emit(event{Type: s.open.Type + "-end", ID: s.openID}) // the turn is open while its stream is
 	s.open, s.closeOpen = nil, nil
 }
@@ -250,10 +251,8 @@ func (s *stream) data(kind, id string, v any) error {
 func (s *stream) finish(err error) (*chat.SentMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.closed {
-		if releaseErr := s.release(); err == nil {
-			err = releaseErr
-		}
+	if releaseErr := s.release(); err == nil {
+		err = releaseErr
 	}
 	if len(s.parts) == 0 && !s.closed {
 		if startErr := s.start("text"); err == nil {

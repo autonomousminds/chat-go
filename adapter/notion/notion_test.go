@@ -743,10 +743,23 @@ func TestDollarSigns(t *testing.T) {
 		"so $x^2$ and $$E = mc^2$$, for $1": `so $x^2$ and $$E = mc^2$$, for \$1`,
 		"`$a $b` costs $1":                  "`$a $b` costs \\$1",
 		"[a](https://e.com/$x) $1":          `[a](https://e.com/$x) \$1`,
+		`$\alpha \beta$ costs $1`:           `$\alpha \beta$ costs \$1`,
 		"```\necho $a$\nb\n```":             "echo \\$a\\$\nb",
 	} {
 		if got := a.RenderMarkdown(markdown.Parse(in)); got != want {
 			t.Errorf("RenderMarkdown(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A card's text is Markdown as written, with its escapes.
+func TestEscapedDollarSigns(t *testing.T) {
+	for in, want := range map[string]string{
+		`$$\text{\$5}$$ or $\$5$, not \$5 or $5`: `$$\text{\$5}$$ or $\$5$, not \$5 or \$5`,
+		`$5\$ and $6`:                            `\$5\$ and \$6`,
+	} {
+		if got := escapeDollars(in); got != want {
+			t.Errorf("escapeDollars(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
