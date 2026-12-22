@@ -114,6 +114,8 @@ WhatsApp differs from the TypeScript adapter in these ways:
 - A card's tables, charts, links and images are in its text, and the buttons
   of every row are used, not only the first row's. A body over 1,024
   characters is sent as text before the buttons instead of being cut.
+- Card text escapes only the characters that would format it, since WhatsApp
+  shows the backslash, and a card that captions a file keeps its images.
 - A code block that is split over two messages is closed and opened again.
 - Links are written "label (url)", since WhatsApp shows `[label](url)` as it
   is.

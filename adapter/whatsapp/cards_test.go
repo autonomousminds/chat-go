@@ -28,7 +28,7 @@ func TestCardText(t *testing.T) {
 			card.Image{URL: "https://example.com/b.png", Alt: "B"}, card.Divider{}, card.Text{Content: "end", Style: card.Muted},
 		}}, "*Pic*\n\nhttps://example.com/a.png\n\nB: https://example.com/b.png\n\n---\n\n_end_"},
 		{"escaping", &card.Card{Title: "a*b", Children: []card.Child{card.Text{Content: "snake_case ~x~", Style: card.Bold}}},
-			"*a\\*b*\n\n*snake\\_case \\~x\\~*"},
+			"*a*b*\n\n*snake_case \\~x\\~*"},
 		{"link and table", &card.Card{Children: []card.Child{
 			card.Link{Label: "Docs", URL: "https://x.dev"}, card.Table{Headers: []string{"A"}, Rows: [][]string{{"1"}}},
 		}}, "Docs: https://x.dev\n\n```\n" + card.ChildFallbackText(card.Table{Headers: []string{"A"}, Rows: [][]string{{"1"}}}) + "\n```"},

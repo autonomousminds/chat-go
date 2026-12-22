@@ -225,14 +225,7 @@ func (a *Adapter) sendWithMedia(ctx context.Context, thread ThreadID, to recipie
 	if m.Card != nil {
 		// A card captioning media stays text: a call-to-action message would
 		// be a second send without the caption.
-		var cardText string
-		interactive, cardText = renderCard(m.Card, CardOptions{NoCTAURL: true, Emoji: a.unicodeEmoji})
-		if interactive == nil {
-			text = a.unicodeEmoji(captionText(m.Card))
-			if text == "" {
-				text = cardText
-			}
-		}
+		interactive, text = renderCard(m.Card, CardOptions{NoCTAURL: true, Emoji: a.unicodeEmoji})
 	} else {
 		text = a.unicodeEmoji(a.renderText(m))
 	}

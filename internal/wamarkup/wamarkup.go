@@ -109,6 +109,23 @@ func Split(text string, limit int) []string {
 	return out
 }
 
+// Escape escapes the markers in value that WhatsApp would read as inline
+// formatting, given the characters before and after it ("\n" at the end of a
+// line). WhatsApp has no escape syntax and shows the backslash, so markers
+// that format nothing, as in snake_case, are left alone.
+func Escape(value, before, after string) string {
+	ctxBefore, ctxAfter := boundary(before), boundary(after)
+	for _, m := range inlineMarkers {
+		marker := string(m)
+		touches := (strings.HasPrefix(value, marker) && isMarker(before)) ||
+			(strings.HasSuffix(value, marker) && isMarker(after))
+		if touches || (strings.Contains(value, marker) && formsPair(ctxBefore+value+ctxAfter, byte(m))) {
+			value = strings.ReplaceAll(value, marker, `\`+marker)
+		}
+	}
+	return value
+}
+
 const fence = "```"
 
 var handlers = map[string]func(*markdown.Writer, markdown.Node) string{
@@ -192,16 +209,7 @@ const inlineMarkers = "*_~`"
 // escapeText escapes the characters of value that WhatsApp would otherwise
 // read as formatting, given the characters before and after it.
 func escapeText(value, before, after string) string {
-	ctxBefore, ctxAfter := boundary(before), boundary(after)
-	for _, m := range inlineMarkers {
-		marker := string(m)
-		touches := (strings.HasPrefix(value, marker) && isMarker(before)) ||
-			(strings.HasSuffix(value, marker) && isMarker(after))
-		if touches || (strings.Contains(value, marker) && formsPair(ctxBefore+value+ctxAfter, byte(m))) {
-			value = strings.ReplaceAll(value, marker, `\`+marker)
-		}
-	}
-	return escapeBlockStarts(value, before)
+	return escapeBlockStarts(Escape(value, before, after), before)
 }
 
 // formsPair reports whether s holds marker…marker that WhatsApp would

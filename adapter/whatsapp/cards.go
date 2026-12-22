@@ -7,6 +7,7 @@ import (
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/callback"
 	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/internal/wamarkup"
 )
 
 // WhatsApp's limits on interactive messages.
@@ -152,7 +153,7 @@ func renderCard(c *card.Card, opts CardOptions) (*Interactive, string) {
 func CardText(c *card.Card) string {
 	var lines []string
 	if c.Title != "" {
-		lines = append(lines, "*"+escape(c.Title)+"*")
+		lines = append(lines, bold(c.Title))
 	}
 	if c.Subtitle != "" {
 		lines = append(lines, escape(c.Subtitle))
@@ -176,40 +177,20 @@ func CardText(c *card.Card) string {
 	return strings.Join(lines, "\n")
 }
 
-// captionText renders a card as the caption of a file: its fallback text,
-// with the URLs of its link buttons, which the fallback leaves out.
-func captionText(c *card.Card) string {
-	var parts []string
-	if c.Title != "" {
-		parts = append(parts, "*"+c.Title+"*")
-	}
-	if c.Subtitle != "" {
-		parts = append(parts, c.Subtitle)
-	}
-	for _, child := range c.Children {
-		if _, ok := child.(card.Divider); ok {
-			parts = append(parts, "---")
-		} else if t := card.ChildFallbackText(child); t != "" {
-			parts = append(parts, t)
-		}
-	}
-	return joinNonEmpty("\n", append(parts, linkButtonLines(c)...)...)
-}
-
 func childText(child card.Child) []string {
 	switch c := child.(type) {
 	case card.Text:
 		switch c.Style {
 		case card.Bold:
-			return []string{"*" + escape(c.Content) + "*"}
+			return []string{bold(c.Content)}
 		case card.Muted:
-			return []string{"_" + escape(c.Content) + "_"}
+			return []string{"_" + wamarkup.Escape(c.Content, "_", "_") + "_"}
 		}
 		return []string{escape(c.Content)}
 	case card.Fields:
 		lines := make([]string, len(c))
 		for i, f := range c {
-			lines[i] = "*" + escape(f.Label) + ":* " + escape(f.Value)
+			lines[i] = bold(f.Label+":") + " " + escape(f.Value)
 		}
 		return lines
 	case card.Actions:
@@ -398,8 +379,11 @@ func isWebURL(u string) bool {
 	return strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")
 }
 
-// escape escapes the WhatsApp formatting characters of text.
-var escape = strings.NewReplacer(`\`, `\\`, "*", `\*`, "_", `\_`, "~", `\~`, "`", "\\`").Replace
+// bold writes s as bold text.
+func bold(s string) string { return "*" + wamarkup.Escape(s, "*", "*") + "*" }
+
+// escape writes s as unformatted text.
+func escape(s string) string { return wamarkup.Escape(s, "\n", "\n") }
 
 func joinNonEmpty(sep string, parts ...string) string {
 	kept := parts[:0:0]

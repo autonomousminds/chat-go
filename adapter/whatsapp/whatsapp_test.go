@@ -451,6 +451,27 @@ func TestMediaIsDownloadedAndSent(t *testing.T) {
 	}
 }
 
+func TestCardCaptionKeepsItsImages(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		_, err := th.Post(ctx, chat.PostableMessage{
+			Card: &card.Card{Title: "Report", ImageURL: "https://x.dev/a.png", Children: []card.Child{
+				card.Text{Content: "sales_total *final*"}, card.Image{URL: "https://x.dev/b.png", Alt: "Chart"},
+			}},
+			Files: []chat.FileUpload{{Filename: "report.pdf", Data: []byte("%PDF")}},
+		})
+		return err
+	})
+	b.mustServe(webhook(map[string]any{
+		"id": "wamid.1", "from": "15551234567", "timestamp": "1766300000", "type": "text", "text": map[string]any{"body": "hi"},
+	}))
+	sent := b.api.callsTo("/v25.0/1234567890/messages")[0].Body
+	want := "*Report*\n\nhttps://x.dev/a.png\n\nsales_total \\*final\\*\n\nChart: https://x.dev/b.png"
+	if got := sent["document"].(map[string]any)["caption"]; got != want {
+		t.Errorf("caption = %q, want %q", got, want)
+	}
+}
+
 func TestMediaTypes(t *testing.T) {
 	const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 	files := []struct{ name, mimeType, data, wantMIME, wantKind string }{
