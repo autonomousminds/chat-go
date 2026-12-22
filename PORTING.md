@@ -857,6 +857,12 @@ Go additions beyond the TypeScript SDK:
   answers 503, or fetches the event again, so a message that arrives while the
   store is down is delivered later. TypeScript's adapters acknowledge it, and
   it is lost.
+  On Slack the lookups that come first, such as the author's name, are part of
+  that: an event whose lookups take longer than 2.5 seconds is answered 500, so
+  that Slack sends it again. On Telegram an album item is in the state store
+  before its update is confirmed, and the album is delivered once it settled.
+  Reactions on Linear and Google Chat are the exception: which thread they
+  belong to is looked up after the answer.
 - `Shutdown` refuses new webhooks with a 503, and new events with
   `ErrShutdown`, while it waits for the work already accepted.
 - `Thread.Post`, `Reply` and `Stream` return the message together with the

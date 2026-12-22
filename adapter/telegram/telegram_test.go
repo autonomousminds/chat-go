@@ -18,6 +18,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/failstore"
 	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -307,6 +308,91 @@ func TestMediaGroupIsOneMessage(t *testing.T) {
 	}
 }
 
+// Telegram hears that an update arrived only once it is recorded: when any one
+// call to the state store fails, the update is handled all the same, and once.
+func TestUpdateSurvivesAFailureOfTheStateStore(t *testing.T) {
+	photo := func(id int, extra string) string {
+		return fmt.Sprintf(`"message":{"message_id":%d,"date":1,"media_group_id":"g1","chat":{"id":500,"type":"private"},
+			"from":{"id":500,"is_bot":false,"first_name":"Alice"},"photo":[{"file_id":"p%d","file_unique_id":"u%d","width":90,"height":90}]%s}`, id, id, id, extra)
+	}
+	customer := `"chat":{"id":800,"type":"private"},"from":{"id":800,"is_bot":false,"first_name":"Carol"},"business_connection_id":"conn"`
+	tests := []struct {
+		name    string
+		updates []string
+		want    string
+	}{
+		{"message", []string{`"message":` + groupMessage(10, "@test_bot hi")}, "[-100:10 @test_bot hi 0]"},
+		{"album", []string{photo(20, `,"caption":"Holiday"`), photo(21, "")}, "[500:21 Holiday 2]"},
+		{"edit", []string{`"edited_message":` + groupMessage(10, "new")}, "[edit -100:10 new]"},
+		{"business message", []string{`"business_message":{"message_id":5,"date":1,"text":"hi",` + customer + `}`}, "[800:5 hi 0]"},
+		{"business edit", []string{`"edited_business_message":{"message_id":5,"date":1,"edit_date":2,"text":"new",` + customer + `}`}, "[edit 800:5 new]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for n := 1; ; n++ {
+				store := failstore.New(n)
+				b := newTestBot(t, Config{BusinessMode: true, AllowUnverifiedWebhooks: true}, asyncTasks, func(b *testBot) {
+					b.state = store
+					b.onError = func(err error) {
+						if !errors.Is(err, failstore.ErrDown) {
+							t.Errorf("chat error: %v", err)
+						}
+					}
+				})
+				// Time runs twenty times faster, so an album settles in 50ms.
+				start := time.Now()
+				b.adapter.now = func() time.Time { return start.Add(20 * time.Since(start)) }
+				b.adapter.sleep = func(ctx context.Context, d time.Duration) error { return pause.For(ctx, d/20) }
+				var mu sync.Mutex
+				var got []string
+				record := func(s string) {
+					mu.Lock()
+					defer mu.Unlock()
+					got = append(got, s)
+				}
+				message := func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+					record(fmt.Sprintf("%s %s %d", m.ID, m.Text, len(m.Attachments)))
+					return nil
+				}
+				b.chat.OnMention(message)
+				b.chat.OnDirectMessage(message)
+				b.chat.OnMessageUpdated(func(_ context.Context, _ *chat.Thread, m, _ *chat.Message) error {
+					record("edit " + m.ID + " " + m.Text)
+					return nil
+				})
+				for i, u := range tt.updates {
+					body := []byte(fmt.Sprintf(`{"update_id":%d,%s}`, 40+i, u))
+					if b.post(body, "").Code != http.StatusOK {
+						b.mustPost(body) // Telegram sends it again
+					}
+				}
+				b.wait()
+				if fmt.Sprint(got) != tt.want {
+					t.Errorf("when %q failed: handled %v, want %s", store.Failed(), got, tt.want)
+				}
+				if store.Failed() == "" {
+					return
+				}
+			}
+		})
+	}
+}
+
+// Telegram delivers updates in order, so one that it will never let the adapter
+// handle must not hold up those after it.
+func TestBusinessMessageOfAnUnknownConnectionIsSkipped(t *testing.T) {
+	var failed []error
+	b := newTestBot(t, Config{BusinessMode: true}, func(b *testBot) {
+		b.onError = func(err error) { failed = append(failed, err) }
+	})
+	b.api.failOnce("getBusinessConnection", http.StatusBadRequest, "Bad Request: business connection not found")
+	b.mustPost([]byte(`{"update_id":30,"business_message":{"message_id":5,"date":1,"business_connection_id":"gone",
+		"chat":{"id":800,"type":"private"},"from":{"id":800,"is_bot":false,"first_name":"Carol"},"text":"hi"}}`))
+	if len(failed) != 1 || !strings.Contains(failed[0].Error(), "connection not found") {
+		t.Errorf("errors %v, want the refusal", failed)
+	}
+}
+
 func TestSplitLongMessages(t *testing.T) {
 	b := newTestBot(t, Config{LongMessages: LongMessagesSplit})
 	b.adapter.richOff.Store(true)
@@ -553,9 +639,9 @@ func TestEditsReachTheUpdateHandler(t *testing.T) {
 func TestRecordingAnEditHasALimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		_, err := New(Config{}).isNewEdit(t.Context(), hangingHost{}, 1)
-		if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > editRecordTimeout {
-			t.Errorf("isNewEdit = %v after %v, want a timeout within %v", err, took, editRecordTimeout)
+		err := New(Config{}).dispatch(t.Context(), hangingHost{}, &Update{UpdateID: 1, EditedMessage: &Message{}})
+		if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > dispatchTimeout {
+			t.Errorf("dispatch = %v after %v, want a timeout within %v", err, took, dispatchTimeout)
 		}
 	})
 }
@@ -639,6 +725,7 @@ type testBot struct {
 	chat    *chat.Chat
 	adapter *Adapter
 	api     *fakeTelegram
+	state   chat.StateStore
 	tasks   *sync.WaitGroup
 	onError func(error) // for the Chat's errors, which fail the test by default
 }
@@ -648,7 +735,7 @@ func asyncTasks(b *testBot) { b.tasks = &sync.WaitGroup{} }
 
 func newTestBot(t *testing.T, cfg Config, opts ...func(*testBot)) *testBot {
 	t.Helper()
-	b := &testBot{t: t, api: newFakeTelegram(t), onError: func(err error) { t.Errorf("chat error: %v", err) }}
+	b := &testBot{t: t, api: newFakeTelegram(t), state: memory.New(), onError: func(err error) { t.Errorf("chat error: %v", err) }}
 	for _, opt := range opts {
 		opt(b)
 	}
@@ -662,7 +749,7 @@ func newTestBot(t *testing.T, cfg Config, opts ...func(*testBot)) *testBot {
 	c, err := chat.New(t.Context(), chat.Config{
 		UserName: "test_bot",
 		Adapters: []chat.Adapter{b.adapter},
-		State:    memory.New(),
+		State:    b.state,
 		Go:       run,
 		Logger:   slog.New(slog.DiscardHandler),
 		OnError:  func(_ context.Context, err error) { b.onError(err) },

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,8 +25,9 @@ const (
 	mediaGroupLockWait = 50 * time.Millisecond
 	maxMediaGroup      = 10
 
-	// editRecordTimeout is how long an edit waits for the state store.
-	editRecordTimeout = 10 * time.Second
+	// dispatchTimeout is how long an update waits for the state store. The
+	// poller waits with it, and has no deadline of its own.
+	dispatchTimeout = 10 * time.Second
 
 	// businessConnectionTTL bounds how stale a cached business connection
 	// gets if Telegram's update about a change of rights is lost.
@@ -35,12 +37,15 @@ const (
 // dispatch delivers the events of one update to the host. An error means that
 // Telegram should send the update again.
 func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) error {
+	ctx, cancel := context.WithTimeout(ctx, dispatchTimeout)
+	defer cancel()
 	// Connection state is recorded before the allowlist check: the update
 	// names no customer, and dropping it would leave a revoked connection
 	// looking usable.
 	if a.cfg.BusinessMode && u.BusinessConnection != nil {
-		conn := *u.BusinessConnection
-		host.Go(ctx, func(ctx context.Context) error { return a.storeConnection(ctx, host, &conn) })
+		if err := a.storeConnection(ctx, host, u.BusinessConnection); err != nil {
+			return fmt.Errorf("telegram: recording business connection %s: %w", u.BusinessConnection.ID, err)
+		}
 	}
 
 	msg := firstMessage(u.Message, u.EditedMessage, u.ChannelPost, u.EditedChannelPost)
@@ -49,7 +54,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) error
 		return nil
 	}
 
-	if u.EditedMessage != nil || u.EditedChannelPost != nil || u.EditedBusinessMessage != nil {
+	if u.EditedMessage != nil || u.EditedChannelPost != nil {
 		isNew, err := a.isNewEdit(ctx, host, u.UpdateID)
 		if err != nil || !isNew {
 			return err
@@ -74,22 +79,19 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) error
 		failed = errors.Join(failed, a.reaction(ctx, host, u.UpdateID, u.MessageReaction))
 	}
 	if a.cfg.BusinessMode && business != nil {
-		isEdit := u.BusinessMessage == nil
-		host.Go(ctx, func(ctx context.Context) error { return a.businessMessage(ctx, host, business, isEdit) })
+		failed = errors.Join(failed, a.businessMessage(ctx, host, u.UpdateID, business, u.BusinessMessage == nil))
 	}
 	return failed
 }
 
 // isNewEdit records the update of an edit and reports whether it is the first
 // delivery. The Chat finds duplicates of all other events, but an edit has the
-// ID of the message it changes.
+// ID of the message it changes. It comes after everything about the edit that
+// can fail.
 func (a *Adapter) isNewEdit(ctx context.Context, host chat.Host, updateID int64) (bool, error) {
 	if updateID == 0 {
 		return true, nil
 	}
-	// The poller waits for this, and has no deadline of its own.
-	ctx, cancel := context.WithTimeout(ctx, editRecordTimeout)
-	defer cancel()
 	key := "telegram:edit:" + a.webhookScope() + ":" + strconv.FormatInt(updateID, 10)
 	first, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), updateTTL)
 	if err != nil {
@@ -129,8 +131,7 @@ func (a *Adapter) allowedUpdate(u *Update, msg, business *Message) bool {
 // incoming delivers a message, or collects it when it is part of an album.
 func (a *Adapter) incoming(ctx context.Context, host chat.Host, m *Message, threadID string) error {
 	if m.MediaGroupID != "" {
-		host.Go(ctx, func(ctx context.Context) error { return a.collectMediaGroup(ctx, host, m, threadID) })
-		return nil
+		return a.collectMediaGroup(ctx, host, m, threadID)
 	}
 	parsed := a.parseMessage(m, threadID, nil)
 	if parsed.Text == "" && len(parsed.Attachments) == 0 && m.RichMessage == nil {
@@ -310,94 +311,113 @@ type mediaGroupEntry struct {
 	ReceivedAt int64    `json:"receivedAt"`
 }
 
-// collectMediaGroup adds an album item to the album's entry in the state
-// store. The call that finds no item added for mediaGroupSettle delivers
-// the album as one message, with the caption of whichever item had one;
-// the others return. Every instance of the bot shares the entry, so it
-// works whichever instance receives each item.
+// collectMediaGroup adds an album item to the album's entry in the state store,
+// and delivers the album in the background once it has settled. Every instance
+// of the bot shares the entry, so it works whichever instance receives each
+// item. An error means that the item was not added.
 func (a *Adapter) collectMediaGroup(ctx context.Context, host chat.Host, m *Message, threadID string) error {
-	state := host.State()
 	key := "telegram:incoming-media-group:" + threadID + ":" + m.MediaGroupID
-	appended := false
-	for {
-		lock, err := state.AcquireLock(ctx, key+":lock", mediaGroupLockTTL)
-		if err != nil {
-			return err
-		}
-		if lock == nil {
-			if err := a.sleep(ctx, mediaGroupLockWait); err != nil {
-				return err
-			}
-			continue
-		}
-		entries, wait, err := a.mediaGroupStep(ctx, state, key, m, &appended)
-		if rerr := state.ReleaseLock(ctx, lock); err == nil {
-			err = rerr
-		}
-		if err != nil {
-			return err
-		}
-		switch {
-		case wait > 0:
-			if err := a.sleep(ctx, wait); err != nil {
-				return err
-			}
-			continue
-		case entries == nil:
-			// Another call delivered the album.
-			return nil
-		}
-		a.deliverMediaGroup(ctx, host, entries, threadID)
-		return nil
-	}
-}
-
-// mediaGroupStep runs under the album's lock. The first call adds m and
-// waits; later ones wait until the album has settled, then take its items
-// (and delete the entry), or find nothing when another call took them.
-func (a *Adapter) mediaGroupStep(ctx context.Context, state chat.StateStore, key string, m *Message, appended *bool) ([]mediaGroupEntry, time.Duration, error) {
-	var entries []mediaGroupEntry
-	raw, err := state.Get(ctx, key)
-	if err != nil {
-		return nil, 0, err
-	}
-	if raw != nil {
-		if err := json.Unmarshal(raw, &entries); err != nil {
-			return nil, 0, fmt.Errorf("telegram: reading media group %s: %w", key, err)
-		}
-	}
-	if !*appended {
+	err := a.withMediaGroup(ctx, host, key, func(entries []mediaGroupEntry) error {
 		entries = slices.DeleteFunc(entries, func(e mediaGroupEntry) bool { return e.Message.MessageID == m.MessageID })
 		entries = append(entries, mediaGroupEntry{Message: m, ReceivedAt: a.now().UnixMilli()})
-		if len(entries) > maxMediaGroup {
-			entries = entries[len(entries)-maxMediaGroup:]
-		}
-		data, err := json.Marshal(entries)
+		data, err := json.Marshal(entries[max(0, len(entries)-maxMediaGroup):])
 		if err != nil {
-			return nil, 0, err
+			return err
 		}
-		if err := state.Set(ctx, key, data, mediaGroupTTL); err != nil {
-			return nil, 0, err
+		return host.State().Set(ctx, key, data, mediaGroupTTL)
+	})
+	if err != nil {
+		return fmt.Errorf("telegram: adding message %d to its album: %w", m.MessageID, err)
+	}
+	host.Go(ctx, func(ctx context.Context) error { return a.settleMediaGroup(ctx, host, key, threadID) })
+	return nil
+}
+
+// settleMediaGroup waits until no item was added to an album for
+// mediaGroupSettle, then delivers it. One call runs for each item; the first to
+// find the album settled delivers it, and the others find it gone. Telegram has
+// been told that the items arrived, so what fails is tried again for as long as
+// the state store keeps them.
+func (a *Adapter) settleMediaGroup(ctx context.Context, host chat.Host, key, threadID string) error {
+	ctx, cancel := context.WithTimeout(ctx, mediaGroupTTL)
+	defer cancel()
+	wait := mediaGroupSettle
+	var failed error
+	for wait > 0 {
+		if err := a.sleep(ctx, wait); err != nil {
+			return fmt.Errorf("telegram: delivering an album: %w", cmp.Or(failed, err))
 		}
-		*appended = true
-		return nil, mediaGroupSettle, nil
+		wait = 0
+		failed = a.withMediaGroup(ctx, host, key, func(entries []mediaGroupEntry) error {
+			if len(entries) == 0 {
+				return nil // another call delivered it
+			}
+			var newest int64
+			for _, e := range entries {
+				newest = max(newest, e.ReceivedAt)
+			}
+			if wait = mediaGroupSettle - a.now().Sub(time.UnixMilli(newest)); wait > 0 {
+				return nil
+			}
+			if err := a.deliverMediaGroup(ctx, host, entries, threadID); err != nil {
+				return err
+			}
+			// Should this fail, the Chat drops the album when it comes again.
+			return host.State().Delete(ctx, key)
+		})
+		if failed != nil {
+			wait = mediaGroupSettle
+		}
 	}
-	if len(entries) == 0 {
-		return nil, 0, nil
+	return nil
+}
+
+// withMediaGroup calls do with the album items stored under key, holding the
+// album's lock.
+func (a *Adapter) withMediaGroup(ctx context.Context, host chat.Host, key string, do func(entries []mediaGroupEntry) error) error {
+	state := host.State()
+	var lock *chat.Lock
+	for {
+		var err error
+		if lock, err = state.AcquireLock(ctx, key+":lock", mediaGroupLockTTL); err != nil {
+			return err
+		}
+		if lock != nil {
+			break
+		}
+		if err := a.sleep(ctx, mediaGroupLockWait); err != nil {
+			return err
+		}
 	}
-	var newest int64
-	for _, e := range entries {
-		newest = max(newest, e.ReceivedAt)
+	defer func() {
+		if state.ReleaseLock(ctx, lock) == nil {
+			return
+		}
+		// What do did stands. The lock runs out by itself, but the album's
+		// other items wait for it, so try once more.
+		host.Go(ctx, func(ctx context.Context) error {
+			if err := errors.Join(a.sleep(ctx, mediaGroupLockWait), state.ReleaseLock(ctx, lock)); err != nil {
+				return fmt.Errorf("telegram: releasing an album: %w", err)
+			}
+			return nil
+		})
+	}()
+	raw, err := state.Get(ctx, key)
+	if err != nil {
+		return err
 	}
-	if wait := mediaGroupSettle - a.now().Sub(time.UnixMilli(newest)); wait > 0 {
-		return nil, wait, nil
+	var entries []mediaGroupEntry
+	if raw != nil {
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return fmt.Errorf("telegram: reading media group %s: %w", key, err)
+		}
 	}
-	return entries, 0, state.Delete(ctx, key)
+	return do(entries)
 }
 
 // deliverMediaGroup delivers an album as one message: the newest item's ID,
 // every item's files, and the text of the item that has some.
-func (a *Adapter) deliverMediaGroup(ctx context.Context, host chat.Host, entries []mediaGroupEntry, threadID string) {
+func (a *Adapter) deliverMediaGroup(ctx context.Context, host chat.Host, entries []mediaGroupEntry, threadID string) error {
 	slices.SortFunc(entries, func(x, y mediaGroupEntry) int { return int(x.Message.MessageID - y.Message.MessageID) })
 	parsed := make([]*chat.Message, len(entries))
 	for i, e := range entries {
@@ -420,17 +440,27 @@ func (a *Adapter) deliverMediaGroup(ctx context.Context, host chat.Host, entries
 	}
 	a.typeInPrivate(ctx, host, entries[0].Message, threadID)
 	a.cache.put(&combined)
-	_ = host.ProcessMessage(ctx, a, threadID, &combined) // a failure went to Config.OnError
+	return host.ProcessMessage(ctx, a, threadID, &combined)
 }
 
 // businessMessage delivers a customer's message to a connected business
 // account, when the connection lets the bot reply.
-func (a *Adapter) businessMessage(ctx context.Context, host chat.Host, m *Message, isEdit bool) error {
+func (a *Adapter) businessMessage(ctx context.Context, host chat.Host, updateID int64, m *Message, isEdit bool) error {
 	if m.BusinessConnectionID == "" {
-		return fmt.Errorf("telegram: business message %d has no connection ID", m.MessageID)
+		host.Go(ctx, func(context.Context) error {
+			return fmt.Errorf("telegram: business message %d has no connection ID", m.MessageID)
+		})
+		return nil
 	}
 	conn, err := a.businessConnection(ctx, host, m.BusinessConnectionID)
-	if err != nil {
+	switch {
+	case isRefusal(err):
+		// Telegram would refuse again, and hold up the updates after this one.
+		host.Go(ctx, func(context.Context) error {
+			return fmt.Errorf("telegram: skipped business message %d: %w", m.MessageID, err)
+		})
+		return nil
+	case err != nil:
 		return err
 	}
 	// Telegram echoes the account's outgoing messages too: those the bot
@@ -439,18 +469,26 @@ func (a *Adapter) businessMessage(ctx context.Context, host chat.Host, m *Messag
 		return nil
 	}
 	threadID := ThreadID{ChatID: strconv.FormatInt(m.Chat.ID, 10), BusinessConnectionID: m.BusinessConnectionID}.String()
-	switch {
-	case isEdit:
-		a.edited(ctx, host, m, threadID)
-	case m.MediaGroupID != "":
-		return a.collectMediaGroup(ctx, host, m, threadID)
-	default:
-		if handled, _ := a.slashCommand(ctx, host, m, threadID); !handled {
-			_ = a.incoming(ctx, host, m, threadID)
+	if isEdit {
+		isNew, err := a.isNewEdit(ctx, host, updateID)
+		if err == nil && isNew {
+			a.edited(ctx, host, m, threadID)
 		}
-		// What failed went to Config.OnError.
+		return err
 	}
-	return nil
+	if m.MediaGroupID == "" {
+		if handled, err := a.slashCommand(ctx, host, m, threadID); handled || err != nil {
+			return err
+		}
+	}
+	return a.incoming(ctx, host, m, threadID)
+}
+
+// isRefusal reports whether err is Telegram's answer that a call is wrong, which
+// it will be the next time too.
+func isRefusal(err error) bool {
+	failure, ok := errors.AsType[*chat.PlatformError](err)
+	return ok && failure.StatusCode >= 400 && failure.StatusCode < 500 && failure.StatusCode != http.StatusTooManyRequests
 }
 
 func businessConnectionKey(id string) string { return "telegram:business-connection:" + id }

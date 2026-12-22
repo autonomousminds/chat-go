@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/failstore"
 )
 
 func TestSlashCommand(t *testing.T) {
@@ -36,6 +38,90 @@ func TestSlashCommand(t *testing.T) {
 	}
 	if raw, _ := got.Raw.(map[string]string); raw["team_id"] != "T0" {
 		t.Errorf("raw = %v", got.Raw)
+	}
+}
+
+// Slack hears that an event arrived only once the Chat has recorded it: when
+// any one call to the state store fails, the event is handled all the same, and
+// once.
+func TestEventSurvivesAFailureOfTheStateStore(t *testing.T) {
+	tests := []struct {
+		name  string
+		event string
+		cfg   Config
+	}{
+		{name: "message", event: `{"type":"message","user":"U1","channel":"C1","ts":"1.1","text":"hi"}`},
+		{name: "mention", event: `{"type":"app_mention","user":"U1","channel":"C1","ts":"1.1","text":"<@UBOT> hi"}`},
+		{name: "mention by another ID", event: `{"type":"app_mention","user":"U1","channel":"C1","ts":"1.1","text":"<@WBOT> hi"}`},
+		{name: "direct message", event: `{"type":"message","user":"U1","channel":"D1","channel_type":"im","ts":"1.1","text":"hi"}`, cfg: Config{AgentView: true, NoSessionTitle: true}},
+		{name: "edit", event: `{"type":"message","subtype":"message_changed","channel":"C1","ts":"1.2","message":{"user":"U1","ts":"1.1","text":"new"},"previous_message":{"user":"U1","ts":"1.1","text":"old"}}`},
+		{name: "deletion", event: `{"type":"message","subtype":"message_deleted","channel":"C1","ts":"1.2","deleted_ts":"1.1"}`},
+		{name: "reaction", event: `{"type":"reaction_added","user":"U1","reaction":"eyes","item":{"type":"message","channel":"C1","ts":"1.1"}}`},
+		{name: "home", event: `{"type":"app_home_opened","user":"U1","channel":"D1","tab":"home"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for n := 1; ; n++ {
+				store := failstore.New(n)
+				b := newTestBotWith(t, tt.cfg, func(c *chat.Config) {
+					c.State = store
+					c.OnError = func(_ context.Context, err error) {
+						if !errors.Is(err, failstore.ErrDown) {
+							t.Errorf("chat error: %v", err)
+						}
+					}
+				})
+				handled := 0
+				countEvents(b.chat, &handled)
+				status := 0
+				for try := 0; try < 4 && status != http.StatusOK; try++ {
+					r := b.signedJSON(eventJSON("Ev1", tt.event))
+					if try > 0 {
+						r.Header.Set("X-Slack-Retry-Num", strconv.Itoa(try))
+					}
+					status = b.serve(r).Code
+				}
+				if handled != 1 || status != http.StatusOK {
+					t.Errorf("when %q failed: handled %d times, last status %d", store.Failed(), handled, status)
+				}
+				if store.Failed() == "" {
+					return
+				}
+			}
+		})
+	}
+}
+
+// A lookup that takes longer than Slack waits does not lose the message, nor
+// does the one that Slack then sends again have it answered twice.
+func TestSlowLookupIsNotAcknowledged(t *testing.T) {
+	b := newTestBotWith(t, Config{}, func(c *chat.Config) { c.Go = nil })
+	slow, answer := make(chan struct{}, 2), make(chan struct{})
+	b.api.respond("users.info", func(url.Values) any {
+		slow <- struct{}{}
+		<-answer
+		return map[string]any{"ok": true, "user": map[string]any{"name": "ann"}}
+	})
+	handled := make(chan string, 2)
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		handled <- m.ID
+		return nil
+	})
+	event := mentionEvent("Ev1", "<@UBOT> hello")
+	if code := b.serve(b.signedJSON(event)).Code; code != http.StatusInternalServerError {
+		t.Errorf("status = %d before the message was recorded, want 500", code)
+	}
+	<-slow
+	close(answer)
+	<-handled
+	retry := b.signedJSON(event)
+	retry.Header.Set("X-Slack-Retry-Num", "1")
+	b.mustServe(retry)
+	if err := b.chat.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(handled) != 0 {
+		t.Error("the message was handled twice")
 	}
 }
 
@@ -117,3 +203,15 @@ func TestVerifyRequestReplacesTheSignature(t *testing.T) {
 type brokenReader struct{}
 
 func (brokenReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
+
+// countEvents counts in n what any handler of c is called for.
+func countEvents(c *chat.Chat, n *int) {
+	message := func(context.Context, *chat.Thread, *chat.Message) error { *n++; return nil }
+	c.OnMention(message)
+	c.OnDirectMessage(message)
+	c.OnMessage(regexp.MustCompile("^hi$"), message)
+	c.OnMessageUpdated(func(context.Context, *chat.Thread, *chat.Message, *chat.Message) error { *n++; return nil })
+	c.OnMessageDeleted(func(context.Context, *chat.MessageDeletedEvent) error { *n++; return nil })
+	c.OnReaction("", func(context.Context, *chat.ReactionEvent) error { *n++; return nil })
+	chat.On(c, func(context.Context, *AppHomeOpenedEvent) error { *n++; return nil })
+}

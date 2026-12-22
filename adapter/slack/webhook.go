@@ -83,8 +83,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	retry, _ := strconv.Atoi(r.Header.Get("X-Slack-Retry-Num"))
 	if err := a.serveEvent(ctx, host, &env, retry); err != nil {
 		host.Logger().ErrorContext(ctx, "slack: handling event", "event", env.EventID, "error", err)
-		// A 500 makes Slack retry; the retry is deduplicated if the first
-		// delivery got as far as dispatch.
+		// A 500 makes Slack send the event again. What the Chat took of it by
+		// then is not taken twice.
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -161,7 +161,8 @@ func (env *eventEnvelope) installation() (teamID, enterpriseID string, enterpris
 }
 
 // serveEvent finds the event's workspace, drops redeliveries of events
-// already dispatched, and dispatches the event.
+// already dispatched, and dispatches the event. An error means that Slack should
+// send it again.
 func (a *Adapter) serveEvent(ctx context.Context, host chat.Host, env *eventEnvelope, retry int) error {
 	var kind struct {
 		Type string `json:"type"`
@@ -184,7 +185,7 @@ func (a *Adapter) serveEvent(ctx context.Context, host chat.Host, env *eventEnve
 	teamID, enterpriseID, enterprise := env.installation()
 	if kind.Type == "app_uninstalled" {
 		// The installation may be gone already, so do not look for it.
-		if err := a.markDelivered(ctx, host, env); err != nil {
+		if isNew, err := claimEvent(ctx, host, env.EventID); err != nil || !isNew {
 			return err
 		}
 		a.uninstalled(ctx, host, env)
@@ -213,20 +214,49 @@ func (a *Adapter) serveEvent(ctx context.Context, host chat.Host, env *eventEnve
 	if ev.TeamID == "" && ev.Team == "" {
 		ev.TeamID = env.TeamID
 	}
-	if err := a.markDelivered(ctx, host, env); err != nil {
-		return err
-	}
-	a.dispatchEvent(ctx, host, &ev)
-	return nil
+	return beforeDeadline(ctx, host, func(ctx context.Context) error { return a.dispatchEvent(ctx, host, &ev) })
 }
 
-// markDelivered records that an event is about to be dispatched, so that
-// serveEvent drops its redeliveries.
-func (a *Adapter) markDelivered(ctx context.Context, host chat.Services, env *eventEnvelope) error {
-	if env.EventID == "" {
-		return nil
+// beforeDeadline runs task and returns its error, so that Slack hears whether
+// the Chat took an event. A task that is still busy when Slack is about to stop
+// waiting, as with a slow lookup, goes on in the background; then the error is
+// errStillBusy.
+func beforeDeadline(ctx context.Context, host chat.TaskRunner, task func(ctx context.Context) error) error {
+	// Slack hanging up does not stop the task.
+	ctx = context.WithoutCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- host.Do(ctx, task) }()
+	timer := time.NewTimer(answerTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		// In a goroutine, since Config.Go may run the task before it returns.
+		go host.Go(ctx, func(context.Context) error { return <-done })
+		return errStillBusy
 	}
-	return host.State().Set(ctx, deliveredKey(env.EventID), json.RawMessage("true"), eventDedupeTTL)
+}
+
+// claimEvent records that an event is about to be dispatched and reports
+// whether it is the first to do so. It is for events that the Chat does not
+// deduplicate, and comes after everything about them that can fail.
+func claimEvent(ctx context.Context, host chat.Services, eventID string) (bool, error) {
+	if eventID == "" {
+		return true, nil
+	}
+	return host.State().SetIfNotExists(ctx, deliveredKey(eventID), json.RawMessage("true"), eventDedupeTTL)
+}
+
+// markDelivered records that the Chat has taken an event, which spares its
+// redeliveries the work. The Chat would drop them too, so a failure is logged.
+func markDelivered(ctx context.Context, host chat.Services, eventID string) {
+	if eventID == "" {
+		return
+	}
+	if err := host.State().Set(ctx, deliveredKey(eventID), json.RawMessage("true"), eventDedupeTTL); err != nil {
+		host.Logger().WarnContext(ctx, "slack: could not record an event", "event", eventID, "error", err)
+	}
 }
 
 func deliveredKey(eventID string) string { return "slack:event-delivered:" + eventID }
@@ -282,10 +312,14 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_, _ = w.Write(b)
 }
 
-var errNoPayload = errors.New("slack: interaction has no payload")
+var (
+	errNoPayload = errors.New("slack: interaction has no payload")
+	errStillBusy = errors.New("slack: still busy with the event when Slack's deadline came")
+)
 
 const (
 	maxRequestSize = 10 << 20
 	maxSkew        = 5 * time.Minute
 	eventDedupeTTL = 24 * time.Hour
+	answerTimeout  = 2500 * time.Millisecond // Slack waits three seconds
 )

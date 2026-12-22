@@ -136,14 +136,19 @@ type file struct {
 	OriginalH  int    `json:"original_h"`
 }
 
-// dispatchEvent hands an event to the Chat. Work that needs the Web API
-// runs in the background. handlesEvent lists the types it knows.
-func (a *Adapter) dispatchEvent(ctx context.Context, host chat.Host, ev *event) {
+// dispatchEvent hands an event to the Chat. An error means that the Chat did
+// not take it. handlesEvent lists the types it knows.
+func (a *Adapter) dispatchEvent(ctx context.Context, host chat.Host, ev *event) error {
 	switch ev.Type {
 	case "message", "app_mention":
-		a.messageEvent(ctx, host, ev)
+		return a.messageEvent(ctx, host, ev)
 	case "reaction_added", "reaction_removed":
-		host.Go(ctx, func(ctx context.Context) error { return a.reactionEvent(ctx, host, ev) })
+		return a.reactionEvent(ctx, host, ev)
+	}
+	if isNew, err := claimEvent(ctx, host, ev.deliveryID); err != nil || !isNew {
+		return err
+	}
+	switch ev.Type {
 	case "assistant_thread_started", "assistant_thread_context_changed":
 		a.assistantEvent(ctx, host, ev)
 	case "agent_session_stopped":
@@ -170,6 +175,7 @@ func (a *Adapter) dispatchEvent(ctx context.Context, host chat.Host, ev *event) 
 			Adapter: a, ChannelID: "slack:" + ev.Channel, UserID: ev.User, InviterID: ev.Inviter,
 		})
 	}
+	return nil
 }
 
 // handlesEvent reports whether dispatchEvent does anything with events of
@@ -201,103 +207,106 @@ var ignoredSubtypes = map[string]bool{
 	"reminder_add": true, "ekm_access_denied": true, "tombstone": true,
 }
 
-func (a *Adapter) messageEvent(ctx context.Context, host chat.Host, ev *event) {
+func (a *Adapter) messageEvent(ctx context.Context, host chat.Host, ev *event) error {
 	switch {
 	case ev.Subtype == "message_changed":
-		a.messageChanged(ctx, host, ev)
-		return
+		return a.messageChanged(ctx, host, ev)
 	case ev.Subtype == "message_deleted":
-		a.messageDeleted(ctx, host, ev)
-		return
+		return a.messageDeleted(ctx, host, ev)
 	case ignoredSubtypes[ev.Subtype], ev.Channel == "", ev.TS == "":
-		return
-	}
-	host.Go(ctx, func(ctx context.Context) error {
-		threadID, err := a.threadOf(ctx, host, ev)
-		if err != nil {
-			return err
-		}
-		m, err := a.parseMessage(ctx, host, ev, threadID)
-		if err != nil {
-			return err
-		}
-		taken := true
-		switch delivery, err := a.aliasMention(ctx, host, ev, threadID); {
-		case err != nil:
-			return err
-		case delivery == deliverAgain:
-			return host.HandleMessage(ctx, a, threadID, m)
-		case delivery == deliverOnce:
-			// A failure went to Config.OnError.
-			taken = host.ProcessMessage(ctx, a, threadID, m) == nil
-		}
-		if taken && a.cfg.AgentView && ev.ChannelType == "im" && ev.ThreadTS == "" {
-			return a.titleSession(ctx, ev, m)
-		}
 		return nil
-	})
+	}
+	threadID, err := a.threadOf(ctx, host, ev)
+	if err != nil {
+		return err
+	}
+	m, err := a.parseMessage(ctx, host, ev, threadID)
+	if err != nil {
+		return err
+	}
+	delivery, err := a.aliasMention(ctx, host, ev, threadID)
+	if err != nil {
+		return err
+	}
+	switch delivery {
+	case deliverAgain:
+		// aliasMention has recorded it, so it does not come again.
+		host.Go(ctx, func(ctx context.Context) error { return host.HandleMessage(ctx, a, threadID, m) })
+	case deliverOnce:
+		titled := *m // the Chat owns m from here on
+		if err := host.ProcessMessage(ctx, a, threadID, m); err != nil {
+			return err
+		}
+		if a.cfg.AgentView && ev.ChannelType == "im" && ev.ThreadTS == "" {
+			host.Go(ctx, func(ctx context.Context) error { return a.titleSession(ctx, ev, &titled) })
+		}
+	}
+	markDelivered(ctx, host, ev.deliveryID)
+	return nil
 }
 
-func (a *Adapter) messageChanged(ctx context.Context, host chat.Host, ev *event) {
+func (a *Adapter) messageChanged(ctx context.Context, host chat.Host, ev *event) error {
 	inner := ev.Message
 	if inner == nil || ev.Channel == "" || inner.Subtype == "tombstone" || !ev.isEdit() {
-		return
+		return nil
 	}
 	inner.Channel = cmp.Or(inner.Channel, ev.Channel)
 	inner.ChannelType = cmp.Or(inner.ChannelType, ev.ChannelType)
 	inner.TeamID = cmp.Or(inner.TeamID, ev.TeamID)
 	inner.raw = ev.raw
-	host.Go(ctx, func(ctx context.Context) error {
-		threadID, err := a.threadOf(ctx, host, inner)
-		if err != nil {
+	threadID, err := a.threadOf(ctx, host, inner)
+	if err != nil {
+		return err
+	}
+	m, err := a.parseMessage(ctx, host, inner, threadID)
+	if err != nil {
+		return err
+	}
+	var previous *chat.Message
+	if p := ev.PreviousMessage; p != nil {
+		p.Channel = cmp.Or(p.Channel, ev.Channel)
+		p.TeamID = cmp.Or(p.TeamID, ev.TeamID)
+		if previous, err = a.parseMessage(ctx, host, p, threadID); err != nil {
 			return err
 		}
-		m, err := a.parseMessage(ctx, host, inner, threadID)
-		if err != nil {
-			return err
-		}
-		var previous *chat.Message
-		if p := ev.PreviousMessage; p != nil {
-			p.Channel = cmp.Or(p.Channel, ev.Channel)
-			p.TeamID = cmp.Or(p.TeamID, ev.TeamID)
-			if previous, err = a.parseMessage(ctx, host, p, threadID); err != nil {
-				return err
-			}
-		}
-		host.ProcessMessageUpdated(ctx, a, threadID, m, previous)
-		return nil
-	})
+	}
+	if isNew, err := claimEvent(ctx, host, ev.deliveryID); err != nil || !isNew {
+		return err
+	}
+	host.ProcessMessageUpdated(ctx, a, threadID, m, previous)
+	return nil
 }
 
-func (a *Adapter) messageDeleted(ctx context.Context, host chat.Host, ev *event) {
+func (a *Adapter) messageDeleted(ctx context.Context, host chat.Host, ev *event) error {
 	deleted := ev.DeletedTS
 	if deleted == "" && ev.PreviousMessage != nil {
 		deleted = ev.PreviousMessage.TS
 	}
 	if deleted == "" || ev.Channel == "" {
-		return
+		return nil
 	}
 	ref := &event{Channel: ev.Channel, ChannelType: ev.ChannelType, TS: deleted}
 	if p := ev.PreviousMessage; p != nil {
 		ref.ThreadTS = p.ThreadTS
 		ref.ChannelType = cmp.Or(p.ChannelType, ev.ChannelType)
 	}
-	host.Go(ctx, func(ctx context.Context) error {
-		threadID, err := a.threadOf(ctx, host, ref)
-		if err != nil {
-			return err
-		}
-		e := chat.MessageDeletedEvent{
-			Adapter: a, ThreadID: threadID, ChannelID: "slack:" + ev.Channel,
-			MessageID: deleted, DeletedAt: parseTS(cmp.Or(ev.EventTS, ev.TS)), Raw: ev.raw,
-		}
-		if p := ev.PreviousMessage; p != nil {
-			p.Channel = cmp.Or(p.Channel, ev.Channel)
-			e.PreviousMessage = a.messageFromEvent(ctx, p, threadID, nil, func(s string) string { return s })
-		}
-		host.ProcessMessageDeleted(ctx, e)
-		return nil
-	})
+	threadID, err := a.threadOf(ctx, host, ref)
+	if err != nil {
+		return err
+	}
+	if isNew, err := claimEvent(ctx, host, ev.deliveryID); err != nil || !isNew {
+		return err
+	}
+	e := chat.MessageDeletedEvent{
+		Adapter: a, ThreadID: threadID, ChannelID: "slack:" + ev.Channel,
+		MessageID: deleted, DeletedAt: parseTS(cmp.Or(ev.EventTS, ev.TS)), Raw: ev.raw,
+	}
+	if p := ev.PreviousMessage; p != nil {
+		p.Channel = cmp.Or(p.Channel, ev.Channel)
+		e.PreviousMessage = a.messageFromEvent(ctx, p, threadID, nil, func(s string) string { return s })
+	}
+	host.ProcessMessageDeleted(ctx, e)
+	return nil
 }
 
 func (a *Adapter) reactionEvent(ctx context.Context, host chat.Host, ev *event) error {
@@ -329,7 +338,7 @@ func (a *Adapter) reactionEvent(ctx context.Context, host chat.Host, ev *event) 
 			user.IsBot = chat.Bot
 		}
 	}
-	_ = host.ProcessReaction(ctx, chat.ReactionEvent{
+	err = host.ProcessReaction(ctx, chat.ReactionEvent{
 		Adapter:    a,
 		ThreadID:   ThreadID{Channel: ev.Item.Channel, ThreadTS: parent}.String(),
 		MessageID:  ev.Item.TS,
@@ -339,7 +348,11 @@ func (a *Adapter) reactionEvent(ctx context.Context, host chat.Host, ev *event) 
 		User:       user,
 		Raw:        ev.raw,
 		DeliveryID: ev.deliveryID,
-	}) // a failure went to Config.OnError
+	})
+	if err != nil {
+		return err
+	}
+	markDelivered(ctx, host, ev.deliveryID)
 	return nil
 }
 
@@ -406,7 +419,7 @@ const (
 // first app_mention with an ID must not be dropped as a repeat, although a
 // handler for ordinary messages may have seen the message by then. From then
 // on parseMessage knows the ID, and both events are the same mention.
-func (a *Adapter) aliasMention(ctx context.Context, host chat.Services, ev *event, threadID string) (aliasDelivery, error) {
+func (a *Adapter) aliasMention(ctx context.Context, host chat.Host, ev *event, threadID string) (aliasDelivery, error) {
 	botUserID, _ := a.botIdentity(ctx)
 	found := mentionsIn(ev)
 	if botUserID == "" || len(found.shown) == 0 || found.all[strings.ToUpper(botUserID)] {
@@ -431,7 +444,10 @@ func (a *Adapter) aliasMention(ctx context.Context, host chat.Services, ev *even
 			return deliverOnce, err
 		}
 	}
-	return delivery, a.learnAlias(ctx, host, found)
+	// Not part of the delivery: once firstAliasMention has recorded the
+	// mention, an error here would have it dropped when it comes again.
+	host.Go(ctx, func(ctx context.Context) error { return a.learnAlias(ctx, host, found) })
+	return delivery, nil
 }
 
 // firstAliasMention decides how to deliver an app_mention with an ID that was
