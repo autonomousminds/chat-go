@@ -248,7 +248,8 @@ func urlAction(l card.LinkButton) contentAction {
 // smsText is a card's text, never empty.
 func smsText(c *card.Card) string { return cmp.Or(CardText(c), emptyCardText) }
 
-// bodyText is the subtitle and the text of every element but the buttons.
+// bodyText is the subtitle and the text of every element but the buttons,
+// without the markers of bold and italic text, which RCS would show.
 func bodyText(c *card.Card) string {
 	var parts []string
 	if c.Subtitle != "" {
@@ -259,7 +260,7 @@ func bodyText(c *card.Card) string {
 			parts = append(parts, t)
 		}
 	}
-	return strings.Join(parts, "\n")
+	return stripStars(strings.Join(parts, "\n"))
 }
 
 // childText is the text of an element, with images as their URLs.
@@ -321,11 +322,16 @@ func links(actions []card.Action) []card.LinkButton {
 }
 
 // stripStars removes the "*" markers around bold and italic text. Stars that
-// stand for themselves, as in "2*3*4", "5 * 3" or a list, are kept.
+// stand for themselves, as in "2*3*4", "5 * 3", a list or a web address, are kept.
 func stripStars(s string) string {
 	var b strings.Builder
 	open, openLen := -1, 0 // the last unmatched opening run, as an offset in b
 	for i := 0; i < len(s); {
+		if n := addressLen(s[i:]); n > 0 {
+			b.WriteString(s[i : i+n])
+			i += n
+			continue
+		}
 		if s[i] != '*' {
 			if s[i] == '\n' {
 				open = -1
@@ -355,6 +361,19 @@ func stripStars(s string) string {
 		i = end
 	}
 	return b.String()
+}
+
+// addressLen returns the length of the web address that s starts with, or 0
+// when it starts with none. Stars and punctuation that end it are not part of
+// it.
+func addressLen(s string) int {
+	if !strings.HasPrefix(s, "https://") && !strings.HasPrefix(s, "http://") {
+		return 0
+	}
+	if end := strings.IndexFunc(s, unicode.IsSpace); end >= 0 {
+		s = s[:end]
+	}
+	return len(strings.TrimRight(s, "*.,;:!?)"))
 }
 
 // isBlank reports whether r is white space or, as RuneError, a missing

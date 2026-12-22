@@ -158,7 +158,8 @@ func (a *Adapter) renderText(m chat.PostableMessage) string {
 	case chat.TextBody:
 		return string(b)
 	case chat.MarkdownBody:
-		return a.RenderMarkdown(markdown.Parse(string(b)))
+		// Converted first, as a table is drawn to the width of its text.
+		return a.RenderMarkdown(markdown.Parse(a.unicodeEmoji(string(b))))
 	case chat.ASTBody:
 		return a.RenderMarkdown(b.Root)
 	default: // not text

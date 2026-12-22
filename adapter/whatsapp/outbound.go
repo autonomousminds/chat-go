@@ -1,12 +1,13 @@
 package whatsapp
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"iter"
+	"maps"
 	"net/http"
 	"net/url"
 	"path"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/poststream"
@@ -134,17 +136,9 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.Ty
 		return err
 	}
 	if opts.MessageID != "" && opts.InitiatorUserID != a.cfg.PhoneNumberID {
-		// After a button press the message is the bot's card; typing is
-		// shown on the press instead.
-		target := opts.MessageID
-		raw, err := host.State().Get(ctx, pressKey(target))
+		target, err := userMessageID(ctx, host.State(), opts.MessageID)
 		if err != nil {
 			return err
-		}
-		if raw != nil {
-			if err := json.Unmarshal(raw, &target); err != nil {
-				return fmt.Errorf("whatsapp: decoding the press of %s: %w", opts.MessageID, err)
-			}
 		}
 		return a.markRead(ctx, thread.PhoneNumberID, target, true)
 	}
@@ -166,13 +160,28 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.Ty
 	return a.markRead(ctx, thread.PhoneNumberID, latest, true)
 }
 
-// MarkAsRead sends a read receipt for a message from the user.
+// MarkAsRead sends a read receipt for a message from the user, or for the
+// user's latest press of a button when messageID is that of a card.
 func (a *Adapter) MarkAsRead(ctx context.Context, threadID, messageID string) error {
 	thread, err := outboundThread(threadID)
 	if err != nil {
 		return err
 	}
+	// Without a Chat no button press has been received.
+	if host, err := a.hostOf(); err == nil {
+		if messageID, err = userMessageID(ctx, host.State(), messageID); err != nil {
+			return err
+		}
+	}
 	return a.markRead(ctx, thread.PhoneNumberID, messageID, false)
+}
+
+// userMessageID returns the ID of the user's message that messageID stands
+// for. The message of a button press is the bot's card, on which WhatsApp shows
+// neither typing nor a read receipt: they go on the press instead.
+func userMessageID(ctx context.Context, s chat.StateStore, messageID string) (string, error) {
+	err := getJSON(ctx, s, pressKey(messageID), &messageID)
+	return messageID, err
 }
 
 func (a *Adapter) markRead(ctx context.Context, phoneNumberID, messageID string, typing bool) error {
@@ -252,7 +261,7 @@ func (a *Adapter) sendWithMedia(ctx context.Context, thread ThreadID, to recipie
 		if i == 0 && !separate && text != "" && md.captionable() {
 			body["caption"] = text
 		}
-		if md.kind == "document" && md.filename != "" {
+		if md.kind == "document" {
 			body["filename"] = md.filename
 		}
 		next, err := a.sendMessage(ctx, thread, to, replyTo, md.kind, body, nil)
@@ -266,10 +275,11 @@ func (a *Adapter) sendWithMedia(ctx context.Context, thread ThreadID, to recipie
 	}
 	if interactive != nil {
 		next, err := a.sendInteractive(ctx, thread, to, replyTo, interactive)
-		if next != nil {
-			sent = next
+		if next == nil {
+			sent.Delivered = new("") // only the files arrived
+			return sent, err
 		}
-		return sent, err
+		return next, err
 	}
 	return sent, nil
 }
@@ -384,7 +394,8 @@ func (a *Adapter) renderText(m chat.PostableMessage) string {
 	case chat.TextBody:
 		return string(b)
 	case chat.MarkdownBody:
-		return RenderMarkdown(markdown.Parse(string(b)))
+		// Converted first, as a table is drawn to the width of its text.
+		return RenderMarkdown(markdown.Parse(a.unicodeEmoji(string(b))))
 	case chat.ASTBody:
 		return RenderMarkdown(b.Root)
 	default: // not text
@@ -457,11 +468,12 @@ func (a *Adapter) resolveMedia(ctx context.Context, phoneNumberID string, m chat
 		if err := checkSize(kind, int64(len(f.Data))); err != nil {
 			return nil, err
 		}
-		id, err := a.uploadMedia(ctx, phoneNumberID, f.Filename, mimeType, f.Data)
+		name := withExtension(cmp.Or(f.Filename, "attachment"), mimeType)
+		id, err := a.uploadMedia(ctx, phoneNumberID, name, mimeType, f.Data)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, media{kind: kind, id: id, filename: f.Filename})
+		out = append(out, media{kind: kind, id: id, filename: name})
 	}
 	for _, att := range m.Attachments {
 		name := attachmentName(att)
@@ -471,13 +483,8 @@ func (a *Adapter) resolveMedia(ctx context.Context, phoneNumberID string, m chat
 			if err != nil {
 				return nil, err
 			}
-			mimeType := inferMIMEType(name, att.MIMEType, data)
-			switch {
-			case kind == "image" && strings.HasPrefix(mimeType, "image/"):
-				kind = MediaType(mimeType) // the bytes may show a GIF
-			case kind == "audio" && mimeType == "application/ogg":
-				mimeType = "audio/ogg" // what the bytes of any Ogg file show
-			}
+			kind, mimeType := fetchedMediaType(kind, inferMIMEType(name, att.MIMEType, data))
+			name = withExtension(name, mimeType)
 			id, err := a.uploadMedia(ctx, phoneNumberID, name, mimeType, data)
 			if err != nil {
 				return nil, err
@@ -491,9 +498,25 @@ func (a *Adapter) resolveMedia(ctx context.Context, phoneNumberID string, m chat
 		if err := checkSize(kind, att.Size); err != nil {
 			return nil, err
 		}
-		out = append(out, media{kind: kind, link: att.URL, filename: name})
+		out = append(out, media{kind: kind, link: att.URL, filename: withExtension(name, att.MIMEType)})
 	}
 	return out, nil
+}
+
+// fetchedMediaType returns the message type and MIME type of a file that is to
+// be sent as kind and whose name or first bytes show mimeType.
+func fetchedMediaType(kind, mimeType string) (string, string) {
+	switch {
+	case strings.HasPrefix(mimeType, kind+"/"):
+		return MediaType(mimeType), mimeType // such as a GIF or WebM, a document
+	case kind == "audio" && mimeType == "application/ogg":
+		return kind, "audio/ogg" // what the bytes of any Ogg file show
+	case kind == "audio" && mimeType == "video/mp4":
+		return kind, "audio/mp4" // the container is the same
+	case kind == "audio" && mimeType == "application/octet-stream":
+		return kind, "audio/mpeg" // an MP3 without tags shows nothing
+	}
+	return kind, mimeType
 }
 
 // readAll downloads an attachment, refusing one over the limit of its
@@ -515,15 +538,48 @@ func readAll(ctx context.Context, att chat.Attachment, kind string) ([]byte, err
 }
 
 // attachmentName returns the file name to send an attachment with: its own,
-// or that in its URL. A phone needs the extension to open a document.
+// with the extension of its URL when it has none, or that in its URL.
 func attachmentName(att chat.Attachment) string {
-	if att.Name != "" {
+	base := ""
+	if u, err := url.Parse(att.URL); err == nil && hasExtension(u.Path) {
+		base = path.Base(u.Path)
+	}
+	switch {
+	case att.Name == "":
+		return cmp.Or(base, "attachment")
+	case hasExtension(att.Name):
 		return att.Name
 	}
-	if u, err := url.Parse(att.URL); err == nil && path.Ext(u.Path) != "" {
-		return path.Base(u.Path)
+	return att.Name + path.Ext(base)
+}
+
+// withExtension adds the extension of the MIME type to a file name without
+// one: a phone needs it to open a document.
+func withExtension(name, mimeType string) string {
+	if hasExtension(name) {
+		return name
 	}
-	return "attachment"
+	t, _, _ := strings.Cut(strings.ToLower(mimeType), ";")
+	switch t = strings.TrimSpace(t); t {
+	case "text/plain":
+		return name + ".txt"
+	case "text/csv":
+		return name + ".csv"
+	}
+	for _, ext := range slices.Sorted(maps.Keys(extensionTypes)) {
+		if extensionTypes[ext] == t {
+			return name + ext
+		}
+	}
+	return name
+}
+
+// hasExtension reports whether name ends in a file extension, as "a.pdf" does
+// and "Release 1.2" and "Q3 vs. plan" do not.
+func hasExtension(name string) bool {
+	ext := strings.TrimPrefix(path.Ext(name), ".")
+	return ext != "" && len(ext) <= 5 && strings.Trim(ext, "0123456789") != "" &&
+		!strings.ContainsFunc(ext, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 }
 
 // attachmentMediaType returns the WhatsApp message type of an attachment. One

@@ -105,8 +105,8 @@ func TestReadReceiptThatWhatsAppDeclines(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"success":false}`) }))
 	t.Cleanup(srv.Close)
 	a := New(Config{AccessToken: "token", AppSecret: "s", PhoneNumberID: "1234567890", VerifyToken: "v", APIURL: srv.URL})
-	if err := a.MarkAsRead(t.Context(), alice, "wamid.1"); err == nil {
-		t.Error("success=false was not an error")
+	if err := a.MarkAsRead(t.Context(), alice, "wamid.1"); err == nil || !strings.Contains(err.Error(), "success=false") {
+		t.Errorf("error = %v, want one about success=false", err)
 	}
 }
 

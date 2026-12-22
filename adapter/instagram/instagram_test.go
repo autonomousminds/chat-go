@@ -211,6 +211,22 @@ func TestCards(t *testing.T) {
 	}
 }
 
+func TestListsKeepTheirNumbers(t *testing.T) {
+	a := New(Config{})
+	for in, want := range map[string]string{
+		"Pick one:\n\n1. **Red**\n2. [Blue](https://x.dev)\n   - dark": "Pick one:\n\n1. Red\n2. Blue (https://x.dev)\n   • dark",
+		"| A | B |\n|---|---|\n| 1 | 2 |":                              "A\tB\n1\t2",
+	} {
+		if got := a.RenderMarkdown(markdown.Parse(in)); got != want {
+			t.Errorf("RenderMarkdown(%q) = %q, want %q", in, got, want)
+		}
+	}
+	steps := &card.Card{Children: []card.Child{card.Fields{{Label: "1. Build", Value: "done"}, {Label: "2. Test", Value: "failed"}}}}
+	if got := CardToText(steps); got != "1. Build: done\n2. Test: failed" {
+		t.Errorf("fields = %q", got)
+	}
+}
+
 func TestLinksDoNotPushOutReplies(t *testing.T) {
 	sizes := card.Actions{card.Button{ID: "s", Label: "S"}, card.Button{ID: "m", Label: "M"}, card.Button{ID: "l", Label: "L"}, card.Button{ID: "c", Label: "Custom"}}
 	guide := card.Actions{card.LinkButton{Label: "Guide", URL: "https://x.dev"}}
@@ -432,6 +448,14 @@ func TestAttachmentKinds(t *testing.T) {
 		"video": {MIMEType: "video/mp4", URL: "https://x.dev/1"},
 		"audio": {Type: chat.AttachmentAudio, Name: "a.png"},
 		"file":  {URL: "https://x.dev/a"},
+	} {
+		if got := attachmentKind(att); got != want {
+			t.Errorf("%+v is sent as %s, want %s", att, got, want)
+		}
+	}
+	for want, att := range map[string]chat.Attachment{
+		"image": {Name: "Photo", URL: "https://x.dev/a.jpg"},
+		"file":  {Name: "a.pdf", URL: "https://x.dev/a.jpg"},
 	} {
 		if got := attachmentKind(att); got != want {
 			t.Errorf("%+v is sent as %s, want %s", att, got, want)

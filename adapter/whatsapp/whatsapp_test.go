@@ -201,6 +201,9 @@ func TestCardSendsReplyButtonsAndPressRoutesBack(t *testing.T) {
 	var got *chat.ActionEvent
 	b.chat.OnAction("approve", func(ctx context.Context, e *chat.ActionEvent) error {
 		got = e
+		if err := e.Thread.MarkAsRead(ctx, ""); err != nil {
+			return err
+		}
 		return e.Thread.StartTyping(ctx, "")
 	})
 	_, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.CardMessage(&card.Card{
@@ -234,8 +237,12 @@ func TestCardSendsReplyButtonsAndPressRoutesBack(t *testing.T) {
 	if got.Value != "v2" || got.MessageID != "wamid.card" || got.User.UserID != "15551234567" {
 		t.Errorf("action = %+v", got)
 	}
-	// Typing is shown on the press, a message from the user, not on the card.
+	// The read receipt and typing go on the press, a message from the user, not
+	// on the card.
 	calls := b.api.callsTo("/v25.0/1234567890/messages")
+	if read := calls[len(calls)-2].Body; read["status"] != "read" || read["message_id"] != "wamid.2" {
+		t.Errorf("read receipt %v, want one for the press", read)
+	}
 	if last := calls[len(calls)-1].Body; last["message_id"] != "wamid.2" || last["typing_indicator"] == nil {
 		t.Errorf("typing request %v, want one on the press", last)
 	}
@@ -533,6 +540,79 @@ func TestAttachmentsWithoutANameOrType(t *testing.T) {
 	}
 }
 
+func TestFetchedMediaIsSentAsWhatItsBytesShow(t *testing.T) {
+	const webm = "\x1a\x45\xdf\xa3\x42\x82\x84webm"
+	const mp4 = "\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00mp42isom"
+	tests := []struct {
+		kind             chat.AttachmentType
+		data             string
+		wantKind, wantAs string
+	}{
+		{chat.AttachmentVideo, webm, "document", "video/webm"},
+		{chat.AttachmentAudio, "RIFF\x00\x00\x00\x00WAVE", "document", "audio/wave"},
+		{chat.AttachmentAudio, mp4, "audio", "audio/mp4"},
+		{chat.AttachmentAudio, "\xff\xfb\x90\x64\x00", "audio", "audio/mpeg"},
+		{chat.AttachmentAudio, "OggS\x00", "audio", "audio/ogg"},
+	}
+	for _, tt := range tests {
+		b := newTestBot(t, Config{})
+		m := chat.PostableMessage{Attachments: []chat.Attachment{{Type: tt.kind, Fetch: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(tt.data)), nil
+		}}}}
+		if _, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", m); err != nil {
+			t.Fatal(err)
+		}
+		uploadedAs := b.api.callsTo("/v25.0/1234567890/media")[0].FileType
+		if kind := b.api.callsTo("/v25.0/1234567890/messages")[0].Body["type"]; kind != tt.wantKind || uploadedAs != tt.wantAs {
+			t.Errorf("%s %q is sent as %v %s, want %s %s", tt.kind, tt.data, kind, uploadedAs, tt.wantKind, tt.wantAs)
+		}
+	}
+}
+
+func TestDocumentsHaveAnExtension(t *testing.T) {
+	b := newTestBot(t, Config{})
+	m := chat.PostableMessage{
+		Files: []chat.FileUpload{
+			{Filename: "Release 1.2", MIMEType: "application/pdf", Data: []byte("%PDF")},
+			{Filename: "data", MIMEType: "text/csv; charset=utf-8", Data: []byte("a,b")},
+			{Filename: "a.log", MIMEType: "text/plain", Data: []byte("a")},
+		},
+		Attachments: []chat.Attachment{
+			{Name: "Invoice", URL: "https://example.com/1.pdf"},
+			{Name: "Q3 vs. plan", URL: "https://example.com/2", MIMEType: "application/pdf"},
+			{Name: "Photo", URL: "https://example.com/3.jpg"},
+		},
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", m); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, c := range b.api.callsTo("/v25.0/1234567890/messages") {
+		if doc, ok := c.Body["document"].(map[string]any); ok {
+			got = append(got, doc["filename"].(string))
+		} else {
+			got = append(got, c.Body["type"].(string))
+		}
+	}
+	if want := []string{"Release 1.2.pdf", "data.csv", "a.log", "Invoice.pdf", "Q3 vs. plan.pdf", "image"}; !slices.Equal(got, want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+}
+
+func TestFailedButtonsAfterAFileLeaveNoTextDelivered(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failFrom = 2
+	sent, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.PostableMessage{
+		Body: chat.CardBody{Card: &card.Card{Children: []card.Child{
+			card.Text{Content: "Sign?"}, card.Actions{card.Button{ID: "yes", Label: "Yes"}},
+		}}},
+		Files: []chat.FileUpload{{Filename: "a.pdf", Data: []byte("%PDF")}},
+	})
+	if err == nil || sent == nil || sent.Delivered == nil || *sent.Delivered != "" {
+		t.Errorf("sent = %+v, error = %v; want the file, with no text delivered", sent, err)
+	}
+}
+
 func TestTextFilesAreUploadedAsPlainText(t *testing.T) {
 	b := newTestBot(t, Config{})
 	m := chat.PostableMessage{Files: []chat.FileUpload{
@@ -724,6 +804,7 @@ type fakeGraph struct {
 type graphCall struct {
 	Path, Auth string
 	Body       map[string]any
+	FileType   string // of an upload
 }
 
 func newFakeGraph(t *testing.T) *fakeGraph {
@@ -756,6 +837,7 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 				http.Error(w, `{"error":{"message":"(#100) Param file must be a file with one of the following types","code":100}}`, http.StatusBadRequest)
 				return
 			}
+			call.FileType = r.MultipartForm.File["file"][0].Header.Get("Content-Type")
 			f.calls = append(f.calls, call)
 			_, _ = io.WriteString(w, `{"id":"uploaded-1"}`)
 			return

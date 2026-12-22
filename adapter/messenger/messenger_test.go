@@ -24,6 +24,13 @@ import (
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
+func TestTablesAreDrawnAroundTheirEmoji(t *testing.T) {
+	got := New(Config{}).renderText(chat.Markdown("| A | B |\n|---|---|\n| {{emoji:thumbs_up}} | 1 |"))
+	if want := "```\nA | B\n--|--\n👍 | 1\n```"; got != want {
+		t.Errorf("table = %q, want %q", got, want)
+	}
+}
+
 func TestThreadIDRoundTrip(t *testing.T) {
 	id := ThreadID{PSID: "24680"}.String()
 	if id != "messenger:24680" {

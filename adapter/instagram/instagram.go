@@ -40,6 +40,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -199,10 +200,9 @@ func (a *Adapter) ChannelID(threadID string) (string, error) {
 func (a *Adapter) IsDM(string) bool { return true }
 
 // RenderMarkdown renders Markdown as the plain text Instagram shows, with
-// links written as "label (url)".
-func (a *Adapter) RenderMarkdown(root *markdown.Root) string {
-	return strings.TrimSpace(markdown.PlainTextWithLinks(root))
-}
+// links written as "label (url)", lists with their numbers or a "•", and the
+// cells of a table separated by tabs.
+func (a *Adapter) RenderMarkdown(root *markdown.Root) string { return plainText(root) }
 
 // OpenDM returns the thread ID of the account's conversation with the
 // person whose Instagram-scoped ID is userID.
@@ -327,6 +327,13 @@ func DecodeThreadID(id string) (ThreadID, error) {
 		return ThreadID{}, fmt.Errorf("instagram: thread ID %q: %w", id, chat.ErrInvalidThreadID)
 	}
 	return t, nil
+}
+
+// plainText renders a Markdown tree as RenderMarkdown describes. Tables get
+// tabs because Instagram's font has no fixed width to line up columns with.
+func plainText(root *markdown.Root) string {
+	r := plaintext.Renderer{Table: func(t *markdown.Table) string { return markdown.PlainTextWithLinks(t) }}
+	return strings.TrimSpace(r.Render(root))
 }
 
 // validID reports whether id can stand in a thread ID and a Graph API
