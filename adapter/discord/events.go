@@ -191,6 +191,9 @@ func (a *Adapter) parseMessage(raw *Message, threadID string) *chat.Message {
 		out.Metadata.Edited = true
 		out.Metadata.EditedAt = (&Message{Timestamp: *m.EditedTimestamp}).sent()
 	}
+	if m.Type == messageTypeReply && m.ReferencedMessage != nil {
+		out.ReplyTo = a.parseMessage(m.ReferencedMessage, threadID)
+	}
 	for _, f := range files {
 		out.Attachments = append(out.Attachments, a.RehydrateAttachment(chat.Attachment{
 			Type:          attachmentType(f.ContentType),

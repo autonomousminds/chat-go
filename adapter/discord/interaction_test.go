@@ -245,6 +245,28 @@ func TestHistoryLeavesOutDiscordsOwnMessages(t *testing.T) {
 	}
 }
 
+func TestAReplyNamesTheMessageItAnswers(t *testing.T) {
+	a, _ := newScriptedAPI(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[
+			{"id":"4","type":19,"content":"yes","referenced_message":{"id":"1","type":0,"content":"Ship it?"}},
+			{"id":"3","type":19,"content":"to a deleted message","referenced_message":null},
+			{"id":"2","type":0,"content":"hi"}]`))
+	})
+	page, err := a.FetchMessages(t.Context(), "discord:111:222", chat.FetchOptions{Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 3 {
+		t.Fatalf("page %+v", page)
+	}
+	if page.Messages[0].ReplyTo != nil || page.Messages[1].ReplyTo != nil {
+		t.Error("ReplyTo is set without a message to reply to")
+	}
+	if re := page.Messages[2].ReplyTo; re == nil || re.ID != "1" || re.Text != "Ship it?" {
+		t.Errorf("ReplyTo = %+v", re)
+	}
+}
+
 func TestFetchUserWhoIsUnknown(t *testing.T) {
 	a, _ := newScriptedAPI(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)

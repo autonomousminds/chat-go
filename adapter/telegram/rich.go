@@ -68,7 +68,98 @@ var (
 )
 
 // richText renders t as inline Markdown.
-func richText(t *RichText) string { return richInline(t, 0, 0) }
+func richText(t *RichText) string {
+	return richInline(&RichText{Parts: nestRich(richLeaves(t, nil), richFormats)}, 0, 0)
+}
+
+// richFormats are the types of rich text that format their content, in the
+// order that nestRich nests them. A link can be of three types, which exclude
+// each other.
+var richFormats = [][]string{
+	{"url", "email_address", "phone_number"},
+	{"underline"}, {"spoiler"}, {"marked"}, {"subscript"}, {"superscript"},
+	{"bold"}, {"italic"}, {"strikethrough"},
+}
+
+// richLeaf is a piece of rich text with the formats around it, at most one of
+// each kind.
+type richLeaf struct {
+	text    RichText
+	formats []*RichText
+}
+
+// format returns the leaf's format of one of types, or nil.
+func (l richLeaf) format(types []string) *RichText {
+	i := slices.IndexFunc(l.formats, func(f *RichText) bool { return slices.Contains(types, f.Type) })
+	if i < 0 {
+		return nil
+	}
+	return l.formats[i]
+}
+
+// richLeaves returns the pieces of t, which formats are around.
+func richLeaves(t *RichText, formats []*RichText) []richLeaf {
+	switch {
+	case t == nil:
+		return nil
+	case t.Type == "" && (t.IsArray || t.Parts != nil):
+		var leaves []richLeaf
+		for i := range t.Parts {
+			leaves = append(leaves, richLeaves(&t.Parts[i], formats)...)
+		}
+		return leaves
+	case t.Type == "code":
+		return []richLeaf{{RichText{Type: "code", Text: &RichText{Plain: plainText(t.Text)}}, formats}}
+	case t.Text == nil:
+		return []richLeaf{{*t, formats}}
+	}
+	for _, types := range richFormats {
+		if slices.Contains(types, t.Type) && (richLeaf{formats: formats}).format(types) == nil {
+			formats = append(slices.Clip(formats), t)
+			break
+		}
+	}
+	// Mentions, hashtags, dates and the like show their text.
+	return richLeaves(t.Text, formats)
+}
+
+// nestRich puts the leaves back in their formats. Neighbours that share a
+// format get it once: two pairs of marks that touch would read as other marks.
+func nestRich(leaves []richLeaf, kinds [][]string) []RichText {
+	var out []RichText
+	if len(kinds) == 0 {
+		for _, l := range leaves {
+			if n := len(out); n > 0 && l.text.Type == "code" && out[n-1].Type == "code" {
+				out[n-1].Text = &RichText{Plain: out[n-1].Text.Plain + l.text.Text.Plain}
+				continue
+			}
+			out = append(out, l.text)
+		}
+		return out
+	}
+	for len(leaves) > 0 {
+		f := leaves[0].format(kinds[0])
+		n := 1
+		for n < len(leaves) && sameFormat(leaves[n].format(kinds[0]), f) {
+			n++
+		}
+		inner := nestRich(leaves[:n], kinds[1:])
+		if f != nil {
+			formatted := *f
+			formatted.Text = &RichText{Parts: inner}
+			inner = []RichText{formatted}
+		}
+		out = append(out, inner...)
+		leaves = leaves[n:]
+	}
+	return out
+}
+
+// sameFormat reports whether neighbours with formats a and b are formatted as
+// one. Links stay as they were.
+func sameFormat(a, b *RichText) bool {
+	return a == b || a != nil && b != nil && a.Type == b.Type && !slices.Contains(richFormats[0], a.Type)
+}
 
 // richInline renders t as inline Markdown that stands between the characters
 // before and after, or 0 for none.
@@ -83,13 +174,17 @@ func richInline(t *RichText, before, after rune) string {
 				if b.Len() > 0 {
 					before, _ = utf8.DecodeLastRuneInString(b.String())
 				}
-				b.WriteString(richInline(&t.Parts[i], before, firstOf(t.Parts[i+1:], after)))
+				part := richInline(&t.Parts[i], before, firstOf(t.Parts[i+1:], after))
+				if marksTouch(b.String(), part) {
+					part = escapeRich(plainText(&t.Parts[i]))
+				}
+				b.WriteString(part)
 			}
 			return b.String()
 		}
-		return markdownPunctuation.ReplaceAllString(t.Plain, `\$0`)
+		return escapeRich(t.Plain)
 	}
-	inner := func() string { return richText(t.Text) }
+	inner := func() string { return richInline(t.Text, 0, 0) }
 	switch t.Type {
 	case "bold":
 		return richEmphasis("**", t.Text, before, after)
@@ -131,11 +226,20 @@ func richInline(t *RichText, before, after rune) string {
 	return richInline(t.Text, before, after)
 }
 
+func escapeRich(s string) string { return markdownPunctuation.ReplaceAllString(s, `\$0`) }
+
+// marksTouch reports whether the marks that end a and start b are of one kind,
+// which would read as one longer mark.
+func marksTouch(a, b string) bool {
+	return a != "" && b != "" && a[len(a)-1] == b[0] && strings.IndexByte("*_~`", b[0]) >= 0 &&
+		!endsWithOrphanBackslash(a[:len(a)-1])
+}
+
 // richEmphasis renders t between marks. White space at its edges, and
 // punctuation there that touches a word outside, go outside the marks, which
 // would not count next to them. Where markup is in the way, t gets no marks.
 func richEmphasis(marks string, t *RichText, before, after rune) string {
-	inner := richText(t)
+	inner := richInline(t, 0, 0)
 	lead, trail := "", ""
 	for prev := before; inner != ""; {
 		r, size := utf8.DecodeRuneInString(inner)
@@ -148,7 +252,7 @@ func richEmphasis(marks string, t *RichText, before, after rune) string {
 			break
 		}
 		if !escaped && !unicode.IsSpace(r) && r < utf8.RuneSelf {
-			return lead + inner + trail
+			return richInline(t, before, after)
 		}
 		lead, inner, prev = lead+inner[:size], inner[size:], r
 	}
@@ -162,12 +266,15 @@ func richEmphasis(marks string, t *RichText, before, after rune) string {
 			break
 		}
 		if !escaped && !unicode.IsSpace(r) && r < utf8.RuneSelf {
-			return lead + inner + trail
+			return richInline(t, before, after)
 		}
 		trail, inner, next = inner[len(inner)-size:]+trail, inner[:len(inner)-size], r
 	}
 	if inner == "" {
 		return lead + trail
+	}
+	if marksTouch(marks, inner) || marksTouch(inner, marks) {
+		return richInline(t, before, after)
 	}
 	return lead + marks + inner + marks + trail
 }
@@ -405,14 +512,22 @@ func richTable(b RichBlock) string {
 		return caption
 	}
 	columns := 0
-	rows := make([]string, len(b.Cells))
+	cells := make([][]string, len(b.Cells))
 	for i, row := range b.Cells {
-		columns = max(columns, len(row))
-		cells := make([]string, len(row))
-		for j, c := range row {
-			cells[j] = richText(c.Text)
+		for _, c := range row {
+			cells[i] = append(cells[i], richCell(c.Text))
+			for range min(c.Colspan, maxColspan) - 1 {
+				cells[i] = append(cells[i], "")
+			}
 		}
-		rows[i] = "| " + strings.Join(cells, " | ") + " |"
+		columns = max(columns, len(cells[i]))
+	}
+	rows := make([]string, len(cells))
+	for i, row := range cells {
+		// Markdown reads no table whose header is shorter than the rule
+		// under it.
+		row = append(row, make([]string, columns-len(row))...)
+		rows[i] = "| " + strings.Join(row, " | ") + " |"
 	}
 	sep := make([]string, columns)
 	for i := range sep {
@@ -423,6 +538,23 @@ func richTable(b RichBlock) string {
 		return caption + "\n\n" + content
 	}
 	return content
+}
+
+// maxColspan is the most columns of a table that one cell covers.
+const maxColspan = 100
+
+// richCell renders a table cell, which Markdown keeps on one line and ends at
+// a "|", also one in code.
+func richCell(t *RichText) string {
+	s := strings.ReplaceAll(richText(t), "\n", " ")
+	var b strings.Builder
+	for i := range len(s) {
+		if s[i] == '|' && !endsWithOrphanBackslash(s[:i]) {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // richMedia lists the files of a rich message as attachments, depth first.

@@ -204,6 +204,7 @@ func TestAttachmentsAreSentByType(t *testing.T) {
 		{"uploaded video", chat.Attachment{Type: chat.AttachmentVideo, Name: "a.mp4", Fetch: data, Width: 640, Height: 480}, "sendVideo", "video", map[string]any{"width": 640.0, "height": 480.0}},
 		{"audio", chat.Attachment{Type: chat.AttachmentAudio, Name: "a.mp3", Fetch: data}, "sendAudio", "audio", nil},
 		{"file", chat.Attachment{Type: chat.AttachmentFile, Name: "a.pdf", Fetch: data}, "sendDocument", "document", nil},
+		{"a name with a narrow space and a joined emoji", chat.Attachment{Type: chat.AttachmentFile, Name: "Shot 9.41\u202fAM 👩\u200d💻.pdf", Fetch: data}, "sendDocument", "document", nil},
 		{"no type", chat.Attachment{Name: "a.bin", Fetch: data}, "sendDocument", "document", nil},
 	}
 	for _, tt := range tests {

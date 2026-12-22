@@ -62,7 +62,7 @@ func (a *Adapter) parseMessage(raw *Message, threadID string, content *sentConte
 		m.Text = ApplyEntities(plain, entities)
 		m.Formatted = parseIncoming(cmp.Or(richMarkdown, m.Text))
 	}
-	if raw.ReplyToMessage != nil {
+	if raw.ReplyToMessage != nil && !repliesToTopic(raw) {
 		m.ReplyTo = a.parseMessage(raw.ReplyToMessage, threadID, nil)
 	}
 	return m
@@ -183,9 +183,7 @@ func (a *Adapter) mentioned(raw *Message, text string) bool {
 	botID := a.BotUserID()
 	if a.cfg.MentionOnReply && botID != "" && raw.ReplyToMessage != nil && raw.ReplyToMessage.From != nil &&
 		strconv.FormatInt(raw.ReplyToMessage.From.ID, 10) == botID &&
-		// In a forum topic every message replies to the topic's first
-		// message; only an explicit reply counts.
-		!(raw.IsTopicMessage && raw.ReplyToMessage.MessageID == raw.MessageThreadID) &&
+		!repliesToTopic(raw) &&
 		// The bot replying to itself does not address it.
 		!(raw.From != nil && strconv.FormatInt(raw.From.ID, 10) == botID) {
 		return true
@@ -215,6 +213,13 @@ func (a *Adapter) mentioned(raw *Message, text string) bool {
 		}
 	}
 	return a.mentionPattern().MatchString(text)
+}
+
+// repliesToTopic reports whether raw is a reply only in that it is in a forum
+// topic: Telegram has every message there reply to the notice that the topic
+// was created.
+func repliesToTopic(raw *Message) bool {
+	return raw.IsTopicMessage && raw.ReplyToMessage != nil && raw.ReplyToMessage.MessageID == raw.MessageThreadID
 }
 
 // mentionPattern matches "@username" not followed by a word character or

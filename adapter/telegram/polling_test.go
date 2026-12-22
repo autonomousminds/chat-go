@@ -258,6 +258,48 @@ func TestStreamWaitsForMoreThanMarkup(t *testing.T) {
 	}
 }
 
+func TestMarkupWithoutTextLeavesThePlaceholder(t *testing.T) {
+	for _, rich := range []bool{true, false} {
+		b := newTestBot(t, Config{StreamingEditInterval: -1})
+		b.api.richOK = rich
+		b.adapter.richOff.Store(!rich)
+		chunks := chat.TextChunks(textStream("#", " ", "Title"))
+		if _, err := b.adapter.Stream(t.Context(), "telegram:-100", chunks, chat.StreamOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if b.adapter.richOff.Load() == rich {
+			t.Errorf("rich messages were on = %v, and are off = %v after the stream", rich, rich)
+		}
+		for _, c := range b.api.callsTo("editMessageText") {
+			if d := refusal(c); d != "" {
+				t.Errorf("edit %v refused: %s", c.JSON, d)
+			}
+		}
+	}
+}
+
+func TestStreamThatStartsWithALongChunkIsSplit(t *testing.T) {
+	b := newTestBot(t, Config{LongMessages: LongMessagesSplit, StreamingEditInterval: -1})
+	b.adapter.richOff.Store(true)
+	b.adapter.sleep = func(context.Context, time.Duration) error { return nil }
+	none := ""
+	first := strings.Repeat("a", 3000) + "\n\n" + strings.Repeat("b", 3000)
+	chunks := chat.TextChunks(textStream(first, "\n\nThe end"))
+	if _, err := b.adapter.Stream(t.Context(), "telegram:-100", chunks, chat.StreamOptions{Placeholder: &none}); err != nil {
+		t.Fatal(err)
+	}
+	var sent []string
+	for _, c := range b.api.callsTo("sendMessage") {
+		sent = append(sent, c.JSON["text"].(string))
+	}
+	if got := strings.Join(sent, "\n\n"); got != first+"\n\nThe end" {
+		t.Errorf("%d messages, ending %q", len(sent), got[max(0, len(got)-20):])
+	}
+	if edits := b.api.callsTo("editMessageText"); len(edits) != 0 {
+		t.Errorf("%d edits", len(edits))
+	}
+}
+
 func TestBusinessChatsStreamByEditing(t *testing.T) {
 	b := newTestBot(t, Config{NativeStreaming: true, BusinessMode: true, StreamingEditInterval: -1})
 	if _, err := b.adapter.Stream(t.Context(), "telegram:biz:conn:800", chat.TextChunks(textStream("Hi", " there")), chat.StreamOptions{}); err != nil {
