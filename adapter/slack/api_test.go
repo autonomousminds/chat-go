@@ -282,6 +282,15 @@ func TestEphemeralMessageIsChangedThroughItsResponseURL(t *testing.T) {
 	if err := b.adapter.DeleteMessage(t.Context(), "slack:C1:1.2", id); !errors.As(err, &platformErr) || platformErr.StatusCode != http.StatusNotFound {
 		t.Errorf("an expired response URL: %v", err)
 	}
+	hooks.status, hooks.answer = 0, `{"ok":false,"error":"cant_delete_message"}`
+	if err := b.adapter.DeleteMessage(t.Context(), "slack:C1:1.2", id); !errors.As(err, &platformErr) || platformErr.Code != "cant_delete_message" {
+		t.Errorf("a refusal with status 200: %v", err)
+	}
+	for _, hooks.answer = range []string{"ok", `{"ok":true}`, `{}`} {
+		if err := b.adapter.DeleteMessage(t.Context(), "slack:C1:1.2", id); err != nil {
+			t.Errorf("the answer %s: %v", hooks.answer, err)
+		}
+	}
 }
 
 // A forged message ID must not make the bot post to another host.
@@ -514,6 +523,7 @@ func withoutEmojiFlag(t *testing.T, doc string) string {
 type responseURLs struct {
 	posts  []string
 	status int // of the answers; 200 when zero
+	answer string
 }
 
 func (h *responseURLs) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -529,5 +539,6 @@ func (h *responseURLs) RoundTrip(r *http.Request) (*http.Response, error) {
 	if h.status != 0 {
 		w.WriteHeader(h.status)
 	}
+	_, _ = w.WriteString(h.answer)
 	return w.Result(), nil
 }

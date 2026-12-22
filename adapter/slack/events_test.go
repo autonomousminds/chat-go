@@ -31,6 +31,7 @@ func TestMessageChangedIsAnEditOnlyWhenTheMessageDiffers(t *testing.T) {
 		{"hidden edit", `"hidden":true,"message":{"user":"U1","ts":"1.1","text":"b"},"previous_message":{"user":"U1","ts":"1.1","text":"a"}`, true},
 		{"no previous message", `"message":{"user":"U1","ts":"1.1","text":"b"}`, true},
 		{"link unfurl", `"hidden":true,"message":{"user":"U1","ts":"1.1","text":"a","attachments":[{"from_url":"https://x.com"}]},"previous_message":{"user":"U1","ts":"1.1","text":"a"}`, false},
+		{"forwarded message added", `"hidden":true,"message":{"user":"U1","ts":"1.1","text":"a","attachments":[{"is_share":true,"text":"x"}]},"previous_message":{"user":"U1","ts":"1.1","text":"a"}`, false},
 		{"language detected", `"message":{"user":"U1","ts":"1.1","text":"a","language":{"locale":"de"}},"previous_message":{"user":"U1","ts":"1.1","text":"a"}`, false},
 		{"hidden without a previous message", `"hidden":true,"message":{"user":"U1","ts":"1.1","text":"a","reply_count":1}`, false},
 	}
@@ -200,6 +201,28 @@ func TestAppHomeOpened(t *testing.T) {
 		if opened != tt.want {
 			t.Errorf("tab %s, agent view %v: %d events, want %d", tt.tab, tt.agentView, opened, tt.want)
 		}
+	}
+}
+
+func TestForwardedFilesAreAttachments(t *testing.T) {
+	ev := parseEvent(t, `{"text":"look","ts":"1.1","files":[{"id":"F1","name":"own.png"}],"attachments":[
+		{"is_share":true,"text":"x","files":[{"id":"F1","name":"own.png"},{"id":"F2","name":"plan.pdf","mimetype":"application/pdf","url_private":"https://files.slack.com/F2"}]},
+		{"is_msg_unfurl":true,"files":[{"id":"F3","name":"linked.png"}]}]}`)
+	m := New(Config{}).messageFromEvent(t.Context(), ev, "slack:C1:1.1", nil, func(s string) string { return s })
+	var names []string
+	for _, a := range m.Attachments {
+		names = append(names, a.Name)
+	}
+	if want := []string{"own.png", "plan.pdf"}; !slices.Equal(names, want) || m.Attachments[1].Fetch == nil {
+		t.Errorf("attachments = %q, want %q", names, want)
+	}
+}
+
+func TestAppIsNamedByItsProfile(t *testing.T) {
+	ev := parseEvent(t, `{"text":"hi","ts":"1.1","bot_id":"B2","bot_profile":{"id":"B2","name":"Jira"}}`)
+	m := New(Config{}).messageFromEvent(t.Context(), ev, "slack:C1:1.1", nil, func(s string) string { return s })
+	if m.Author.UserName != "Jira" || m.Author.FullName != "Jira" {
+		t.Errorf("author = %+v, want Jira", m.Author)
 	}
 }
 

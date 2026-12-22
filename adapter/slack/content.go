@@ -22,6 +22,8 @@ type part struct {
 	table   *slackTable
 	// links are the addresses that rich text links to.
 	links []string
+	// quoted is set for the content of a message that this one forwards.
+	quoted bool
 }
 
 // slackTable is the content of a table block.
@@ -37,9 +39,9 @@ type tableCell struct {
 	literal, mrkdwn string
 }
 
-// messageContent renders what a message shows: its blocks or its text, and
-// then its attachments. name labels the mentions in a string with names; see
-// Adapter.mentionNamer.
+// messageContent renders what a message shows: its blocks or its text, then
+// its attachments, and then the messages it forwards, as quotes. name labels
+// the mentions in a string with names; see Adapter.mentionNamer.
 func messageContent(ev *event, name func(string) string) *markdown.Root {
 	named := func(parts []part) (size int) {
 		for i := range parts {
@@ -48,18 +50,22 @@ func messageContent(ev *event, name func(string) string) *markdown.Root {
 		}
 		return size
 	}
-	parts := authorParts(ev, bodyParts(ev))
+	parts := append(authorParts(ev, bodyParts(ev)), sharedParts(ev)...)
 	size := named(parts)
 	if size > maxParseLength {
 		// The message's own text is shorter, as rich text escapes all
 		// punctuation, and can do without a Markdown parser.
-		parts = authorParts(ev, textParts(ev, ev.Text))
+		parts = append(authorParts(ev, textParts(ev, ev.Text)), sharedParts(ev)...)
 		size = named(parts)
 	}
 	plain := size > maxParseLength // the limit is for the whole message
 	root := markdown.Doc()
 	for _, p := range parts {
-		root.Children = append(root.Children, p.nodes(plain)...)
+		nodes := p.nodes(plain)
+		if p.quoted && len(nodes) > 0 {
+			nodes = []markdown.Node{markdown.Quote(nodes...)}
+		}
+		root.Children = append(root.Children, nodes...)
 	}
 	return root
 }
@@ -73,6 +79,42 @@ func authorParts(ev *event, body []part) []part {
 	}
 	return parts
 }
+
+// sharedParts returns the messages that this one forwards, each after the name
+// of who wrote it. They are not the author's words, so they do not mention the
+// bot, and as Slack may add them to a message later, they do not edit it.
+func sharedParts(ev *event) []part {
+	var parts []part
+	for _, att := range ev.Attachments {
+		if !isShare(att) {
+			continue
+		}
+		text := str(att["text"])
+		var shared []part
+		readable := true
+		for _, m := range list(att["message_blocks"]) {
+			m, _ := m.(Block)
+			message, _ := m["message"].(Block)
+			shown, ok := blockListParts(list(message["blocks"]), text)
+			shared = append(shared, shown...)
+			readable = readable && ok
+		}
+		if (shared == nil || !readable) && strings.TrimSpace(text) != "" {
+			shared = []part{{mrkdwn: text}}
+		}
+		if author := strings.TrimSpace(str(att["author_name"])); author != "" && shared != nil {
+			shared = slices.Insert(shared, 0, part{literal: Escape(author) + ":"})
+		}
+		for i := range shared {
+			shared[i].quoted = true
+		}
+		parts = append(parts, shared...)
+	}
+	return parts
+}
+
+// isShare reports whether an attachment is a message that the author forwarded.
+func isShare(att Block) bool { return att["is_share"] == true }
 
 // bodyParts returns a message's content without its attachments. Slack
 // shows the blocks of a message that has them, and its text only in
@@ -118,59 +160,79 @@ func textParts(ev *event, mrkdwn string) []part {
 func layoutParts(ev *event) []part {
 	var parts []part
 	hasText, hasLayout := false, false
+	for _, b := range ev.Blocks {
+		if isWordless(b) {
+			continue
+		}
+		shown, ok := blockParts(b, ev.Text)
+		if !ok {
+			return nil
+		}
+		hasLayout = hasLayout || b["type"] != "rich_text" && !isTable(b)
+		hasText = hasText || len(shown) > 0 && !isTable(b)
+		parts = append(parts, shown...)
+	}
+	if !hasText || !hasLayout {
+		return nil
+	}
+	return parts
+}
+
+// blockListParts returns the content of the blocks that this package can read,
+// and whether those are all of them. text is as for blockParts.
+func blockListParts(blocks []any, text string) (parts []part, ok bool) {
+	ok = true
+	for _, b := range blocks {
+		b, _ := b.(Block)
+		shown, readable := blockParts(b, text)
+		parts = append(parts, shown...)
+		ok = ok && readable
+	}
+	return parts, ok
+}
+
+// blockParts returns the content of one block, and whether this package can
+// read blocks of its kind. text is the message's, which may label mentions.
+func blockParts(b Block, text string) (parts []part, ok bool) {
 	add := func(objects ...any) {
 		for _, o := range objects {
 			o, _ := o.(Block)
 			text := strings.TrimSpace(str(o["text"]))
 			switch {
 			case text == "":
-				continue
 			case o["type"] == "mrkdwn":
 				parts = append(parts, part{mrkdwn: text})
 			case o["type"] == "plain_text":
 				parts = append(parts, part{literal: Escape(text)})
-			default:
-				continue
 			}
-			hasText = true
 		}
 	}
-	for _, b := range ev.Blocks {
-		if isWordless(b) {
-			continue
+	switch b["type"] {
+	case "rich_text":
+		elements := list(b["elements"])
+		if slices.ContainsFunc(elements, isUnknownElement) {
+			return nil, false
 		}
-		hasLayout = hasLayout || b["type"] != "rich_text" && !isTable(b)
-		switch b["type"] {
-		case "rich_text":
-			elements := list(b["elements"])
-			if slices.ContainsFunc(elements, isUnknownElement) {
-				return nil
-			}
-			if text := richTextBlock(elements); strings.TrimSpace(text) != "" {
-				parts = append(parts, part{mrkdwn: labelTokens(text, ev.Text), literal: elementText(b), links: linkElements(b)})
-				hasText = true
-			}
-		case "section":
-			add(b["text"])
-			add(list(b["fields"])...)
-		case "header":
-			add(b["text"])
-		case "context":
-			add(list(b["elements"])...)
-		case "image":
-			add(b["title"])
-		case "table", "data_table":
-			if t := parseTable(b); t != nil {
-				parts = append(parts, part{table: t})
-			}
-		default:
-			return nil
+		if body := richTextBlock(elements); strings.TrimSpace(body) != "" {
+			parts = append(parts, part{mrkdwn: labelTokens(body, text), literal: elementText(b), links: linkElements(b)})
 		}
+	case "section":
+		add(b["text"])
+		add(list(b["fields"])...)
+	case "header":
+		add(b["text"])
+	case "context":
+		add(list(b["elements"])...)
+	case "image":
+		add(b["title"])
+	case "table", "data_table":
+		if t := parseTable(b); t != nil {
+			parts = append(parts, part{table: t})
+		}
+	default:
+		return nil, isWordless(b)
 	}
-	if !hasText || !hasLayout {
-		return nil
-	}
-	return parts
+	return parts, true
 }
 
 // isWordless reports whether a block has nothing to read in it.
@@ -193,10 +255,11 @@ func authorAttachments(ev *event) []Block {
 	return own
 }
 
-// isPreview reports whether Slack or another app added an attachment to
-// preview a link in the message.
+// isPreview reports whether an attachment is not the author's own: Slack or
+// another app added it to preview a link in the message, or it is a message
+// that the author forwarded.
 func isPreview(att Block) bool {
-	return att["is_msg_unfurl"] == true || att["is_app_unfurl"] == true || unfurledURL(att) != ""
+	return isShare(att) || att["is_msg_unfurl"] == true || att["is_app_unfurl"] == true || unfurledURL(att) != ""
 }
 
 // unfurledURL returns the link an attachment previews, or "".
@@ -205,19 +268,12 @@ func unfurledURL(att Block) string {
 }
 
 // attachmentParts returns the content of an attachment, the older way for
-// an app to lay out a message. Its texts are plain unless mrkdwn_in lists
-// them.
+// an app to lay out a message. It shows its blocks, if it has any, or else its
+// texts, which are plain unless mrkdwn_in lists them.
 func attachmentParts(att Block) []part {
-	var tables []part
-	for _, b := range list(att["blocks"]) {
-		if b, ok := b.(Block); ok {
-			if t := parseTable(b); t != nil {
-				tables = append(tables, part{table: t})
-			}
-		}
-	}
-	if tables != nil {
-		return tables
+	// Slack sends no text for blocks that this package cannot read.
+	if parts, _ := blockListParts(list(att["blocks"]), ""); parts != nil {
+		return parts
 	}
 	mrkdwnIn := map[any]bool{}
 	for _, field := range list(att["mrkdwn_in"]) {
@@ -255,16 +311,20 @@ func attachmentParts(att Block) []part {
 		}
 		add(title+value, mrkdwnIn["fields"])
 	}
-	if parts == nil {
-		add(str(att["fallback"]), false)
+	if fallback := str(att["fallback"]); parts == nil && fallback != noPreview {
+		add(fallback, false)
 	}
 	return parts
 }
 
+// noPreview is the fallback that Slack gives an attachment with blocks.
+const noPreview = "[no preview available]"
+
 // mapText returns p with f applied to each of its strings.
 func (p part) mapText(f func(string) string) part {
 	if p.table == nil {
-		return part{mrkdwn: f(p.mrkdwn), literal: f(p.literal)}
+		p.mrkdwn, p.literal = f(p.mrkdwn), f(p.literal)
+		return p
 	}
 	t := &slackTable{headerless: p.table.headerless, rows: make([][]tableCell, len(p.table.rows))}
 	for i, row := range p.table.rows {
@@ -273,7 +333,8 @@ func (p part) mapText(f func(string) string) part {
 			t.rows[i][j] = tableCell{literal: f(cell.literal), mrkdwn: f(cell.mrkdwn)}
 		}
 	}
-	return part{table: t}
+	p.table = t
+	return p
 }
 
 // mrkdwnLen is the length of the mrkdwn in p.

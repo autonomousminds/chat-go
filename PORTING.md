@@ -205,6 +205,12 @@ Slack differs from the TypeScript adapter in these ways:
   that looks like Markdown, such as `__init__` or `2.`, stays in its text.
 - Rich text between other blocks, such as a header and buttons, is read with
   them, where the TypeScript adapter falls back to the notification text.
+- An attachment with blocks is read from them, and a message that the author
+  forwards is a quote after their own text, with its files in `Attachments`.
+  Users named in a forwarded message are not mentioned by it.
+- History leaves out Slack's stand-ins for deleted messages.
+- Markdown links in the texts and fields of cards are links.
+- Slack's refusal of a request to a `response_url` is an error.
 - Addresses that Slack links inside code are read as the text Slack shows, and
   a date token as its fallback.
 - `@names` in any fenced code block stay as they are, and names may have
