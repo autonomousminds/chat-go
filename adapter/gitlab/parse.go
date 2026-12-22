@@ -6,7 +6,6 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/mdcard"
-	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -18,11 +17,11 @@ func (a *Adapter) ParseRaw(raw *RawMessage) *chat.Message {
 // message makes the message of a note, with the given ID.
 func (a *Adapter) message(raw *RawMessage, id string) *chat.Message {
 	t := ThreadID{ProjectID: raw.ProjectID, MergeRequest: raw.NoteableType == "merge_request", IID: raw.NoteableIID, DiscussionID: raw.DiscussionID}
-	formatted, text := parseBody(raw.Note.Body)
+	formatted := markdown.Parse(raw.Note.Body)
 	return &chat.Message{
 		ID:        id,
 		ThreadID:  t.String(),
-		Text:      text,
+		Text:      markdown.PlainText(formatted),
 		Formatted: formatted,
 		Raw:       raw,
 		Author:    a.author(raw.Note.Author),
@@ -33,25 +32,6 @@ func (a *Adapter) message(raw *RawMessage, id string) *chat.Message {
 		IsMention:      mdcard.MentionsGitLabUser(formatted, a.UserName()),
 		MentionChecked: true,
 	}
-}
-
-// maxParseLength is the longest comment parsed as Markdown, in UTF-16 units
-// as in the TypeScript SDK. GitLab takes comments of a million characters,
-// and parsing one made to be slow could hold up the webhook for minutes.
-const maxParseLength = 16384
-
-// parseBody returns a comment's Markdown tree and plain text. A comment over
-// maxParseLength is kept as written, as a single text node.
-func parseBody(body string) (*markdown.Root, string) {
-	if utf16.Len(body) > maxParseLength {
-		p := &markdown.Paragraph{}
-		p.Children = []markdown.Node{&markdown.Text{Value: body}}
-		root := &markdown.Root{}
-		root.Children = []markdown.Node{p}
-		return root, body
-	}
-	root := markdown.Parse(body)
-	return root, markdown.PlainText(root)
 }
 
 // rawOf is the RawMessage of a note in thread t.

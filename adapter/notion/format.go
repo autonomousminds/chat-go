@@ -12,10 +12,6 @@ import (
 // under 1,900 for the whole comment keeps every run under it.
 const maxCommentLength = 1900
 
-// listSeparator is the line that markdown.String keeps two lists apart with.
-// A comment would show it.
-const listSeparator = "<!---->"
-
 var (
 	quotePrefix    = regexp.MustCompile(`^(?:[\t ]*>[\t ]?)+`)
 	quoteMarker    = regexp.MustCompile(`^[\t ]*>[\t ]?`)
@@ -32,7 +28,7 @@ var (
 )
 
 // flattenMarkdown reduces Markdown to the inline Markdown Notion comments
-// take: headings become bold, quote and list markers, list separators and
+// take: headings become bold, quote and list markers and
 // thematic breaks are dropped, and table rows become their cells joined by
 // " — ". A short one-line code block becomes inline code; any other is left as
 // its lines, as indented code is.
@@ -60,7 +56,7 @@ func flattenMarkdown(md string) string {
 			continue
 		}
 		line := quotePrefix.ReplaceAllString(lines[i], "")
-		if thematicBreak.MatchString(line) || strings.TrimSpace(line) == listSeparator {
+		if thematicBreak.MatchString(line) {
 			continue
 		}
 		out = append(out, flattenLine(line))

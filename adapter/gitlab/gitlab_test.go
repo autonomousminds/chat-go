@@ -237,25 +237,14 @@ func TestMentions(t *testing.T) {
 		{"@review-bot/backend please", false},
 		{"Thanks  \n@review-bot", true},
 		{"x<br>@review-bot", true},
-		{"@review-bot " + strings.Repeat("a", maxParseLength), true},
+		{"@review-bot " + strings.Repeat("a", 20_000), true},
+		{"```\n" + strings.Repeat("log line\n", 3000) + "@review-bot review\n```", false},
 	}
 	for _, tt := range tests {
 		m := b.adapter.ParseRaw(&RawMessage{Note: Note{ID: 1, Body: tt.body}})
 		if m.IsMention != tt.want {
 			t.Errorf("%.40q: IsMention = %v", tt.body, m.IsMention)
 		}
-	}
-}
-
-func TestVeryLongCommentsAreNotParsed(t *testing.T) {
-	b := newTestBot(t, Config{})
-	body := "**bold** " + strings.Repeat("a", maxParseLength)
-	m := b.adapter.ParseRaw(&RawMessage{Note: Note{ID: 1, Body: body}})
-	if m.Text != body {
-		t.Errorf("text is %.20q…, want the comment as written", m.Text)
-	}
-	if m = b.adapter.ParseRaw(&RawMessage{Note: Note{ID: 1, Body: "**bold**"}}); m.Text != "bold" {
-		t.Errorf("text %q", m.Text)
 	}
 }
 
