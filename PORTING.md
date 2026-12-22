@@ -573,8 +573,12 @@ Go additions beyond the TypeScript SDK:
   made again after the wait the platform asks for, up to two minutes
   (`internal/retry`). Typing indicators and drafts are not.
 
-Markdown trees are the TypeScript SDK's (`markdown/testdata/mdast.json` holds
-trees it made, and the tests compare with them), except that:
+Markdown trees are the TypeScript SDK's, except as listed below.
+`markdown/testdata/mdast.json` holds trees it made, for the tests to compare
+with, and `internal/tscompare` compares the trees of the CommonMark examples
+and some 450 other texts, stored messages, cards and emoji with the published
+`chat` package, on every pull request that touches them and every week with
+the newest version. The differences:
 
 - Reference links and images are resolved to plain ones, when parsing and
   when decoding JSON, and their definitions are dropped.
@@ -582,6 +586,8 @@ trees it made, and the tests compare with them), except that:
   GitHub's `[!NOTE]` alerts.
 - A line break inside inline code or a heading becomes a space, line endings
   become `\n`, and short table rows get their missing cells.
+- A table that follows a list item or a quote without a blank line is a table.
+  In TypeScript it stays text of the item or quote.
 - `_it_😀` is emphasis, as CommonMark asks.
 - Bare addresses that contain odd punctuation, such as `www.x.co<b`, may end
   at a different character.

@@ -364,6 +364,56 @@ func BenchmarkHandleMessage(b *testing.B) {
 	}
 }
 
+// BenchmarkReply is a mention answered with a post, from the event to the
+// adapter.
+func BenchmarkReply(b *testing.B) {
+	benchmarkReply(b, func(ctx context.Context, t *chat.Thread) error {
+		_, err := t.Post(ctx, chat.Markdown("Hello, **Ann**!"))
+		return err
+	})
+}
+
+// BenchmarkStreamedReply is a mention answered with 100 streamed words on a
+// platform that edits a message.
+func BenchmarkStreamedReply(b *testing.B) {
+	benchmarkReply(b, func(ctx context.Context, t *chat.Thread) error {
+		_, err := t.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+			for range 100 {
+				if !yield(chat.TextChunk("word "), nil) {
+					return
+				}
+			}
+		}, chat.StreamOptions{})
+		return err
+	})
+}
+
+func benchmarkReply(b *testing.B, reply func(context.Context, *chat.Thread) error) {
+	a := chattest.New("test")
+	bot, err := chat.New(b.Context(), chat.Config{UserName: "bot", Adapters: []chat.Adapter{discard{a}}, State: memory.New()})
+	if err != nil {
+		b.Fatal(err)
+	}
+	bot.OnMention(func(ctx context.Context, t *chat.Thread, _ *chat.Message) error { return reply(ctx, t) })
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := a.Host().HandleMessage(b.Context(), discard{a}, "test:C1:T1", &chat.Message{ID: "1", ThreadID: "test:C1:T1", Text: "@bot hi"}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// discard is an adapter that keeps no record of what it posts.
+type discard struct{ *chattest.Adapter }
+
+func (discard) PostMessage(_ context.Context, threadID string, _ chat.PostableMessage) (*chat.SentMessage, error) {
+	return &chat.SentMessage{ID: "1", ThreadID: threadID}, nil
+}
+
+func (discard) EditMessage(_ context.Context, threadID, messageID string, _ chat.PostableMessage) (*chat.SentMessage, error) {
+	return &chat.SentMessage{ID: messageID, ThreadID: threadID}, nil
+}
+
 // errorLog collects the errors given to Config.OnError.
 type errorLog struct {
 	mu   sync.Mutex

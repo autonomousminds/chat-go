@@ -11,3 +11,7 @@ import (
 func TestStore(t *testing.T) {
 	statetest.Run(t, func(*testing.T) chat.StateStore { return memory.New() })
 }
+
+func BenchmarkStore(b *testing.B) {
+	statetest.Benchmark(b, func(*testing.B) chat.StateStore { return memory.New() })
+}

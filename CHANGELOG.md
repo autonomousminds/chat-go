@@ -1,0 +1,18 @@
+# Changelog
+
+The versions follow [semantic versioning](https://semver.org). Before v1, a
+minor version may change the API, and this file says how.
+
+## Unreleased
+
+The first release: a Go port of Vercel's [Chat SDK](https://github.com/vercel/chat)
+with
+
+- 17 adapters: Discord, GitHub, GitLab, Gmail, Google Chat, Instagram, Linear,
+  Messenger, Notion, Slack, Teams, Telegram, Twilio, Twitch, the web, WhatsApp
+  and X;
+- state stores in memory, Redis and PostgreSQL that a TypeScript bot can share;
+- streaming, cards, modals, scheduled messages, per-user history, tools for AI
+  agents and OpenTelemetry.
+
+[PORTING.md](PORTING.md) lists what differs from the TypeScript SDK.

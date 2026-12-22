@@ -10,8 +10,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +98,37 @@ func FuzzThreadID(f *testing.F) {
 	})
 }
 
+// BenchmarkWebhook is a signed webhook with a new message, up to the end of
+// a handler that does nothing.
+func BenchmarkWebhook(b *testing.B) {
+	receivers := signedReceivers()
+	for _, name := range []string{"discord", "gchat", "github", "slack", "teams", "telegram", "whatsapp"} {
+		r := receivers[name]
+		r.t = b
+		r.start(b)
+		event := slices.Sorted(maps.Keys(r.seeds))[0]
+		body := []byte(r.seeds[event][0])
+		if name == "discord" {
+			body = []byte(r.seeds[event][1]) // the first is a ping
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				if r.sign != nil {
+					r.sign(req.Header, event, body)
+				}
+				w := httptest.NewRecorder()
+				r.adapter.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					b.Fatalf("status %d: %s", w.Code, w.Body)
+				}
+			}
+		})
+	}
+}
+
 // receiver is a bot on one adapter whose webhooks a test can sign.
 type receiver struct {
 	adapter chat.Adapter
@@ -103,12 +136,12 @@ type receiver struct {
 	seeds   map[string][]string                            // webhook bodies, by event header
 	threads []string
 
-	t *testing.T // the running test
+	t testing.TB // the running test
 }
 
 // start connects r's adapter to a Chat that runs its handlers before the
 // webhook returns.
-func (r *receiver) start(f *testing.F) {
+func (r *receiver) start(f testing.TB) {
 	check := func(threadID string) {
 		if !strings.HasPrefix(threadID, r.adapter.Name()+":") {
 			r.t.Errorf("an event for the thread %q", threadID)

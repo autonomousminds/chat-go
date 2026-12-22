@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/markdown"
 )
 
 // FuzzMessageJSON checks that a stored message, which another version or the
@@ -39,4 +40,25 @@ func FuzzMessageJSON(f *testing.F) {
 			t.Errorf("written once:  %s\nwritten twice: %s", once, twice)
 		}
 	})
+}
+
+func BenchmarkMessageJSON(b *testing.B) {
+	stored, err := json.Marshal(&chat.Message{
+		ID: "1", ThreadID: "slack:C1:1.2", Text: "Hello there", Formatted: markdown.Parse("Hello **there**"),
+		Author:      chat.Author{UserID: "U1", UserName: "ann", FullName: "Ann"},
+		Attachments: []chat.Attachment{{Type: chat.AttachmentImage, URL: "https://example.com/a.png"}},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		var m chat.Message
+		if err := json.Unmarshal(stored, &m); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := json.Marshal(&m); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
