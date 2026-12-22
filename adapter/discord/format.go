@@ -55,7 +55,8 @@ const codeMark = "\x00"
 
 // cutCode returns text with a codeMark for each code span and block, and
 // those, in order. As on Discord, code runs from one run of backticks to the
-// next of the same length, and a backslash keeps one from starting it.
+// next of the same length, and a backslash keeps one from starting it. A span
+// ends within its paragraph, as Markdown reads it.
 func cutCode(text string) (string, []string) {
 	text = strings.ReplaceAll(text, codeMark, "")
 	runs := backticks.FindAllStringIndex(text, -1)
@@ -70,6 +71,9 @@ func cutCode(text string) (string, []string) {
 		}
 		closing := slices.IndexFunc(runs[i+1:], func(r []int) bool { return r[1]-r[0] == size })
 		if closing < 0 {
+			continue
+		}
+		if size < 3 && blankLine.MatchString(text[start:runs[i+1+closing][0]]) {
 			continue
 		}
 		i += 1 + closing
@@ -210,7 +214,7 @@ func escapeMarks(text string) string {
 		case '`':
 			escape = true
 		case '[':
-			escape = maskedLink.MatchString(text[i:])
+			escape = opensLink(text[i:])
 		case '~':
 			escape = before == '~' || after == '~' || before == 0 || after == 0
 		case '_':
@@ -224,6 +228,25 @@ func escapeMarks(text string) string {
 		b.WriteByte(c)
 	}
 	return b.String()
+}
+
+// opensLink reports whether Discord could read text, which starts with "[",
+// as a link. When text ends before the bracket is closed, formatted text and
+// the rest of a link may follow.
+func opensLink(text string) bool {
+	depth := 0
+	for i := range len(text) {
+		switch text[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+		}
+		if depth == 0 {
+			return linkAddress.MatchString(text[i+1:])
+		}
+	}
+	return true
 }
 
 // isWord reports whether c is a letter, a digit or part of a character
@@ -248,10 +271,11 @@ var (
 	channelMention       = regexp.MustCompile(`<#(\w+)>`)
 	roleMention          = regexp.MustCompile(`<@&(\w+)>`)
 	backticks            = regexp.MustCompile("`+")
+	blankLine            = regexp.MustCompile(`\n[ \t]*\n`)
 	customEmoji          = regexp.MustCompile(`<a?:(\w+):\d+>`)
 	customEmojiID        = regexp.MustCompile(`^<a?:(\w+:\d+)>$`)
 	blockMarker          = regexp.MustCompile(`^(?:#{1,3}|>|>>>|[-*])[ \t]`)
-	maskedLink           = regexp.MustCompile(`^\[[^\[\]\n]*\]\((?:$|<?https?://)`)
+	linkAddress          = regexp.MustCompile(`^\((?:$|<?https?://)`)
 	discordToken         = regexp.MustCompile(`^<(?:[@#:/]|a:|t:|https?:)[^<>\n]*>`)
 	spoiler              = regexp.MustCompile(`\|\|([^|]+)\|\|`)
 	suppressedAutolink   = regexp.MustCompile(`(?i)(?:^|[^(])<(https?://[^<>\s]+)>`)

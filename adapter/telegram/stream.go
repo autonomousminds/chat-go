@@ -185,9 +185,10 @@ func (e *editedStream) edit(ctx context.Context, content string) error {
 	return nil
 }
 
-// splits reports whether PostMessage would send md as several messages.
+// splits reports whether PostMessage may send md as several messages: it does
+// when md is too long for a regular one and Telegram refuses a rich one.
 func (a *Adapter) splits(md string) bool {
-	return a.cfg.LongMessages == LongMessagesSplit && a.splitLong(chat.Markdown(md), !a.richOff.Load()) != nil
+	return a.cfg.LongMessages == LongMessagesSplit && a.splitLong(chat.Markdown(md), false) != nil
 }
 
 // changes reports whether content shows something else than the message does.

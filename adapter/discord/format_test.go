@@ -51,6 +51,8 @@ func TestRenderMarkdownSource(t *testing.T) {
 		// A link that Markdown was told is none, and one that Discord would
 		// end early.
 		{`\[docs\](https://x.dev)`, `\[docs](https://x.dev)`},
+		{`\[**docs**\](https://x.dev)`, `\[**docs**](https://x.dev)`},
+		{`\[a \[b\] c\](https://x.dev)`, `\[a [b] c](https://x.dev)`},
 		{"see [1] (or [2])", "see [1] (or [2])"},
 		{"[docs](<https://x.dev/a b>)", "[docs](https://x.dev/a%20b)"},
 		{`[docs](https://x.dev/a\)b)`, "[docs](https://x.dev/a%29b)"},
@@ -78,6 +80,8 @@ func TestCodeInAMessageIsKept(t *testing.T) {
 		{"``a ` ||b||`` ||c||", "``a ` ||b||`` [spoiler: c]"},
 		{"\\`||a||\\`", "\\`[spoiler: a]\\`"},
 		{"`||a||", "`[spoiler: a]"},
+		{"it`s\n\n||a|| and `b`", "it`s\n\n[spoiler: a] and `b`"},
+		{"```\na\n\n||b||\n```", "```\na\n\n||b||\n```"},
 		{"a\x00||b||", "a[spoiler: b]"},
 	}
 	for _, tt := range tests {
