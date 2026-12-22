@@ -198,6 +198,10 @@ type SentMessage struct {
 	ThreadID string
 	// Raw is the platform's response.
 	Raw any
+	// Delivered is the Markdown that reached the thread, when an adapter
+	// returns the message together with an error because only part of it was
+	// sent. It is "" when the adapter cannot tell.
+	Delivered string
 }
 
 // FetchDirection orders a page of messages.
