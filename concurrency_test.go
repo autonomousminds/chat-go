@@ -306,42 +306,102 @@ func TestShutdownPutsDequeuedMessagesBack(t *testing.T) {
 // Messages that Shutdown put back are handled first when the next one comes
 // in, also when they fill the queue.
 func TestLeftMessagesAreHandledFirst(t *testing.T) {
-	for _, strategy := range []chat.Strategy{chat.Queue, chat.Burst, chat.Debounce} {
-		t.Run(string(strategy), func(t *testing.T) {
+	tests := []struct {
+		strategy chat.Strategy
+		want     []string // as recordTurns logs them
+	}{
+		// b was waiting for its own turn, so d does not take it over.
+		{chat.Queue, []string{"T1: b", "T2: c", "T1: d"}},
+		{chat.Burst, []string{"T2: c", "T1: b d"}},
+		{chat.Debounce, []string{"T2: c", "T1: b d"}},
+	}
+	for _, tt := range tests {
+		t.Run(string(tt.strategy), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				a := chattest.New("test")
 				a.TraitsValue.LockScope = chat.LockChannel
 				bot, state := newBotWith(t, a, chat.Config{Concurrency: chat.Concurrency{
-					Strategy: strategy, MaxQueueSize: 2, Debounce: time.Second,
+					Strategy: tt.strategy, MaxQueueSize: 2, Debounce: time.Second,
 				}})
-				var mu sync.Mutex
-				var turns []string
-				bot.OnMessage(nil, func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
-					mu.Lock()
-					defer mu.Unlock()
-					turns = append(turns, m.Text)
-					return nil
-				})
-				now := time.Now()
-				for _, text := range []string{"b", "c"} {
-					m := &chat.Message{ID: text, ThreadID: "test:C1:T" + text, Text: text}
-					e := chat.QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(time.Minute)}
-					if _, err := state.Enqueue(t.Context(), "test:C1", e, 2); err != nil {
-						t.Fatal(err)
-					}
-				}
-				for _, text := range []string{"d", "e", "f"} {
-					a.Receive(t.Context(), "test:C1:T"+text, text)
-				}
+				turns := recordTurns(bot)
+				queue(t, state, "test:C1", "test:C1:T1", "b")
+				queue(t, state, "test:C1", "test:C1:T2", "c")
+				time.Sleep(time.Second)
+				a.Receive(t.Context(), "test:C1:T1", "d")
 				time.Sleep(5 * time.Second)
-				synctest.Wait()
-				mu.Lock()
-				defer mu.Unlock()
-				if len(turns) < 2 || turns[0] != "b" || turns[1] != "c" {
-					t.Errorf("turns = %q, want b and c first", turns)
+				if got := turns.all(); !slices.Equal(got, tt.want) {
+					t.Errorf("turns = %q, want %q", got, tt.want)
 				}
 			})
 		})
+	}
+}
+
+// A follow-up that comes in while the first message's worker looks for
+// messages left behind is newer than the first message.
+func TestFollowUpDuringTheFirstDequeue(t *testing.T) {
+	for strategy, want := range map[chat.Strategy][]string{
+		chat.Queue:    {"T1: Tuesday", "T1: Wednesday"},
+		chat.Burst:    {"T1: Tuesday Wednesday"},
+		chat.Debounce: {"T1: Tuesday Wednesday"},
+	} {
+		t.Run(string(strategy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				state := &slowDequeue{StateStore: memory.New()}
+				bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{
+					Strategy: strategy, Debounce: 5 * time.Second,
+				}})
+				turns := recordTurns(bot)
+				go a.Receive(t.Context(), "test:C1:T1", "Tuesday")
+				time.Sleep(time.Second / 2)
+				a.Receive(t.Context(), "test:C1:T1", "Wednesday")
+				time.Sleep(time.Minute)
+				if got := turns.all(); !slices.Equal(got, want) {
+					t.Errorf("turns = %q, want %q", got, want)
+				}
+			})
+		})
+	}
+}
+
+// Such a follow-up expires like one that is still in the queue.
+func TestFollowUpDuringTheFirstDequeueExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBotWith(t, a, chat.Config{State: &slowDequeue{StateStore: memory.New()}, Concurrency: chat.Concurrency{
+			Strategy: chat.Queue, QueueEntryTTL: 2 * time.Second,
+		}})
+		var turns callLog
+		bot.OnMessage(nil, func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+			time.Sleep(5 * time.Second)
+			return turns.add(m.Text)
+		})
+		go a.Receive(t.Context(), "test:C1:T1", "Tuesday")
+		time.Sleep(time.Second / 2)
+		a.Receive(t.Context(), "test:C1:T1", "Wednesday")
+		time.Sleep(time.Minute)
+		if got := turns.all(); !slices.Equal(got, []string{"Tuesday"}) {
+			t.Errorf("turns = %q, want only the first message's", got)
+		}
+	})
+}
+
+// slowDequeue is a state store whose queue takes a second to answer.
+type slowDequeue struct{ chat.StateStore }
+
+func (s *slowDequeue) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error) {
+	time.Sleep(time.Second)
+	return s.StateStore.Dequeue(ctx, id)
+}
+
+// queue puts a message in the queue for lockKey.
+func queue(t *testing.T, state chat.StateStore, lockKey, threadID, text string) {
+	t.Helper()
+	now := time.Now()
+	m := &chat.Message{ID: text, ThreadID: threadID, Text: text}
+	if _, err := state.Enqueue(t.Context(), lockKey, chat.QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(time.Minute)}, 100); err != nil {
+		t.Fatal(err)
 	}
 }
 
