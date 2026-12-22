@@ -411,10 +411,10 @@ type TypingStarter interface {
 }
 
 // TypingStopper is implemented by adapters whose typing indicator must be
-// cleared explicitly, such as an agent session whose state goes from
-// processing back to status (SessionActive when empty) when a reply ends.
+// cleared explicitly when a reply ends. opts is the StreamOptions.Platform of
+// the reply, if it was a stream.
 type TypingStopper interface {
-	StopTyping(ctx context.Context, threadID string, status SessionStatus) error
+	StopTyping(ctx context.Context, threadID string, opts PlatformOptions) error
 }
 
 // Mentioner is implemented by adapters with their own mention syntax. The

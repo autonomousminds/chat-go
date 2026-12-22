@@ -63,39 +63,17 @@ type StreamOptions struct {
 	// AIGenerated and FeedbackButtons are as in PostableMessage.
 	AIGenerated     bool
 	FeedbackButtons bool
-	// RecipientUserID and RecipientTeamID address the stream to a user, on
-	// platforms whose streaming API needs one (Slack).
-	RecipientUserID string
-	RecipientTeamID string
 	// TaskDisplay chooses how task updates are drawn, on platforms that draw
 	// them.
 	TaskDisplay TaskDisplay
-	// EndWith is content in the platform's own format added to the message
-	// when the stream ends, such as Slack blocks with buttons. Platforms
-	// that cannot add it, or streams that fall back to post-and-edit,
-	// leave it out.
-	EndWith any
-	// SessionStatus is the state an agent session is left in when the
-	// stream ends, on platforms with agent sessions (Slack's agent view).
-	// Empty means SessionActive.
-	SessionStatus SessionStatus
+	// Platform holds options that only one platform has, such as
+	// slack.StreamOptions, or is nil. Adapters ignore another platform's.
+	Platform PlatformOptions
 }
 
-// SessionStatus is the lifecycle state of an agent session, such as a
-// conversation in Slack's agent view.
-type SessionStatus string
-
-// Session states.
-const (
-	// SessionActive is a session waiting for the user.
-	SessionActive SessionStatus = "active"
-	// SessionProcessing is a session whose agent is working.
-	SessionProcessing SessionStatus = "processing"
-	// SessionSuspended is a session paused until something resumes it.
-	SessionSuspended SessionStatus = "suspended"
-	// SessionClosed is a finished session.
-	SessionClosed SessionStatus = "closed"
-)
+// PlatformOptions are options that only one platform has. Its adapter defines
+// them as a type with this method, which does nothing.
+type PlatformOptions interface{ PlatformOptions() }
 
 // TaskDisplay chooses how task updates are drawn.
 type TaskDisplay string

@@ -98,7 +98,7 @@ func (t *Thread) post(ctx context.Context, m PostableMessage) (*PostedMessage, e
 		return nil, err
 	}
 	sent, err := t.adapter.PostMessage(ctx, t.id, m)
-	t.finishTyping(ctx, SessionActive)
+	t.finishTyping(ctx, nil)
 	return t.sent(ctx, sent, m, nil, err)
 }
 
@@ -130,8 +130,10 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 	if opts.Placeholder == nil {
 		opts.Placeholder = t.chat.cfg.StreamingPlaceholder
 	}
-	if t.current != nil && opts.RecipientUserID == "" {
-		opts.RecipientUserID = t.current.Author.UserID
+	if t.current != nil {
+		// The adapter may need to know whom the stream answers, whatever
+		// context the handler streams under.
+		ctx = context.WithValue(ctx, messageKey{}, t.current)
 	}
 	if !t.chat.traits(t.adapter).ReasoningChunks {
 		chunks = withoutReasoning(chunks)
@@ -150,16 +152,16 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 	if s, ok := t.adapter.(Streamer); ok {
 		sent, err := s.Stream(ctx, t.id, tapped, opts)
 		if sent != nil {
-			t.finishTyping(ctx, opts.SessionStatus)
+			t.finishTyping(ctx, opts.Platform)
 			return t.posted(ctx, sent, PostableMessage{Body: MarkdownBody(text.String()), AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons}, nil), err
 		}
 		if err != nil {
-			t.finishTyping(ctx, opts.SessionStatus)
+			t.finishTyping(ctx, opts.Platform)
 			return nil, err
 		}
 	}
 	sent, m, err := t.fallbackStream(ctx, tapped, opts)
-	t.finishTyping(ctx, opts.SessionStatus)
+	t.finishTyping(ctx, opts.Platform)
 	if sent == nil {
 		return nil, err
 	}
@@ -181,45 +183,66 @@ func (t *Thread) Reply(ctx context.Context, target *Message, m PostableMessage) 
 		return nil, err
 	}
 	sent, err := r.Reply(ctx, t.id, target.ID, m)
-	t.finishTyping(ctx, SessionActive)
+	t.finishTyping(ctx, nil)
 	return t.sent(ctx, sent, m, target, err)
 }
 
-// PostEphemeral posts m so that only the user sees it. Where the platform
-// has no such messages and fallbackToDM is true, it sends m as a direct
-// message instead and reports usedDM. Otherwise it returns an error wrapping
-// ErrNotSupported.
-func (t *Thread) PostEphemeral(ctx context.Context, userID string, m PostableMessage, fallbackToDM bool) (sent *SentMessage, usedDM bool, err error) {
-	m, err = m.normalize()
+// PostEphemeral posts m so that only the user sees it. On platforms without
+// such messages it returns an error wrapping ErrNotSupported, unless opts asks
+// for a direct message instead.
+func (t *Thread) PostEphemeral(ctx context.Context, userID string, m PostableMessage, opts EphemeralOptions) (*EphemeralMessage, error) {
+	m, err := m.normalize()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if p, ok := t.adapter.(EphemeralPoster); ok {
 		if m, err = t.prepare(ctx, m); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		sent, err := p.PostEphemeral(ctx, t.id, userID, m)
-		t.finishTyping(ctx, SessionActive)
-		return sent, false, err
+		t.finishTyping(ctx, nil)
+		return ephemeral(sent, false), err
 	}
 	opener, ok := t.adapter.(DMOpener)
-	if !fallbackToDM || !ok {
-		return nil, false, NotSupported(t.adapter.Name(), "ephemeral messages")
+	if !opts.FallbackToDM || !ok {
+		return nil, NotSupported(t.adapter.Name(), "ephemeral messages")
 	}
 	dm, err := opener.OpenDM(ctx, userID)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	// A press in the new conversation may come from any thread in it.
 	scope := callbackScope{ID: dm, Type: "channel"}
 	if scope.ID, err = t.adapter.ChannelID(dm); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if m, err = t.chat.withCallbacks(ctx, m, scope, 0); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	sent, err = t.adapter.PostMessage(ctx, dm, m)
-	return sent, true, err
+	sent, err := t.adapter.PostMessage(ctx, dm, m)
+	return ephemeral(sent, true), err
+}
+
+// EphemeralOptions changes how Thread.PostEphemeral posts.
+type EphemeralOptions struct {
+	// FallbackToDM sends a direct message where the platform has no ephemeral
+	// messages.
+	FallbackToDM bool
+}
+
+// EphemeralMessage is a message that only one user sees.
+type EphemeralMessage struct {
+	SentMessage
+	// UsedDM reports that it was sent as a direct message, in the thread
+	// ThreadID.
+	UsedDM bool
+}
+
+func ephemeral(sent *SentMessage, usedDM bool) *EphemeralMessage {
+	if sent == nil {
+		return nil
+	}
+	return &EphemeralMessage{SentMessage: *sent, UsedDM: usedDM}
 }
 
 // Schedule delivers m at the given time. It returns an error wrapping
@@ -566,9 +589,10 @@ func (t *Thread) sentMessage(sent *SentMessage, m PostableMessage, replyTo *Mess
 	}
 }
 
-// finishTyping clears the typing indicator that StartTyping showed. A
-// failure goes to Config.OnError, as for posted.
-func (t *Thread) finishTyping(ctx context.Context, status SessionStatus) {
+// finishTyping clears the typing indicator that StartTyping showed, after a
+// post or a stream with the given options. A failure goes to Config.OnError,
+// as for posted.
+func (t *Thread) finishTyping(ctx context.Context, opts PlatformOptions) {
 	if !t.typing.Swap(false) {
 		return
 	}
@@ -576,10 +600,7 @@ func (t *Thread) finishTyping(ctx context.Context, status SessionStatus) {
 	if !ok {
 		return
 	}
-	if status == "" {
-		status = SessionActive
-	}
-	if err := s.StopTyping(context.WithoutCancel(ctx), t.id, status); err != nil {
+	if err := s.StopTyping(context.WithoutCancel(ctx), t.id, opts); err != nil {
 		t.chat.reportError(ctx, fmt.Errorf("chat: clearing the typing indicator of %s: %w", t.id, err))
 	}
 }

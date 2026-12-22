@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -399,6 +402,54 @@ func TestMessagesWithoutAnIDAreNotDuplicates(t *testing.T) {
 	}
 }
 
+// Many busy threads at once: every message is handled once, and
+// nothing keeps running afterwards.
+func TestManyBusyThreads(t *testing.T) {
+	const threads, messages = 500, 10
+	ctx := t.Context()
+	before := runtime.NumGoroutine()
+	a := chattest.New("test")
+	bot, _ := newBotWith(t, a, chat.Config{Concurrency: chat.Concurrency{Strategy: chat.Queue, MaxQueueSize: messages}})
+	var mu sync.Mutex
+	handled := map[string][]string{}
+	bot.OnMessage(nil, func(_ context.Context, th *chat.Thread, m *chat.Message) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, m := range append(th.Skipped(), m) {
+			handled[th.ID()] = append(handled[th.ID()], m.Text)
+		}
+		return nil
+	})
+	var want []string
+	for i := range messages {
+		want = append(want, strconv.Itoa(i))
+	}
+	var senders sync.WaitGroup
+	for i := range threads {
+		senders.Go(func() {
+			for _, text := range want {
+				a.Receive(ctx, fmt.Sprintf("test:C1:T%d", i), text)
+			}
+		})
+	}
+	senders.Wait()
+	shutdown(t, bot)
+	if len(handled) != threads {
+		t.Errorf("%d threads answered, want %d", len(handled), threads)
+	}
+	for id, got := range handled {
+		slices.Sort(got) // the messages race for the lock in the background
+		if !slices.Equal(got, want) {
+			t.Errorf("%s handled %q, want each message once", id, got)
+		}
+	}
+	for deadline := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > before; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines, %d before", runtime.NumGoroutine(), before)
+		}
+	}
+}
+
 // The adapter must learn that an event was not taken, to have it sent again.
 func TestEventsThatCannotBeRecordedAreRefused(t *testing.T) {
 	ctx := t.Context()
@@ -516,6 +567,78 @@ func BenchmarkStreamedReply(b *testing.B) {
 		}, chat.StreamOptions{})
 		return err
 	})
+}
+
+// BenchmarkReplyParallel is BenchmarkReply on every CPU at once, each in a
+// thread of its own.
+func BenchmarkReplyParallel(b *testing.B) {
+	a := chattest.New("test")
+	bot, err := chat.New(b.Context(), chat.Config{UserName: "bot", Adapters: []chat.Adapter{discard{a}}, State: memory.New()})
+	if err != nil {
+		b.Fatal(err)
+	}
+	bot.OnMention(func(ctx context.Context, t *chat.Thread, _ *chat.Message) error {
+		_, err := t.Post(ctx, chat.Markdown("Hello, **Ann**!"))
+		return err
+	})
+	var threads atomic.Int64
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		id := fmt.Sprintf("test:C1:T%d", threads.Add(1))
+		for pb.Next() {
+			if err := a.Host().HandleMessage(b.Context(), discard{a}, id, &chat.Message{ID: "1", ThreadID: id, Text: "@bot hi"}); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+// BenchmarkOpenTurns is what it costs to keep 10,000 threads waiting for a
+// model at once: one operation starts them all and lets them finish.
+func BenchmarkOpenTurns(b *testing.B) {
+	const threads = 10_000
+	a := chattest.New("test")
+	bot, err := chat.New(b.Context(), chat.Config{UserName: "bot", Adapters: []chat.Adapter{discard{a}}, State: memory.New()})
+	if err != nil {
+		b.Fatal(err)
+	}
+	var waiting, done sync.WaitGroup
+	var answer chan struct{} // closed when the model answers
+	bot.OnMention(func(ctx context.Context, t *chat.Thread, _ *chat.Message) error {
+		defer done.Done()
+		waiting.Done()
+		<-answer
+		_, err := t.Post(ctx, chat.Text("hi"))
+		return err
+	})
+	var perTurn uint64
+	for turn := 0; b.Loop(); turn++ {
+		before := inUse()
+		answer = make(chan struct{})
+		waiting.Add(threads)
+		done.Add(threads)
+		for i := range threads {
+			id := fmt.Sprintf("test:C1:T%d", i)
+			m := &chat.Message{ID: fmt.Sprintf("%d.%d", turn, i), ThreadID: id, Text: "@bot hi"}
+			if err := a.Host().ProcessMessage(b.Context(), discard{a}, id, m); err != nil {
+				b.Fatal(err)
+			}
+		}
+		waiting.Wait()
+		perTurn = max(perTurn, inUse()-before)
+		close(answer)
+		done.Wait()
+	}
+	b.ReportMetric(float64(perTurn)/threads, "B/open-turn")
+}
+
+// inUse returns the memory in use, stacks included.
+func inUse() uint64 {
+	runtime.GC()
+	var s runtime.MemStats
+	runtime.ReadMemStats(&s)
+	return s.HeapAlloc + s.StackInuse
 }
 
 func benchmarkReply(b *testing.B, reply func(context.Context, *chat.Thread) error) {

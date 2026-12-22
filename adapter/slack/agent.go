@@ -16,10 +16,10 @@ func (a *Adapter) Traits() chat.Traits {
 }
 
 // StopTyping implements chat.TypingStopper: under Config.AgentView, it
-// sets the agent session of a thread to status when a reply ends, which
-// clears the "processing" state StartTyping set. Otherwise Slack clears the
+// sets the agent session of a thread to the StreamOptions.SessionStatus in
+// opts, or else to SessionActive, when a reply ends, which clears the "processing" state StartTyping set. Otherwise Slack clears the
 // status itself when the bot replies.
-func (a *Adapter) StopTyping(ctx context.Context, threadID string, status chat.SessionStatus) error {
+func (a *Adapter) StopTyping(ctx context.Context, threadID string, opts chat.PlatformOptions) error {
 	if !a.cfg.AgentView {
 		return nil
 	}
@@ -27,20 +27,20 @@ func (a *Adapter) StopTyping(ctx context.Context, threadID string, status chat.S
 	if err != nil || t.ThreadTS == "" {
 		return err
 	}
-	return a.SetSessionStatus(ctx, threadID, status, "")
+	return a.SetSessionStatus(ctx, threadID, streamOptions(opts).SessionStatus, "")
 }
 
 // SetSessionStatus sets the lifecycle state of the agent session of a
 // thread, creating the session if there is none. initiatorUserID, if set,
 // is the user whose message started the work. It needs Config.AgentView in
 // the app's manifest.
-func (a *Adapter) SetSessionStatus(ctx context.Context, threadID string, status chat.SessionStatus, initiatorUserID string) error {
+func (a *Adapter) SetSessionStatus(ctx context.Context, threadID string, status SessionStatus, initiatorUserID string) error {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return err
 	}
 	if status == "" {
-		status = chat.SessionActive
+		status = SessionActive
 	}
 	args := Args{"channel_id": t.Channel, "status": string(status)}
 	if t.ThreadTS != "" {
@@ -51,6 +51,22 @@ func (a *Adapter) SetSessionStatus(ctx context.Context, threadID string, status 
 	}
 	return a.client.Call(ctx, "agents.sessions.setStatus", args, nil)
 }
+
+// SessionStatus is the lifecycle state of an agent session, a conversation in
+// Slack's agent view.
+type SessionStatus string
+
+// Session states.
+const (
+	// SessionActive is a session waiting for the user.
+	SessionActive SessionStatus = "active"
+	// SessionProcessing is a session whose agent is working.
+	SessionProcessing SessionStatus = "processing"
+	// SessionSuspended is a session paused until something resumes it.
+	SessionSuspended SessionStatus = "suspended"
+	// SessionClosed is a finished session.
+	SessionClosed SessionStatus = "closed"
+)
 
 // sessionStopped handles a user pressing Stop: it cancels the handler
 // working in the thread, sets the session back to active and delivers a
@@ -63,7 +79,7 @@ func (a *Adapter) sessionStopped(ctx context.Context, host chat.Host, ev *event)
 	// The handlers hear of the stop whatever else fails.
 	err := errors.Join(
 		host.AbortTurn(ctx, threadID),
-		a.SetSessionStatus(ctx, threadID, chat.SessionActive, ""),
+		a.SetSessionStatus(ctx, threadID, SessionActive, ""),
 	)
 	host.ProcessEvent(ctx, &AgentSessionStoppedEvent{
 		Adapter: a, ThreadID: threadID, ChannelID: ev.Channel, ThreadTS: ev.ThreadTS,
