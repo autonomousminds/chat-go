@@ -3,6 +3,8 @@ package slack
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/url"
 	"slices"
 	"strconv"
@@ -236,6 +238,109 @@ func TestStreamThatFailsToEndKeepsItsText(t *testing.T) {
 				t.Errorf("ID = %s, want the last message's", sent.ID)
 			}
 		})
+	}
+}
+
+func TestStreamKeepsTextThatNoLongerFits(t *testing.T) {
+	const theEnd = "The end."
+	b := newTestBot(t, Config{})
+	starts, stops, delivered := 0, 0, ""
+	b.api.respond("chat.startStream", func(v url.Values) any {
+		starts++
+		delivered += v.Get("chunks")
+		return map[string]any{"ok": true, "ts": fmt.Sprintf("1700000000.00090%d", starts)}
+	})
+	// The first message has no room for the end, and Slack fails once to
+	// finish it without.
+	b.api.respond("chat.stopStream", func(v url.Values) any {
+		stops++
+		switch {
+		case starts == 1 && v.Has("chunks"):
+			return map[string]any{"ok": false, "error": "msg_too_long"}
+		case stops == 2:
+			return map[string]any{"ok": false, "error": "internal_error"}
+		}
+		delivered += v.Get("chunks")
+		return map[string]any{"ok": true, "ts": v.Get("ts")}
+	})
+	text := strings.Repeat("Some words. ", 55) + "\n\n" + theEnd
+	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(text), chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(delivered, theEnd) != 1 {
+		t.Errorf("Slack has %q, want the end of the reply once", delivered)
+	}
+}
+
+func TestStreamStoppedByTheUserPostsNothing(t *testing.T) {
+	long := strings.Repeat("Some words. ", 55) + "\n\nThe end."
+	tests := []struct {
+		name, text string
+		codes      []string
+	}{
+		{"at once", "Hello", []string{"stopped_by_user"}},
+		{"before the retry", long, []string{"internal_error", "stopped_by_user"}},
+		{"before the retry without blocks", long, []string{"invalid_blocks", "stopped_by_user"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			calls := 0
+			b.api.respond("chat.stopStream", func(url.Values) any {
+				calls++
+				return map[string]any{"ok": false, "error": tt.codes[min(calls, len(tt.codes))-1]}
+			})
+			_, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(tt.text), chat.StreamOptions{FeedbackButtons: true})
+			if platformCode(err) != "stopped_by_user" {
+				t.Errorf("err = %v, want stopped_by_user", err)
+			}
+			if posts := b.api.callsTo("chat.postMessage"); len(posts) > 0 {
+				t.Errorf("posted %v", posts)
+			}
+		})
+	}
+}
+
+func TestFailedStreamReportsWhatWasPosted(t *testing.T) {
+	b := newTestBot(t, Config{})
+	fail := func(url.Values) any { return map[string]any{"ok": false, "error": "internal_error"} }
+	b.api.respond("chat.appendStream", fail)
+	b.api.respond("chat.stopStream", fail)
+	posts := 0
+	b.api.respond("chat.postMessage", func(url.Values) any {
+		if posts++; posts > 1 {
+			return map[string]any{"ok": false, "error": "is_archived"}
+		}
+		return map[string]any{"ok": true, "ts": "1700000000.000500"}
+	})
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk(strings.Repeat("First. ", 50)+"\n\n"), nil) &&
+			yield(chat.TextChunk(strings.Repeat("Second. ", 50)+"\n\n"+strings.Repeat(strings.Repeat("Third. ", 50)+"\n\n", 60)), nil)
+	}
+	sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{})
+	if err == nil || sent == nil {
+		t.Fatalf("sent %+v, %v; want a message and an error", sent, err)
+	}
+	if posts != 2 || sent.ID != "1700000000.000500" {
+		t.Fatalf("%d posts, ID %s; want 2 and the first post's", posts, sent.ID)
+	}
+	if !strings.HasPrefix(sent.Delivered, "First. ") || !strings.Contains(sent.Delivered, "Second. ") {
+		t.Errorf("Delivered = %.40q (%d bytes), want the stream's text and the first post's", sent.Delivered, len(sent.Delivered))
+	}
+}
+
+func TestFailedReplyKeepsSlacksResponse(t *testing.T) {
+	b := newTestBot(t, Config{})
+	cause := errors.New("model failed")
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk("Hello"), nil) && yield(chat.StreamChunk{}, cause)
+	}
+	sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{})
+	if !errors.Is(err, cause) || sent == nil {
+		t.Fatalf("sent %+v, %v; want a message and the model's error", sent, err)
+	}
+	if res, _ := sent.Raw.(*StreamResult).Raw.(*streamResponse); res == nil {
+		t.Errorf("Raw = %#v, want Slack's response", sent.Raw)
 	}
 }
 
