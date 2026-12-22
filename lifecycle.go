@@ -114,8 +114,14 @@ func (c *Chat) untilShutdown(ctx context.Context) (context.Context, context.Canc
 // application.
 func (c *Chat) reportError(ctx context.Context, err error) {
 	if c.cfg.OnError != nil {
-		c.cfg.OnError(ctx, err)
-		return
+		failure := guard(ctx, func(ctx context.Context) error {
+			c.cfg.OnError(ctx, err)
+			return nil
+		})
+		if failure == nil {
+			return
+		}
+		c.log.ErrorContext(ctx, "chat: Config.OnError panicked", "error", failure)
 	}
 	if errors.Is(err, ErrLocked) {
 		// Dropping messages is what the Drop strategy is for.

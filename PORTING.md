@@ -101,6 +101,9 @@ The core differs from the TypeScript SDK in these ways:
   repeat across channels. While a Go and a TypeScript bot share a store, both
   could handle the same message.
 - `queueEntryTtlMs` does not count the wait of `debounce` and `burst`.
+- When a handler outlives its lock, the messages of other threads that were
+  taken from the same queue go back to it until the lock is free.
+- A cancelled stream ends at once, not at the source's next chunk.
 - The identity resolver also runs for skipped messages.
 - The context of a modal outlives the modals pushed over it.
 - `Reply` and `PostEphemeral` clear the typing indicator, and a thread knows

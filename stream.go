@@ -135,6 +135,9 @@ func (t *Thread) fallbackStream(ctx context.Context, chunks iter.Seq2[StreamChun
 		}
 	}
 	err := s.consume(ctx, chunks)
+	if s.failed != nil {
+		err = errors.Join(err, s.failed)
+	}
 	// Write the final text even when the stream failed or was cancelled
 	// part-way, so the reader sees what arrived; the error is still returned.
 	return s.finish(context.WithoutCancel(ctx), err)
@@ -153,6 +156,7 @@ type editedStream struct {
 	cut     bool         // msg is the last part of a post that failed half-way
 	stop    chan struct{}
 	stopped chan struct{}
+	failed  error // the edit loop's panic, set before stopped is closed
 }
 
 // consume reads chunks and posts the first text if there was no
@@ -193,7 +197,7 @@ func (s *editedStream) post(ctx context.Context, m PostableMessage) error {
 
 // editLoop shows the text so far once per update interval. A failed edit is
 // only logged, since the next one makes up for it; a rate limit pauses the
-// edits for as long as the platform asks.
+// edits for as long as the platform asks, and a panic ends them.
 func (s *editedStream) editLoop(ctx context.Context) {
 	defer close(s.stopped)
 	tick := time.NewTicker(s.opts.UpdateInterval)
@@ -210,19 +214,30 @@ func (s *editedStream) editLoop(ctx context.Context) {
 		if time.Now().Before(resume) {
 			continue
 		}
-		content := s.render()
-		if content == s.shown || strings.TrimSpace(content) == "" {
-			continue
-		}
-		if err := s.edit(ctx, s.message(content)); err != nil {
+		if err := guard(ctx, s.update); err != nil {
+			if p, ok := errors.AsType[*PanicError](err); ok {
+				s.failed = p
+				return
+			}
 			if limited, ok := errors.AsType[*RateLimitError](err); ok {
 				resume = time.Now().Add(limited.RetryAfter)
 			}
 			s.thread.chat.log.WarnContext(ctx, "chat: streaming edit failed", "thread", s.thread.id, "error", err)
-			continue
 		}
-		s.shown = content
 	}
+}
+
+// update shows the text so far, if it is not shown already.
+func (s *editedStream) update(ctx context.Context) error {
+	content := s.render()
+	if content == s.shown || strings.TrimSpace(content) == "" {
+		return nil
+	}
+	if err := s.edit(ctx, s.message(content)); err != nil {
+		return err
+	}
+	s.shown = content
+	return nil
 }
 
 func (s *editedStream) stopEditing() {
@@ -261,7 +276,8 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 	if m.Markdown == s.shown && !m.FeedbackButtons {
 		return s.msg, m, streamErr // some platforms refuse an edit that changes nothing
 	}
-	if err := s.edit(ctx, m); err != nil {
+	err := guard(ctx, func(ctx context.Context) error { return s.edit(ctx, m) })
+	if err != nil {
 		if m.Markdown == s.shown {
 			// Only the buttons are missing, which is no reason to answer again.
 			t.chat.reportError(ctx, fmt.Errorf("chat: adding feedback buttons in %s: %w", t.id, err))
@@ -314,17 +330,101 @@ func withoutReasoning(chunks iter.Seq2[StreamChunk, error]) iter.Seq2[StreamChun
 }
 
 // untilDone ends chunks when ctx is cancelled, with the cancellation cause
-// as the stream's error.
-func untilDone(ctx context.Context, chunks iter.Seq2[StreamChunk, error]) iter.Seq2[StreamChunk, error] {
+// as the stream's error, also while chunks is busy producing the next one.
+// For that, chunks runs in a goroutine of its own. It takes turns with the
+// caller: it goes on only when the caller has dealt with a chunk, and unless
+// ctx is cancelled it has ended before the loop over the result does.
+func (c *Chat) untilDone(ctx context.Context, chunks iter.Seq2[StreamChunk, error]) iter.Seq2[StreamChunk, error] {
 	return func(yield func(StreamChunk, error) bool) {
-		for c, err := range chunks {
-			if ctx.Err() != nil {
+		if ctx.Err() != nil {
+			yield(StreamChunk{}, context.Cause(ctx))
+			return
+		}
+		p := &producer{next: make(chan producedChunk), resume: make(chan struct{}), quit: make(chan struct{}), ended: make(chan struct{})}
+		// Shutdown waits for it too, unless it had finished before this.
+		_, done, err := c.work.begin(ctx)
+		if err != nil {
+			done = func() {}
+		}
+		go func() {
+			defer done()
+			p.run(ctx, c, chunks)
+		}()
+		defer func() {
+			close(p.quit)
+			select {
+			case <-p.ended:
+			case <-ctx.Done():
+			}
+		}()
+		for {
+			select {
+			case <-ctx.Done():
 				yield(StreamChunk{}, context.Cause(ctx))
 				return
-			}
-			if !yield(c, err) || err != nil {
+			case <-p.ended:
+				if p.err != nil {
+					yield(StreamChunk{}, p.err)
+				}
 				return
+			case n := <-p.next:
+				if ctx.Err() != nil {
+					yield(StreamChunk{}, context.Cause(ctx))
+					return
+				}
+				if !yield(n.chunk, n.err) || n.err != nil {
+					return
+				}
+				p.resume <- struct{}{}
 			}
 		}
+	}
+}
+
+// producer runs the source of a stream in its own goroutine.
+type producer struct {
+	next   chan producedChunk
+	resume chan struct{} // receives when the reader wants another chunk
+	quit   chan struct{} // closed when the reader wants no more
+	ended  chan struct{} // closed when the source has returned
+	err    error         // its panic, if any; set before ended is closed
+}
+
+type producedChunk struct {
+	chunk StreamChunk
+	err   error
+}
+
+func (p *producer) run(ctx context.Context, c *Chat, chunks iter.Seq2[StreamChunk, error]) {
+	defer close(p.ended)
+	p.err = guard(ctx, func(context.Context) error {
+		for chunk, err := range chunks {
+			if !p.send(producedChunk{chunk, err}) {
+				break
+			}
+		}
+		return nil
+	})
+	select {
+	case <-p.quit:
+		if p.err != nil {
+			c.reportError(ctx, p.err) // nobody reads it any more
+		}
+	default:
+	}
+}
+
+// send hands n to the reader and reports whether it wants another.
+func (p *producer) send(n producedChunk) bool {
+	select {
+	case p.next <- n:
+	case <-p.quit:
+		return false
+	}
+	select {
+	case <-p.resume:
+		return true
+	case <-p.quit:
+		return false
 	}
 }

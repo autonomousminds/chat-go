@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -252,6 +253,65 @@ func TestMissingFeedbackButtonsDoNotFailTheStream(t *testing.T) {
 	sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(oneChunk("Done.")), chat.StreamOptions{Placeholder: &none, FeedbackButtons: true})
 	if err != nil || sent == nil || sent.Text != "Done." || !errors.Is(errors.Join(errs.all()...), errPlatform) {
 		t.Errorf("Stream = %+v, %v, reported %v; want success, and the failure reported", sent, err, errs.all())
+	}
+}
+
+func TestStreamStopsWhileTheProducerIsBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, native := range []bool{true, false} {
+			a := newFullAdapter()
+			a.noStreaming, a.partial = !native, true
+			bot, _ := newFullBot(t, a, chat.Config{})
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			ended := false
+			chunks := func(yield func(string, error) bool) {
+				defer func() { ended = true }()
+				if yield("Half", nil) {
+					time.Sleep(time.Second) // a client that does not know ctx
+					if yield(" more", nil) {
+						t.Error("the producer was asked for more")
+					}
+				}
+			}
+			start := time.Now()
+			sent, err := thread(t, bot, "test:C1:T1").Stream(ctx, chat.TextChunks(chunks), chat.StreamOptions{})
+			if d := time.Since(start); d != 50*time.Millisecond || !errors.Is(err, context.DeadlineExceeded) || sent == nil || sent.Text != "Half" {
+				t.Errorf("native %v: Stream = %+v, %v after %v; want the text so far at the deadline", native, sent, err, d)
+			}
+			shutdown(t, bot)
+			if !ended {
+				t.Errorf("native %v: Shutdown did not wait for the producer", native)
+			}
+		}
+	})
+}
+
+func TestPanicInAStreamIsItsError(t *testing.T) {
+	producer := func(yield func(string, error) bool) {
+		if yield("Half", nil) {
+			panic("producer")
+		}
+	}
+	slow := func(yield func(string, error) bool) {
+		yield("Half", nil)
+		time.Sleep(20 * time.Millisecond)
+	}
+	for name, tt := range map[string]struct {
+		chunks    iter.Seq2[string, error]
+		editPanic any
+	}{
+		"producer": {producer, nil},
+		"edit":     {slow, "edit"},
+	} {
+		a := newFullAdapter()
+		a.noStreaming, a.editPanic = true, tt.editPanic
+		bot, _ := newFullBot(t, a, chat.Config{StreamingUpdateInterval: time.Millisecond})
+		sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(tt.chunks), chat.StreamOptions{})
+		p, ok := errors.AsType[*chat.PanicError](err)
+		if !ok || p.Value != name || sent == nil {
+			t.Errorf("%s: Stream = %+v, %v; want the message and a *PanicError", name, sent, err)
+		}
 	}
 }
 
@@ -791,6 +851,7 @@ type fullAdapter struct {
 	stopTypingErr error
 	partial       bool // a failed Stream returns what it sent
 	postCalls     int
+	editPanic     any // EditMessage panics with it
 }
 
 type openedModal struct {
@@ -848,6 +909,9 @@ func (a *fullAdapter) EditMessage(ctx context.Context, threadID, messageID strin
 	a.editCalls++
 	err := a.editErr
 	a.mu.Unlock()
+	if a.editPanic != nil {
+		panic(a.editPanic)
+	}
 	if err != nil {
 		return nil, err
 	}
