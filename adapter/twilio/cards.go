@@ -1,6 +1,7 @@
 package twilio
 
 import (
+	"cmp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -123,8 +124,8 @@ func RenderRichCard(c *card.Card) *Content {
 			acts = append(acts, contentAction{Title: utf16.Truncate(l.Label, maxButtonTitle), Type: "URL", URL: l.URL})
 		}
 		rc := cardContent{
-			Title:   utf16.Truncate(firstNonEmpty(c.Title, "Menu"), maxCardTitle),
-			Body:    firstNonEmpty(bodyText(c), c.Subtitle, " "),
+			Title:   utf16.Truncate(cmp.Or(c.Title, "Menu"), maxCardTitle),
+			Body:    cmp.Or(bodyText(c), c.Subtitle, " "),
 			Actions: acts[:min(len(acts), maxQuickReplies)],
 		}
 		if c.ImageURL != "" {
@@ -137,12 +138,12 @@ func RenderRichCard(c *card.Card) *Content {
 			acts[i] = quickReply(b)
 		}
 		return content("twilio/quick-reply", quickReplyContent{
-			Body:    firstNonEmpty(bodyText(c), c.Title, "Choose an option"),
+			Body:    cmp.Or(bodyText(c), c.Title, "Choose an option"),
 			Actions: acts,
 		})
 	case len(links) > 0:
 		shown := links[:min(len(links), maxCTAButtons)]
-		lines := []string{firstNonEmpty(bodyText(c), c.Title, "See link")}
+		lines := []string{cmp.Or(bodyText(c), c.Title, "See link")}
 		for _, l := range links[len(shown):] {
 			lines = append(lines, l.Label+": "+l.URL)
 		}
@@ -160,7 +161,7 @@ func quickReply(b card.Button) contentAction {
 }
 
 // smsText is a card's text, never empty.
-func smsText(c *card.Card) string { return firstNonEmpty(CardText(c), emptyCardText) }
+func smsText(c *card.Card) string { return cmp.Or(CardText(c), emptyCardText) }
 
 // bodyText is the subtitle and the text of every element but the buttons.
 func bodyText(c *card.Card) string {

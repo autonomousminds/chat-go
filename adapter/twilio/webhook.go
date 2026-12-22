@@ -1,6 +1,7 @@
 package twilio
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
@@ -157,10 +158,10 @@ func togglePort(u string) string {
 // location becomes a message.
 func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 	from, to := p.Get("From"), p.Get("To")
-	sid := firstNonEmpty(p.Get("MessageSid"), p.Get("SmsMessageSid"))
+	sid := cmp.Or(p.Get("MessageSid"), p.Get("SmsMessageSid"))
 	// Inbound messages carry SmsStatus=received: the status's value, not its
 	// presence, tells a delivery status from a message.
-	if status := firstNonEmpty(p.Get("MessageStatus"), p.Get("SmsStatus")); status != "" && status != "received" && status != "receiving" {
+	if status := cmp.Or(p.Get("MessageStatus"), p.Get("SmsStatus")); status != "" && status != "received" && status != "receiving" {
 		host.Logger().DebugContext(ctx, "twilio: status callback", "messageSid", sid, "status", status, "eventType", p.Get("EventType"))
 		return
 	}
@@ -176,7 +177,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 	author := chat.Author{
 		UserID:   from,
 		UserName: from,
-		FullName: firstNonEmpty(p.Get("ProfileName"), from), // WhatsApp sends the user's name
+		FullName: cmp.Or(p.Get("ProfileName"), from), // WhatsApp sends the user's name
 		IsBot:    chat.NotBot,
 	}
 	body := p.Get("Body")
@@ -191,7 +192,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 		host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter:   a,
 			ThreadID:  threadID,
-			MessageID: firstNonEmpty(sid, "action:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
+			MessageID: cmp.Or(sid, "action:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
 			ActionID:  actionID,
 			Value:     value,
 			User:      author,
@@ -206,7 +207,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 		return
 	}
 	host.ProcessMessage(ctx, a, threadID, &chat.Message{
-		ID:          firstNonEmpty(sid, "twilio:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
+		ID:          cmp.Or(sid, "twilio:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
 		ThreadID:    threadID,
 		Text:        body,
 		Formatted:   parseBody(t, body),
@@ -259,7 +260,7 @@ func (a *Adapter) mediaAttachment(m media) chat.Attachment {
 // after the message was serialised. Other attachments, such as locations,
 // are returned as they are.
 func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
-	u := firstNonEmpty(att.FetchMetadata["twilioMediaUrl"], att.URL)
+	u := cmp.Or(att.FetchMetadata["twilioMediaUrl"], att.URL)
 	if parsed, err := url.Parse(u); err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") {
 		return att
 	}

@@ -99,12 +99,16 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) {
 			ActionID: actionID, Value: value, User: user, Raw: e,
 		})
 	case e.Reaction != nil:
+		raw := e.Reaction.Emoji
+		if raw == "" {
+			raw = e.Reaction.Reaction
+		}
 		host.ProcessReaction(ctx, chat.ReactionEvent{
 			Adapter:   a,
 			ThreadID:  threadID.String(),
 			MessageID: e.Reaction.MID,
-			Emoji:     a.emoji.FromUnicode(e.Reaction.Emoji),
-			RawEmoji:  e.Reaction.Emoji,
+			Emoji:     a.emoji.FromUnicode(raw),
+			RawEmoji:  raw,
 			Added:     e.Reaction.Action == "react",
 			User:      user,
 			Raw:       e,
@@ -126,7 +130,7 @@ func (a *Adapter) parseMessage(e *Event, threadID string) *chat.Message {
 		Attachments:    a.attachments(e.Message.Attachments),
 		IsMention:      true,
 		MentionChecked: true,
-		Metadata:       chat.MessageMetadata{DateSent: time.UnixMilli(e.Timestamp)},
+		Metadata:       chat.MessageMetadata{DateSent: time.UnixMilli(e.Timestamp).UTC()},
 	}
 }
 
@@ -138,16 +142,22 @@ func (a *Adapter) attachments(in []Attachment) []chat.Attachment {
 		if att.Payload.URL == "" {
 			continue
 		}
-		u := att.Payload.URL
-		out = append(out, chat.Attachment{
-			Type: attachmentType(att.Type),
-			URL:  u,
-			Fetch: func(ctx context.Context) (io.ReadCloser, error) {
-				return a.graph.Download(ctx, "download attachment", u, false, maxAttachmentSize)
-			},
-		})
+		out = append(out, a.RehydrateAttachment(chat.Attachment{Type: attachmentType(att.Type), URL: att.Payload.URL}))
 	}
 	return out
+}
+
+// RehydrateAttachment restores the download of an attachment read back from
+// the state store. Only Meta's CDN hosts are trusted.
+func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
+	if att.URL == "" {
+		return att
+	}
+	u := att.URL
+	att.Fetch = func(ctx context.Context) (io.ReadCloser, error) {
+		return a.graph.Download(ctx, "download attachment", u, false, maxAttachmentSize)
+	}
+	return att
 }
 
 func attachmentType(t string) chat.AttachmentType {

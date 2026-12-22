@@ -1,10 +1,12 @@
 package messenger
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/callback"
+	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 )
 
@@ -51,12 +53,13 @@ type TemplateButton struct {
 // input, or without a button. A card with buttons and a title or image
 // becomes a generic template; one with buttons and only body text becomes
 // a button template. Only the first three buttons are kept, and titles and
-// texts are cut to Messenger's limits.
+// texts are cut to Messenger's limits; PostMessage sends the card's text
+// first when that would lose some.
 func CardToTemplate(c *card.Card) (*Template, bool) {
 	if unsupported(c.Children) {
 		return nil, false
 	}
-	buttons := templateButtons(findActions(c.Children))
+	buttons := templateButtons(allActions(c.Children))
 	if len(buttons) == 0 {
 		return nil, false
 	}
@@ -206,19 +209,55 @@ func unsupported(children []card.Child) bool {
 	return false
 }
 
-// findActions returns the first Actions row, looking into sections.
-func findActions(children []card.Child) card.Actions {
+// overflowText returns the text of c when tmpl leaves some of it out: text
+// over a limit, a body beside a subtitle, images, or link buttons after the
+// third button.
+func overflowText(c *card.Card, tmpl *Template) string {
+	shown := []string{tmpl.Text}
+	buttons := tmpl.Buttons
+	for _, e := range tmpl.Elements {
+		shown = append(shown, e.Title, e.Subtitle)
+		buttons = append(buttons, e.Buttons...)
+	}
+	for _, b := range buttons {
+		shown = append(shown, b.URL)
+	}
+	texts := []string{c.Title, c.Subtitle, bodyText(c.Children)}
+	texts = append(texts, imageLines(c.Children)...)
+	for _, a := range allActions(c.Children) {
+		if l, ok := a.(card.LinkButton); ok && !slices.Contains(shown, l.URL) {
+			texts = append(texts, l.Label+": "+l.URL)
+		}
+	}
+	return meta.Overflow(texts, shown)
+}
+
+// imageLines returns the images among children as text.
+func imageLines(children []card.Child) []string {
+	var lines []string
+	for _, child := range children {
+		switch c := child.(type) {
+		case card.Image:
+			lines = append(lines, childText(c)...)
+		case card.Section:
+			lines = append(lines, imageLines(c)...)
+		}
+	}
+	return lines
+}
+
+// allActions returns the actions of every row, looking into sections.
+func allActions(children []card.Child) card.Actions {
+	var all card.Actions
 	for _, child := range children {
 		switch c := child.(type) {
 		case card.Actions:
-			return c
+			all = append(all, c...)
 		case card.Section:
-			if a := findActions(c); a != nil {
-				return a
-			}
+			all = append(all, allActions(c)...)
 		}
 	}
-	return nil
+	return all
 }
 
 // templateButtons returns the first three buttons of actions as template

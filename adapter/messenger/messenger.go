@@ -34,6 +34,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/graph"
+	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -78,7 +79,7 @@ const (
 )
 
 // MessageLimit is the most characters, in UTF-16 code units, of a text
-// message. Longer text is cut, ending in "…".
+// message. Longer text is sent as several messages.
 const MessageLimit = 2000
 
 // Adapter is the Messenger chat.Adapter. Create one with New.
@@ -92,16 +93,17 @@ type Adapter struct {
 	pageID   string
 	userName string
 
-	profiles sync.Map // PSID -> Profile
+	profiles meta.Cache[Profile] // by PSID
 }
 
 var (
-	_ chat.Adapter        = (*Adapter)(nil)
-	_ chat.TraitsReporter = (*Adapter)(nil)
-	_ chat.Streamer       = (*Adapter)(nil)
-	_ chat.DMOpener       = (*Adapter)(nil)
-	_ chat.DMChecker      = (*Adapter)(nil)
-	_ chat.ReadMarker     = (*Adapter)(nil)
+	_ chat.Adapter              = (*Adapter)(nil)
+	_ chat.TraitsReporter       = (*Adapter)(nil)
+	_ chat.Streamer             = (*Adapter)(nil)
+	_ chat.DMOpener             = (*Adapter)(nil)
+	_ chat.DMChecker            = (*Adapter)(nil)
+	_ chat.ReadMarker           = (*Adapter)(nil)
+	_ chat.AttachmentRehydrater = (*Adapter)(nil)
 )
 
 // New returns a Messenger adapter. Errors in cfg are reported by Initialize.
@@ -157,13 +159,13 @@ func (a *Adapter) Traits() chat.Traits {
 // Initialize checks the configuration, learns the Page's ID and name when
 // Config does not give them, and connects the adapter to host.
 func (a *Adapter) Initialize(ctx context.Context, host chat.Host) error {
-	for name, v := range map[string]string{
-		"PageAccessToken": a.cfg.PageAccessToken,
-		"AppSecret":       a.cfg.AppSecret,
-		"VerifyToken":     a.cfg.VerifyToken,
+	for _, field := range []struct{ name, value string }{
+		{"PageAccessToken", a.cfg.PageAccessToken},
+		{"AppSecret", a.cfg.AppSecret},
+		{"VerifyToken", a.cfg.VerifyToken},
 	} {
-		if v == "" {
-			return fmt.Errorf("messenger: Config.%s is required", name)
+		if field.value == "" {
+			return fmt.Errorf("messenger: Config.%s is required", field.name)
 		}
 	}
 	var page struct {
@@ -173,6 +175,9 @@ func (a *Adapter) Initialize(ctx context.Context, host chat.Host) error {
 	if a.cfg.PageID == "" || a.cfg.UserName == "" {
 		if err := a.graph.Do(ctx, "get page", http.MethodGet, "/me?fields=id,name", nil, "", &page); err != nil {
 			return fmt.Errorf("messenger: learning the Page's identity: %w", err)
+		}
+		if a.cfg.PageID == "" && page.ID == "" {
+			return errors.New("messenger: learning the Page's identity: the API returned no ID")
 		}
 	}
 	a.mu.Lock()
@@ -263,12 +268,12 @@ func (p *Profile) DisplayName() string {
 }
 
 // Profile returns the profile of the person with the Page-scoped ID psid,
-// cached for the life of the adapter. When the Graph API refuses it, for
+// cached for an hour. When the Graph API refuses it, for
 // lack of permission or because the person cannot be found, the profile
 // holds only the ID.
 func (a *Adapter) Profile(ctx context.Context, psid string) (*Profile, error) {
-	if p, ok := a.profiles.Load(psid); ok {
-		return p.(*Profile), nil
+	if p, ok := a.profiles.Get(psid); ok {
+		return &p, nil
 	}
 	if err := (ThreadID{PSID: psid}).validate(); err != nil {
 		return nil, err
@@ -282,7 +287,7 @@ func (a *Adapter) Profile(ctx context.Context, psid string) (*Profile, error) {
 		return nil, err
 	}
 	p.ID = psid
-	a.profiles.Store(psid, p)
+	a.profiles.Put(psid, *p)
 	return p, nil
 }
 

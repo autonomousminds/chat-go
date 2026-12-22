@@ -1,6 +1,7 @@
 package whatsapp
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/autonomousminds/chat-go/card"
@@ -299,7 +300,7 @@ func bodyText(c *card.Card) string {
 }
 
 func envelope(c *card.Card, kind, body string, conv func(string) string) *Interactive {
-	in := &Interactive{Type: kind, Body: InteractiveText{Text: firstNonEmpty(body, emptyBodies[kind])}}
+	in := &Interactive{Type: kind, Body: InteractiveText{Text: cmp.Or(body, emptyBodies[kind])}}
 	if c.Title != "" {
 		in.Header = &InteractiveHeader{Type: "text", Text: utf16.Truncate(conv(c.Title), maxHeaderText)}
 	}

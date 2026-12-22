@@ -11,12 +11,15 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"path"
 	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/cardmap"
 	"github.com/autonomousminds/chat-go/internal/graph"
-	"github.com/autonomousminds/chat-go/internal/linktext"
+	"github.com/autonomousminds/chat-go/internal/streambuf"
+	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -30,8 +33,12 @@ const (
 // attachments are sent first, one message each, then the card or text; the
 // SentMessage is the last message sent, and its Raw the *SendResponse. A
 // card becomes quick replies or a template when one can show it (see
-// CardToMessage). Text over MessageLimit is cut.
+// CardToMessage), after a message with its text when that would leave some
+// out. Text over MessageLimit is sent as several messages, split at
+// paragraph breaks, line breaks or spaces where possible.
 //
+// When one of several messages fails, the last one that was sent is returned
+// with the error, or nil when none was.
 // When the window has closed, the error wraps ErrWindowClosed.
 func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	return a.post(ctx, threadID, m, false)
@@ -80,28 +87,17 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 		}
 	}
 
-	var message map[string]any
-	if m.Card != nil {
-		cm := CardToMessage(m.Card)
-		switch {
-		case cm.Template != nil:
-			message = map[string]any{"attachment": map[string]any{"type": "template", "payload": a.emojiTemplate(cm.Template)}}
-		case len(cm.QuickReplies) > 0:
-			message = map[string]any{"text": a.cut(cm.Text), "quick_replies": cm.QuickReplies}
-		default:
-			message = a.textMessage(cm.Text)
-		}
-	} else {
-		message = a.textMessage(a.renderText(m))
-	}
-	if message == nil {
-		if last != nil {
-			return last, nil
-		}
+	messages := a.messages(m)
+	if len(messages) == 0 && last == nil {
 		return nil, ErrEmptyMessage
 	}
-	if err := send(message); err != nil {
-		return last, err
+	for i, message := range messages {
+		if err := send(message); err != nil {
+			if len(messages) > 1 {
+				err = fmt.Errorf("instagram: message %d of %d: %w", i+1, len(messages), err)
+			}
+			return last, err
+		}
 	}
 	return last, nil
 }
@@ -113,19 +109,10 @@ type SendResponse struct {
 }
 
 // Stream sends a streamed reply once it is complete: Instagram messages
-// cannot be edited as text arrives.
+// cannot be edited as text arrives. When the stream fails, the text that had
+// arrived is sent and the SentMessage is returned with the error.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
-	var text strings.Builder
-	for c, err := range chunks {
-		if err != nil {
-			return nil, err
-		}
-		text.WriteString(c.Markdown)
-	}
-	if strings.TrimSpace(text.String()) == "" {
-		return &chat.SentMessage{ThreadID: threadID}, nil
-	}
-	return a.PostMessage(ctx, threadID, chat.Markdown(text.String()))
+	return streambuf.Post(ctx, threadID, chunks, a.PostMessage)
 }
 
 // EditMessage returns an error wrapping chat.ErrNotSupported: Instagram
@@ -203,43 +190,35 @@ func (a *Adapter) renderText(m chat.PostableMessage) string {
 	return ""
 }
 
-// textMessage is a text message, or nil when text is blank.
-func (a *Adapter) textMessage(text string) map[string]any {
-	text = a.cut(text)
+// messages returns the message objects of the Send API that carry the card
+// or text of m, or none when it is blank.
+func (a *Adapter) messages(m chat.PostableMessage) []map[string]any {
+	emoji := func(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
+	if m.Card == nil {
+		return textMessages(emoji(a.renderText(m)))
+	}
+	c := cardmap.Text(m.Card, emoji)
+	cm := CardToMessage(c)
+	if cm.Template != nil {
+		template := map[string]any{"attachment": map[string]any{"type": "template", "payload": cm.Template}}
+		return append(textMessages(overflowText(c, cm.Template)), template)
+	}
+	messages := textMessages(cm.Text)
+	if len(cm.QuickReplies) > 0 {
+		messages[len(messages)-1]["quick_replies"] = cm.QuickReplies // the text is never blank
+	}
+	return messages
+}
+
+// textMessages returns the message objects of text, split at MessageLimit,
+// or none when text is blank.
+func textMessages(text string) []map[string]any {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	return map[string]any{"text": text}
-}
-
-// cut replaces emoji placeholders and cuts text to MessageLimit.
-func (a *Adapter) cut(text string) string {
-	return linktext.TruncateBytes(chat.ReplaceEmojiPlaceholders(text, a.emoji.Unicode), MessageLimit)
-}
-
-// emojiTemplate replaces emoji placeholders in the texts of tmpl.
-func (a *Adapter) emojiTemplate(tmpl *Template) *Template {
-	r := func(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
-	out := *tmpl
-	out.Text = r(out.Text)
-	out.Buttons = emojiButtons(out.Buttons, r)
-	out.Elements = make([]TemplateElement, len(tmpl.Elements))
-	for i, e := range tmpl.Elements {
-		e.Title, e.Subtitle = r(e.Title), r(e.Subtitle)
-		e.Buttons = emojiButtons(e.Buttons, r)
-		out.Elements[i] = e
-	}
-	return &out
-}
-
-func emojiButtons(in []TemplateButton, r func(string) string) []TemplateButton {
-	if in == nil {
-		return nil
-	}
-	out := make([]TemplateButton, len(in))
-	for i, b := range in {
-		b.Title = r(b.Title)
-		out[i] = b
+	var out []map[string]any
+	for _, piece := range textsplit.Bytes(text, MessageLimit) {
+		out = append(out, map[string]any{"text": piece})
 	}
 	return out
 }
@@ -263,7 +242,7 @@ func (m media) message() map[string]any {
 // resolveAttachment uploads an attachment that can be fetched, and sends
 // one with only a URL by its URL, which must be public HTTPS.
 func (a *Adapter) resolveAttachment(ctx context.Context, att chat.Attachment) (media, error) {
-	kind := mediaKind(string(att.Type))
+	kind := attachmentKind(att)
 	if att.Fetch == nil {
 		if !strings.HasPrefix(att.URL, "https://") {
 			return media{}, ErrNoMediaSource
@@ -290,9 +269,6 @@ func (a *Adapter) resolveAttachment(ctx context.Context, att chat.Attachment) (m
 	if mimeType == "" {
 		mimeType = mimeTypeOf(name)
 	}
-	if err := checkSize(kind, int64(len(data))); err != nil {
-		return media{}, err
-	}
 	id, err := a.upload(ctx, kind, name, mimeType, data)
 	return media{kind: kind, attachmentID: id}, err
 }
@@ -302,10 +278,7 @@ func (a *Adapter) uploadFile(ctx context.Context, filename, mimeType string, dat
 	if mimeType == "" {
 		mimeType = mimeTypeOf(filename)
 	}
-	kind := mediaKind(strings.SplitN(mimeType, "/", 2)[0])
-	if err := checkSize(kind, int64(len(data))); err != nil {
-		return media{}, err
-	}
+	kind := kindOfMIMEType(mimeType)
 	id, err := a.upload(ctx, kind, filename, mimeType, data)
 	return media{kind: kind, attachmentID: id}, err
 }
@@ -313,6 +286,12 @@ func (a *Adapter) uploadFile(ctx context.Context, filename, mimeType string, dat
 // upload sends a file to the Attachment Upload API and returns its
 // reusable attachment ID.
 func (a *Adapter) upload(ctx context.Context, kind, filename, mimeType string, data []byte) (string, error) {
+	if len(data) == 0 {
+		return "", fmt.Errorf("instagram: file %q is empty", filename)
+	}
+	if err := checkSize(kind, int64(len(data))); err != nil {
+		return "", err
+	}
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
 	message, err := json.Marshal(map[string]any{"attachment": map[string]any{"type": kind, "payload": map[string]bool{"is_reusable": true}}})
@@ -323,7 +302,7 @@ func (a *Adapter) upload(ctx context.Context, kind, filename, mimeType string, d
 		return "", err
 	}
 	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="filedata"; filename=%q`, filename))
+	h.Set("Content-Disposition", multipart.FileContentDisposition("filedata", filename))
 	h.Set("Content-Type", mimeType)
 	part, err := w.CreatePart(h)
 	if err != nil {
@@ -345,6 +324,29 @@ func (a *Adapter) upload(ctx context.Context, kind, filename, mimeType string, d
 		return "", errors.New("instagram: upload attachment: the API returned no attachment ID")
 	}
 	return res.AttachmentID, nil
+}
+
+// attachmentKind returns the kind of media to send an attachment as: by its
+// type, else its MIME type, else the extension of its name or URL.
+func attachmentKind(att chat.Attachment) string {
+	switch {
+	case att.Type != "":
+		return mediaKind(string(att.Type))
+	case att.MIMEType != "":
+		return kindOfMIMEType(att.MIMEType)
+	case att.Name != "":
+		return kindOfMIMEType(mimeTypeOf(att.Name))
+	}
+	u, err := url.Parse(att.URL)
+	if err != nil {
+		return "file"
+	}
+	return kindOfMIMEType(mimeTypeOf(u.Path))
+}
+
+func kindOfMIMEType(mimeType string) string {
+	top, _, _ := strings.Cut(mimeType, "/")
+	return mediaKind(strings.ToLower(top))
 }
 
 // mediaKind maps an attachment type or the top-level part of a MIME type
@@ -371,7 +373,7 @@ func checkSize(kind string, size int64) error {
 // mimeTypes are the MIME types of the file extensions Instagram sends,
 // fixed rather than read from the system so that they do not vary.
 var mimeTypes = map[string]string{
-	".aac": "audio/aac", ".avi": "video/x-msvideo", ".jpeg": "image/jpeg", ".jpg": "image/jpeg",
+	".aac": "audio/aac", ".avi": "video/x-msvideo", ".gif": "image/gif", ".jpeg": "image/jpeg", ".jpg": "image/jpeg",
 	".m4a": "audio/mp4", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".mp4": "video/mp4",
 	".ogg": "audio/ogg", ".pdf": "application/pdf", ".png": "image/png", ".wav": "audio/wav",
 	".webm": "video/webm",

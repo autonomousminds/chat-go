@@ -214,7 +214,7 @@ func TestQuickReplyLimits(t *testing.T) {
 	if cm.Template == nil || len(cm.Template.Elements[0].Buttons) != 3 {
 		t.Errorf("14 buttons: %+v", cm)
 	}
-	if cm := CardToMessage(&card.Card{Children: []card.Child{many}}); cm.Template != nil || cm.Text != "" {
+	if cm := CardToMessage(&card.Card{Children: []card.Child{many}}); cm.Template == nil || cm.Template.Text != "Choose an option" {
 		t.Errorf("14 buttons and no text: %+v", cm)
 	}
 	cm = CardToMessage(&card.Card{Children: []card.Child{many[:2]}})
@@ -223,15 +223,94 @@ func TestQuickReplyLimits(t *testing.T) {
 	}
 }
 
-func TestLongTextIsCutWithoutBreakingAURL(t *testing.T) {
+func TestCardTextATemplateCannotShowIsSentFirst(t *testing.T) {
+	docs := card.Actions{card.LinkButton{Label: "Docs", URL: "https://x.dev"}}
+	long := strings.Repeat("word ", 30) + "end"
+	tests := []struct {
+		name string
+		card *card.Card
+		want string // the first message's text, or "" when the template is alone
+	}{
+		{"all shown", &card.Card{Title: "T {{emoji:wave}}", Children: []card.Child{card.Text{Content: "Body"}, docs}}, ""},
+		{"button template", &card.Card{Subtitle: "S", Children: []card.Child{card.Text{Content: "Body"}, docs}}, ""},
+		{"no text", &card.Card{Children: []card.Child{docs}}, ""},
+		{"body beside a subtitle", &card.Card{Title: "T", Subtitle: "S", Children: []card.Child{card.Text{Content: "Body"}, docs}}, "T\nS\nBody"},
+		{"long body", &card.Card{ImageURL: "https://x.dev/a.png", Children: []card.Child{card.Text{Content: long}, docs}}, long},
+		{"image", &card.Card{Children: []card.Child{card.Image{URL: "https://x.dev/a.png", Alt: "Chart"}, docs}}, "Chart (https://x.dev/a.png)"},
+	}
+	for _, tt := range tests {
+		b := newTestBot(t, Config{UserName: "bot"})
+		if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.CardMessage(tt.card)); err != nil {
+			t.Errorf("%s: %v", tt.name, err)
+			continue
+		}
+		sends := b.api.callsTo("/v26.0/ACCT/messages")
+		var got string
+		if len(sends) == 2 {
+			got, _ = sends[0].Body["message"].(map[string]any)["text"].(string)
+		}
+		if last := sends[len(sends)-1].Body["message"].(map[string]any); got != tt.want || last["attachment"] == nil {
+			t.Errorf("%s: sent %d messages, the first %q, want %q before the template", tt.name, len(sends), got, tt.want)
+		}
+	}
+}
+
+func TestLongQuickReplyText(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	c := &card.Card{Children: []card.Child{card.Text{Content: strings.Repeat("word ", 300)}, card.Actions{card.Button{ID: "a", Label: "{{emoji:wave}} Hello there, go"}}}}
+	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	sends := b.api.callsTo("/v26.0/ACCT/messages")
+	if len(sends) != 2 || sends[0].Body["message"].(map[string]any)["quick_replies"] != nil {
+		t.Fatalf("sends %+v", sends)
+	}
+	if got := mustJSON(sends[1].Body["message"].(map[string]any)["quick_replies"]); !strings.Contains(got, `"👋 Hello there, go"`) {
+		t.Errorf("quick replies %s", got)
+	}
+}
+
+func TestDeletedMessage(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	b.chat.OnDirectMessage(func(context.Context, *chat.Thread, *chat.Message) error {
+		t.Error("a deletion reached the message handler")
+		return nil
+	})
+	var got string
+	b.chat.OnMessageDeleted(func(_ context.Context, e *chat.MessageDeletedEvent) error {
+		got = e.ThreadID + " " + e.MessageID
+		return nil
+	})
+	deleted := textEvent("mid.1", "")
+	deleted["message"].(map[string]any)["is_deleted"] = true
+	b.mustServe(igWebhook(deleted))
+	if got != "instagram:ACCT:USER1 mid.1" {
+		t.Errorf("deleted %q", got)
+	}
+}
+
+func TestAttachmentKinds(t *testing.T) {
+	for want, att := range map[string]chat.Attachment{
+		"image": {URL: "https://x.dev/a.PNG?sig=1"},
+		"video": {MIMEType: "video/mp4", URL: "https://x.dev/1"},
+		"audio": {Type: chat.AttachmentAudio, Name: "a.png"},
+		"file":  {URL: "https://x.dev/a"},
+	} {
+		if got := attachmentKind(att); got != want {
+			t.Errorf("%+v is sent as %s, want %s", att, got, want)
+		}
+	}
+}
+
+func TestLongTextIsSplitWithoutBreakingAURL(t *testing.T) {
 	b := newTestBot(t, Config{UserName: "bot"})
 	text := strings.Repeat("a ", 490) + "see https://x.dev/a/very/long/path/that/would/be/cut"
 	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text(text)); err != nil {
 		t.Fatal(err)
 	}
-	sent := b.api.callsTo("/v26.0/ACCT/messages")[0].Body["message"].(map[string]any)["text"].(string)
-	if len(sent) > MessageLimit || !strings.HasSuffix(sent, "see...") {
-		t.Errorf("sent %d bytes ending %q", len(sent), sent[len(sent)-20:])
+	sends := b.api.callsTo("/v26.0/ACCT/messages")
+	if len(sends) != 2 || sends[1].Body["message"].(map[string]any)["text"] != "https://x.dev/a/very/long/path/that/would/be/cut" {
+		t.Errorf("sends %+v", sends)
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text(" ")); !errors.Is(err, ErrEmptyMessage) {
 		t.Errorf("empty message: %v", err)

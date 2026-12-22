@@ -19,7 +19,7 @@ const maxRequestSize = 4 << 20
 
 // ServeHTTP receives the account's webhooks. It answers the GET Meta sends
 // to subscribe the webhook, checks the signature of every POST, and hands
-// messages, button presses and reactions to the Chat. Echoes of the
+// messages, deletions, button presses and reactions to the Chat. Echoes of the
 // account's own messages, deliveries and reads are acknowledged and
 // dropped.
 func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -87,6 +87,11 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, accountID string
 	}
 	threadID := t.String()
 	switch {
+	case e.Message != nil && e.Message.IsDeleted:
+		host.ProcessMessageDeleted(ctx, chat.MessageDeletedEvent{
+			Adapter: a, ThreadID: threadID, ChannelID: threadID, MessageID: e.Message.MID,
+			DeletedAt: time.UnixMilli(e.Timestamp).UTC(), Raw: e,
+		})
 	case e.Message != nil && e.Message.QuickReply != nil:
 		if e.Message.QuickReply.Payload != "" {
 			host.ProcessAction(ctx, a.action(e, threadID, e.Message.QuickReply.Payload, e.Message.MID))
@@ -142,7 +147,7 @@ func (a *Adapter) parseMessage(e *Event, threadID string) *chat.Message {
 		Attachments:    a.attachments(e.Message),
 		IsMention:      true,
 		MentionChecked: true,
-		Metadata:       chat.MessageMetadata{DateSent: time.UnixMilli(e.Timestamp)},
+		Metadata:       chat.MessageMetadata{DateSent: time.UnixMilli(e.Timestamp).UTC()},
 	}
 }
 

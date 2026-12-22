@@ -25,6 +25,7 @@
 package twilio
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -196,7 +197,7 @@ func (a *Adapter) RenderMarkdown(root *markdown.Root) string { return RenderMark
 // phone number or a "whatsapp:" or "rcs:" address, from the configured
 // PhoneNumber, else MessagingServiceSID, else RCSSenderID.
 func (a *Adapter) OpenDM(_ context.Context, userID string) (string, error) {
-	sender := firstNonEmpty(a.cfg.PhoneNumber, a.cfg.MessagingServiceSID)
+	sender := cmp.Or(a.cfg.PhoneNumber, a.cfg.MessagingServiceSID)
 	if sender == "" && a.cfg.RCSSenderID != "" {
 		sender = rcsAddress(a.cfg.RCSSenderID)
 	}
@@ -440,13 +441,4 @@ func baseURL(configured, fallback string) string {
 		return fallback
 	}
 	return strings.TrimSuffix(configured, "/")
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

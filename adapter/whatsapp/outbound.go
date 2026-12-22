@@ -1,6 +1,7 @@
 package whatsapp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -455,7 +456,7 @@ func (a *Adapter) resolveMedia(ctx context.Context, phoneNumberID string, m chat
 		out = append(out, media{kind: kind, id: id, filename: f.Filename})
 	}
 	for _, att := range m.Attachments {
-		name := firstNonEmpty(att.Name, "attachment")
+		name := cmp.Or(att.Name, "attachment")
 		kind := attachmentMediaType(att)
 		if att.Fetch != nil {
 			data, err := readAll(ctx, att, kind)

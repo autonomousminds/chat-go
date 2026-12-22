@@ -2,6 +2,7 @@ package twilio
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -423,7 +424,7 @@ func (a *Adapter) resourceMedia(ctx context.Context, msg *Message) []chat.Attach
 // parseResource turns a stored message into a chat message of thread t.
 func (a *Adapter) parseResource(msg *Message, t ThreadID, attachments []chat.Attachment) (*chat.Message, error) {
 	isMe := strings.HasPrefix(msg.Direction, "outbound")
-	author := firstNonEmpty(msg.From, msg.MessagingServiceSID)
+	author := cmp.Or(msg.From, msg.MessagingServiceSID)
 	if isMe {
 		author = t.Sender
 	} else if author == "" {

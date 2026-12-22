@@ -39,6 +39,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/graph"
+	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -84,7 +85,7 @@ const (
 )
 
 // MessageLimit is the most bytes of UTF-8 in a text message. Longer text is
-// cut, ending in "...", and a URL the cut would split is left out whole.
+// sent as several messages.
 const MessageLimit = 1000
 
 // Adapter is the Instagram chat.Adapter. Create one with New.
@@ -98,7 +99,7 @@ type Adapter struct {
 	botID    string
 	userName string
 
-	profiles sync.Map // user ID -> *Profile
+	profiles meta.Cache[Profile] // by user ID
 }
 
 var (
@@ -164,14 +165,14 @@ func (a *Adapter) Traits() chat.Traits {
 // Initialize checks the configuration, learns the account's username when
 // Config does not name the bot, and connects the adapter to host.
 func (a *Adapter) Initialize(ctx context.Context, host chat.Host) error {
-	for name, v := range map[string]string{
-		"AccessToken": a.cfg.AccessToken,
-		"AccountID":   a.cfg.AccountID,
-		"AppSecret":   a.cfg.AppSecret,
-		"VerifyToken": a.cfg.VerifyToken,
+	for _, field := range []struct{ name, value string }{
+		{"AccessToken", a.cfg.AccessToken},
+		{"AccountID", a.cfg.AccountID},
+		{"AppSecret", a.cfg.AppSecret},
+		{"VerifyToken", a.cfg.VerifyToken},
 	} {
-		if v == "" {
-			return fmt.Errorf("instagram: Config.%s is required", name)
+		if field.value == "" {
+			return fmt.Errorf("instagram: Config.%s is required", field.name)
 		}
 	}
 	if !validID(a.cfg.AccountID) {
@@ -271,12 +272,12 @@ func (p *Profile) DisplayName() string {
 }
 
 // Profile returns the profile of the person with the Instagram-scoped ID
-// userID, cached for the life of the adapter. When the Graph API refuses
+// userID, cached for an hour. When the Graph API refuses
 // it, for lack of permission or because the person cannot be found, the
 // profile holds only the ID.
 func (a *Adapter) Profile(ctx context.Context, userID string) (*Profile, error) {
-	if p, ok := a.profiles.Load(userID); ok {
-		return p.(*Profile), nil
+	if p, ok := a.profiles.Get(userID); ok {
+		return &p, nil
 	}
 	if !validID(userID) {
 		return nil, fmt.Errorf("instagram: invalid user ID %q: %w", userID, chat.ErrInvalidThreadID)
@@ -288,7 +289,7 @@ func (a *Adapter) Profile(ctx context.Context, userID string) (*Profile, error) 
 	if err != nil {
 		return nil, err
 	}
-	a.profiles.Store(userID, p)
+	a.profiles.Put(userID, *p)
 	return p, nil
 }
 

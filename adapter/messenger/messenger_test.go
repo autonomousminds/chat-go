@@ -217,17 +217,66 @@ func TestCardLimits(t *testing.T) {
 	}
 }
 
-func TestLongTextIsCut(t *testing.T) {
+func TestCardTextATemplateCannotShowIsSentFirst(t *testing.T) {
+	approve := card.Actions{card.Button{ID: "approve", Label: "Approve"}}
+	long := strings.Repeat("word ", 30) + "end"
+	docs := card.LinkButton{Label: "Docs", URL: "https://x.dev"}
+	tests := []struct {
+		name string
+		card *card.Card
+		want string // the first message's text, or "" when the template is alone
+	}{
+		{"all shown", &card.Card{Title: "T", Children: []card.Child{card.Text{Content: "Body {{emoji:wave}}"}, approve}}, ""},
+		{"body beside a subtitle", &card.Card{Title: "T", Subtitle: "S", Children: []card.Child{card.Text{Content: "Body {{emoji:wave}}"}, approve}}, "T\nS\nBody 👋"},
+		{"long body", &card.Card{Title: "T", Children: []card.Child{card.Text{Content: long}, approve}}, "T\n" + long},
+		{"image", &card.Card{Children: []card.Child{card.Text{Content: "Body"}, card.Image{URL: "https://x.dev/a.png"}, approve}}, "Body\nhttps://x.dev/a.png"},
+		{"fourth button", &card.Card{Children: []card.Child{card.Text{Content: "Body"}, approve, approve, approve, card.Actions{docs}}}, "Body\nDocs: https://x.dev"},
+	}
+	for _, tt := range tests {
+		b := newTestBot(t, Config{})
+		if _, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.CardMessage(tt.card)); err != nil {
+			t.Fatal(err)
+		}
+		sends := b.api.callsTo("/v25.0/me/messages")
+		var got string
+		if len(sends) == 2 {
+			got, _ = sends[0].Body["message"].(map[string]any)["text"].(string)
+		}
+		if last := sends[len(sends)-1].Body["message"].(map[string]any); got != tt.want || last["attachment"] == nil {
+			t.Errorf("%s: sent %d messages, the first %q, want %q before the template", tt.name, len(sends), got, tt.want)
+		}
+	}
+}
+
+func TestLongTextIsSplit(t *testing.T) {
 	b := newTestBot(t, Config{})
-	if _, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.Text(strings.Repeat("a", 2001))); err != nil {
+	text := strings.TrimSpace(strings.Repeat("word ", 500))
+	if _, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.Text(text)); err != nil {
 		t.Fatal(err)
 	}
-	text := b.api.callsTo("/v25.0/me/messages")[0].Body["message"].(map[string]any)["text"].(string)
-	if len([]rune(text)) != MessageLimit || !strings.HasSuffix(text, "…") {
-		t.Errorf("sent %d characters", len([]rune(text)))
+	var pieces []string
+	for _, s := range b.api.callsTo("/v25.0/me/messages") {
+		pieces = append(pieces, s.Body["message"].(map[string]any)["text"].(string))
+	}
+	if len(pieces) != 2 || len(pieces[0]) > MessageLimit || strings.Join(pieces, " ") != text {
+		t.Errorf("sent %q", pieces)
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.Text("  ")); !errors.Is(err, ErrEmptyMessage) {
 		t.Errorf("empty message: %v", err)
+	}
+}
+
+func TestQueuedAttachmentsCanBeDownloaded(t *testing.T) {
+	b := newTestBot(t, Config{})
+	att := b.adapter.RehydrateAttachment(chat.Attachment{URL: "https://evil.example.com/a.png"})
+	if att.Fetch == nil {
+		t.Fatal("no Fetch")
+	}
+	if _, err := att.Fetch(t.Context()); !errors.Is(err, graph.ErrUntrustedURL) {
+		t.Errorf("error = %v", err)
+	}
+	if b.adapter.RehydrateAttachment(chat.Attachment{}).Fetch != nil {
+		t.Error("an attachment without a URL got a Fetch")
 	}
 }
 
