@@ -138,9 +138,9 @@ var (
 	codeTag    = regexp.MustCompile(`(?i)<code>([^<]+)</code>`)
 	preTag     = regexp.MustCompile(`(?i)<pre>([^<]+)</pre>`)
 	anyTag     = regexp.MustCompile(`<[^>]+>`)
-	// ruleLine is a line of only dashes and the like. Markdown would read it
+	// ruleLine is a line of only dashes, or another such character. Markdown would read it
 	// as a rule, or as making a heading of the line above, and drop it.
-	ruleLine = regexp.MustCompile(`(>\s*)([-=*_][-=*_ \t]*)(\s*(?:<|$))`)
+	ruleLine = regexp.MustCompile(`(>\s*)(-[- \t]*|=+|\*[* \t]*|_[_ \t]*)(\s*(?:<|$))`)
 	// paragraphBreak is the gap between two paragraphs.
 	paragraphBreak = regexp.MustCompile(`(?i)</p>\s*<p(?:\s[^>]*)?>`)
 	blockEndTag    = regexp.MustCompile(`(?i)^<(?:br\b|/(?:p|div|li|tr|h[1-6]|blockquote|pre|table|ul|ol)\b)`)

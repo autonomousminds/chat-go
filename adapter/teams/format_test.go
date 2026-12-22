@@ -36,6 +36,7 @@ func TestParseMessageKeepsLinesOfDashes(t *testing.T) {
 		{"Status<br>===<br>ok", "Status\n===\nok"},
 		{"<p>one</p>\n<p>---</p>\n<p>two</p>", "one\n\n---\n\ntwo"},
 		{"<div>a</div><div>* * *</div>", "a\n* * *"},
+		{"<p>a</p><p><i>---</i></p><p><b>--</b></p>", "a\n\n---\n\n--"},
 	}
 	for _, tt := range tests {
 		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {
