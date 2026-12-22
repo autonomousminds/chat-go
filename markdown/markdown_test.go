@@ -319,6 +319,7 @@ func TestHeal(t *testing.T) {
 		{"> *a\n***\nb", "> *a\n***\nb"},
 		{"*a\n---\nb", "*a\n---\nb"},
 		{"*a\n===\nb", "*a\n===\nb"},
+		{"`a\n    ---\nb` c", "`a\n    ---\nb` c"},
 		{"> *a\n===\nb", "> *a\n===\nb*"},
 		{"> *a\n--", "> *a*\n"},
 
@@ -356,6 +357,10 @@ func TestFinishLeavesCompleteTextAlone(t *testing.T) {
 		"> *a\nb* c",
 		"> *a\n---",
 		"> *a\n---\nb",
+		"    # **a\n",
+		"`a\n    ---\nb` c",
+		"`a\n    ===\nb` c",
+		"> `a\n>     ---\n> b` c",
 		"**a\n> ",
 		"- [x",
 	} {

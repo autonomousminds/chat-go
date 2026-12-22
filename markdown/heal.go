@@ -108,7 +108,8 @@ func scanBlocks(s string, partial bool) blockEnd {
 		case end.underline:
 		case partial && cutOff && para && saysNothing(line):
 			end.stop = pos
-		case isRuleLine(text) && !(partial && cutOff), para && c.quotes == quotes && isUnderline(text) && !cutOff:
+		case !(partial && cutOff) && !c.indented(line, indent) &&
+			(isRuleLine(text) || para && !cutOff && c.quotes == quotes && isUnderline(text)):
 			end.start, para = next, false
 		case text == "":
 			end.start, para = next, false
@@ -202,6 +203,17 @@ func saysNothing(line string) bool {
 	default:
 		return strings.Trim(text, "#") == ""
 	}
+}
+
+// indented reports whether line, whose containers are c, is too far to the
+// right to be a rule or a heading in a list item whose text starts at column
+// indent, or outside of lists at 0.
+func (c containers) indented(line string, indent int) bool {
+	lead := line[:c.width]
+	if i := strings.LastIndexByte(lead, '>'); i >= 0 {
+		lead = strings.TrimPrefix(lead[i+1:], " ")
+	}
+	return !c.item && columns(lead) >= indent+4
 }
 
 // isRuleLine reports whether text, a line without the marks of its containers,

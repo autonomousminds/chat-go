@@ -103,7 +103,8 @@ func (r *StreamRenderer) healFrom(text string) int {
 	}
 	last := strings.LastIndexByte(text[:len(text)-1], '\n') + 1
 	line := text[last:]
-	if isHeadingLine(strings.TrimSpace(line[scanContainers(line).width:])) {
+	c := scanContainers(line)
+	if isHeadingLine(strings.TrimSpace(line[c.width:])) && !c.indented(line, 0) {
 		return last
 	}
 	return start
@@ -161,7 +162,7 @@ func (r *StreamRenderer) scanLine(line string, end int) {
 	r.table = noTable
 	c := scanContainers(line)
 	switch text := strings.TrimSpace(line[c.width:]); {
-	case text == "" || isHeadingLine(text) || isRuleLine(text):
+	case text == "" || isHeadingLine(text) || isRuleLine(text) && !c.indented(line, 0):
 		r.block, r.quotes = end, c.quotes
 	case c.item || c.quotes > r.quotes:
 		r.block, r.quotes = r.line, c.quotes
