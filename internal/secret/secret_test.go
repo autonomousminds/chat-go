@@ -47,3 +47,35 @@ func TestDecodeKey(t *testing.T) {
 		t.Errorf("base64 key: %v", err)
 	}
 }
+
+func TestDamagedSecrets(t *testing.T) {
+	key, _ := DecodeKey(strings.Repeat("ab", 32))
+	good, err := Seal("token", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, s := range map[string]Sealed{
+		"data is not base64": {Data: "!", IV: good.IV, Tag: good.Tag},
+		"short nonce":        {Data: good.Data, IV: "AAEC", Tag: good.Tag},
+		"wrong tag":          {Data: good.Data, IV: good.IV, Tag: good.IV},
+	} {
+		if got, err := Open(s, key); err == nil {
+			t.Errorf("%s: opened as %q", name, got)
+		}
+	}
+	short := []byte("short")
+	if _, err := Seal("token", short); err == nil {
+		t.Error("sealed with a key of the wrong size")
+	}
+	if _, err := Open(good, short); err == nil {
+		t.Error("opened with a key of the wrong size")
+	}
+	for _, raw := range []string{`"token"`, `{"data":"a","iv":"b"}`, `{"data":"a","iv":"b","tag":1}`} {
+		if IsSealed([]byte(raw)) {
+			t.Errorf("IsSealed(%s) = true", raw)
+		}
+	}
+	if _, err := DecodeKey("not base64!"); err == nil {
+		t.Error("decoded a key that is not base64")
+	}
+}

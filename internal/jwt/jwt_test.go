@@ -2,10 +2,13 @@ package jwt
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
@@ -146,6 +149,62 @@ func TestX509Keys(t *testing.T) {
 	}
 	if _, err := parseCertificates([]byte(`[]`)); err == nil {
 		t.Error("an array was accepted")
+	}
+}
+
+func TestCertificates(t *testing.T) {
+	key := newKey(t)
+	template := &x509.Certificate{SerialNumber: big.NewInt(1)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]string{"k1": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(body) }))
+	t.Cleanup(srv.Close)
+	got, err := (&KeySet{URL: srv.URL, Format: X509, Adapter: "test"}).Key(t.Context(), "k1")
+	if err != nil || !got.Public.Equal(&key.PublicKey) {
+		t.Errorf("Key = %+v, %v", got, err)
+	}
+	if _, err := (&KeySet{URL: srv.URL + "/\x7f", Adapter: "test"}).Key(t.Context(), "k1"); err == nil {
+		t.Error("a key came from an impossible URL")
+	}
+}
+
+func TestParsePrivateKey(t *testing.T) {
+	key := newKey(t)
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ed, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := x509.MarshalPKCS8PrivateKey(ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name string
+		der  []byte
+		ok   bool
+	}{
+		{"PKCS #1", x509.MarshalPKCS1PrivateKey(key), true},
+		{"PKCS #8", pkcs8, true},
+		{"not RSA", other, false},
+		{"damaged", []byte("x"), false},
+	} {
+		got, err := ParsePrivateKey(string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: tt.der})))
+		if (err == nil) != tt.ok || tt.ok && !got.Equal(key) {
+			t.Errorf("%s: %v", tt.name, err)
+		}
+	}
+	if _, err := ParsePrivateKey("not PEM"); err == nil {
+		t.Error("read a key that is not PEM")
 	}
 }
 
