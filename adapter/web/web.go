@@ -107,6 +107,7 @@ type Adapter struct {
 	cfg      Config
 	protocol protocol
 	host     chat.Host
+	emoji    *chat.EmojiResolver
 }
 
 // New returns an Adapter. Initialize checks cfg.
@@ -125,7 +126,7 @@ func New(cfg Config) *Adapter {
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = DefaultMaxBodyBytes
 	}
-	return &Adapter{cfg: cfg, protocol: protocols[cfg.Protocol]}
+	return &Adapter{cfg: cfg, protocol: protocols[cfg.Protocol], emoji: chat.NewEmojiResolver(nil)}
 }
 
 // Name returns "web".

@@ -1098,6 +1098,70 @@ func TestDisconnect(t *testing.T) {
 	}
 }
 
+func TestEmojiPlaceholders(t *testing.T) {
+	const text = "Hi {{emoji:wave}}"
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		for _, m := range []chat.PostableMessage{chat.Text(text), chat.Markdown(text), chat.CardMessage(&card.Card{Title: text})} {
+			if _, err := th.Post(ctx, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	parts := b.send(b.body("conv", "go")).parts()
+	if parts[1]["delta"] != "Hi 👋" || parts[4]["delta"] != "Hi 👋" || parts[6]["data"].(map[string]any)["title"] != "Hi 👋" {
+		t.Errorf("parts %v", parts)
+	}
+}
+
+// A placeholder may arrive in pieces. Text that only looks like the start of
+// one is not lost, and keeps its place.
+func TestStreamedEmojiPlaceholders(t *testing.T) {
+	task := chat.StreamChunk{Task: &chat.TaskUpdate{ID: "t1", Status: chat.TaskPending}}
+	for _, tt := range []struct {
+		name   string
+		chunks []chat.StreamChunk
+		want   string
+	}{
+		{"whole", []chat.StreamChunk{chat.TextChunk("a {{emoji:wave}} b")}, "a 👋 b"},
+		{"byte by byte", bytewise("a {{emoji:wave}}{{{emoji:fire}}} b"), "a 👋{🔥} b"},
+		{"other braces", bytewise("{{name}} {x} {{emoji:no good}} {{emo"), "{{name}} {x} {{emoji:no good}} {{emo"},
+		{"before a task", []chat.StreamChunk{chat.TextChunk("if x {"), task, chat.TextChunk("y")}, "if x {|y"},
+	} {
+		b := newTestBot(t, Config{})
+		var sent *chat.PostedMessage
+		b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+			var err error
+			sent, err = th.Stream(ctx, chunks(tt.chunks...), chat.StreamOptions{})
+			return err
+		})
+		var got strings.Builder
+		for _, e := range b.send(b.body("conv", "go")).parts() {
+			if d, ok := e["delta"].(string); ok {
+				got.WriteString(d)
+			}
+			if e["type"] == "data-task" {
+				got.WriteString("|")
+			}
+		}
+		if got.String() != tt.want {
+			t.Errorf("%s: client text %q, want %q", tt.name, got.String(), tt.want)
+		}
+		if raw := sent.Raw.(*Message).Text(); strings.ReplaceAll(raw, "\n", "") != strings.ReplaceAll(tt.want, "|", "") {
+			t.Errorf("%s: raw text %q", tt.name, raw)
+		}
+	}
+}
+
+func bytewise(s string) []chat.StreamChunk {
+	var out []chat.StreamChunk
+	for _, c := range []byte(s) {
+		out = append(out, chat.TextChunk(string([]byte{c})))
+	}
+	return out
+}
+
 func TestTextTheClientDidNotGetIsNotRecorded(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var sent *chat.PostedMessage
@@ -1363,7 +1427,36 @@ func (b *testBot) sendRaw(method, body, contentType string) response {
 			res.events = append(res.events, e)
 		}
 	}
+	b.checkParts(res.events)
 	return res
+}
+
+// checkParts fails the test for text and reasoning events a client refuses:
+// a delta or an end needs a part that is open, and a part ID is used once.
+func (b *testBot) checkParts(events []map[string]any) {
+	b.t.Helper()
+	open, used := map[any]bool{}, map[any]bool{}
+	for _, e := range events {
+		typ, _ := e["type"].(string)
+		id := e["id"]
+		switch {
+		case typ == "TEXT_MESSAGE_START" || typ == "TEXT_MESSAGE_CONTENT" || typ == "TEXT_MESSAGE_END":
+			id = e["messageId"]
+			typ = map[string]string{"START": "text-start", "CONTENT": "text-delta", "END": "text-end"}[strings.TrimPrefix(typ, "TEXT_MESSAGE_")]
+		case !strings.HasPrefix(typ, "text-") && !strings.HasPrefix(typ, "reasoning-"):
+			continue
+		}
+		_, kind, _ := strings.Cut(typ, "-")
+		if kind == "start" && used[id] || kind != "start" && !open[id] {
+			b.t.Errorf("event %v does not fit the parts before it", e)
+		}
+		open[id], used[id] = kind != "end", true
+	}
+	for id, isOpen := range open {
+		if isOpen {
+			b.t.Errorf("part %v is never ended", id)
+		}
+	}
 }
 
 func chunks(cs ...chat.StreamChunk) iter.Seq2[chat.StreamChunk, error] {

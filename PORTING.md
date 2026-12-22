@@ -382,6 +382,10 @@ Gmail, not yet ported or different on purpose:
   skipped, and `Email.HTML` holds only the HTML parts.
 - A sent message's `Raw` is its `*Reference`, not
   the composed email parsed back.
+- Drafts, spam and trash are left out of a thread's history, and a post
+  outside a handler never replies to spam or trash. A `Reply` to an email the
+  mailbox sent goes to its recipients, not back to the mailbox.
+- Emoji placeholders become emoji.
 
 X, not yet ported or different on purpose:
 
@@ -439,6 +443,7 @@ Web, not yet ported or different on purpose:
   the text written until then stays in the history.
 - Checkboxes and multi-selects in a card's actions are not controls an
   action request can name, as in TypeScript, which has none.
+- Emoji placeholders become emoji in posts, streams and cards.
 
 Notion, not yet ported or different on purpose:
 
@@ -455,7 +460,11 @@ Notion, not yet ported or different on purpose:
   complete. Attachments with only `Fetch` are uploaded and count towards the
   three files.
 - A stream that fails before any text arrived deletes its "…" comment.
-- Code blocks keep their content when flattened; thematic breaks are dropped.
+- Code blocks keep their content when flattened, with the characters Notion
+  would read as formatting escaped; thematic breaks are dropped. Dollar signs
+  that do not enclose an equation are escaped in Markdown and cards.
+- A mention picked from Notion's menu is recognized by the bot's user ID, not
+  only by its name in the text.
 - The stream edits as chunks arrive once the interval has passed, with no
   timer. Reactions return `ErrNotSupported`. `fetchSubject` and the
   single-page mode are not ported.
