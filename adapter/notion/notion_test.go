@@ -484,7 +484,7 @@ func TestPostTargets(t *testing.T) {
 	// A discussion recorded on another page is refused without listing.
 	foreign := newTestBot(t, Config{})
 	_ = foreign.adapter.host.State().Set(t.Context(), "notion:discussion-page:"+discussionID, json.RawMessage(`"`+otherPageID+`"`), 0)
-	if _, err := foreign.adapter.PostMessage(t.Context(), disc, chat.PostableMessage{Text: "x", Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}); !errors.Is(err, ErrNotInThread) {
+	if _, err := foreign.adapter.PostMessage(t.Context(), disc, chat.PostableMessage{Body: chat.TextBody("x"), Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}); !errors.Is(err, ErrNotInThread) {
 		t.Errorf("foreign discussion: %v", err)
 	}
 	if n := len(foreign.api.calls("POST /file_uploads")) + len(foreign.api.calls("GET /comments?")); n != 0 {
@@ -516,7 +516,7 @@ func TestPostTargets(t *testing.T) {
 func TestFiles(t *testing.T) {
 	b := newTestBot(t, Config{ExternalURLPollDelays: []time.Duration{0, 5 * time.Second, 10 * time.Second}})
 	_, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{
-		Text:        "report",
+		Body:        chat.TextBody("report"),
 		Files:       []chat.FileUpload{{Filename: "r.csv", MIMEType: "text/csv", Data: []byte("a,b")}},
 		Attachments: []chat.Attachment{{URL: "https://example.com/ok.png", Name: "ok.png"}, {URL: "https://example.com/slow.png"}, {URL: "https://example.com/bad.png"}},
 	})
@@ -541,12 +541,12 @@ func TestFiles(t *testing.T) {
 		t.Errorf("four files: %v", err)
 	}
 	b.api.setComment(fixtureComment(nil))
-	if _, err := b.adapter.EditMessage(t.Context(), "notion:"+pageID, commentID, chat.PostableMessage{Text: "x", Files: []chat.FileUpload{{Filename: "f"}}}); !errors.Is(err, chat.ErrNotSupported) {
+	if _, err := b.adapter.EditMessage(t.Context(), "notion:"+pageID, commentID, chat.PostableMessage{Body: chat.TextBody("x"), Files: []chat.FileUpload{{Filename: "f"}}}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("files in an edit: %v", err)
 	}
 
 	noWait := newTestBot(t, Config{ExternalURLPollDelays: []time.Duration{}})
-	if _, err := noWait.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{{URL: "https://example.com/slow.png"}}}); err != nil {
+	if _, err := noWait.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Body: chat.TextBody("x"), Attachments: []chat.Attachment{{URL: "https://example.com/slow.png"}}}); err != nil {
 		t.Fatal(err)
 	}
 	if len(noWait.api.calls("GET /file_uploads/")) != 0 || noWait.api.calls("POST /comments")[0].body["markdown"] != "x\n\nhttps://example.com/slow.png" {
@@ -569,7 +569,7 @@ func TestImportedFilename(t *testing.T) {
 	for _, tt := range tests {
 		b := newTestBot(t, Config{})
 		tt.att.URL = "https://e.com/a%20b.jpg?sig=x.y"
-		if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{tt.att}}); err != nil {
+		if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.PostableMessage{Body: chat.TextBody("x"), Attachments: []chat.Attachment{tt.att}}); err != nil {
 			t.Fatal(err)
 		}
 		if got := mustString(t, b.api.calls("POST /file_uploads")[0].body); got != tt.want {
@@ -982,7 +982,7 @@ func TestFetchedAttachment(t *testing.T) {
 	att := chat.Attachment{Name: "a.txt", MIMEType: "text/plain", Fetch: func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(strings.NewReader("data")), nil
 	}}
-	m := chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{att}}
+	m := chat.PostableMessage{Body: chat.TextBody("x"), Attachments: []chat.Attachment{att}}
 	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, m); err != nil {
 		t.Fatal(err)
 	}

@@ -215,6 +215,23 @@ func TestSyncRechecksTheLabel(t *testing.T) {
 	}
 }
 
+// An email found while the Chat shuts down is left for the next run.
+func TestSyncAfterShutdownKeepsTheEmail(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.addEmail("m1", "t1", []string{"INBOX", "Label_1"}, "Message-ID: <m1@example.com>", "From: a@example.com", "", "hi")
+	b.api.history = []History{{History: []HistoryRecord{{ID: "101", MessagesAdded: []MessageChange{{Message: Reference{ID: "m1", ThreadID: "t1"}}}}}, HistoryID: "101"}}
+	b.seedCursor(t, "100")
+	if err := b.chat.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.adapter.Sync(t.Context()); !errors.Is(err, chat.ErrShutdown) {
+		t.Errorf("Sync = %v, want ErrShutdown", err)
+	}
+	if cursor, delivered := b.state(t, "cursor"), b.state(t, "delivered:m1"); cursor != `"100"` || delivered != "" {
+		t.Errorf("cursor %s, delivered %q", cursor, delivered)
+	}
+}
+
 func TestSyncRecordsEmailThatCannotBeParsed(t *testing.T) {
 	b := newTestBot(t, nil)
 	var got []string
@@ -500,7 +517,7 @@ func TestPostingOutsideAHandler(t *testing.T) {
 	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "To: agent@example.com, bob@example.com", "Subject: plan", "", "first")
 	b.api.addEmail("m2", "t1", []string{"SENT"}, "Message-ID: <m2@example.com>", "From: agent@example.com", "To: ann@example.com", "Subject: plan", "", "our reply")
 	th := b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"})
-	if _, err := b.adapter.PostMessage(t.Context(), th, chat.PostableMessage{Text: "update", Files: []chat.FileUpload{{Filename: "a.csv", MIMEType: "text/csv", Data: []byte("x,y")}}}); err != nil {
+	if _, err := b.adapter.PostMessage(t.Context(), th, chat.PostableMessage{Body: chat.TextBody("update"), Files: []chat.FileUpload{{Filename: "a.csv", MIMEType: "text/csv", Data: []byte("x,y")}}}); err != nil {
 		t.Fatal(err)
 	}
 	sent := b.api.sent()[0]
@@ -530,7 +547,7 @@ func TestPostingOutsideAHandler(t *testing.T) {
 		t.Errorf("new email %+v, sent %+v", newEmail, sentDM)
 	}
 
-	if _, err := b.adapter.PostMessage(t.Context(), th, chat.PostableMessage{Text: "x", Attachments: []chat.Attachment{{URL: "https://x.dev/a.png"}}}); !errors.Is(err, chat.ErrNotSupported) {
+	if _, err := b.adapter.PostMessage(t.Context(), th, chat.PostableMessage{Body: chat.TextBody("x"), Attachments: []chat.Attachment{{URL: "https://x.dev/a.png"}}}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("attachment by URL: %v", err)
 	}
 	b.api.addEmail("m9", "t9", []string{"SENT"}, "Message-ID: <m9@example.com>", "From: agent@example.com", "To: ann@example.com", "", "only ours")
@@ -616,7 +633,7 @@ func TestEmojiPlaceholders(t *testing.T) {
 	const text = "Hi {{emoji:wave}}"
 	for _, m := range []chat.PostableMessage{
 		chat.Text(text), chat.Markdown(text), chat.CardMessage(&card.Card{Children: []card.Child{card.Text{Content: text}}}),
-		{Card: &card.Card{Title: "x"}, FallbackText: text},
+		{Body: chat.CardBody{Card: &card.Card{Title: "x"}, FallbackText: text}},
 	} {
 		if _, err := b.adapter.PostMessage(t.Context(), th, m); err != nil {
 			t.Fatal(err)
@@ -908,6 +925,8 @@ type stubHost struct {
 }
 
 func (h stubHost) State() chat.StateStore { return h.store }
+
+func (h stubHost) Do(ctx context.Context, task func(context.Context) error) error { return task(ctx) }
 
 // lockStore is a store whose ExtendLock is extend, when set.
 type lockStore struct {

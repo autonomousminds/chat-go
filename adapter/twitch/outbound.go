@@ -35,12 +35,6 @@ func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m ch
 	return a.post(ctx, channelID, m, "")
 }
 
-// EditMessage returns an error wrapping chat.ErrNotSupported: Twitch
-// messages cannot be edited.
-func (a *Adapter) EditMessage(context.Context, string, string, chat.PostableMessage) (*chat.SentMessage, error) {
-	return nil, chat.NotSupported("twitch", "editing messages")
-}
-
 // DeleteMessage deletes a chat message as a moderator. The bot must be the
 // broadcaster or a moderator, the app needs moderator:manage:chat_messages
 // for the bot, and Twitch deletes only messages under 6 hours old that are
@@ -66,20 +60,6 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string)
 	}, nil)
 	return err
 }
-
-// AddReaction returns an error wrapping chat.ErrNotSupported: Twitch has no
-// reactions.
-func (a *Adapter) AddReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("twitch", "reactions")
-}
-
-// RemoveReaction returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) RemoveReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("twitch", "reactions")
-}
-
-// StartTyping does nothing: Twitch has no typing indicator.
-func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error { return nil }
 
 // Stream posts a streamed reply once it is complete: Twitch messages
 // cannot be edited as text arrives. A stream that fails posts nothing; its
@@ -136,9 +116,9 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 	switch {
 	case len(m.Files) > 0 || len(m.Attachments) > 0:
 		return nil, chat.NotSupported("twitch", "files and attachments")
-	case m.Native != nil:
+	case isNative(m.Body):
 		return nil, chat.NotSupported("twitch", "native messages")
-	case m.Card == nil && m.AST == nil && strings.TrimSpace(m.Text) == "" && strings.TrimSpace(m.Markdown) == "":
+	case isBlank(m.Body):
 		// The Chat posts blank text for an empty reply; Twitch refuses it.
 		return a.blank(threadID, t), nil
 	}
@@ -156,17 +136,36 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 // replaced.
 func (a *Adapter) render(m chat.PostableMessage) string {
 	var text string
-	switch {
-	case m.Card != nil:
-		text = CardText(m.Card)
-	case m.Text != "":
-		text = m.Text
-	case m.Markdown != "":
-		text = RenderMarkdown(markdown.Parse(m.Markdown))
-	case m.AST != nil:
-		text = RenderMarkdown(m.AST)
+	switch b := m.Body.(type) {
+	case chat.CardBody:
+		text = CardText(b.Card)
+	case chat.TextBody:
+		text = string(b)
+	case chat.MarkdownBody:
+		text = RenderMarkdown(markdown.Parse(string(b)))
+	case chat.ASTBody:
+		text = RenderMarkdown(b.Root)
+	case chat.NativeBody: // post refuses it
 	}
 	return SingleLine(chat.ReplaceEmojiPlaceholders(text, a.emoji.Unicode))
+}
+
+func isNative(b chat.Body) bool {
+	_, ok := b.(chat.NativeBody)
+	return ok
+}
+
+func isBlank(b chat.Body) bool {
+	switch b := b.(type) {
+	case nil:
+		return true
+	case chat.TextBody:
+		return strings.TrimSpace(string(b)) == ""
+	case chat.MarkdownBody:
+		return strings.TrimSpace(string(b)) == ""
+	default:
+		return false
+	}
 }
 
 // sendChat sends a chat message as the bot, with the app access token.

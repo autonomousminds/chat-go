@@ -274,7 +274,7 @@ func (a *Adapter) RenderMarkdown(root *markdown.Root) string {
 	return strings.TrimSpace(markdown.String(root))
 }
 
-// StartTyping implements chat.Adapter. In an agent session it shows an
+// StartTyping implements chat.TypingStarter. In an agent session it shows an
 // ephemeral thought, the status or "Thinking..."; comment threads have no
 // typing indicator.
 func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.TypingOptions) error {

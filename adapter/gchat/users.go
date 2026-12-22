@@ -35,7 +35,7 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 // carry them, for Pub/Sub and fetched messages, which do not. Entries live
 // in the state store, shared by every instance, and in memory.
 type userCache struct {
-	state chat.StateStore
+	state chat.ValueStore
 
 	mu     sync.Mutex
 	memory map[string]cachedUser
@@ -52,7 +52,7 @@ type cachedUser struct {
 
 const userCacheTTL = 7 * 24 * time.Hour
 
-func newUserCache(state chat.StateStore) *userCache {
+func newUserCache(state chat.ValueStore) *userCache {
 	return &userCache{state: state, memory: map[string]cachedUser{}}
 }
 

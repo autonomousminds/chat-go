@@ -186,9 +186,6 @@ func (a *Adapter) isLike(e chat.Emoji) bool {
 	return u == "❤️" || u == "♥️" || u == "❤"
 }
 
-// StartTyping does nothing: X has no typing indicator for bots.
-func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error { return nil }
-
 // Stream posts a streamed reply once it is complete. Editing a public post
 // as text arrives is rate-limited, limited by plan and reads as noisy
 // automation under X's rules. A stream that fails posts nothing, so half an
@@ -223,17 +220,17 @@ func (a *Adapter) prepare(ctx context.Context, m chat.PostableMessage, kind Kind
 // render renders m as plain text, with emoji placeholders replaced.
 func (a *Adapter) render(m chat.PostableMessage) (string, error) {
 	var text string
-	switch {
-	case m.Native != nil:
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
 		return "", chat.NotSupported("x", "native messages")
-	case m.Card != nil:
-		text = CardText(m.Card)
-	case m.Text != "":
-		text = m.Text
-	case m.Markdown != "":
-		text = RenderMarkdown(markdown.Parse(m.Markdown))
-	case m.AST != nil:
-		text = RenderMarkdown(m.AST)
+	case chat.CardBody:
+		text = CardText(b.Card)
+	case chat.TextBody:
+		text = string(b)
+	case chat.MarkdownBody:
+		text = RenderMarkdown(markdown.Parse(string(b)))
+	case chat.ASTBody:
+		text = RenderMarkdown(b.Root)
 	}
 	return chat.ReplaceEmojiPlaceholders(text, a.emoji.Unicode), nil
 }

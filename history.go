@@ -23,7 +23,7 @@ const (
 // for adapters whose Traits ask for it (PersistThreadHistory), so an adapter
 // of a platform without a history API can still look back, as the WhatsApp
 // adapter does to find the message its typing indicator answers.
-func ThreadHistory(ctx context.Context, s StateStore, threadID string, limit int) ([]*Message, error) {
+func ThreadHistory(ctx context.Context, s ListStore, threadID string, limit int) ([]*Message, error) {
 	return history(ctx, s, threadID, limit)
 }
 
@@ -117,7 +117,7 @@ func (c *Chat) storedHistory(ctx context.Context, a Adapter, id string, limit in
 }
 
 // appendHistory records m in the history of id, without its raw payload.
-func appendHistory(ctx context.Context, s StateStore, id string, m *Message) error {
+func appendHistory(ctx context.Context, s ListStore, id string, m *Message) error {
 	stored := *m
 	stored.Raw = nil
 	for p := &stored; p.ReplyTo != nil; p = p.ReplyTo {
@@ -137,7 +137,7 @@ func appendHistory(ctx context.Context, s StateStore, id string, m *Message) err
 
 // history returns the newest limit recorded messages of id, oldest first;
 // limit 0 returns all.
-func history(ctx context.Context, s StateStore, id string, limit int) ([]*Message, error) {
+func history(ctx context.Context, s ListStore, id string, limit int) ([]*Message, error) {
 	raw, err := s.List(ctx, historyKeyPrefix+id)
 	if err != nil {
 		return nil, err

@@ -779,11 +779,11 @@ func (s *nativeStream) resolveCommitted(ctx context.Context, committed string) e
 		if s.code.holds(line) {
 			s.resolved += piece
 		} else {
-			m, err := s.a.resolveMentions(ctx, s.threadID, chat.PostableMessage{Markdown: piece})
+			resolved, err := s.a.resolveNames(ctx, s.threadID, piece)
 			if err != nil {
 				return err
 			}
-			s.resolved += finalize(m.Markdown, s.a.emoji)
+			s.resolved += finalize(resolved, s.a.emoji)
 		}
 		if complete {
 			s.code.feed(line)
@@ -913,7 +913,7 @@ func (s *nativeStream) flushFallback(ctx context.Context, force bool) error {
 	if strings.TrimSpace(text) == "" || !force && now.Sub(s.lastEdit) < s.interval {
 		return nil
 	}
-	m, err := s.a.resolveMentions(ctx, s.threadID, chat.PostableMessage{Markdown: text})
+	m, err := s.a.resolveMentions(ctx, s.threadID, chat.Markdown(text))
 	if err != nil {
 		return err
 	}

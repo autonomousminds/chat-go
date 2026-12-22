@@ -222,6 +222,30 @@ The package documentation covers setup, thread IDs and the platform's limits.
 | [`adapter/gmail`](https://pkg.go.dev/github.com/autonomousminds/chat-go/adapter/gmail) | Gmail |
 | [`adapter/web`](https://pkg.go.dev/github.com/autonomousminds/chat-go/adapter/web) | A chat UI in the browser, for AI SDK and AG-UI clients |
 
+What a bot can do beyond posting and reading messages depends on the platform.
+A call that the platform has nothing for returns an error wrapping
+`chat.ErrNotSupported`; a typing indicator is just not shown.
+
+| Adapter | Edit | Delete | React | Typing | Quote reply | Open a DM | Ephemeral | Schedule | Modals |
+|---|---|---|---|---|---|---|---|---|---|
+| `slack` | ✓ | ✓ | ✓ | ✓ | | ✓ | ✓ | ✓ | ✓ |
+| `teams` | ✓ | ✓ | ✓ | ✓ | | ✓ | | | ✓ |
+| `gchat` | ✓ | ✓ | ✓ | | | ✓ | ✓ | | |
+| `discord` | ✓ | ✓ | ✓ | ✓ | | ✓ | | | |
+| `telegram` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | | | |
+| `whatsapp` | | | ✓ | ✓ | ✓ | ✓ | | | |
+| `twilio` | | ✓ | | ✓ | | ✓ | | | |
+| `messenger` | | | | ✓ | | ✓ | | | |
+| `instagram` | | | | ✓ | | ✓ | | | |
+| `x` | ✓ | ✓ | ✓ | | | ✓ | | | |
+| `twitch` | | ✓ | | | ✓ | ✓ | | | |
+| `github` | ✓ | ✓ | ✓ | | | | | | |
+| `gitlab` | ✓ | ✓ | ✓ | | | | | | |
+| `linear` | ✓ | ✓ | ✓ | ✓ | | | | | |
+| `notion` | ✓ | ✓ | | | | | | | |
+| `gmail` | | | | | ✓ | ✓ | | | |
+| `web` | ✓ | | | | | | | | |
+
 For another platform, implement `chat.Adapter`; see
 [CONTRIBUTING.md](CONTRIBUTING.md#writing-an-adapter).
 

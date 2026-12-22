@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -136,18 +137,54 @@ func TestCanceledContext(t *testing.T) {
 	})
 }
 
+// The README says what each platform can do, as its adapter's interfaces do.
+func TestFeatureTable(t *testing.T) {
+	readme, err := os.ReadFile("../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forEach(t, func(t *testing.T, b *bot) {
+		row := "| `" + b.adapter.Name() + "` |"
+		for _, ok := range []bool{
+			is[chat.MessageEditor](b), is[chat.MessageDeleter](b), is[chat.Reactor](b), is[chat.TypingStarter](b), is[chat.Replier](b),
+			is[chat.DMOpener](b), is[chat.EphemeralPoster](b), is[chat.Scheduler](b), is[chat.ModalOpener](b),
+		} {
+			if ok {
+				row += " ✓ |"
+			} else {
+				row += " |"
+			}
+		}
+		if !strings.Contains(string(readme), "\n"+row+"\n") {
+			t.Errorf("README.md lacks this row:\n%s", row)
+		}
+	})
+}
+
+func is[T any](b *bot) bool {
+	_, ok := b.adapter.(T)
+	return ok
+}
+
 // threadCalls returns the Adapter methods that take a thread ID.
 func threadCalls(a chat.Adapter, id string) map[string]func(context.Context) error {
-	return map[string]func(context.Context) error{
-		"ChannelID":      func(context.Context) error { _, err := a.ChannelID(id); return err },
-		"PostMessage":    func(ctx context.Context) error { _, err := a.PostMessage(ctx, id, chat.Text("hi")); return err },
-		"EditMessage":    func(ctx context.Context) error { _, err := a.EditMessage(ctx, id, "1", chat.Text("hi")); return err },
-		"DeleteMessage":  func(ctx context.Context) error { return a.DeleteMessage(ctx, id, "1") },
-		"AddReaction":    func(ctx context.Context) error { return a.AddReaction(ctx, id, "1", chat.EmojiThumbsUp) },
-		"RemoveReaction": func(ctx context.Context) error { return a.RemoveReaction(ctx, id, "1", chat.EmojiThumbsUp) },
-		"FetchMessages":  func(ctx context.Context) error { _, err := a.FetchMessages(ctx, id, chat.FetchOptions{}); return err },
-		"FetchThread":    func(ctx context.Context) error { _, err := a.FetchThread(ctx, id); return err },
+	calls := map[string]func(context.Context) error{
+		"ChannelID":     func(context.Context) error { _, err := a.ChannelID(id); return err },
+		"PostMessage":   func(ctx context.Context) error { _, err := a.PostMessage(ctx, id, chat.Text("hi")); return err },
+		"FetchMessages": func(ctx context.Context) error { _, err := a.FetchMessages(ctx, id, chat.FetchOptions{}); return err },
+		"FetchThread":   func(ctx context.Context) error { _, err := a.FetchThread(ctx, id); return err },
 	}
+	if e, ok := a.(chat.MessageEditor); ok {
+		calls["EditMessage"] = func(ctx context.Context) error { _, err := e.EditMessage(ctx, id, "1", chat.Text("hi")); return err }
+	}
+	if d, ok := a.(chat.MessageDeleter); ok {
+		calls["DeleteMessage"] = func(ctx context.Context) error { return d.DeleteMessage(ctx, id, "1") }
+	}
+	if r, ok := a.(chat.Reactor); ok {
+		calls["AddReaction"] = func(ctx context.Context) error { return r.AddReaction(ctx, id, "1", chat.EmojiThumbsUp) }
+		calls["RemoveReaction"] = func(ctx context.Context) error { return r.RemoveReaction(ctx, id, "1", chat.EmojiThumbsUp) }
+	}
+	return calls
 }
 
 // bot is a Chat with one adapter on a fake platform.

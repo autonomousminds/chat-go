@@ -61,6 +61,13 @@ type Host interface {
 	// request that started it.
 	Go(ctx context.Context, task func(ctx context.Context) error)
 
+	// Do runs task and returns its error, as work that Shutdown waits for.
+	// What task delivers with the Process methods is part of that work, so
+	// it is not refused; once Shutdown was called, Do returns ErrShutdown
+	// without running task. It is for adapters that fetch events themselves
+	// and must know whether the Chat took them.
+	Do(ctx context.Context, task func(ctx context.Context) error) error
+
 	// State is the Chat's state store, for adapters that keep their own
 	// records such as installation tokens.
 	State() StateStore
@@ -348,6 +355,11 @@ func (h host) ProcessEvent(ctx context.Context, e Event) {
 // Go implements Host. It runs task like the Chat's own background work.
 func (h host) Go(ctx context.Context, task func(ctx context.Context) error) {
 	h.background(ctx, task)
+}
+
+// Do implements Host.
+func (h host) Do(ctx context.Context, task func(ctx context.Context) error) error {
+	return h.foreground(ctx, task)
 }
 
 // State implements Host.

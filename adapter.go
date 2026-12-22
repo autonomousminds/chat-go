@@ -46,50 +46,21 @@ type Adapter interface {
 	// is sent as several messages and a later one fails, it returns the last
 	// one sent together with the error.
 	PostMessage(ctx context.Context, threadID string, m PostableMessage) (*SentMessage, error)
-	// EditMessage replaces the content of a message the bot sent.
-	EditMessage(ctx context.Context, threadID, messageID string, m PostableMessage) (*SentMessage, error)
-	// DeleteMessage deletes a message.
-	DeleteMessage(ctx context.Context, threadID, messageID string) error
-
-	// AddReaction adds the bot's reaction to a message.
-	AddReaction(ctx context.Context, threadID, messageID string, e Emoji) error
-	// RemoveReaction removes the bot's reaction from a message.
-	RemoveReaction(ctx context.Context, threadID, messageID string, e Emoji) error
 
 	// FetchMessages returns one page of a thread's messages.
 	FetchMessages(ctx context.Context, threadID string, opts FetchOptions) (*MessagePage, error)
 	// FetchThread returns details of a thread.
 	FetchThread(ctx context.Context, threadID string) (*ThreadInfo, error)
 
-	// StartTyping shows a typing indicator in the thread.
-	StartTyping(ctx context.Context, threadID string, opts TypingOptions) error
-
 	// RenderMarkdown renders a Markdown tree in the platform's own markup.
 	RenderMarkdown(root *markdown.Root) string
 }
 
-// PostableMessage is what a bot posts: exactly one of Text, Markdown, AST or
-// Card, plus optional files and flags. Build one with Text, Markdown,
-// FromAST or CardMessage.
+// PostableMessage is what a bot posts: a body, plus optional files and
+// flags. Text, Markdown, FromAST, CardMessage and NativeMessage build one.
 type PostableMessage struct {
-	// Text is sent as written, in the platform's own markup.
-	Text string
-	// Markdown is converted to the platform's markup.
-	Markdown string
-	// AST is a Markdown tree converted to the platform's markup.
-	AST *markdown.Root
-	// Card is rendered as the platform's rich message.
-	Card *card.Card
-	// Native is a message in a platform's own format, sent as it is: Block
-	// Kit blocks ([]slack.Block) for Slack or an Adaptive Card
-	// (teams.Object) for Teams. Adapters that do not take it return an error
-	// wrapping ErrNotSupported. Set FallbackText with it for notifications.
-	Native any
-	// FallbackText is the plain text shown with a Card or Native message in
-	// notifications and on platforms without cards. When empty, it is
-	// generated from the card.
-	FallbackText string
-
+	// Body is what the message says. It may be nil when there are Files.
+	Body Body
 	// Files are uploaded with the message.
 	Files []FileUpload
 	// Attachments are existing files to attach, by URL.
@@ -102,18 +73,66 @@ type PostableMessage struct {
 	FeedbackButtons bool
 }
 
+// A Body is the content of a PostableMessage: a TextBody, MarkdownBody,
+// ASTBody, CardBody or NativeBody. No other package can add one, so an
+// adapter that handles these five handles them all.
+//
+//sumtype:decl
+type Body interface{ isBody() }
+
+type (
+	// TextBody is text sent as written, in the platform's own markup.
+	TextBody string
+
+	// MarkdownBody is Markdown that is converted to the platform's markup.
+	MarkdownBody string
+
+	// ASTBody is a Markdown tree that is converted to the platform's markup.
+	ASTBody struct{ Root *markdown.Root }
+
+	// CardBody is a card, rendered as the platform's rich message.
+	CardBody struct {
+		Card *card.Card
+		// FallbackText is the plain text shown in notifications and on
+		// platforms without cards. When empty, it is generated from the card.
+		FallbackText string
+	}
+
+	// NativeBody is a message in a platform's own format, sent as it is, such
+	// as Block Kit blocks ([]slack.Block) or an Adaptive Card (teams.Object).
+	// Adapters that do not take its type return an error wrapping
+	// ErrNotSupported.
+	NativeBody struct {
+		Message any
+		// FallbackText is the plain text shown in notifications.
+		FallbackText string
+	}
+)
+
+func (TextBody) isBody()     {}
+func (MarkdownBody) isBody() {}
+func (ASTBody) isBody()      {}
+func (CardBody) isBody()     {}
+func (NativeBody) isBody()   {}
+
 // Text returns a message whose text is sent as written.
-func Text(s string) PostableMessage { return PostableMessage{Text: s} }
+func Text(s string) PostableMessage { return PostableMessage{Body: TextBody(s)} }
 
 // Markdown returns a message whose Markdown is converted to each platform's
 // markup.
-func Markdown(s string) PostableMessage { return PostableMessage{Markdown: s} }
+func Markdown(s string) PostableMessage { return PostableMessage{Body: MarkdownBody(s)} }
 
 // FromAST returns a message holding a Markdown tree.
-func FromAST(root *markdown.Root) PostableMessage { return PostableMessage{AST: root} }
+func FromAST(root *markdown.Root) PostableMessage { return PostableMessage{Body: ASTBody{root}} }
 
 // CardMessage returns a message holding a card.
-func CardMessage(c *card.Card) PostableMessage { return PostableMessage{Card: c} }
+func CardMessage(c *card.Card) PostableMessage { return PostableMessage{Body: CardBody{Card: c}} }
+
+// NativeMessage returns a message in a platform's own format; see
+// NativeBody.
+func NativeMessage(message any, fallbackText string) PostableMessage {
+	return PostableMessage{Body: NativeBody{message, fallbackText}}
+}
 
 // TypingOptions describe a typing indicator.
 type TypingOptions struct {
@@ -274,9 +293,29 @@ type TraitsReporter interface {
 	Traits() Traits
 }
 
+// MessageEditor is implemented by adapters whose platform can change a
+// message the bot sent. EditMessage replaces its content; the SentMessage
+// has another ID where the platform gives the edited message a new one.
+type MessageEditor interface {
+	EditMessage(ctx context.Context, threadID, messageID string, m PostableMessage) (*SentMessage, error)
+}
+
+// MessageDeleter is implemented by adapters that can delete a message.
+type MessageDeleter interface {
+	DeleteMessage(ctx context.Context, threadID, messageID string) error
+}
+
+// Reactor is implemented by adapters whose platform lets the bot react to
+// messages. RemoveReaction removes the bot's own reaction.
+type Reactor interface {
+	AddReaction(ctx context.Context, threadID, messageID string, e Emoji) error
+	RemoveReaction(ctx context.Context, threadID, messageID string, e Emoji) error
+}
+
 // Streamer is implemented by adapters that stream text into a message as it
 // is generated. Without it, the Chat posts a message and edits it as text
-// arrives. Stream returns a nil message and a nil error, without reading
+// arrives, or posts the whole text at the end where there is no editing.
+// Stream returns a nil message and a nil error, without reading
 // chunks, to leave a stream it cannot handle to the Chat in the same way.
 //
 // When chunks yields an error, or a call to the platform fails, Stream
@@ -363,6 +402,12 @@ type UserFetcher interface {
 // ReadMarker is implemented by adapters that can send read receipts.
 type ReadMarker interface {
 	MarkAsRead(ctx context.Context, threadID, messageID string) error
+}
+
+// TypingStarter is implemented by adapters whose platform has a typing
+// indicator.
+type TypingStarter interface {
+	StartTyping(ctx context.Context, threadID string, opts TypingOptions) error
 }
 
 // TypingStopper is implemented by adapters whose typing indicator must be

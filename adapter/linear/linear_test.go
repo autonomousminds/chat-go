@@ -375,7 +375,7 @@ func TestPostEditDeleteComments(t *testing.T) {
 	if input := call.vars["input"].(map[string]any); input["parentId"] != nil || input["body"] != "**Status**\n\nAll good" {
 		t.Errorf("issue comment input %v", input)
 	}
-	if _, err := th.Post(t.Context(), chat.PostableMessage{Text: "x", Files: []chat.FileUpload{{Filename: "a.txt"}}}); !errors.Is(err, chat.ErrNotSupported) {
+	if _, err := th.Post(t.Context(), chat.PostableMessage{Body: chat.TextBody("x"), Files: []chat.FileUpload{{Filename: "a.txt"}}}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("files: %v", err)
 	}
 

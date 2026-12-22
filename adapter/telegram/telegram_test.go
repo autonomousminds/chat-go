@@ -146,10 +146,10 @@ func TestCardButtonsBecomeAKeyboardAndPressesActions(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.adapter.richOff.Store(true)
 	th, _ := b.chat.Thread("telegram:-100")
-	_, err := th.Post(t.Context(), chat.PostableMessage{Card: &card.Card{
+	_, err := th.Post(t.Context(), chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{
 		Title:    "Deploy?",
 		Children: []card.Child{card.Actions{card.Button{ID: "approve", Label: "Approve", Value: "v1.2", Style: card.Primary}}},
-	}})
+	}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +317,7 @@ func TestEmojiPlaceholdersInMarkdownV2(t *testing.T) {
 	b.adapter.richOff.Store(true)
 	for _, m := range []chat.PostableMessage{
 		chat.Markdown("Done! **{{emoji:thumbs_up}}** `{{emoji:rocket}}`"),
-		{AST: markdown.Parse("Done! **{{emoji:thumbs_up}}** `{{emoji:rocket}}`")},
+		chat.FromAST(markdown.Parse("Done! **{{emoji:thumbs_up}}** `{{emoji:rocket}}`")),
 	} {
 		if _, err := b.adapter.PostMessage(t.Context(), "telegram:-100", m); err != nil {
 			t.Fatal(err)

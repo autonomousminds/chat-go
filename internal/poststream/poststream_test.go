@@ -41,7 +41,7 @@ func TestPost(t *testing.T) {
 			}
 			posted := ""
 			sent, err := Post(ctx, "t", chunks, func(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
-				posted = m.Markdown
+				posted = string(m.Body.(chat.MarkdownBody))
 				if ctx.Err() != nil {
 					t.Error("posting with a cancelled context")
 				}
@@ -83,7 +83,7 @@ func TestPostKeepsTheTextOfAStoppedTurn(t *testing.T) {
 		}
 		posted := ""
 		sent, err := Post(ctx, "t", chunks, func(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
-			posted = m.Markdown
+			posted = string(m.Body.(chat.MarkdownBody))
 			if _, limited := ctx.Deadline(); ctx.Err() != nil || !limited {
 				t.Errorf("posting with error %v, time limit %v", ctx.Err(), limited)
 			}

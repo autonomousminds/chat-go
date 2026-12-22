@@ -414,7 +414,9 @@ func TestInvalidMessagesAreRefused(t *testing.T) {
 	bot, _ := newFullBot(t, a, chat.Config{})
 	th := thread(t, bot, "test:C1:T1")
 	ch, _ := bot.Channel("test:C1")
-	for _, m := range []chat.PostableMessage{{}, {Text: "a", Markdown: "b"}} {
+	for _, m := range []chat.PostableMessage{
+		{}, chat.Text(""), chat.Markdown(""), chat.FromAST(nil), chat.CardMessage(nil), chat.NativeMessage(nil, "text"),
+	} {
 		_, postErr := th.Post(ctx, m)
 		_, replyErr := th.Reply(ctx, &chat.Message{ID: "m1"}, m)
 		_, channelErr := ch.Post(ctx, m)
@@ -422,7 +424,7 @@ func TestInvalidMessagesAreRefused(t *testing.T) {
 		_, scheduleErr := th.Schedule(ctx, m, time.Now().Add(time.Hour))
 		_, editErr := th.Posted(&chat.Message{ID: "m1"}).Edit(ctx, m)
 		for _, err := range []error{postErr, replyErr, channelErr, ephemeralErr, scheduleErr, editErr} {
-			if err == nil || !strings.Contains(err.Error(), "exactly one of") {
+			if err == nil || !strings.Contains(err.Error(), "needs a Body or Files") {
 				t.Errorf("%+v: error = %v", m, err)
 			}
 		}
@@ -835,7 +837,7 @@ func text(pieces ...string) iter.Seq2[string, error] {
 func contents(posts []chattest.Post) []string {
 	var out []string
 	for _, p := range posts {
-		out = append(out, p.Message.Text+p.Message.Markdown)
+		out = append(out, fmt.Sprint(p.Message.Body))
 	}
 	return out
 }

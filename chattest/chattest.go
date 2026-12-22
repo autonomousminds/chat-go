@@ -11,7 +11,7 @@
 //	})
 //	a.Receive(ctx, "test:C1:T1", "@bot hello")
 //	bot.Shutdown(ctx) // waits for the handler
-//	a.Posts() // [{ThreadID: "test:C1:T1", Message: {Text: "hi"}}]
+//	a.Posts() // [{ThreadID: "test:C1:T1", Message: {Body: "hi"}}]
 package chattest
 
 import (
@@ -182,7 +182,7 @@ func (a *Adapter) PostMessage(_ context.Context, threadID string, m chat.Postabl
 	return &chat.SentMessage{ID: id, ThreadID: threadID}, nil
 }
 
-// EditMessage implements chat.Adapter.
+// EditMessage implements chat.MessageEditor.
 func (a *Adapter) EditMessage(_ context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -190,7 +190,7 @@ func (a *Adapter) EditMessage(_ context.Context, threadID, messageID string, m c
 	return &chat.SentMessage{ID: messageID, ThreadID: threadID}, nil
 }
 
-// DeleteMessage implements chat.Adapter.
+// DeleteMessage implements chat.MessageDeleter.
 func (a *Adapter) DeleteMessage(_ context.Context, _, messageID string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -198,7 +198,7 @@ func (a *Adapter) DeleteMessage(_ context.Context, _, messageID string) error {
 	return nil
 }
 
-// AddReaction implements chat.Adapter.
+// AddReaction implements chat.Reactor.
 func (a *Adapter) AddReaction(_ context.Context, _, _ string, e chat.Emoji) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -206,7 +206,7 @@ func (a *Adapter) AddReaction(_ context.Context, _, _ string, e chat.Emoji) erro
 	return nil
 }
 
-// RemoveReaction implements chat.Adapter.
+// RemoveReaction implements chat.Reactor.
 func (a *Adapter) RemoveReaction(_ context.Context, _, _ string, e chat.Emoji) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -231,7 +231,7 @@ func (a *Adapter) FetchThread(_ context.Context, threadID string) (*chat.ThreadI
 	return &chat.ThreadInfo{ID: threadID, ChannelID: channel, IsDM: a.IsDM(threadID)}, nil
 }
 
-// StartTyping implements chat.Adapter.
+// StartTyping implements chat.TypingStarter.
 func (a *Adapter) StartTyping(_ context.Context, threadID string, opts chat.TypingOptions) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()

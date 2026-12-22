@@ -404,10 +404,10 @@ func TestInstallationTokenFunc(t *testing.T) {
 
 func TestCardsAreMarkdown(t *testing.T) {
 	b := newTestBot(t, Config{Token: "pat"})
-	_, err := b.adapter.PostMessage(t.Context(), "github:acme/app:42", chat.PostableMessage{Card: &card.Card{
+	_, err := b.adapter.PostMessage(t.Context(), "github:acme/app:42", chat.PostableMessage{Body: chat.CardBody{Card: &card.Card{
 		Title:    "Deploy?",
 		Children: []card.Child{card.Actions{card.Button{ID: "go", Label: "Ship it"}, card.LinkButton{Label: "Diff", URL: "https://example.com/d"}}},
-	}})
+	}}})
 	if err != nil {
 		t.Fatal(err)
 	}

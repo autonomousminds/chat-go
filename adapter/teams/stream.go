@@ -161,7 +161,7 @@ func (s *teamsStream) finish(ctx context.Context, threadID string, opts chat.Str
 		// Teams may have posted a message whose request failed some other
 		// way, so only a rate limit makes it safe to post again.
 		err := s.retry(ctx, isRateLimited, func() (err error) {
-			sent, err = s.a.PostMessage(ctx, threadID, chat.PostableMessage{Markdown: text, AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons})
+			sent, err = s.a.PostMessage(ctx, threadID, chat.PostableMessage{Body: chat.MarkdownBody(text), AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons})
 			return err
 		})
 		return sent, err

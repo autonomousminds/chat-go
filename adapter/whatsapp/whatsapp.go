@@ -248,18 +248,6 @@ func (a *Adapter) FetchMessages(_ context.Context, threadID string, _ chat.Fetch
 	return &chat.MessagePage{}, nil
 }
 
-// EditMessage returns an error wrapping chat.ErrNotSupported: WhatsApp
-// messages cannot be edited.
-func (a *Adapter) EditMessage(context.Context, string, string, chat.PostableMessage) (*chat.SentMessage, error) {
-	return nil, chat.NotSupported("whatsapp", "editing messages")
-}
-
-// DeleteMessage returns an error wrapping chat.ErrNotSupported: the Cloud
-// API cannot delete messages.
-func (a *Adapter) DeleteMessage(context.Context, string, string) error {
-	return chat.NotSupported("whatsapp", "deleting messages")
-}
-
 // ThreadID identifies a WhatsApp conversation: a business phone number and
 // a user. Its string form is "whatsapp:{phone number ID}:{user ID}".
 type ThreadID struct {

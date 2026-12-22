@@ -214,9 +214,6 @@ func (a *Adapter) RenderMarkdown(root *markdown.Root) string {
 	return strings.TrimSpace(markdown.String(root))
 }
 
-// StartTyping implements chat.Adapter. GitHub has no typing indicator.
-func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error { return nil }
-
 // Stream implements chat.Streamer. GitHub rate-limits rapid edits, so the
 // reply is posted once, when the stream ends.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {

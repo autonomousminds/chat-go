@@ -56,7 +56,7 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	return a.sentComment(ctx, c, t, threadID), nil
 }
 
-// EditMessage implements chat.Adapter for comments. Agent session
+// EditMessage implements chat.MessageEditor for comments. Agent session
 // activities cannot be edited: they return ErrAppendOnly.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
@@ -93,7 +93,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	return a.sentComment(ctx, c, t, threadID), nil
 }
 
-// DeleteMessage implements chat.Adapter for comments. Agent session
+// DeleteMessage implements chat.MessageDeleter for comments. Agent session
 // activities cannot be deleted: they return ErrAppendOnly.
 func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string) error {
 	t, err := DecodeThreadID(threadID)
@@ -109,7 +109,7 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string)
 	return a.mutate(ctx, "commentDelete", `mutation ChatCommentDelete($id: String!) { commentDelete(id: $id) { success } }`, map[string]any{"id": messageID})
 }
 
-// AddReaction implements chat.Adapter: it reacts to a comment.
+// AddReaction implements chat.Reactor: it reacts to a comment.
 func (a *Adapter) AddReaction(ctx context.Context, threadID, messageID string, e chat.Emoji) error {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
@@ -138,7 +138,7 @@ func (a *Adapter) AddReaction(ctx context.Context, threadID, messageID string, e
 	return nil
 }
 
-// RemoveReaction implements chat.Adapter: it removes the bot's reaction
+// RemoveReaction implements chat.Reactor: it removes the bot's reaction
 // from a comment, if it has one.
 func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string, e chat.Emoji) error {
 	t, err := DecodeThreadID(threadID)
@@ -177,20 +177,21 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string
 
 // render is a message's comment body.
 func (a *Adapter) render(m chat.PostableMessage) (string, error) {
-	var body string
-	switch {
-	case m.Native != nil:
-		return "", chat.NotSupported("linear", "native messages")
-	case len(m.Files) > 0 || len(m.Attachments) > 0:
+	if len(m.Files) > 0 || len(m.Attachments) > 0 {
 		return "", chat.NotSupported("linear", "files")
-	case m.Card != nil:
-		body = mdcard.Render(m.Card, nil)
-	case m.Text != "":
-		body = m.Text
-	case m.Markdown != "":
-		body = m.Markdown
-	case m.AST != nil:
-		body = a.RenderMarkdown(m.AST)
+	}
+	var body string
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
+		return "", chat.NotSupported("linear", "native messages")
+	case chat.CardBody:
+		body = mdcard.Render(b.Card, nil)
+	case chat.TextBody:
+		body = string(b)
+	case chat.MarkdownBody:
+		body = string(b)
+	case chat.ASTBody:
+		body = a.RenderMarkdown(b.Root)
 	}
 	return chat.ReplaceEmojiPlaceholders(body, a.emoji.Unicode), nil
 }

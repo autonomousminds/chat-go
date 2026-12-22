@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -145,7 +146,7 @@ func (t *Thread) stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error
 		sent, err := s.Stream(ctx, t.id, tapped, opts)
 		if sent != nil {
 			t.finishTyping(ctx, opts.SessionStatus)
-			return t.posted(ctx, sent, PostableMessage{Markdown: text.String(), AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons}, nil), err
+			return t.posted(ctx, sent, PostableMessage{Body: MarkdownBody(text.String()), AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons}, nil), err
 		}
 		if err != nil {
 			t.finishTyping(ctx, opts.SessionStatus)
@@ -277,13 +278,18 @@ func (t *Thread) MergeState(ctx context.Context, fields map[string]any) error {
 }
 
 // StartTyping shows a typing indicator, with a status such as "Searching…"
-// where the platform shows one. The next post clears it.
+// where the platform shows one. The next post clears it. On platforms
+// without an indicator it does nothing.
 func (t *Thread) StartTyping(ctx context.Context, status string) error {
+	s, ok := t.adapter.(TypingStarter)
+	if !ok {
+		return nil
+	}
 	opts := TypingOptions{Status: status}
 	if t.current != nil {
 		opts.MessageID, opts.InitiatorUserID = t.current.ID, t.current.Author.UserID
 	}
-	if err := t.adapter.StartTyping(ctx, t.id, opts); err != nil {
+	if err := s.StartTyping(ctx, t.id, opts); err != nil {
 		return err
 	}
 	t.typing.Store(true)
@@ -434,33 +440,45 @@ type PostedMessage struct {
 	thread *Thread
 }
 
-// Edit replaces the message's content.
+// Edit replaces the message's content. It returns an error wrapping
+// ErrNotSupported on platforms where messages cannot be edited.
 func (p *PostedMessage) Edit(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
 	m, err := p.thread.prepare(ctx, m)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.thread.adapter.EditMessage(ctx, p.ThreadID, p.ID, m); err != nil {
+	sent, err := editMessage(ctx, p.thread.adapter, p.ThreadID, p.ID, m)
+	if err != nil {
 		return nil, err
 	}
-	edited := p.thread.sentMessage(&SentMessage{ID: p.ID, ThreadID: p.ThreadID}, m, p.ReplyTo)
+	edited := p.thread.sentMessage(&SentMessage{ID: editedID(sent, p.ID), ThreadID: p.ThreadID}, m, p.ReplyTo)
 	edited.Metadata = MessageMetadata{DateSent: p.Metadata.DateSent, Edited: true, EditedAt: time.Now()}
 	return &PostedMessage{Message: *edited, thread: p.thread}, nil
 }
 
-// Delete deletes the message.
+// Delete deletes the message. It returns an error wrapping ErrNotSupported
+// on platforms where messages cannot be deleted.
 func (p *PostedMessage) Delete(ctx context.Context) error {
-	return p.thread.adapter.DeleteMessage(ctx, p.ThreadID, p.ID)
+	return deleteMessage(ctx, p.thread.adapter, p.ThreadID, p.ID)
 }
 
-// AddReaction adds the bot's reaction.
+// AddReaction adds the bot's reaction. It returns an error wrapping
+// ErrNotSupported on platforms without reactions.
 func (p *PostedMessage) AddReaction(ctx context.Context, e Emoji) error {
-	return p.thread.adapter.AddReaction(ctx, p.ThreadID, p.ID, e)
+	r, ok := p.thread.adapter.(Reactor)
+	if !ok {
+		return NotSupported(p.thread.adapter.Name(), "reactions")
+	}
+	return r.AddReaction(ctx, p.ThreadID, p.ID, e)
 }
 
 // RemoveReaction removes the bot's reaction.
 func (p *PostedMessage) RemoveReaction(ctx context.Context, e Emoji) error {
-	return p.thread.adapter.RemoveReaction(ctx, p.ThreadID, p.ID, e)
+	r, ok := p.thread.adapter.(Reactor)
+	if !ok {
+		return NotSupported(p.thread.adapter.Name(), "reactions")
+	}
+	return r.RemoveReaction(ctx, p.ThreadID, p.ID, e)
 }
 
 // Posted wraps a message from the thread so the bot can edit or delete it,
@@ -517,7 +535,7 @@ func (t *Thread) sentMessage(sent *SentMessage, m PostableMessage, replyTo *Mess
 		threadID = t.id
 	}
 	if sent.Delivered != nil {
-		m = PostableMessage{Markdown: *sent.Delivered}
+		m = Markdown(*sent.Delivered)
 	}
 	text, formatted := m.content()
 	name := t.adapter.UserName()
@@ -552,38 +570,70 @@ func (t *Thread) finishTyping(ctx context.Context, status SessionStatus) {
 	}
 }
 
-// validate checks that exactly one body field is set.
-func (m PostableMessage) validate() error {
-	n := 0
-	for _, set := range []bool{m.Text != "", m.Markdown != "", m.AST != nil, m.Card != nil, m.Native != nil} {
-		if set {
-			n++
-		}
+func editMessage(ctx context.Context, a Adapter, threadID, messageID string, m PostableMessage) (*SentMessage, error) {
+	e, ok := a.(MessageEditor)
+	if !ok {
+		return nil, NotSupported(a.Name(), "editing messages")
 	}
-	if n != 1 && !(n == 0 && len(m.Files) > 0) {
-		return fmt.Errorf("chat: a PostableMessage needs exactly one of Text, Markdown, AST, Card or Native; %d are set", n)
+	return e.EditMessage(ctx, threadID, messageID, m)
+}
+
+func deleteMessage(ctx context.Context, a Adapter, threadID, messageID string) error {
+	d, ok := a.(MessageDeleter)
+	if !ok {
+		return NotSupported(a.Name(), "deleting messages")
+	}
+	return d.DeleteMessage(ctx, threadID, messageID)
+}
+
+// editedID is the ID of the message id after an edit that returned sent.
+func editedID(sent *SentMessage, id string) string {
+	if sent == nil || sent.ID == "" {
+		return id
+	}
+	return sent.ID
+}
+
+// validate checks that m says something.
+func (m PostableMessage) validate() error {
+	empty := false
+	switch b := m.Body.(type) {
+	case nil:
+		empty = true
+	case TextBody:
+		empty = b == ""
+	case MarkdownBody:
+		empty = b == ""
+	case ASTBody:
+		empty = b.Root == nil
+	case CardBody:
+		empty = b.Card == nil
+	case NativeBody:
+		empty = b.Message == nil
+	}
+	if empty && len(m.Files) == 0 {
+		return errors.New("chat: a PostableMessage needs a Body or Files")
 	}
 	return nil
 }
 
 // content returns the plain text and Markdown tree of m.
 func (m PostableMessage) content() (string, *markdown.Root) {
-	switch {
-	case m.Markdown != "":
-		root := markdown.Parse(m.Markdown)
+	var text string
+	switch b := m.Body.(type) {
+	case MarkdownBody:
+		root := markdown.Parse(string(b))
 		return markdown.PlainText(root), root
-	case m.AST != nil:
-		return markdown.PlainText(m.AST), m.AST
-	case m.Card != nil:
-		text := m.FallbackText
-		if text == "" {
-			text = card.FallbackText(m.Card)
-		}
-		return text, markdown.Doc(markdown.P(markdown.T(text)))
-	case m.Native != nil:
-		return m.FallbackText, markdown.Doc(markdown.P(markdown.T(m.FallbackText)))
+	case ASTBody:
+		return markdown.PlainText(b.Root), b.Root
+	case CardBody:
+		text = cmp.Or(b.FallbackText, card.FallbackText(b.Card))
+	case NativeBody:
+		text = b.FallbackText
+	case TextBody:
+		text = string(b)
 	}
-	return m.Text, markdown.Doc(markdown.P(markdown.T(m.Text)))
+	return text, markdown.Doc(markdown.P(markdown.T(text)))
 }
 
 // How MergeState locks the state it changes.
@@ -595,7 +645,7 @@ const (
 func threadStateKey(id string) string  { return "thread-state:" + id }
 func channelStateKey(id string) string { return "channel-state:" + id }
 
-func getState(ctx context.Context, s StateStore, key string, dst any) (bool, error) {
+func getState(ctx context.Context, s ValueStore, key string, dst any) (bool, error) {
 	raw, err := s.Get(ctx, key)
 	if err != nil || raw == nil || string(raw) == "null" {
 		return false, err
@@ -606,7 +656,7 @@ func getState(ctx context.Context, s StateStore, key string, dst any) (bool, err
 	return true, nil
 }
 
-func setState(ctx context.Context, s StateStore, key string, v any) error {
+func setState(ctx context.Context, s ValueStore, key string, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err

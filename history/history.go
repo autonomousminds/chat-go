@@ -39,7 +39,7 @@ import (
 // Store is a per-user message history in a state store. It is safe for
 // concurrent use.
 type Store struct {
-	state chat.StateStore
+	state chat.ListStore
 	cfg   Config
 	now   func() time.Time
 }
@@ -63,7 +63,7 @@ const (
 )
 
 // New returns a Store that keeps its lists in state.
-func New(state chat.StateStore, cfg Config) *Store {
+func New(state chat.ListStore, cfg Config) *Store {
 	switch {
 	case cfg.MaxPerUser == 0:
 		cfg.MaxPerUser = DefaultMaxPerUser

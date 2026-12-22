@@ -97,31 +97,6 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	return a.PostMessage(ctx, threadID, chat.Text(text.String()))
 }
 
-// EditMessage returns an error wrapping chat.ErrNotSupported: sent email
-// cannot be edited. Client.CreateDraft saves a draft to edit instead.
-func (a *Adapter) EditMessage(context.Context, string, string, chat.PostableMessage) (*chat.SentMessage, error) {
-	return nil, chat.NotSupported("gmail", "editing sent email")
-}
-
-// DeleteMessage returns an error wrapping chat.ErrNotSupported: deleting
-// the mailbox's copy would not call back a delivered email.
-func (a *Adapter) DeleteMessage(context.Context, string, string) error {
-	return chat.NotSupported("gmail", "deleting sent email")
-}
-
-// AddReaction returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) AddReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("gmail", "reactions")
-}
-
-// RemoveReaction returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) RemoveReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("gmail", "reactions")
-}
-
-// StartTyping does nothing: email has no typing indicator.
-func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error { return nil }
-
 // continuation returns the reply context in a Gmail thread: the email
 // being handled when it is in the thread, or else the newest email in it
 // that the mailbox did not send. Spam and trash are passed over: a reply
@@ -161,7 +136,7 @@ func (a *Adapter) send(ctx context.Context, out Outgoing, m chat.PostableMessage
 	if len(m.Attachments) > 0 {
 		return nil, chat.NotSupported("gmail", "attachments by URL; send Files with their data")
 	}
-	if m.Native != nil {
+	if _, ok := m.Body.(chat.NativeBody); ok {
 		return nil, chat.NotSupported("gmail", "native messages")
 	}
 	out.Text = a.render(m)
@@ -183,18 +158,19 @@ func (a *Adapter) send(ctx context.Context, out Outgoing, m chat.PostableMessage
 // placeholders.
 func (a *Adapter) render(m chat.PostableMessage) string {
 	var text string
-	switch {
-	case m.Card != nil:
-		text = m.FallbackText
+	switch b := m.Body.(type) {
+	case chat.CardBody:
+		text = b.FallbackText
 		if text == "" {
-			text = card.FallbackText(m.Card)
+			text = card.FallbackText(b.Card)
 		}
-	case m.Text != "":
-		text = m.Text
-	case m.Markdown != "":
-		text = a.RenderMarkdown(markdown.Parse(m.Markdown))
-	case m.AST != nil:
-		text = a.RenderMarkdown(m.AST)
+	case chat.TextBody:
+		text = string(b)
+	case chat.MarkdownBody:
+		text = a.RenderMarkdown(markdown.Parse(string(b)))
+	case chat.ASTBody:
+		text = a.RenderMarkdown(b.Root)
+	case chat.NativeBody: // send refuses it
 	}
 	return chat.ReplaceEmojiPlaceholders(text, a.emoji.Unicode)
 }

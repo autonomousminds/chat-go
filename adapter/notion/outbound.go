@@ -50,7 +50,7 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	return a.post(ctx, t, chunks, uploads)
 }
 
-// EditMessage implements chat.Adapter. Notion lets a connection edit only
+// EditMessage implements chat.MessageEditor. Notion lets a connection edit only
 // the comments it wrote. Files cannot be added in an edit; attachments by
 // URL are linked.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
@@ -69,7 +69,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	return a.updateComment(ctx, t, threadID, c.ID, body)
 }
 
-// DeleteMessage implements chat.Adapter. Notion lets a connection delete
+// DeleteMessage implements chat.MessageDeleter. Notion lets a connection delete
 // only the comments it wrote.
 func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string) error {
 	t, err := DecodeThreadID(threadID)
@@ -151,18 +151,18 @@ func (a *Adapter) updateComment(ctx context.Context, t ThreadID, threadID, comme
 // file uploads to attach to it.
 func (a *Adapter) render(ctx context.Context, m chat.PostableMessage, attach bool) (string, []string, error) {
 	var body string
-	switch {
-	case m.Native != nil:
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
 		return "", nil, chat.NotSupported("notion", "native messages")
-	case m.Card != nil:
+	case chat.CardBody:
 		// Buttons cannot be pressed in a comment; they are left out.
-		body = escapeDollars(flattenMarkdown(card.FallbackText(m.Card)))
-	case m.Text != "":
-		body = flattenMarkdown(m.Text)
-	case m.Markdown != "":
-		body = a.RenderMarkdown(markdown.Parse(m.Markdown))
-	case m.AST != nil:
-		body = a.RenderMarkdown(m.AST)
+		body = escapeDollars(flattenMarkdown(card.FallbackText(b.Card)))
+	case chat.TextBody:
+		body = flattenMarkdown(string(b))
+	case chat.MarkdownBody:
+		body = a.RenderMarkdown(markdown.Parse(string(b)))
+	case chat.ASTBody:
+		body = a.RenderMarkdown(b.Root)
 	}
 	body = chat.ReplaceEmojiPlaceholders(body, a.emoji.Unicode)
 

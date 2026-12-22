@@ -113,16 +113,18 @@ func receiptKey(id string) string     { return "chat:callback-receipt:" + id }
 // CallbackURL. keep is how much longer than usual the tokens must last,
 // for a message that is delivered later. m's card is not changed.
 func (c *Chat) withCallbacks(ctx context.Context, m PostableMessage, scope callbackScope, keep time.Duration) (PostableMessage, error) {
-	if m.Card == nil || !hasCallbacks(m.Card.Children) {
+	body, ok := m.Body.(CardBody)
+	if !ok || !hasCallbacks(body.Card.Children) {
 		return m, nil
 	}
-	children, err := c.tokenize(ctx, m.Card.Children, scope, callbackTTL+max(keep, 0))
+	children, err := c.tokenize(ctx, body.Card.Children, scope, callbackTTL+max(keep, 0))
 	if err != nil {
 		return m, err
 	}
-	tokenized := *m.Card
+	tokenized := *body.Card
 	tokenized.Children = children
-	m.Card = &tokenized
+	body.Card = &tokenized
+	m.Body = body
 	return m, nil
 }
 

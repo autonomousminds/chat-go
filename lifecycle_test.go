@@ -184,6 +184,9 @@ func TestShutdownFinishesAcceptedWorkAndRefusesMore(t *testing.T) {
 	if err := a.Host().HandleMessage(ctx, a, "test:C1:T2", &chat.Message{ID: "x"}); !errors.Is(err, chat.ErrShutdown) {
 		t.Errorf("HandleMessage during Shutdown = %v, want ErrShutdown", err)
 	}
+	if err := a.Host().Do(ctx, func(context.Context) error { t.Error("Do ran its task"); return nil }); !errors.Is(err, chat.ErrShutdown) {
+		t.Errorf("Do during Shutdown = %v, want ErrShutdown", err)
+	}
 	select {
 	case err := <-done:
 		t.Fatalf("Shutdown returned %v while a handler was running", err)
@@ -203,6 +206,31 @@ func TestShutdownFinishesAcceptedWorkAndRefusesMore(t *testing.T) {
 	}
 	if err := bot.Shutdown(ctx); err != nil {
 		t.Errorf("second Shutdown = %v", err)
+	}
+}
+
+// A message that an adapter fetched before Shutdown is not refused halfway
+// through its delivery.
+func TestShutdownWaitsForDo(t *testing.T) {
+	errTask := errors.New("task failed")
+	a := chattest.New("test")
+	bot, _ := newBot(t, a, chat.Concurrency{})
+	var handled atomic.Bool
+	bot.OnMessage(nil, func(context.Context, *chat.Thread, *chat.Message) error { handled.Store(true); return nil })
+	done := make(chan error, 1)
+	err := a.Host().Do(t.Context(), func(ctx context.Context) error {
+		go func() { done <- bot.Shutdown(context.Background()) }()
+		waitFor(t, func() bool {
+			return errors.Is(a.Host().Do(t.Context(), func(context.Context) error { return nil }), chat.ErrShutdown)
+		})
+		a.Host().ProcessMessage(ctx, a, "test:C1:T1", &chat.Message{ID: "m1", Text: "hi"})
+		return errTask
+	})
+	if !errors.Is(err, errTask) {
+		t.Errorf("Do = %v, want the task's error", err)
+	}
+	if err := <-done; err != nil || !handled.Load() {
+		t.Errorf("Shutdown = %v, message handled: %v", err, handled.Load())
 	}
 }
 

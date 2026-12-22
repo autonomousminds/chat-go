@@ -284,7 +284,7 @@ func TestMediaIsSpreadOverMessages(t *testing.T) {
 	}
 	for _, tt := range tests {
 		b := newTestBot(t, Config{})
-		if _, err := b.adapter.PostMessage(t.Context(), tt.thread, chat.PostableMessage{Text: tt.text, Attachments: tt.atts}); err != nil {
+		if _, err := b.adapter.PostMessage(t.Context(), tt.thread, chat.PostableMessage{Body: chat.TextBody(tt.text), Attachments: tt.atts}); err != nil {
 			t.Errorf("%s: %v", tt.name, err)
 		}
 		var got []string
@@ -338,7 +338,7 @@ func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
 	}
 	b.api.next, b.api.failSend = 0, 2
 	sent, err = b.adapter.PostMessage(t.Context(), "twilio:whatsapp%3A%2B1:whatsapp%3A%2B2",
-		chat.PostableMessage{Text: "# *bold* 2*3", Attachments: []chat.Attachment{{URL: "https://x.dev/a.pdf"}}})
+		chat.PostableMessage{Body: chat.TextBody("# *bold* 2*3"), Attachments: []chat.Attachment{{URL: "https://x.dev/a.pdf"}}})
 	if err == nil || sent == nil || markdown.FromMarkdownToPlainText(*sent.Delivered) != "# bold 2*3" {
 		t.Errorf("WhatsApp: sent %+v, error %v", sent, err)
 	}
@@ -360,7 +360,7 @@ func TestLongTextIsSplitAtLineBreaks(t *testing.T) {
 	first := strings.Repeat("a", 1000)
 	second := strings.Repeat("b", 1000)
 	sent, err := b.adapter.PostMessage(t.Context(), "twilio:%2B15550000001:%2B15550000002", chat.PostableMessage{
-		Text:        first + "\n" + second,
+		Body:        chat.TextBody(first + "\n" + second),
 		Attachments: []chat.Attachment{{Type: chat.AttachmentImage, URL: "https://example.com/a.png"}},
 	})
 	if err != nil {
@@ -802,9 +802,6 @@ func TestAPIErrors(t *testing.T) {
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), "twilio:%2B1:%2B2", chat.Text("")); !errors.Is(err, errEmptyMessage) {
 		t.Errorf("empty message error = %v", err)
-	}
-	if err := b.adapter.AddReaction(t.Context(), "twilio:%2B1:%2B2", "m", "x"); !errors.Is(err, chat.ErrNotSupported) {
-		t.Errorf("AddReaction error = %v", err)
 	}
 }
 

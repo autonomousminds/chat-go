@@ -41,7 +41,7 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	return a.sent(&c, t), nil
 }
 
-// EditMessage implements chat.Adapter.
+// EditMessage implements chat.MessageEditor.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	t, path, inst, err := a.commentPath(ctx, threadID, msgID)
 	if err != nil {
@@ -58,7 +58,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	return a.sent(&c, t), nil
 }
 
-// DeleteMessage implements chat.Adapter.
+// DeleteMessage implements chat.MessageDeleter.
 func (a *Adapter) DeleteMessage(ctx context.Context, threadID, msgID string) error {
 	_, path, inst, err := a.commentPath(ctx, threadID, msgID)
 	if err != nil {
@@ -68,7 +68,7 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, msgID string) err
 	return err
 }
 
-// AddReaction implements chat.Adapter. GitHub has eight reactions; other
+// AddReaction implements chat.Reactor. GitHub has eight reactions; other
 // emoji become 👍. The opening message of an issue reacts on the issue.
 //
 // See https://docs.github.com/en/rest/reactions/reactions
@@ -85,7 +85,7 @@ func (a *Adapter) AddReaction(ctx context.Context, threadID, msgID string, e cha
 	return nil
 }
 
-// RemoveReaction implements chat.Adapter: it finds the bot's reaction
+// RemoveReaction implements chat.Reactor: it finds the bot's reaction
 // among the message's and deletes it. It does nothing when there is none.
 func (a *Adapter) RemoveReaction(ctx context.Context, threadID, msgID string, e chat.Emoji) error {
 	path, inst, err := a.reactionsPath(ctx, threadID, msgID)
@@ -119,19 +119,19 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, msgID string, e 
 // render renders a message as a comment's Markdown.
 func (a *Adapter) render(m chat.PostableMessage) (string, error) {
 	var body string
-	switch {
-	case m.Native != nil:
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
 		return "", chat.NotSupported("github", "native messages")
-	case m.Card != nil:
-		body = mdcard.Render(m.Card, nil)
-	case m.Text != "":
-		body = m.Text
-	case m.Markdown != "":
+	case chat.CardBody:
+		body = mdcard.Render(b.Card, nil)
+	case chat.TextBody:
+		body = string(b)
+	case chat.MarkdownBody:
 		// Posted as written: parsing and printing it again would escape
 		// GitHub's own syntax, such as "> [!NOTE]".
-		body = m.Markdown
-	case m.AST != nil:
-		body = a.RenderMarkdown(m.AST)
+		body = string(b)
+	case chat.ASTBody:
+		body = a.RenderMarkdown(b.Root)
 	}
 	if len(m.Files) > 0 || len(m.Attachments) > 0 {
 		return "", chat.NotSupported("github", "files")

@@ -200,7 +200,7 @@ func TestCards(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			b := newTestBot(t, Config{UserName: "bot"})
-			if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{Card: tt.card}); err != nil {
+			if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{Body: chat.CardBody{Card: tt.card}}); err != nil {
 				t.Fatal(err)
 			}
 			sends := b.api.callsTo("/v26.0/ACCT/messages")
@@ -445,7 +445,7 @@ func TestLongTextIsSplitWithoutBreakingAURL(t *testing.T) {
 func TestFilesAreUploadedFirst(t *testing.T) {
 	b := newTestBot(t, Config{UserName: "bot"})
 	sent, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{
-		Text:        "Here you go",
+		Body:        chat.TextBody("Here you go"),
 		Files:       []chat.FileUpload{{Filename: "chart.png", Data: []byte("png")}},
 		Attachments: []chat.Attachment{{Type: chat.AttachmentVideo, URL: "https://cdn.example/v.mp4"}},
 	})
@@ -547,7 +547,7 @@ func TestStreamSendsOnce(t *testing.T) {
 	}
 }
 
-func TestTypingAndUnsupported(t *testing.T) {
+func TestTyping(t *testing.T) {
 	b := newTestBot(t, Config{UserName: "bot"})
 	th := "instagram:ACCT:USER1"
 	if err := b.adapter.StartTyping(t.Context(), th, chat.TypingOptions{}); err != nil {
@@ -555,16 +555,6 @@ func TestTypingAndUnsupported(t *testing.T) {
 	}
 	if s := b.api.callsTo("/v26.0/ACCT/messages"); len(s) != 1 || s[0].Body["sender_action"] != "typing_on" {
 		t.Errorf("sends %+v", s)
-	}
-	_, editErr := b.adapter.EditMessage(t.Context(), th, "m1", chat.Text("x"))
-	for name, err := range map[string]error{
-		"edit":     editErr,
-		"delete":   b.adapter.DeleteMessage(t.Context(), th, "m1"),
-		"reaction": b.adapter.AddReaction(t.Context(), th, "m1", chat.EmojiThumbsUp),
-	} {
-		if !errors.Is(err, chat.ErrNotSupported) {
-			t.Errorf("%s: %v", name, err)
-		}
 	}
 }
 

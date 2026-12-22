@@ -41,7 +41,7 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	return sent(n, t, threadID), nil
 }
 
-// EditMessage implements chat.Adapter. Files are uploaded and linked, as in
+// EditMessage implements chat.MessageEditor. Files are uploaded and linked, as in
 // PostMessage. Editing a comment down to nothing but quick actions deletes
 // it, and returns ErrNoComment.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m chat.PostableMessage) (*chat.SentMessage, error) {
@@ -63,7 +63,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	return sent(n, t, threadID), nil
 }
 
-// DeleteMessage implements chat.Adapter.
+// DeleteMessage implements chat.MessageDeleter.
 func (a *Adapter) DeleteMessage(ctx context.Context, threadID, msgID string) error {
 	_, path, err := notePath(threadID, msgID)
 	if err != nil {
@@ -73,7 +73,7 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, msgID string) err
 	return err
 }
 
-// AddReaction implements chat.Adapter: it awards an emoji to a comment.
+// AddReaction implements chat.Reactor: it awards an emoji to a comment.
 // An award the bot already gave counts as added.
 //
 // See https://docs.gitlab.com/api/emoji_reactions/
@@ -96,7 +96,7 @@ func (a *Adapter) AddReaction(ctx context.Context, threadID, msgID string, e cha
 	return nil
 }
 
-// RemoveReaction implements chat.Adapter. It does nothing when the bot
+// RemoveReaction implements chat.Reactor. It does nothing when the bot
 // gave no such award.
 func (a *Adapter) RemoveReaction(ctx context.Context, threadID, msgID string, e chat.Emoji) error {
 	_, path, err := notePath(threadID, msgID)
@@ -166,17 +166,17 @@ func (a *Adapter) compose(ctx context.Context, t ThreadID, m chat.PostableMessag
 // written.
 func (a *Adapter) render(m chat.PostableMessage) (string, error) {
 	var body string
-	switch {
-	case m.Native != nil:
+	switch b := m.Body.(type) {
+	case chat.NativeBody:
 		return "", chat.NotSupported("gitlab", "native messages")
-	case m.Card != nil:
-		body = mdcard.Render(m.Card, escapeURL)
-	case m.Text != "":
-		body = m.Text
-	case m.Markdown != "":
-		body = m.Markdown
-	case m.AST != nil:
-		body = a.RenderMarkdown(m.AST)
+	case chat.CardBody:
+		body = mdcard.Render(b.Card, escapeURL)
+	case chat.TextBody:
+		body = string(b)
+	case chat.MarkdownBody:
+		body = string(b)
+	case chat.ASTBody:
+		body = a.RenderMarkdown(b.Root)
 	}
 	return chat.ReplaceEmojiPlaceholders(body, a.emoji.Unicode), nil
 }

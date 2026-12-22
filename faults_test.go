@@ -50,7 +50,7 @@ func TestStoreFailuresAreReported(t *testing.T) {
 			if _, err := thread(t, bot, "test:C1:T1").Post(t.Context(), chat.CardMessage(c)); err != nil {
 				return err
 			}
-			press := chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: button(a.Posts()[0].Message.Card, 0, 0).Value}
+			press := chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: button(postedCard(a.Adapter), 0, 0).Value}
 			return errors.Join(a.Host().HandleAction(t.Context(), press), a.Host().HandleAction(t.Context(), press))
 		}},
 		"modal": {chat.Config{}, func(t *testing.T, bot *chat.Chat, a *fullAdapter) error {

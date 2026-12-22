@@ -45,7 +45,7 @@ const (
 // one of several fails, the last one that was sent is returned with the
 // error, or nil when none was.
 func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
-	if m.Native != nil {
+	if _, ok := m.Body.(chat.NativeBody); ok {
 		return nil, chat.NotSupported("twilio", "Native messages")
 	}
 	if len(m.Files) > 0 {
@@ -60,8 +60,8 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	if err != nil {
 		return nil, err
 	}
-	if m.Card != nil && canSendRCS(t.Sender) && !t.isWhatsApp() {
-		if content, intro := richCard(cardmap.Text(m.Card, a.replaceEmoji)); content != nil {
+	if b, ok := m.Body.(chat.CardBody); ok && canSendRCS(t.Sender) && !t.isWhatsApp() {
+		if content, intro := richCard(cardmap.Text(b.Card, a.replaceEmoji)); content != nil {
 			// Only finding the template falls back to text. Once sending
 			// starts, an error is returned: a failed response does not prove
 			// the message was not delivered, and resending could duplicate it.
@@ -243,15 +243,16 @@ func (a *Adapter) senderForm(t ThreadID) url.Values {
 // "Message from bot", since an SMS cannot be empty.
 func (a *Adapter) renderText(t ThreadID, m chat.PostableMessage) string {
 	var text string
-	switch {
-	case m.Card != nil:
-		text = smsText(m.Card)
-	case m.Text != "":
-		text = m.Text
-	case m.Markdown != "":
-		text = renderBody(t, markdown.Parse(m.Markdown))
-	case m.AST != nil:
-		text = renderBody(t, m.AST)
+	switch b := m.Body.(type) {
+	case chat.CardBody:
+		text = smsText(b.Card)
+	case chat.TextBody:
+		text = string(b)
+	case chat.MarkdownBody:
+		text = renderBody(t, markdown.Parse(string(b)))
+	case chat.ASTBody:
+		text = renderBody(t, b.Root)
+	case chat.NativeBody: // PostMessage refuses it
 	}
 	return a.replaceEmoji(text)
 }

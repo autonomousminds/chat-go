@@ -67,7 +67,7 @@ func TestMentionRepliesInThread(t *testing.T) {
 	b.chat.OnMention(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
 		got = m
 		team, _ = TeamFrom(ctx)
-		_, err := th.Post(ctx, chat.PostableMessage{Markdown: "Hi **there**"})
+		_, err := th.Post(ctx, chat.PostableMessage{Body: chat.MarkdownBody("Hi **there**")})
 		return err
 	})
 	event := mentionEvent("Ev1", "<@UBOT> hello")

@@ -549,7 +549,7 @@ func serviceURLKey(userID string) string { return "teams:serviceUrl:" + userID }
 func tenantKey(userID string) string     { return "teams:tenantId:" + userID }
 
 // stateString reads a JSON string from the state store; a missing key is "".
-func stateString(ctx context.Context, s chat.StateStore, key string) (string, error) {
+func stateString(ctx context.Context, s chat.ValueStore, key string) (string, error) {
 	raw, err := s.Get(ctx, key)
 	if err != nil || raw == nil {
 		return "", err

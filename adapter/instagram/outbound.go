@@ -59,7 +59,7 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 	if err != nil {
 		return nil, err
 	}
-	if m.Native != nil {
+	if _, ok := m.Body.(chat.NativeBody); ok {
 		return nil, chat.NotSupported("instagram", "native messages")
 	}
 	var last *chat.SentMessage
@@ -125,27 +125,6 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	return poststream.Post(ctx, threadID, chunks, a.PostMessage)
 }
 
-// EditMessage returns an error wrapping chat.ErrNotSupported: Instagram
-// messages cannot be edited.
-func (a *Adapter) EditMessage(context.Context, string, string, chat.PostableMessage) (*chat.SentMessage, error) {
-	return nil, chat.NotSupported("instagram", "editing messages")
-}
-
-// DeleteMessage returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) DeleteMessage(context.Context, string, string) error {
-	return chat.NotSupported("instagram", "deleting messages")
-}
-
-// AddReaction returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) AddReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("instagram", "reactions")
-}
-
-// RemoveReaction returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) RemoveReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("instagram", "reactions")
-}
-
 // StartTyping shows the typing indicator to the person.
 func (a *Adapter) StartTyping(ctx context.Context, threadID string, _ chat.TypingOptions) error {
 	t, err := DecodeThreadID(threadID)
@@ -192,25 +171,27 @@ func windowClosed(e *graph.Error) bool {
 // renderText renders m as plain text. Text is sent as it is; Markdown and
 // AST are flattened with links written out.
 func (a *Adapter) renderText(m chat.PostableMessage) string {
-	switch {
-	case m.Text != "":
-		return m.Text
-	case m.Markdown != "":
-		return a.RenderMarkdown(markdown.Parse(m.Markdown))
-	case m.AST != nil:
-		return a.RenderMarkdown(m.AST)
+	switch b := m.Body.(type) {
+	case chat.TextBody:
+		return string(b)
+	case chat.MarkdownBody:
+		return a.RenderMarkdown(markdown.Parse(string(b)))
+	case chat.ASTBody:
+		return a.RenderMarkdown(b.Root)
+	default: // not text
+		return ""
 	}
-	return ""
 }
 
 // messages returns the message objects of the Send API that carry the card
 // or text of m, or none when it is blank.
 func (a *Adapter) messages(m chat.PostableMessage) []map[string]any {
 	emoji := func(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
-	if m.Card == nil {
+	b, ok := m.Body.(chat.CardBody)
+	if !ok {
 		return textMessages(emoji(a.renderText(m)))
 	}
-	c := cardmap.Text(m.Card, emoji)
+	c := cardmap.Text(b.Card, emoji)
 	cm := CardToMessage(c)
 	if cm.Template != nil {
 		template := map[string]any{"attachment": map[string]any{"type": "template", "payload": cm.Template}}

@@ -218,8 +218,14 @@ func (p *Plan) edit(ctx context.Context) error {
 		_, err := pp.EditPlan(ctx, at.threadID, at.messageID, model)
 		return err
 	}
-	_, err := at.adapter.EditMessage(ctx, at.threadID, at.messageID, Text(model.fallbackText()))
-	return err
+	sent, err := editMessage(ctx, at.adapter, at.threadID, at.messageID, Text(model.fallbackText()))
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.posted.messageID = editedID(sent, at.messageID)
+	return nil
 }
 
 // post sends the plan with send, natively when the adapter has plans, and

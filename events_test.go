@@ -949,7 +949,7 @@ func TestEmoji(t *testing.T) {
 
 func TestPostableConstructors(t *testing.T) {
 	root := markdown.Parse("*hi*")
-	if m := chat.FromAST(root); m.AST != root {
+	if m := chat.FromAST(root); m.Body.(chat.ASTBody).Root != root {
 		t.Errorf("FromAST = %+v", m)
 	}
 	a := chattest.New("test")
@@ -957,8 +957,8 @@ func TestPostableConstructors(t *testing.T) {
 	th := thread(t, bot, "test:C1:T1")
 	for want, m := range map[string]chat.PostableMessage{
 		"hi":       chat.FromAST(root),
-		"fallback": {Card: &card.Card{Title: "T"}, FallbackText: "fallback"},
-		"native":   {Native: struct{}{}, FallbackText: "native"},
+		"fallback": {Body: chat.CardBody{Card: &card.Card{Title: "T"}, FallbackText: "fallback"}},
+		"native":   chat.NativeMessage(struct{}{}, "native"),
 		"T":        chat.CardMessage(&card.Card{Title: "T"}),
 	} {
 		if sent, err := th.Post(t.Context(), m); err != nil || !strings.Contains(sent.Text, want) {

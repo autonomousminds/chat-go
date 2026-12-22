@@ -199,7 +199,7 @@ Teams, not yet ported:
 - Agent 365 (Entra-issued) inbound tokens, and certificate credentials.
 - Targeted (ephemeral) messages and the post-ephemeral fallback.
 - The dependency-free `cards-primitives` subpath. Raw Adaptive Cards are
-  posted with `PostableMessage.Native`.
+  posted with `chat.NativeMessage`.
 - Deleted messages (`messageDelete`), which the TypeScript adapter ignores
   too.
 
@@ -294,7 +294,7 @@ Google Chat, not yet ported or different on purpose:
 - Channel message and thread pages use a `pageToken|skip` cursor, so a page
   never skips what did not fit on the one before; forward channel fetches
   read one page. Channel info has no member count.
-- `PostableMessage.Native` takes `[]gchat.CardV2`.
+- `chat.NativeMessage` takes `[]gchat.CardV2`.
 
 Discord, not yet ported or different on purpose:
 
@@ -313,7 +313,7 @@ Discord, not yet ported or different on purpose:
   multi-value selects), and select picks fill `Values` and `MultiValues`.
 - Links written `<url>` or `[text](<url>)` keep that form for Markdown
   postables only; the parsed tree does not keep it, so suppression is by URL.
-- `ListThreads` pages by offset; `PostableMessage.Native` takes a
+- `ListThreads` pages by offset; `chat.NativeMessage` takes a
   `discord.MessagePayload`; attachments by URL return `ErrNotSupported`.
 - Discord's own notices (joins, pins, boosts) are left out of events and of
   history.
@@ -582,7 +582,7 @@ Telegram, not yet ported or different on purpose:
   getMe fails, and the identity is fetched again before the first update.
 - Splitting has no reference or footnote definitions to carry, as the Go
   Markdown tree has none.
-- `PostableMessage.Native` is not supported.
+- `chat.NativeMessage` is not supported.
 - Service messages (joins, pins, title changes) are ignored.
 - `RunPolling` confirms the updates it delivered as it returns, and skips an
   update it cannot read.
@@ -601,11 +601,22 @@ Telegram, not yet ported or different on purpose:
 
 Go additions beyond the TypeScript SDK:
 
+- `PostableMessage.Body` is one of five types where TypeScript has a union of
+  objects, and a linter checks that adapters handle all of them.
+- Editing, deleting, reactions and typing are optional interfaces
+  (`MessageEditor`, `MessageDeleter`, `Reactor`, `TypingStarter`) instead of
+  adapter methods that throw. A streamed reply is posted once, when it is
+  complete, where messages cannot be edited.
+- An edit that gives a message a new ID, as on X, is followed by the
+  `PostedMessage` and `Plan`.
+- `StateStore` is made of five smaller interfaces.
+- `Host.Do` runs an adapter's own fetching as work that `Shutdown` waits for,
+  so Gmail's `Sync` never marks an email as delivered that the Chat refused.
 - Cards take `Checkboxes` and `MultiSelect` in `Actions`, and Slack draws a
   card's `TextInput` as an input block (TypeScript shows only its label).
   A button pressed on the card gets every input's choice in `Values` and
   `MultiValues`, on Slack and Teams.
-- `PostableMessage.Native` sends Block Kit blocks (Slack) or an Adaptive
+- `chat.NativeMessage` sends Block Kit blocks (Slack) or an Adaptive
   Card (Teams) as they are.
 - Slack: files and their text go out as one message whose ts is returned;
   Markdown over 12,000 characters is split over several messages (an edit

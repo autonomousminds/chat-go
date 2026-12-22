@@ -239,22 +239,6 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	return poststream.Post(ctx, threadID, chunks, a.PostMessage)
 }
 
-// EditMessage returns an error wrapping chat.ErrNotSupported: sent
-// messages cannot be edited.
-func (a *Adapter) EditMessage(context.Context, string, string, chat.PostableMessage) (*chat.SentMessage, error) {
-	return nil, chat.NotSupported("twilio", "editing messages")
-}
-
-// AddReaction returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) AddReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("twilio", "reactions")
-}
-
-// RemoveReaction returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) RemoveReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("twilio", "reactions")
-}
-
 // ThreadID identifies a conversation: the bot's sender and the user. Its
 // string form is "twilio:{sender}:{recipient}", each part escaped as
 // JavaScript's encodeURIComponent does, as in the TypeScript SDK.

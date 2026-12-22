@@ -16,15 +16,29 @@ import (
 // layout matches the TypeScript SDK's, so a Go and a TypeScript bot can share
 // one store.
 //
-// StateStore methods must be safe for concurrent use.
+// StateStore methods must be safe for concurrent use. Code that needs only
+// some of them, such as an adapter that keeps tokens, takes the smaller
+// interface.
 type StateStore interface {
+	SubscriptionStore
+	LockStore
+	ValueStore
+	ListStore
+	QueueStore
+}
+
+// A SubscriptionStore remembers the threads a bot follows.
+type SubscriptionStore interface {
 	// Subscribe marks the thread as subscribed.
 	Subscribe(ctx context.Context, threadID string) error
 	// Unsubscribe removes the thread's subscription.
 	Unsubscribe(ctx context.Context, threadID string) error
 	// IsSubscribed reports whether the thread is subscribed.
 	IsSubscribed(ctx context.Context, threadID string) (bool, error)
+}
 
+// A LockStore holds locks that expire.
+type LockStore interface {
 	// AcquireLock takes the lock on id for ttl. It returns nil and no error
 	// when another holder has it.
 	AcquireLock(ctx context.Context, id string, ttl time.Duration) (*Lock, error)
@@ -35,7 +49,10 @@ type StateStore interface {
 	ReleaseLock(ctx context.Context, lock *Lock) error
 	// ForceReleaseLock releases the lock on id whoever holds it.
 	ForceReleaseLock(ctx context.Context, id string) error
+}
 
+// A ValueStore keeps values by key.
+type ValueStore interface {
 	// Get returns the value at key, or nil when there is none.
 	Get(ctx context.Context, key string) (json.RawMessage, error)
 	// Set stores value at key. A ttl of zero keeps it until deleted; one that
@@ -50,14 +67,20 @@ type StateStore interface {
 	SetMax(ctx context.Context, key string, value float64, ttl time.Duration) error
 	// Delete removes key.
 	Delete(ctx context.Context, key string) error
+}
 
+// A ListStore keeps lists of values by key.
+type ListStore interface {
 	// AppendToList appends value to the list at key, keeping at most
 	// maxLength newest entries (zero for no limit) and resetting the list's
 	// expiry to ttl (zero for none).
 	AppendToList(ctx context.Context, key string, value json.RawMessage, maxLength int, ttl time.Duration) error
 	// List returns the list at key, oldest first.
 	List(ctx context.Context, key string) ([]json.RawMessage, error)
+}
 
+// A QueueStore keeps the messages that wait for a handler.
+type QueueStore interface {
 	// Enqueue appends entry to the queue for id, dropping the oldest entries
 	// beyond maxSize, and returns the queue's new depth.
 	Enqueue(ctx context.Context, id string, entry QueueEntry, maxSize int) (int, error)

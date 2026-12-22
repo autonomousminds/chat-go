@@ -6,6 +6,7 @@ linters:
     - copyloopvar
     - errcheck
     - errorlint
+    - gochecksumtype
     - gocritic
     - govet
     - ineffassign

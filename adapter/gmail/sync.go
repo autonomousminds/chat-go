@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	chat "github.com/autonomousminds/chat-go"
 )
 
 // Lock timings of a synchronization: the lock lives a minute and is
@@ -353,12 +355,16 @@ func (r Reference) hasLabel(labels []string) bool {
 // exclusive runs fn holding the mailbox's synchronization lock, renewed
 // while fn runs. If a renewal fails, fn's context is canceled and the error
 // wraps ErrLeaseLost.
-func (a *Adapter) exclusive(ctx context.Context, fn func(ctx context.Context) error) (err error) {
+func (a *Adapter) exclusive(ctx context.Context, fn func(ctx context.Context) error) error {
 	host, err := a.hostOf()
 	if err != nil {
 		return err
 	}
-	state := host.State()
+	return host.Do(ctx, func(ctx context.Context) error { return a.locked(ctx, host.State(), fn) })
+}
+
+// locked runs fn while it holds the mailbox's lock.
+func (a *Adapter) locked(ctx context.Context, state chat.LockStore, fn func(ctx context.Context) error) (err error) {
 	lock, err := state.AcquireLock(ctx, a.syncKey(""), syncLockTTL)
 	if err != nil {
 		return err

@@ -27,7 +27,7 @@ func TestPlanFallback(t *testing.T) {
 	if err := th.PostPlan(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if posts := a.Posts(); len(posts) != 1 || posts[0].Message.Text != "📋 Looking into it\n🔄 Looking into it" {
+	if posts := a.Posts(); len(posts) != 1 || posts[0].Message.Body != chat.TextBody("📋 Looking into it\n🔄 Looking into it") {
 		t.Fatalf("posts %+v", posts)
 	}
 	if p.ID() != "sent1" || p.ThreadID() != "test:C1:T1" {
@@ -58,7 +58,7 @@ func TestPlanFallback(t *testing.T) {
 		if e.MessageID != "sent1" {
 			t.Errorf("edited %q", e.MessageID)
 		}
-		got = append(got, e.Message.Text)
+		got = append(got, string(e.Message.Body.(chat.TextBody)))
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("edits\n%q\nwant\n%q", got, want)

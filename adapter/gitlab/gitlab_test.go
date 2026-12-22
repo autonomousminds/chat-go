@@ -376,7 +376,7 @@ func TestReactionsToPrivateCommentsAreNotDelivered(t *testing.T) {
 func TestPostCardsAndFiles(t *testing.T) {
 	b := newTestBot(t, Config{SecretToken: "s3cret"})
 	_, err := b.adapter.PostMessage(t.Context(), "gitlab:42:mr:7", chat.PostableMessage{
-		Card: &card.Card{Title: "Deploy", Children: []card.Child{card.Link{Label: "Logs", URL: "https://ci.example.com/a (1)"}}},
+		Body: chat.CardBody{Card: &card.Card{Title: "Deploy", Children: []card.Child{card.Link{Label: "Logs", URL: "https://ci.example.com/a (1)"}}}},
 		Files: []chat.FileUpload{
 			{Filename: "a.txt", Data: []byte("A")},
 			{Filename: "b.txt", Data: []byte("B")},
@@ -398,7 +398,7 @@ func TestPostCardsAndFiles(t *testing.T) {
 func TestRefusedPostUploadsNothing(t *testing.T) {
 	b := newTestBot(t, Config{})
 	_, err := b.adapter.PostMessage(t.Context(), "gitlab:42:mr:7", chat.PostableMessage{
-		Markdown:    "x",
+		Body:        chat.MarkdownBody("x"),
 		Files:       []chat.FileUpload{{Filename: "a.txt", Data: []byte("A")}},
 		Attachments: []chat.Attachment{{URL: "https://example.com/a"}},
 	})
@@ -414,8 +414,8 @@ func TestEditMessage(t *testing.T) {
 	b := newTestBot(t, Config{})
 	ctx, thread := t.Context(), "gitlab:42:mr:7:abc123"
 	sent, err := b.adapter.EditMessage(ctx, thread, "900", chat.PostableMessage{
-		Markdown: "Updated ~bug",
-		Files:    []chat.FileUpload{{Filename: "a.txt", MIMEType: "text/plain", Data: []byte("A")}},
+		Body:  chat.MarkdownBody("Updated ~bug"),
+		Files: []chat.FileUpload{{Filename: "a.txt", MIMEType: "text/plain", Data: []byte("A")}},
 	})
 	if err != nil || sent.ID != "900" || sent.ThreadID != thread {
 		t.Fatalf("sent %+v, %v", sent, err)
@@ -427,7 +427,7 @@ func TestEditMessage(t *testing.T) {
 	if up := b.api.callsTo("POST", "/projects/42/uploads"); len(up) != 1 || up[0].FileType != "text/plain" {
 		t.Errorf("uploads %+v", up)
 	}
-	if _, err := b.adapter.EditMessage(ctx, thread, "900", chat.PostableMessage{Markdown: "x", Attachments: []chat.Attachment{{URL: "u"}}}); !errors.Is(err, chat.ErrNotSupported) {
+	if _, err := b.adapter.EditMessage(ctx, thread, "900", chat.PostableMessage{Body: chat.MarkdownBody("x"), Attachments: []chat.Attachment{{URL: "u"}}}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("edit with an attachment: %v", err)
 	}
 	if _, err := b.adapter.EditMessage(ctx, thread, "mr-7", chat.Text("x")); !errors.Is(err, ErrMessageID) {

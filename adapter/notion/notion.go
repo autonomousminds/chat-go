@@ -265,20 +265,6 @@ func (a *Adapter) RenderMarkdown(root *markdown.Root) string {
 	return escapeDollars(flattenMarkdown(strings.TrimSpace(markdown.String(root))))
 }
 
-// StartTyping implements chat.Adapter. Notion has no typing indicator.
-func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error { return nil }
-
-// AddReaction implements chat.Adapter. Notion has no reactions on
-// comments: it returns an error wrapping chat.ErrNotSupported.
-func (a *Adapter) AddReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("notion", "reactions")
-}
-
-// RemoveReaction implements chat.Adapter, as AddReaction.
-func (a *Adapter) RemoveReaction(context.Context, string, string, chat.Emoji) error {
-	return chat.NotSupported("notion", "reactions")
-}
-
 // ThreadID identifies a Notion conversation. Its IDs are UUIDs, normalized
 // to lowercase and hyphenated by String and DecodeThreadID.
 type ThreadID struct {
