@@ -91,7 +91,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Only now: were the update recorded before it is delivered, one that
 	// fails while the store is down would count as delivered on Telegram's
-	// next try. The Chat tells apart two deliveries at the same time.
+	// next try. Two deliveries at the same time are told apart by the Chat,
+	// and by isNewEdit.
 	if key != "" {
 		if err := host.State().Set(ctx, key, json.RawMessage("true"), updateTTL); err != nil {
 			host.Logger().WarnContext(ctx, "telegram: could not record a webhook update", "update_id", *id.UpdateID, "error", err)
