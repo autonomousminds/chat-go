@@ -162,16 +162,77 @@ func TestDequeueWhenTheAnswerIsLost(t *testing.T) {
 	}
 }
 
+// Shutdown cancels the context while PostgreSQL answers, at each step of taking
+// a message out of the queue. The caller gets the message, or it stays there.
+func TestDequeueWhenCancelled(t *testing.T) {
+	open(t) // creates the tables
+	cfg, err := pgx.ParseConfig(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cut atomic.Int32
+	var cancel context.CancelFunc
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		return &cutConn{Conn: conn, cut: &cut, onCut: func() {
+			cancel()
+			time.Sleep(50 * time.Millisecond) // for the driver to notice
+		}}, err
+	}
+	db := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { db.Close() })
+	for step := range int32(5) {
+		store := newStore(t, db)
+		now := time.Now()
+		for _, id := range []string{"0", "1"} {
+			if _, err := store.Enqueue(t.Context(), "q", chat.QueueEntry{Message: &chat.Message{ID: id}, EnqueuedAt: now, ExpiresAt: now.Add(time.Minute)}, 10); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The first makes the driver prepare the statement.
+		if e, err := store.Dequeue(t.Context(), "q"); err != nil || e == nil {
+			t.Fatalf("Dequeue = %v, %v; want an entry", e, err)
+		}
+		var ctx context.Context
+		ctx, cancel = context.WithCancel(t.Context())
+		cut.Store(step)
+		e, err := store.Dequeue(ctx, "q")
+		cut.Store(0)
+		cancel()
+		left, derr := store.QueueDepth(t.Context(), "q")
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		if (e != nil) == (left == 1) {
+			t.Errorf("cancelled at answer %d: Dequeue = %v, %v with %d messages left", step, e, err, left)
+		}
+	}
+}
+
 // cutConn is a connection that counts cut down with each answer, and loses the
-// one that brings it to zero and ends.
+// one that brings it to zero and ends. If onCut is set it calls that instead.
 type cutConn struct {
 	net.Conn
-	cut *atomic.Int32
+	cut     *atomic.Int32
+	onCut   func()
+	expired atomic.Bool // the deadline
+}
+
+func (c *cutConn) SetDeadline(t time.Time) error {
+	c.expired.Store(!t.IsZero() && t.Before(time.Now()))
+	return c.Conn.SetDeadline(t)
 }
 
 func (c *cutConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if n > 0 && c.cut.Load() > 0 && c.cut.Add(-1) == 0 {
+		if c.onCut != nil {
+			c.onCut()
+			if c.expired.Load() { // the driver gave up before the answer came
+				return 0, os.ErrDeadlineExceeded
+			}
+			return n, err
+		}
 		c.Close()
 		return 0, io.EOF
 	}

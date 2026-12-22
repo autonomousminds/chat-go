@@ -22,6 +22,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/pause"
 )
 
 // DefaultPrefix is the key prefix used when Options.Prefix is empty. It is
@@ -406,7 +407,13 @@ func (s *Store) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error
 	// empty queue. Expired entries are left to Enqueue and Cleanup.
 	//
 	// The transaction puts the entry back when the connection breaks before
-	// it has arrived.
+	// it has arrived. Shutdown cancels ctx, and may do so while PostgreSQL
+	// commits: give the entry the time to arrive, as nobody else has it.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, stop := pause.Linger(ctx, time.Second)
+	defer stop()
 	var data []byte
 	err := s.inTx(ctx, "", func(tx *sql.Tx) error {
 		return tx.QueryRowContext(ctx, `
@@ -424,7 +431,7 @@ func (s *Store) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	if err != nil && (data == nil || !unanswered(ctx, err)) {
+	if err != nil && (data == nil || !unanswered(err)) {
 		return nil, err
 	}
 	// If the answer to the commit was lost, the entry is most likely out of the
@@ -540,14 +547,14 @@ func millis(ttl time.Duration) int64 {
 // lockMillis is millis for a lock, which always expires.
 func lockMillis(ttl time.Duration) int64 { return max(millis(ttl), 1) }
 
-// unanswered reports whether err, of a commit under ctx, leaves open what
-// became of it. PostgreSQL's own errors do not, nor does a cancelled ctx.
-func unanswered(ctx context.Context, err error) bool {
+// unanswered reports whether err, of a commit, leaves open what became of it.
+// PostgreSQL's own errors do not.
+func unanswered(err error) bool {
 	_, answered := errors.AsType[interface {
 		error
 		SQLState() string
 	}](err)
-	return !answered && ctx.Err() == nil
+	return !answered
 }
 
 // isLockContention reports whether err is PostgreSQL's lock_not_available

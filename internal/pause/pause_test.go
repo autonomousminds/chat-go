@@ -26,3 +26,24 @@ func TestFor(t *testing.T) {
 		}
 	})
 }
+
+func TestLinger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeoutCause(t.Context(), time.Minute, errors.New("shutdown"))
+		defer cancel()
+		start := time.Now()
+		lingering, stop := Linger(ctx, time.Second)
+		<-lingering.Done()
+		if d := time.Since(start); d != time.Minute+time.Second {
+			t.Errorf("ended after %v", d)
+		}
+		if err := context.Cause(lingering); err == nil || err.Error() != "shutdown" {
+			t.Errorf("cause = %v", err)
+		}
+		stop()
+		lingering, stop = Linger(t.Context(), time.Second)
+		if stop(); lingering.Err() == nil {
+			t.Error("not over after stop")
+		}
+	})
+}

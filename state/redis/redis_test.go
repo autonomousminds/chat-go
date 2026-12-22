@@ -135,6 +135,32 @@ func TestDequeueReturnsWhatAFailedOneTook(t *testing.T) {
 	}
 }
 
+// The connection breaks just as Shutdown cancels the context. The process is
+// about to end, so its next Dequeue would come too late for the message.
+func TestDequeueWhenCancelled(t *testing.T) {
+	store, cut := cuttable(t, 0)
+	now := time.Now()
+	for _, id := range []string{"0", "1"} {
+		if _, err := store.Enqueue(t.Context(), "thread", chat.QueueEntry{Message: &chat.Message{ID: id}, EnqueuedAt: now, ExpiresAt: now.Add(time.Minute)}, 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The first makes Redis know the script.
+	if e, err := store.Dequeue(t.Context(), "thread"); err != nil || e == nil {
+		t.Fatalf("Dequeue = %v, %v; want an entry", e, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cut.onCut = cancel
+	cut.Store(1)
+	if e, err := store.Dequeue(ctx, "thread"); err != nil || e == nil || e.Message.ID != "1" {
+		t.Errorf("Dequeue = %v, %v; want message 1", e, err)
+	}
+	if e, err := store.Dequeue(ctx, "thread"); err == nil {
+		t.Errorf("Dequeue under a cancelled context = %v without an error", e)
+	}
+}
+
 // A failed Enqueue is made again with the same entry, which somebody may have
 // taken out of the queue and handled meanwhile.
 func TestEnqueueKnowsAnEntryAgain(t *testing.T) {
@@ -169,11 +195,11 @@ func drain(ctx context.Context, s *redis.Store, id string) (ids string, err erro
 
 // cuttable returns a store whose connection breaks, once cut is set to n, in
 // place of the n-th answer after that.
-func cuttable(t *testing.T, maxRetries int) (_ *redis.Store, cut *atomic.Int32) {
+func cuttable(t *testing.T, maxRetries int) (_ *redis.Store, cut *cutter) {
 	t.Helper()
 	opts := *connect(t).Options()
 	opts.MaxRetries = maxRetries
-	cut = new(atomic.Int32)
+	cut = new(cutter)
 	opts.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 		return &cutConn{Conn: conn, cut: cut}, err
@@ -187,12 +213,20 @@ func cuttable(t *testing.T, maxRetries int) (_ *redis.Store, cut *atomic.Int32) 
 // one that brings it to zero and ends.
 type cutConn struct {
 	net.Conn
-	cut *atomic.Int32
+	cut *cutter
+}
+
+type cutter struct {
+	atomic.Int32
+	onCut func() // called when an answer is lost, if not nil
 }
 
 func (c *cutConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if n > 0 && c.cut.Load() > 0 && c.cut.Add(-1) == 0 {
+		if c.cut.onCut != nil {
+			c.cut.onCut()
+		}
 		c.Close()
 		return 0, io.EOF
 	}

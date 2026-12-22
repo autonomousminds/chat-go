@@ -41,6 +41,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/pause"
 )
 
 // DefaultPrefix is the key prefix used when Options.Prefix is empty. It is
@@ -223,6 +224,13 @@ func (s *Store) RestoreQueue(ctx context.Context, id string, entries []chat.Queu
 // out of the queue is not lost: the store's next Dequeue of that queue returns
 // it, and QueueDepth counts it until then.
 func (s *Store) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error) {
+	// Shutdown cancels ctx, after which there may be no next Dequeue. Give the
+	// client the time to ask again for an answer that was lost.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, stop := pause.Linger(ctx, time.Second)
+	defer stop()
 	token := s.takeUnanswered(id)
 	if token == "" {
 		token = rand.Text()
