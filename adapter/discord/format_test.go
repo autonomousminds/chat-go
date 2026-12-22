@@ -36,6 +36,18 @@ func TestRenderMarkdownSource(t *testing.T) {
 		{`a snake_case name, 2 * 3 and \~\~x\~\~`, `a snake_case name, 2 * 3 and \~\~x\~\~`},
 		{"<:my_:42> ||a secret|| <t:1700000000:R>", "<:my_:42> ||a secret|| <t:1700000000:R>"},
 		{`C:\\*.txt`, `C:\\\*.txt`},
+		// A URL is its own link however many marks its text has.
+		{"https://x.com/a_b_c?d=_e", "https://x.com/a_b_c?d=_e"},
+		{"https://x.com/__init__.py", "https://x.com/__init__.py"},
+		// Text that Markdown was told is no heading, quote or list.
+		{"\\# one\n\\> two\n\\- three\n\\* four", "\\# one\n\\> two\n\\- three\n\\* four"},
+		{"-# small print", "-# small print"},
+		{"#general", "#general"},
+		// A literal mark next to a real one.
+		{`\***Required** fields`, `\***Required** fields`},
+		{`a \***b**`, `a \***b**`},
+		{`C:\\**b**`, `C:\\**b**`},
+		{"- [x] done\n- [ ] todo", "- [x] done\n- [ ] todo"},
 	}
 	for _, tt := range tests {
 		if got := renderMarkdownSource(tt.in); got != tt.want {

@@ -394,8 +394,10 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 	var b bodies
 	switch {
 	case m.Card != nil:
-		fallback := firstNonEmpty(m.FallbackText, card.FallbackText(m.Card))
-		b = bodies{a.markdownV2(markdown.Parse(fallback)), fallback}
+		b = bodies{
+			a.markdownV2(markdown.Parse(firstNonEmpty(m.FallbackText, cardMarkdown(m.Card)))),
+			firstNonEmpty(m.FallbackText, card.FallbackText(m.Card)),
+		}
 	case m.Text != "":
 		b = bodies{m.Text, m.Text}
 	case m.Markdown != "":

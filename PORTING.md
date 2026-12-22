@@ -320,6 +320,8 @@ Discord, not yet ported or different on purpose:
 - Card titles, labels, field values and image descriptions longer than Discord
   allows are cut, and empty ones filled in or left out; a card that still
   holds too much returns `ErrCardTooLarge` before it is sent.
+- A card that shows no text, such as one with only buttons, is sent with an
+  invisible description, as Discord refuses an empty embed.
 - Characters escaped in Markdown stay escaped, code that holds backticks stays
   code, images become links, and bold in bold stays bold.
 - The bot's own forwarded messages start no thread, thread titles are cut to
@@ -593,10 +595,21 @@ Telegram, not yet ported or different on purpose:
 - A press on a button whose message Telegram no longer sends goes to the
   message's topic when the adapter remembers it.
 - Messages of a business account are kept apart from the bot's own chat with
-  the same user.
+  the same user, and replies there stream by editing, as drafts cannot be sent
+  for a business account.
+- A streamed reply that turns out blank deletes the placeholder and returns
+  `ErrEmptyMessage`.
+- Formatting in incoming messages is written so that Markdown reads it: line by
+  line, with code blocks on lines of their own and without punctuation between
+  the marks and a word.
+- Tables in cards are code blocks, and a button without a label shows its ID or
+  URL.
 
 Go additions beyond the TypeScript SDK:
 
+- Task lists keep their `[x]` and `[ ]` on every platform.
+- URLs found in plain text (X, Twitch) leave out the punctuation that follows
+  them and keep balanced parentheses.
 - Cards take `Checkboxes` and `MultiSelect` in `Actions`, and Slack draws a
   card's `TextInput` as an input block (TypeScript shows only its label).
   A button pressed on the card gets every input's choice in `Values` and

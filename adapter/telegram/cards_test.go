@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
 )
 
@@ -70,12 +71,43 @@ func TestRenderKeyboard(t *testing.T) {
 			&card.Card{Children: []card.Child{actionsOf(nil), card.Section{actionsOf([]string{"b1"})}}},
 			keyboardOf([]string{"b1"}),
 		},
+		{
+			"blank labels",
+			&card.Card{Children: []card.Child{card.Actions{card.Button{ID: "go"}, card.LinkButton{Label: " ", URL: "https://example.com"}}}},
+			&InlineKeyboard{Rows: [][]InlineButton{{{Text: "go", CallbackData: `chat:{"a":"go"}`}, {Text: "https://example.com", URL: "https://example.com"}}}},
+		},
 	}
 	for _, tt := range tests {
 		got, err := RenderKeyboard(tt.card, func(s string) string { return s })
 		if err != nil || !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("%s: got %+v, %v\nwant %+v", tt.name, got, err, tt.want)
 		}
+	}
+}
+
+func TestCardTablesAreCode(t *testing.T) {
+	c := &card.Card{Title: "T", Children: []card.Child{
+		card.Text{Content: "hey"},
+		card.Table{Headers: []string{"Name"}, Rows: [][]string{{"Ada"}}},
+		card.Section{card.Chart{Kind: card.Pie, Title: "Share", Segments: []card.Point{{Label: "a", Value: 1}}}},
+		card.Text{Content: "bye"},
+	}}
+	b := newTestBot(t, Config{})
+	if _, err := b.adapter.PostMessage(t.Context(), "telegram:-100", chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	text, entities, err := parseV2(b.api.callsTo("sendMessage")[0].JSON["text"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var code []string
+	for _, e := range entities {
+		if e.kind == "pre" {
+			code = append(code, e.text)
+		}
+	}
+	if len(code) != 2 || !strings.Contains(code[0], "Name\n----\nAda") || !strings.Contains(code[1], "Label") || !strings.Contains(text, "T\nhey") || !strings.Contains(text, "Share") {
+		t.Errorf("shows %q with %q", text, entities)
 	}
 }
 

@@ -389,6 +389,15 @@ func TestRenderListIndentsByCharacters(t *testing.T) {
 	}
 }
 
+func TestRenderListKeepsTaskStates(t *testing.T) {
+	root := markdown.Parse("- [x] done\n  - [ ] nested\n- plain")
+	convert := func(n markdown.Node) string { return markdown.RenderChildren(n, markdown.Value) }
+	got := markdown.RenderList(root.Children[0].(*markdown.List), convert, markdown.ListStyle{Bullet: "•"})
+	if want := "• [x] done\n  • [ ] nested\n• plain"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 // A footnote's lines are not definitions, but those before it are.
 func TestDefinitionsBeforeFootnote(t *testing.T) {
 	tests := []struct{ in, want string }{

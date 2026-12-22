@@ -92,17 +92,18 @@ func (r renderer) node(n markdown.Node) string {
 		return "[" + n.Alt + "](" + n.URL + ")"
 	case *markdown.Link:
 		text := markdown.RenderChildren(n, r.node)
+		label := markdown.PlainText(&markdown.Paragraph{Container: n.Container}) // without escapes
 		if strings.TrimSpace(text) == "" {
-			text = n.URL
+			text, label = n.URL, n.URL
 		}
 		switch {
 		case r.suppressedMasked[n.URL]:
 			return "[" + text + "](<" + n.URL + ">)"
 		case r.suppressed[n.URL]:
 			return "<" + n.URL + ">"
-		case text == n.URL:
+		case label == n.URL:
 			return n.URL
-		case n.URL == "mailto:"+text || n.URL == "tel:"+text:
+		case n.URL == "mailto:"+label || n.URL == "tel:"+label:
 			// An address or number Markdown turned into a link.
 			return text
 		}
@@ -134,22 +135,23 @@ func (r *renderer) wrap(marks string, n markdown.Node, inside *bool) string {
 }
 
 // escapeMarks escapes the characters of plain text that Discord would read
-// as emphasis, strikethrough or code: Markdown already read those that mark
-// something. Discord's own syntax, such as <@id> and ||spoilers||, is kept.
+// as emphasis, strikethrough, code, a heading, a quote or a list: Markdown
+// already read those that mark something. Discord's own syntax, such as
+// <@id>, ||spoilers|| and "-# " for small text, is kept.
 func escapeMarks(text string) string {
-	if !strings.ContainsAny(text, "*_~`\\") {
+	if !strings.ContainsAny(text, "*_~`\\#>-") {
 		return text
 	}
-	at := func(i int) byte { // the byte at i, or a space outside text
+	at := func(i int) byte { // the byte at i, or 0 outside text, where marks may follow
 		if i < 0 || i >= len(text) {
-			return ' '
+			return 0
 		}
 		return text[i]
 	}
 	var b strings.Builder
 	for i := 0; i < len(text); i++ {
 		c, before, after := text[i], at(i-1), at(i+1)
-		escape := false
+		escape := (i == 0 || before == '\n') && blockMarker.MatchString(text[i:])
 		switch c {
 		case '<':
 			token := discordToken.FindString(text[i:])
@@ -159,15 +161,15 @@ func escapeMarks(text string) string {
 				continue
 			}
 		case '*':
-			escape = before != ' ' || after != ' ' // "2 * 3" marks nothing
+			escape = escape || before != ' ' || after != ' ' // "2 * 3" marks nothing
 		case '`':
 			escape = true
 		case '~':
-			escape = before == '~' || after == '~'
+			escape = before == '~' || after == '~' || before == 0 || after == 0
 		case '_':
 			escape = !isWord(before) || !isWord(after) || before == '_' || after == '_'
 		case '\\':
-			escape = strings.IndexByte("*_~`\\|<>#-", after) >= 0
+			escape = after == 0 || strings.IndexByte("*_~`\\|<>#-", after) >= 0
 		}
 		if escape {
 			b.WriteByte('\\')
@@ -200,6 +202,7 @@ var (
 	roleMention          = regexp.MustCompile(`<@&(\w+)>`)
 	customEmoji          = regexp.MustCompile(`<a?:(\w+):\d+>`)
 	customEmojiID        = regexp.MustCompile(`^<a?:(\w+:\d+)>$`)
+	blockMarker          = regexp.MustCompile(`^(?:#{1,3}|>|>>>|[-*])[ \t]`)
 	discordToken         = regexp.MustCompile(`^<(?:[@#:/]|a:|t:|https?:)[^<>\n]*>`)
 	spoiler              = regexp.MustCompile(`\|\|([^|]+)\|\|`)
 	suppressedAutolink   = regexp.MustCompile(`(?i)(?:^|[^(])<(https?://[^<>\s]+)>`)

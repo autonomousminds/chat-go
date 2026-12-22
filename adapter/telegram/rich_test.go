@@ -64,6 +64,28 @@ func TestRichLiteralTextIsEscaped(t *testing.T) {
 	}
 }
 
+func TestRichEmphasisNextToWords(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{`[{"type":"bold","text":"Note:"},"text"]`, `**Note**\:text`},
+		{`[{"type":"bold","text":"Hello "},"world"]`, `**Hello** world`},
+		{`["请看",{"type":"bold","text":"（注意）"},"吧"]`, `请看（**注意**）吧`},
+		{`["un",{"type":"italic","text":"believ"},"able"]`, `un*believ*able`},
+		{`["a",{"type":"bold","text":{"type":"strikethrough","text":"b"}},"c"]`, `a~~b~~c`},
+		{`["a ",{"type":"bold","text":["b ",{"type":"italic","text":"c!"}]}," d"]`, `a **b _c\!_** d`},
+		{`["a",{"type":"bold","text":" "},"b"]`, `a b`},
+	}
+	for _, tt := range tests {
+		m := richMessage(t, `{"blocks":[{"type":"paragraph","text":`+tt.in+`}]}`)
+		got := RichToMarkdown(m)
+		if got != tt.want {
+			t.Errorf("%s = %q, want %q", tt.in, got, tt.want)
+		}
+		if shown := markdown.PlainText(markdown.Parse(got)); shown != RichToText(m) {
+			t.Errorf("%q shows %q, want %q", got, shown, RichToText(m))
+		}
+	}
+}
+
 func TestRichToText(t *testing.T) {
 	m := richMessage(t, `{"blocks":[
 		{"type":"paragraph","text":[{"type":"underline","text":"underlined"}," ",{"type":"subscript","text":"subscript"}," ",{"type":"marked","text":"marked"}]},

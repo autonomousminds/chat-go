@@ -103,6 +103,7 @@ func TestFallbackStream(t *testing.T) {
 	}{
 		{name: "replaces the placeholder", chunks: []string{"Hello ", "**you**"}, posts: []string{"..."}, final: "Hello **you**"},
 		{name: "without a placeholder", chunks: []string{"\n", "Hi"}, placeholder: &none, posts: []string{"\nHi"}},
+		{name: "waits for more than markup", chunks: []string{"#", " Title"}, placeholder: &none, posts: []string{"# Title"}},
 		{name: "keeps what arrived", chunks: []string{"Half"}, err: errModel, posts: []string{"..."}, final: "Half"},
 		{name: "removes a placeholder nothing replaced", err: errModel, posts: []string{"..."}, deleted: 1},
 		{name: "posts nothing when nothing arrived", err: errModel, placeholder: &none},

@@ -160,13 +160,14 @@ func (r *Renderer) node(n markdown.Node, inLink bool) string {
 	return b.String()
 }
 
-var urlPattern = regexp.MustCompile(`https?://[^\s<>"')\]]+`)
+var urlPattern = regexp.MustCompile(`https?://[^\s<>"'\]]+`)
 
 // linkify turns the URLs in text into link nodes.
 func linkify(text string) []markdown.Node {
 	var nodes []markdown.Node
 	last := 0
 	for _, m := range urlPattern.FindAllStringIndex(text, -1) {
+		m[1] = m[0] + len(trimURL(text[m[0]:m[1]]))
 		if m[0] > last {
 			nodes = append(nodes, &markdown.Text{Value: text[last:m[0]]})
 		}
@@ -178,4 +179,23 @@ func linkify(text string) []markdown.Node {
 		nodes = append(nodes, &markdown.Text{Value: text[last:]})
 	}
 	return nodes
+}
+
+// trimURL cuts a URL found in text before a ")" that closes a parenthesis
+// opened outside it, and drops the punctuation of the sentence it ends.
+func trimURL(url string) string {
+	depth := 0
+	for i, r := range url {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+		if depth < 0 {
+			url = url[:i]
+			break
+		}
+	}
+	return strings.TrimRight(url, ".,;:!?")
 }
