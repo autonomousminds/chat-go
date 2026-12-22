@@ -469,6 +469,9 @@ func TestStreamPostsNoEmptyMessageAtItsEnd(t *testing.T) {
 	if len(b.api.messages) != 1 || sent.ID != b.api.messages[0].ts {
 		t.Errorf("sent %s of %d messages, want the only one", sent.ID, len(b.api.messages))
 	}
+	if raw := sent.Raw.(*StreamResult); raw.Raw == nil {
+		t.Error("the result lacks Slack's response to finishing the message")
+	}
 	if calls := b.api.callsTo("agents.sessions.setStatus"); len(calls) != 1 || calls[0].Args.Get("status") != "active" {
 		t.Errorf("status calls %v, want the session active again", calls)
 	}
@@ -494,12 +497,17 @@ func testStreamWithManyTasks(t *testing.T, status chat.TaskStatus) {
 	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	shown := map[string]bool{}
+	last := map[string]string{} // the status each task was last shown with
 	for _, m := range b.api.messages {
-		maps.Copy(shown, m.tasks)
+		maps.Copy(last, m.tasks)
 	}
-	if len(b.api.messages) < 2 || len(shown) != 60 {
-		t.Errorf("%d messages show %d tasks, want several with all 60", len(b.api.messages), len(shown))
+	if len(b.api.messages) < 2 || len(last) != 60 {
+		t.Errorf("%d messages show %d tasks, want several with all 60", len(b.api.messages), len(last))
+	}
+	for id, got := range last {
+		if got != string(status) {
+			t.Errorf("task %s ends up %s, want %s", id, got, status)
+		}
 	}
 }
 
@@ -527,6 +535,10 @@ func TestStreamKeepsCodeInListsLiteral(t *testing.T) {
 		"> ~~~\n> @Override\n> ~~~\n\nThanks @bob.",
 		"> ```\n> @Override\n\nThanks @bob.",
 		"- ```\n  @Override\n  - ```\n  @Override\n  ```\n\nThanks @bob.",
+		"```\n    ```\n@Override\n```\n\nThanks @bob.",
+		"> > ```\n> > @Override\n> Thanks @bob.",
+		"> ```\n> > ```\n> @Override\n> ```\n\nThanks @bob.",
+		"```a``` for @bob",
 	} {
 		b := newTestBot(t, Config{})
 		if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(text), chat.StreamOptions{}); err != nil {

@@ -145,8 +145,9 @@ type nativeStream struct {
 	flushed    int
 
 	seg       segment
-	finalized []string // message IDs of the segments finished so far
-	posted    []string // text that postRest delivered outside the stream
+	finalized []string        // message IDs of the segments finished so far
+	stopped   *streamResponse // Slack's response to finishing the last of them
+	posted    []string        // text that postRest delivered outside the stream
 
 	// rendered is set once Slack accepted a streaming call. Until then a
 	// failure switches the reply to posting and editing.
@@ -291,10 +292,9 @@ func (s *nativeStream) shown() *chat.SentMessage {
 		}
 		return sent
 	case s.seg.ts != "":
-		sent = s.result(s.seg.ts, s.seg.stopped)
+		sent = s.result(append(s.finalized, s.seg.ts), s.seg.stopped)
 	case len(s.finalized) > 0:
-		last := len(s.finalized) - 1
-		sent = &chat.SentMessage{ID: s.finalized[last], ThreadID: s.threadID, Raw: &StreamResult{MessageIDs: s.finalized}}
+		sent = s.result(s.finalized, s.stopped)
 	default:
 		return nil
 	}
@@ -344,7 +344,7 @@ func (s *nativeStream) postRest(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		s.finalized = append(s.finalized, sent.ID)
+		s.finalized, s.stopped = append(s.finalized, sent.ID), nil
 		s.posted = append(s.posted, args["markdown_text"].(string))
 	}
 	s.flushed, s.appended = len(s.resolved), len(s.resolved)
@@ -394,7 +394,7 @@ func (s *nativeStream) finish(ctx context.Context, blocks []Block) (*chat.SentMe
 				return nil, err
 			}
 			s.log.WarnContext(ctx, "slack: stream expired before stop; stream-end blocks skipped", "channel", s.thread.Channel)
-			return s.result(s.seg.ts, nil), nil
+			return s.result(append(s.finalized, s.seg.ts), nil), nil
 		}
 		s.log.WarnContext(ctx, "slack: stream ended before all text was in; delivering the rest in a new message", "channel", s.thread.Channel)
 		s.startNextSegment(ctx, s.flushed)
@@ -403,7 +403,7 @@ func (s *nativeStream) finish(ctx context.Context, blocks []Block) (*chat.SentMe
 		}
 	}
 	s.flushed = s.appended
-	return s.result(firstNonEmpty(res.TS, s.seg.ts), res), nil
+	return s.result(append(s.finalized, firstNonEmpty(res.TS, s.seg.ts)), res), nil
 }
 
 // finalStatus is the agent session state a reply leaves.
@@ -621,7 +621,8 @@ func (s *nativeStream) rotate(ctx context.Context, delta string, cut int) (strin
 	}
 	var closing []map[string]any
 	if s.structured {
-		for _, id := range s.taskOrder {
+		// The next segment shows these tasks on, so here they are done.
+		for _, id := range s.carriedTasks() {
 			if s.seg.tasks[id] {
 				closing = append(closing, withStatus(s.tasks[id], chat.TaskComplete))
 			}
@@ -672,8 +673,7 @@ func (s *nativeStream) startNextSegment(ctx context.Context, from int) {
 	if s.plan != nil {
 		replay = append(replay, s.plan)
 	}
-	// Leave room for tasks to come.
-	for _, id := range s.taskOrder[max(0, len(s.taskOrder)-segmentTasksMax/2):] {
+	for _, id := range s.carriedTasks() {
 		replay = append(replay, s.tasks[id])
 	}
 	if len(replay) == 0 || !s.structured {
@@ -686,11 +686,17 @@ func (s *nativeStream) startNextSegment(ctx context.Context, from int) {
 	s.markStarted()
 }
 
+// carriedTasks returns the open tasks that a new segment shows again: the
+// latest ones, leaving room for tasks to come.
+func (s *nativeStream) carriedTasks() []string {
+	return s.taskOrder[max(0, len(s.taskOrder)-segmentTasksMax/2):]
+}
+
 // nextSegment leaves the current segment for one that continues resolved from
 // the offset from.
 func (s *nativeStream) nextSegment(from int) {
 	if s.seg.ts != "" {
-		s.finalized = append(s.finalized, s.seg.ts)
+		s.finalized, s.stopped = append(s.finalized, s.seg.ts), s.seg.stopped
 	}
 	s.seg = segment{from: from, flushNext: true}
 	sent := s.resolved[:from]
@@ -1012,14 +1018,14 @@ func (s *nativeStream) remember(chunk map[string]any) {
 	}
 }
 
-// result returns the reply whose last message is ts, which Slack finished
-// with res, or nil if it did not.
-func (s *nativeStream) result(ts string, res *streamResponse) *chat.SentMessage {
-	raw := &StreamResult{MessageIDs: append(slices.Clone(s.finalized), ts)}
+// result returns the reply made of the messages ids, the last of which Slack
+// finished with res, or nil if it did not.
+func (s *nativeStream) result(ids []string, res *streamResponse) *chat.SentMessage {
+	raw := &StreamResult{MessageIDs: slices.Clone(ids)}
 	if res != nil {
 		raw.Raw = res
 	}
-	return &chat.SentMessage{ID: ts, ThreadID: s.threadID, Raw: raw}
+	return &chat.SentMessage{ID: ids[len(ids)-1], ThreadID: s.threadID, Raw: raw}
 }
 
 // recipientTeam returns the workspace of userID, whom a stream is for: the
@@ -1134,42 +1140,64 @@ func (t *fenceTracker) feed(line string) bool {
 }
 
 // codeTracker follows fenced code blocks line by line wherever they are, also
-// in list items and quotes, to tell code from prose.
+// in list items and quotes, to tell code from prose. It sees them as the
+// markdown.StreamRenderer does, which commits partial lines of code only.
 type codeTracker struct {
 	marker string // the fence run that opened the block, or ""
-	quoted bool   // the block is in a quote, and ends with it
+	width  int    // of the list and quote markers before it
+	quotes int    // the block quotes around it, with which it ends
 }
 
 var nestedFencePattern = regexp.MustCompile("^((?:[ \t>]|(?:[-+*]|\\d{1,9}[.)])[ \t])*)(`{3,}|~{3,})(.*)$")
 
 // holds reports whether line, the next one, is code or a fence.
 func (t *codeTracker) holds(line string) bool {
-	return t.marker != "" && !t.endsBefore(line) || nestedFencePattern.MatchString(line)
+	if _, ok := t.inside(line); ok {
+		return true
+	}
+	return openedBy(line).marker != ""
 }
 
 // feed takes one complete line, without its newline.
 func (t *codeTracker) feed(line string) {
-	if t.endsBefore(line) {
-		*t = codeTracker{}
-	}
-	m := nestedFencePattern.FindStringSubmatch(line)
-	if m == nil {
-		return
-	}
-	prefix, marker, info := m[1], m[2], m[3]
+	text, ok := t.inside(line)
 	switch {
-	case t.marker == "":
-		if marker[0] != '`' || !strings.Contains(info, "`") {
-			*t = codeTracker{marker: marker, quoted: strings.Contains(prefix, ">")}
-		}
-	case strings.HasPrefix(marker, t.marker) && strings.Trim(prefix, " \t>") == "" && strings.TrimSpace(info) == "":
+	case !ok:
+		*t = openedBy(line)
+	case t.closedBy(text):
 		*t = codeTracker{}
 	}
 }
 
-// endsBefore reports whether the block was in a quote that line is not in.
-func (t *codeTracker) endsBefore(line string) bool {
-	return t.quoted && !strings.HasPrefix(strings.TrimLeft(line, " \t"), ">")
+// inside returns line without the markers of the quotes around the open
+// block, and whether there is a block and line is still in it.
+func (t *codeTracker) inside(line string) (string, bool) {
+	for range t.quotes {
+		rest, ok := strings.CutPrefix(strings.TrimLeft(line, " \t"), ">")
+		if !ok {
+			return "", false
+		}
+		line = rest
+	}
+	return line, t.marker != ""
+}
+
+// closedBy reports whether text, a line from inside, closes the block. A
+// fence that is indented too far is code.
+func (t *codeTracker) closedBy(text string) bool {
+	run := strings.Trim(text, " \t\r")
+	return len(text)-len(strings.TrimLeft(text, " ")) <= t.width+3 &&
+		len(run) >= len(t.marker) && strings.Trim(run, t.marker[:1]) == ""
+}
+
+// openedBy returns the tracker for the block that line opens, or the zero
+// tracker if it opens none.
+func openedBy(line string) codeTracker {
+	m := nestedFencePattern.FindStringSubmatch(line)
+	if m == nil || m[2][0] == '`' && strings.Contains(m[3], "`") {
+		return codeTracker{}
+	}
+	return codeTracker{marker: m[2], width: len(m[1]), quotes: strings.Count(m[1], ">")}
 }
 
 // openFenceIn returns the code fence left open at the end of text, or nil.

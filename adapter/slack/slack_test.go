@@ -523,8 +523,8 @@ type fakeMessage struct {
 	ts, text  string
 	streaming bool
 	startedAt time.Time
-	size      int             // of the text streamed so far
-	tasks     map[string]bool // that were shown
+	size      int               // of the text streamed so far
+	tasks     map[string]string // the status of each task shown
 }
 
 func newFakeSlack(t *testing.T) *fakeSlack {
@@ -610,7 +610,7 @@ func (f *fakeSlack) startStream(v url.Values) any {
 	case !strings.HasPrefix(v.Get("channel"), "D") && v.Get("recipient_team_id") == "":
 		return slackError("missing_recipient_team_id")
 	}
-	m := &fakeMessage{streaming: true, startedAt: f.now(), tasks: map[string]bool{}}
+	m := &fakeMessage{streaming: true, startedAt: f.now(), tasks: map[string]string{}}
 	if code := m.stream(v); code != "" {
 		return slackError(code)
 	}
@@ -684,7 +684,7 @@ func (m *fakeMessage) stream(v url.Values) (code string) {
 		case c.Type == "markdown_text" && c.Text != "":
 			text += c.Text
 		case c.Type == "task_update" && c.ID != "" && c.Title != "" && c.Status != "":
-			tasks[c.ID] = true
+			tasks[c.ID] = c.Status
 		case c.Type == "plan_update" && c.Title != "":
 		default:
 			return "invalid_chunks"
