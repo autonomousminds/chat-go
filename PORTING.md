@@ -555,8 +555,9 @@ Go additions beyond the TypeScript SDK:
 - `Concurrency.MaxLockLifetime` limits each handler and not the whole time
   that a busy thread's queue is being drained.
 - A stream that fails before any text arrived removes its placeholder.
-- A platform that shows a stream only once complete (GitHub, GitLab) gets
-  the text that arrived when the stream fails.
+- A platform that shows a stream only once complete (GitHub, GitLab,
+  WhatsApp, Twilio, Messenger, Instagram) gets the text that arrived when the
+  stream fails or the turn is stopped, and nothing for a blank reply.
 - Paging goes on past an empty page that has a next cursor.
 - Discord, Telegram, X and Twitch calls refused because of a rate limit are
   made again after the wait the platform asks for, up to two minutes

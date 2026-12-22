@@ -471,8 +471,11 @@ func TestStream(t *testing.T) {
 	if len(posts) != 1 || posts[0].JSON["body"] != "Fixes ~bug, see !12" {
 		t.Errorf("posts %+v", posts)
 	}
-	if _, err := b.adapter.Stream(t.Context(), "gitlab:42:mr:7", chunks("  ", "\n"), chat.StreamOptions{}); !errors.Is(err, ErrEmptyComment) {
-		t.Errorf("empty stream: %v", err)
+	if _, err := b.adapter.Stream(t.Context(), "gitlab:42:mr:7", chunks("  ", "\n"), chat.StreamOptions{}); err != nil {
+		t.Errorf("blank stream: %v", err)
+	}
+	if posts := b.api.callsTo("POST", "/projects/42/merge_requests/7/notes"); len(posts) != 1 {
+		t.Errorf("a blank stream posted: %+v", posts)
 	}
 }
 

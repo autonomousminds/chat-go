@@ -702,6 +702,27 @@ func TestStreamSendsTheWholeReplyOnce(t *testing.T) {
 	}
 }
 
+func TestStoppedStreamSendsWhatArrived(t *testing.T) {
+	b := newTestBot(t, Config{PhoneNumber: "+15550000001"})
+	th, err := b.chat.Thread("twilio:%2B15550000001:%2B15550000002")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	sent, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk("Your order"), nil)
+		stop()
+		yield(chat.TextChunk(" has shipped."), nil)
+	}, chat.StreamOptions{})
+	if !errors.Is(err, context.Canceled) || sent == nil || sent.Text != "Your order" {
+		t.Errorf("sent %+v, error %v, want the text that arrived and the cancellation", sent, err)
+	}
+	sends := b.api.callsTo("/2010-04-01/Accounts/AC123/Messages.json")
+	if len(sends) != 1 || sends[0].Form.Get("Body") != "Your order" {
+		t.Errorf("sends %+v, want one with the text that arrived", sends)
+	}
+}
+
 func TestSignedGETWithAConfiguredURL(t *testing.T) {
 	b := newTestBot(t, Config{})
 	form := smsForm("SM1", "hello")

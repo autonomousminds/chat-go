@@ -19,8 +19,8 @@ import (
 	"github.com/autonomousminds/chat-go/internal/cardmap"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/plaintext"
+	"github.com/autonomousminds/chat-go/internal/poststream"
 	"github.com/autonomousminds/chat-go/internal/retry"
-	"github.com/autonomousminds/chat-go/internal/streambuf"
 	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -114,10 +114,11 @@ type SendResponse struct {
 }
 
 // Stream sends a streamed reply once it is complete: Instagram messages
-// cannot be edited as text arrives. When the stream fails, the text that had
-// arrived is sent and the SentMessage is returned with the error.
+// cannot be edited as text arrives. When the stream fails or the turn is
+// stopped, the text that had arrived is sent and the SentMessage is returned
+// with the error.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
-	return streambuf.Post(ctx, threadID, chunks, a.PostMessage)
+	return poststream.Post(ctx, threadID, chunks, a.PostMessage)
 }
 
 // EditMessage returns an error wrapping chat.ErrNotSupported: Instagram
