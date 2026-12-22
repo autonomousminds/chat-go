@@ -2,7 +2,6 @@ package teams
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 
@@ -197,34 +196,29 @@ func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage, w
 			return nil, fmt.Errorf("teams: a Native message is %T, not a teams.Object Adaptive Card: %w", m.Native, chat.ErrNotSupported)
 		}
 		attachments = append(attachments, Object{"contentType": adaptiveCardType, "content": ac})
-		if m.FallbackText != "" {
-			activity["summary"] = m.FallbackText
-		}
+		setIf(activity, "summary", m.FallbackText)
 	} else if m.Card != nil {
 		ac, err := CardToAdaptiveCard(m.Card, a.emoji)
 		if err != nil {
 			return nil, err
 		}
 		attachments = append(attachments, Object{"contentType": adaptiveCardType, "content": ac})
-		if m.FallbackText != "" {
-			activity["summary"] = m.FallbackText
-		}
+		setIf(activity, "summary", firstNonEmpty(m.FallbackText, cardSummary(m.Card, a.emoji)))
 	} else {
 		activity["text"] = a.renderText(m)
 		activity["textFormat"] = "markdown"
 	}
-	for _, att := range m.Attachments {
-		if att.URL == "" {
-			return nil, fmt.Errorf("teams: attachment %q has no public URL to send", att.Name)
-		}
-		attachments = append(attachments, Object{"contentType": firstNonEmpty(att.MIMEType, "application/octet-stream"), "contentUrl": att.URL, "name": att.Name})
+	existing, err := outboundAttachments(ctx, m.Attachments, withFiles)
+	if err != nil {
+		return nil, err
 	}
+	attachments = append(attachments, existing...)
 	if withFiles {
 		for _, f := range m.Files {
 			mime := firstNonEmpty(f.MIMEType, "application/octet-stream")
 			attachments = append(attachments, Object{
 				"contentType": mime,
-				"contentUrl":  "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(f.Data),
+				"contentUrl":  dataURL(mime, f.Data),
 				"name":        f.Filename,
 			})
 		}
@@ -290,16 +284,12 @@ var teamsReactions = map[string]string{
 // press the dialog answers; the dialog must open within
 // Config.DialogOpenTimeout of it.
 func (a *Adapter) OpenModal(_ context.Context, triggerID string, m *card.Modal, contextID string) (string, error) {
-	v, ok := a.dialogs.Load(triggerID)
+	v, ok := a.dialogs.LoadAndDelete(triggerID)
 	if !ok {
-		return "", errors.New("teams: a dialog can only open in answer to a dialog button, before it times out")
+		return "", errors.New("teams: a dialog can only open once, in answer to a dialog button and before it times out")
 	}
-	select {
-	case v.(chan openedDialog) <- openedDialog{modal: m, contextID: contextID}:
-		return contextID, nil
-	default:
-		return "", errors.New("teams: this button already opened a dialog")
-	}
+	v.(chan openedDialog) <- openedDialog{modal: m, contextID: contextID}
+	return contextID, nil
 }
 
 // openedDialog is a dialog a handler opened for a dialog button.

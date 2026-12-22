@@ -3,6 +3,7 @@ package gchat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -27,6 +28,11 @@ const (
 	// subscriptionRefresh is how long before it expires a subscription is
 	// renewed.
 	subscriptionRefresh = time.Hour
+	// subscriptionTimeout limits one attempt to subscribe a space.
+	subscriptionTimeout = time.Minute
+	// subscriptionRecheck is how long after an operation that had not
+	// finished its subscription is looked up.
+	subscriptionRecheck = 5 * time.Minute
 	// subscriptionCacheTTL outlives any subscription, so an entry is always
 	// read back before it is gone.
 	subscriptionCacheTTL = 25 * time.Hour
@@ -43,8 +49,9 @@ var subscriptionEventTypes = []string{
 // EnsureSpaceSubscription makes sure the space, "spaces/{id}", has a
 // Workspace Events subscription that lives for at least another hour, so the
 // webhook receives every message posted in it. It reuses a subscription it
-// recorded in the state store or finds through the API, and creates one
-// otherwise. Concurrent calls for the same space share one attempt.
+// recorded in the state store or finds through the API, renewing one that is
+// about to expire and reactivating one that Google suspended, and creates
+// one otherwise. Concurrent calls for the same space share one attempt.
 //
 // The adapter calls it itself when it is added to a space, when a thread is
 // subscribed to and when a push arrives. It does nothing when
@@ -69,14 +76,9 @@ func (a *Adapter) EnsureSpaceSubscription(ctx context.Context, space string) err
 		return nil
 	}
 	return a.subs.do(ctx, space, func(ctx context.Context) error {
-		sub, err := a.findSubscription(ctx, space)
+		sub, err := a.subscribeSpace(ctx, space)
 		if err != nil {
 			return err
-		}
-		if sub == nil {
-			if sub, err = a.createSubscription(ctx, space); err != nil {
-				return err
-			}
 		}
 		raw, err := json.Marshal(sub)
 		if err != nil {
@@ -104,62 +106,117 @@ type spaceSubscription struct {
 
 func (s *spaceSubscription) expires() time.Time { return time.UnixMilli(s.ExpireMS) }
 
-// findSubscription returns a subscription of the space that lives for at
-// least another hour, or nil.
-func (a *Adapter) findSubscription(ctx context.Context, space string) (*spaceSubscription, error) {
+// subscribeSpace returns a subscription of the space that lives for at least
+// another hour. Google allows an app one per space, so one that is there is
+// brought back to life rather than replaced.
+func (a *Adapter) subscribeSpace(ctx context.Context, space string) (*spaceSubscription, error) {
+	found, err := a.findSubscription(ctx, space)
+	if err != nil {
+		return nil, err
+	}
+	if found == nil {
+		sub, err := a.createSubscription(ctx, space)
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+			return sub, err
+		}
+		// Another instance was faster.
+		if found, err = a.findSubscription(ctx, space); err != nil {
+			return nil, err
+		}
+		if found == nil {
+			return nil, apiErr
+		}
+	}
+	if found.State == "SUSPENDED" {
+		sub, err := a.changeSubscription(ctx, "subscriptions.reactivate", http.MethodPost, resourcePath(found.Name)+":reactivate", nil, map[string]any{})
+		if err != nil {
+			return nil, err
+		}
+		if sub.expires().Sub(a.now()) > subscriptionRefresh {
+			return sub, nil
+		}
+	} else if sub := found.record(); sub.expires().Sub(a.now()) > subscriptionRefresh {
+		return sub, nil
+	}
+	return a.changeSubscription(ctx, "subscriptions.patch", http.MethodPatch, resourcePath(found.Name), url.Values{"updateMask": {"ttl"}}, map[string]any{"ttl": jsonDuration(subscriptionTTL)})
+}
+
+// eventSubscription is a Workspace Events subscription as the API describes
+// it.
+//
+// See https://developers.google.com/workspace/events/reference/rest/v1/subscriptions
+type eventSubscription struct {
+	Name       string `json:"name"`
+	State      string `json:"state"` // "ACTIVE", "SUSPENDED" or "DELETED"
+	ExpireTime string `json:"expireTime"`
+}
+
+func (s *eventSubscription) record() *spaceSubscription {
+	expires, _ := time.Parse(time.RFC3339Nano, s.ExpireTime) // one that can't be read has expired
+	return &spaceSubscription{Name: s.Name, ExpireMS: expires.UnixMilli()}
+}
+
+// findSubscription returns the space's subscription, the longest lived if
+// there are several, or nil.
+func (a *Adapter) findSubscription(ctx context.Context, space string) (*eventSubscription, error) {
 	// subscriptions.list requires an event_types clause, even with a
 	// target.
 	filter := `event_types:"` + subscriptionEventTypes[0] + `" AND target_resource="` + targetResource(space) + `"`
-	query := url.Values{"filter": {filter}}
 	var page struct {
-		Subscriptions []struct {
-			Name       string `json:"name"`
-			ExpireTime string `json:"expireTime"`
-		} `json:"subscriptions"`
+		Subscriptions []eventSubscription `json:"subscriptions"`
 	}
-	if err := a.call(ctx, asEvents, "subscriptions.list", http.MethodGet, a.events, "/v1/subscriptions", query, nil, &page); err != nil {
+	if err := a.call(ctx, asEvents, "subscriptions.list", http.MethodGet, a.events, "/v1/subscriptions", url.Values{"filter": {filter}}, nil, &page); err != nil {
 		return nil, err
 	}
-	for _, s := range page.Subscriptions {
-		expires, err := time.Parse(time.RFC3339Nano, s.ExpireTime)
-		if err != nil || expires.Sub(a.now()) <= subscriptionRefresh {
+	var best *eventSubscription
+	for i := range page.Subscriptions {
+		s := &page.Subscriptions[i]
+		if s.State == "DELETED" || !subscriptionNamePattern.MatchString(s.Name) || !s.record().expires().After(a.now()) {
 			continue
 		}
-		return &spaceSubscription{Name: s.Name, ExpireMS: expires.UnixMilli()}, nil
+		if best == nil || s.record().ExpireMS > best.record().ExpireMS {
+			best = s
+		}
 	}
-	return nil, nil
+	return best, nil
 }
 
-// createSubscription creates a subscription of the space. Creating one is a
-// long-running operation; when it has not finished yet, the subscription is
-// recorded under the operation's name with the expiry it will have.
+// createSubscription creates a subscription of the space.
 func (a *Adapter) createSubscription(ctx context.Context, space string) (*spaceSubscription, error) {
-	body := map[string]any{
+	return a.changeSubscription(ctx, "subscriptions.create", http.MethodPost, "/v1/subscriptions", nil, map[string]any{
 		"targetResource":       targetResource(space),
 		"eventTypes":           subscriptionEventTypes,
 		"notificationEndpoint": map[string]string{"pubsubTopic": a.cfg.PubSubTopic},
 		"payloadOptions":       map[string]bool{"includeResource": true},
 		"ttl":                  jsonDuration(subscriptionTTL),
+	})
+}
+
+// changeSubscription makes a call that creates or changes a subscription,
+// which is a long-running operation. One that has not finished is recorded
+// under the operation's name and only for a short time, after which the
+// subscription is looked up.
+func (a *Adapter) changeSubscription(ctx context.Context, op, method, path string, query url.Values, body any) (*spaceSubscription, error) {
+	var operation struct {
+		Name  string `json:"name"`
+		Done  bool   `json:"done"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Response eventSubscription `json:"response"`
 	}
-	var op struct {
-		Name     string `json:"name"`
-		Done     bool   `json:"done"`
-		Response struct {
-			Name       string `json:"name"`
-			ExpireTime string `json:"expireTime"`
-		} `json:"response"`
-	}
-	if err := a.call(ctx, asEvents, "subscriptions.create", http.MethodPost, a.events, "/v1/subscriptions", nil, body, &op); err != nil {
+	if err := a.call(ctx, asEvents, op, method, a.events, path, query, body, &operation); err != nil {
 		return nil, err
 	}
-	sub := &spaceSubscription{Name: op.Name, ExpireMS: a.now().Add(subscriptionTTL).UnixMilli()}
-	if op.Done && op.Response.Name != "" {
-		sub.Name = op.Response.Name
-		if expires, err := time.Parse(time.RFC3339Nano, op.Response.ExpireTime); err == nil {
-			sub.ExpireMS = expires.UnixMilli()
-		}
+	switch {
+	case operation.Error != nil:
+		return nil, &chat.PlatformError{Adapter: "gchat", Op: op, Code: strconv.Itoa(operation.Error.Code), Err: errors.New(operation.Error.Message)}
+	case operation.Done && operation.Response.Name != "" && operation.Response.ExpireTime != "":
+		return operation.Response.record(), nil
 	}
-	return sub, nil
+	return &spaceSubscription{Name: operation.Name, ExpireMS: a.now().Add(subscriptionRefresh + subscriptionRecheck).UnixMilli()}, nil
 }
 
 // subscriptionGroup runs one subscription attempt per space at a time; calls
@@ -175,8 +232,9 @@ type attempt struct {
 }
 
 // do runs fn for key, unless an attempt for key is running, in which case it
-// waits for that attempt. A waiter whose ctx ends stops waiting; the attempt
-// goes on.
+// waits for that attempt. A waiter whose ctx ends stops waiting. The attempt
+// does not end with the ctx of the caller that happened to start it, since
+// others wait for it.
 func (g *subscriptionGroup) do(ctx context.Context, key string, fn func(context.Context) error) error {
 	g.mu.Lock()
 	if at, ok := g.running[key]; ok {
@@ -191,18 +249,25 @@ func (g *subscriptionGroup) do(ctx context.Context, key string, fn func(context.
 	if g.running == nil {
 		g.running = make(map[string]*attempt)
 	}
-	at := &attempt{done: make(chan struct{})}
+	at := &attempt{done: make(chan struct{}), err: errAttemptPanicked}
 	g.running[key] = at
 	g.mu.Unlock()
 
+	defer func() {
+		g.mu.Lock()
+		delete(g.running, key)
+		g.mu.Unlock()
+		close(at.done)
+	}()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscriptionTimeout)
+	defer cancel()
 	at.err = fn(ctx)
-
-	g.mu.Lock()
-	delete(g.running, key)
-	g.mu.Unlock()
-	close(at.done)
 	return at.err
 }
+
+// errAttemptPanicked is what waiters get when the attempt they waited for
+// panicked.
+var errAttemptPanicked = errors.New("gchat: subscribing the space panicked")
 
 func readSpaceSubscription(ctx context.Context, state chat.StateStore, key string) (*spaceSubscription, error) {
 	raw, err := state.Get(ctx, key)

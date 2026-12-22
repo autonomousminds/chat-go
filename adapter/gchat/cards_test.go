@@ -29,7 +29,7 @@ func TestRenderCard(t *testing.T) {
 		`"header":{"title":"Product","subtitle":"On its way","imageUrl":"https://example.com/product.png","imageType":"SQUARE"},` +
 		`"sections":[{"widgets":[` +
 		`{"textParagraph":{"text":"Regular text"}},` +
-		`{"textParagraph":{"text":"*Bold text*"}},` +
+		`{"textParagraph":{"text":"<b>Bold text</b>"}},` +
 		`{"image":{"imageUrl":"https://example.com/img.png","altText":"My image"}},` +
 		`{"divider":{}},` +
 		`{"buttonList":{"buttons":[` +
@@ -85,6 +85,44 @@ func TestQuestionCardInputs(t *testing.T) {
 	}
 }
 
+func TestCardTextIsHTML(t *testing.T) {
+	tests := []struct {
+		name  string
+		child card.Child
+		want  string
+	}{
+		{"markdown", card.Text{Content: "**Total** _net_ ~~old~~ `x<y`"}, "<b>Total</b> <i>net</i> <s>old</s> <code>x&lt;y</code>"},
+		{"markup in text", card.Text{Content: "if a < b && c > d"}, "if a &lt; b &amp;&amp; c &gt; d"},
+		{"lines", card.Text{Content: "one\ntwo\n\nthree"}, "one<br>two<br><br>three"},
+		{"quote", card.Text{Content: "> a\n>\n> b"}, "a<br><br>b"},
+		{"list", card.Text{Content: "- a\n- b"}, "<ul><li>a</li><li>b</li></ul>"},
+		{"link", card.Text{Content: `[A&B](https://example.com/?a=1&b="2")`}, `<a href="https://example.com/?a=1&amp;b=%222%22">A&amp;B</a>`},
+		{"bold", card.Text{Content: "Ship it", Style: card.Bold}, "<b>Ship it</b>"},
+		{"link element", card.Link{Label: "Docs", URL: "https://example.com"}, `<a href="https://example.com">Docs</a>`},
+		{"table", card.Table{Headers: []string{"K", "V"}, Rows: [][]string{{"a", "<b>"}}}, "<pre><code>K | V\n--|----\na | &lt;b&gt;</code></pre>"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := RenderCard(&card.Card{Children: []card.Child{tt.child}}, CardOptions{}).Card.Sections[0].Widgets[0].TextParagraph.Text
+			if got != tt.want {
+				t.Errorf("got  %s\nwant %s", got, tt.want)
+			}
+		})
+	}
+
+	fields := RenderCard(&card.Card{Children: []card.Child{card.Fields{{Label: "**Sum**", Value: "**5** < 6"}}}}, CardOptions{})
+	if d := fields.Card.Sections[0].Widgets[0].DecoratedText; d.TopLabel != "Sum" || d.Text != "<b>5</b> &lt; 6" {
+		t.Errorf("field = %+v", d)
+	}
+}
+
+func TestEmptySectionIsLeftOut(t *testing.T) {
+	got := renderJSON(t, &card.Card{Children: []card.Child{card.Section{}, card.Text{Content: "x"}}}, CardOptions{})
+	if got != `{"card":{"sections":[{"widgets":[{"textParagraph":{"text":"x"}}]}]}}` {
+		t.Errorf("card: %s", got)
+	}
+}
+
 func TestEmptyCardHasAWidget(t *testing.T) {
 	got := renderJSON(t, &card.Card{}, CardOptions{})
 	if got != `{"card":{"sections":[{"widgets":[{"textParagraph":{"text":""}}]}]}}` {
@@ -110,9 +148,11 @@ func TestCardText(t *testing.T) {
 
 func renderJSON(t *testing.T, c *card.Card, opts CardOptions) string {
 	t.Helper()
-	b, err := json.Marshal(RenderCard(c, opts))
-	if err != nil {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(RenderCard(c, opts)); err != nil {
 		t.Fatal(err)
 	}
-	return string(b)
+	return strings.TrimSpace(b.String())
 }

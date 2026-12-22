@@ -8,15 +8,17 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
-// PostMessage implements chat.Adapter. A card is sent as a card alone, since
-// Google Chat would show text above it. Native takes []gchat.CardV2. Files
-// and attachments are not supported.
+// PostMessage implements chat.Adapter. When the thread is gone, Google Chat
+// starts a new one, whose ID the sent message then has. A card is sent as a
+// card alone, since Google Chat would show text above it. Native takes
+// []gchat.CardV2. Files and attachments are not supported.
 func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
@@ -26,13 +28,14 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	if err != nil {
 		return nil, err
 	}
-	return a.create(ctx, t.Space, t.Thread, threadID, body)
+	return a.create(ctx, t, threadID, body)
 }
 
 // PostChannelMessage implements chat.ChannelPoster: it starts a new
-// conversation at the top level of a space.
+// conversation at the top level of a space. The sent message's ThreadID is
+// the new thread.
 func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m chat.PostableMessage) (*chat.SentMessage, error) {
-	space, err := spaceOfChannel(channelID)
+	t, err := DecodeThreadID(channelID)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +43,7 @@ func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m ch
 	if err != nil {
 		return nil, err
 	}
-	return a.create(ctx, space, "", channelID, body)
+	return a.create(ctx, ThreadID{Space: t.Space, DM: t.DM}, channelID, body)
 }
 
 // PostEphemeral implements chat.EphemeralPoster: the message is shown to
@@ -55,22 +58,31 @@ func (a *Adapter) PostEphemeral(ctx context.Context, threadID, userID string, m 
 		return nil, err
 	}
 	body.PrivateMessageViewer = &User{Name: userID}
-	return a.create(ctx, t.Space, t.Thread, threadID, body)
+	return a.create(ctx, t, threadID, body)
 }
 
-// create posts body in space, replying in thread when it is not "".
-func (a *Adapter) create(ctx context.Context, space, thread, threadID string, body *Message) (*chat.SentMessage, error) {
+// create posts body in t's space, replying in its thread when it has one.
+// threadID is the ID the caller knows t by.
+func (a *Adapter) create(ctx context.Context, t ThreadID, threadID string, body *Message) (*chat.SentMessage, error) {
 	var query url.Values
-	if thread != "" {
-		body.Thread = &Thread{Name: thread}
+	// A message without a thread is a conversation of its own, named by the
+	// message (see eventThreadID), which Google Chat can't reply in.
+	if threadNamePattern.MatchString(t.Thread) {
+		body.Thread = &Thread{Name: t.Thread}
 		query = url.Values{"messageReplyOption": {"REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"}}
 	}
 	var sent Message
-	if err := a.call(ctx, asBot, "spaces.messages.create", http.MethodPost, a.api, resourcePath(space)+"/messages", query, body, &sent); err != nil {
+	if err := a.call(ctx, asBot, "spaces.messages.create", http.MethodPost, a.api, resourcePath(t.Space)+"/messages", query, body, &sent); err != nil {
 		return nil, err
+	}
+	if sent.Thread != nil && sent.Thread.Name != "" && sent.Thread.Name != t.Thread {
+		threadID = conversationID(t.Space, sent.Thread.Name, sent.Space.isDM(t.DM))
 	}
 	return &chat.SentMessage{ID: sent.Name, ThreadID: threadID, Raw: &sent}, nil
 }
+
+// threadNamePattern matches a thread's resource name.
+var threadNamePattern = regexp.MustCompile(`^spaces/[A-Za-z0-9_-]+/threads/[A-Za-z0-9_-]+$`)
 
 // EditMessage implements chat.Adapter. Text replaces a card and a card
 // replaces text.
@@ -82,13 +94,15 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	if err != nil {
 		return nil, err
 	}
-	mask, update := "cardsV2", any(body)
-	if len(body.CardsV2) == 0 {
-		// An explicit empty list removes the cards a message had.
-		mask, update = "text,cardsV2", map[string]any{"text": body.Text, "cardsV2": []CardV2{}}
+	// Both are always written, since an empty one removes what the message
+	// had.
+	cards := body.CardsV2
+	if cards == nil {
+		cards = []CardV2{}
 	}
+	update := map[string]any{"text": body.Text, "cardsV2": cards}
 	var updated Message
-	if err := a.call(ctx, asBot, "spaces.messages.update", http.MethodPatch, a.api, resourcePath(messageID), url.Values{"updateMask": {mask}}, update, &updated); err != nil {
+	if err := a.call(ctx, asBot, "spaces.messages.update", http.MethodPatch, a.api, resourcePath(messageID), url.Values{"updateMask": {"text,cardsV2"}}, update, &updated); err != nil {
 		return nil, err
 	}
 	return &chat.SentMessage{ID: updated.Name, ThreadID: threadID, Raw: &updated}, nil
@@ -119,20 +133,26 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string
 		return err
 	}
 	unicode := a.emoji.Unicode(e)
-	query := url.Values{"filter": {"emoji.unicode = " + jsonString(unicode)}}
-	var list struct {
-		Reactions []Reaction `json:"reactions"`
-	}
-	if err := a.call(ctx, asBot, "spaces.messages.reactions.list", http.MethodGet, a.api, resourcePath(messageID)+"/reactions", query, nil, &list); err != nil {
-		return err
-	}
-	for _, r := range list.Reactions {
-		mine := a.cfg.BotUserID == "" || r.User != nil && r.User.Name == a.cfg.BotUserID
-		if r.Emoji.Unicode == unicode && r.Name != "" && mine {
-			return a.call(ctx, asBot, "spaces.messages.reactions.delete", http.MethodDelete, a.api, resourcePath(r.Name), nil, nil, nil)
+	query := url.Values{"filter": {"emoji.unicode = " + jsonString(unicode)}, "pageSize": {"200"}}
+	for {
+		var list struct {
+			Reactions     []Reaction `json:"reactions"`
+			NextPageToken string     `json:"nextPageToken"`
 		}
+		if err := a.call(ctx, asBot, "spaces.messages.reactions.list", http.MethodGet, a.api, resourcePath(messageID)+"/reactions", query, nil, &list); err != nil {
+			return err
+		}
+		for _, r := range list.Reactions {
+			mine := a.isSelf(r.User) || a.cfg.BotUserID == "" && (r.User == nil || r.User.Type != "HUMAN")
+			if r.Emoji.Unicode == unicode && r.Name != "" && mine {
+				return a.call(ctx, asBot, "spaces.messages.reactions.delete", http.MethodDelete, a.api, resourcePath(r.Name), nil, nil, nil)
+			}
+		}
+		if list.NextPageToken == "" {
+			return nil
+		}
+		query.Set("pageToken", list.NextPageToken)
 	}
-	return nil
 }
 
 // StartTyping implements chat.Adapter. Google Chat has no typing indicator
@@ -191,10 +211,10 @@ func (a *Adapter) messageBody(m chat.PostableMessage) (*Message, error) {
 		if !ok {
 			return nil, fmt.Errorf("gchat: a Native message is %T, not []gchat.CardV2: %w", m.Native, chat.ErrNotSupported)
 		}
-		return &Message{CardsV2: cards}, nil
+		return &Message{CardsV2: cards, FallbackText: m.FallbackText}, nil
 	case m.Card != nil:
 		c := RenderCard(m.Card, CardOptions{CardID: newCardID(), EndpointURL: a.buttonEndpoint(), Emoji: a.emoji})
-		return &Message{CardsV2: []CardV2{c}}, nil
+		return &Message{CardsV2: []CardV2{c}, FallbackText: firstNonEmpty(m.FallbackText, markdown.PlainText(markdown.Parse(CardText(m.Card, a.emoji))))}, nil
 	}
 	var text string
 	switch {
@@ -220,6 +240,9 @@ func (a *Adapter) download(ctx context.Context, resourceName string) (io.ReadClo
 	}
 	segments := strings.Split(resourceName, "/")
 	for i, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, fmt.Errorf("gchat: %q is not a media resource name", resourceName)
+		}
 		segments[i] = url.PathEscape(seg)
 	}
 	target := a.api + "/v1/media/" + strings.Join(segments, "/") + "?alt=media"

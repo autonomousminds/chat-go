@@ -2,6 +2,7 @@ package gchat
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"slices"
@@ -157,23 +158,29 @@ func (a *Adapter) FetchChannelMessages(ctx context.Context, channelID string, op
 			break
 		}
 		token, skip = list.NextPageToken, 0
+		next = token
 		if token == "" {
 			break
 		}
-		next = token
 	}
 	if opts.Direction != chat.Forward {
 		slices.Reverse(roots)
 	}
+	dm, err := a.listedInDM(ctx, space, roots)
+	if err != nil {
+		return nil, err
+	}
 	page := &chat.MessagePage{NextCursor: next}
 	for i := range roots {
-		page.Messages = append(page.Messages, a.parseListed(ctx, &roots[i], space, false))
+		page.Messages = append(page.Messages, a.parseListed(ctx, &roots[i], space, dm))
 	}
 	return page, nil
 }
 
 // ListThreads implements chat.ThreadLister from one page of the space's
-// newest messages, grouped by conversation. Limit defaults to 50.
+// newest messages, grouped by conversation. Limit defaults to 50. A page of
+// messages with more conversations than limit is read again for the next
+// page of threads, so none is left out.
 func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, limit int) (*chat.ThreadPage, error) {
 	space, err := spaceOfChannel(channelID)
 	if err != nil {
@@ -183,10 +190,15 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 		limit = 50
 	}
 	query := url.Values{"pageSize": {strconv.Itoa(min(limit*3, 1000))}, "orderBy": {"createTime desc"}}
-	if cursor != "" {
-		query.Set("pageToken", cursor)
+	token, skip := decodeCursor(cursor)
+	if token != "" {
+		query.Set("pageToken", token)
 	}
 	list, err := a.listMessages(ctx, space, query)
+	if err != nil {
+		return nil, err
+	}
+	inDM, err := a.listedInDM(ctx, space, list.Messages)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +211,7 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 	groups := map[string]*group{}
 	for i := range list.Messages {
 		m := &list.Messages[i]
-		dm := m.Space.isDM(false)
+		dm := m.Space.isDM(inDM)
 		if (m.Thread == nil || m.Thread.Name == "") && !dm {
 			continue
 		}
@@ -216,7 +228,11 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 		order = append(order, id)
 	}
 	page := &chat.ThreadPage{NextCursor: list.NextPageToken}
-	for _, id := range order[:min(len(order), limit)] {
+	order = order[min(skip, len(order)):]
+	if len(order) > limit {
+		order, page.NextCursor = order[:limit], encodeCursor(token, skip+limit)
+	}
+	for _, id := range order {
 		g := groups[id]
 		page.Threads = append(page.Threads, chat.ThreadSummary{
 			ID:          id,
@@ -261,6 +277,27 @@ func (a *Adapter) getSpace(ctx context.Context, name string) (*Space, error) {
 		return nil, err
 	}
 	return &space, nil
+}
+
+// listedInDM reports whether the listed messages of a space are a direct
+// message. Lists read as a user leave out the space's type, on which the
+// messages' thread IDs depend, so the space is asked for it.
+func (a *Adapter) listedInDM(ctx context.Context, space string, messages []Message) (bool, error) {
+	if len(messages) == 0 {
+		return false, nil
+	}
+	if s := messages[0].Space; s.isDM(true) == s.isDM(false) {
+		return s.isDM(false), nil
+	}
+	s, err := a.getSpace(ctx, space)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusForbidden || apiErr.StatusCode == http.StatusNotFound) {
+		return false, nil // the app is not in the space, so it is no DM with the app
+	}
+	if err != nil {
+		return false, err
+	}
+	return s.isDM(false), nil
 }
 
 // parseListed converts a message from the REST API, which lacks the

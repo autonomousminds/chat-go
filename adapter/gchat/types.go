@@ -148,6 +148,9 @@ type Message struct {
 	Annotations   []Annotation `json:"annotations,omitempty"`
 	Attachment    []Attachment `json:"attachment,omitempty"`
 	CardsV2       []CardV2     `json:"cardsV2,omitempty"`
+	// FallbackText describes the cards in plain text, for notifications and
+	// clients that can't show them.
+	FallbackText string `json:"fallbackText,omitempty"`
 	// PrivateMessageViewer, when set, is the only user who sees the message.
 	PrivateMessageViewer *User `json:"privateMessageViewer,omitempty"`
 }

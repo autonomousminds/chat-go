@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -46,7 +46,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if push.Message.Data != "" && push.Subscription != "" {
 		if err := a.checkPush(ctx, r); err != nil {
 			host.Logger().WarnContext(ctx, "gchat: refused a Pub/Sub push", "error", err)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			refuse(w, err)
 			return
 		}
 		a.handlePush(ctx, host, &push)
@@ -56,7 +56,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if err := a.checkWebhook(ctx, r); err != nil {
 		host.Logger().WarnContext(ctx, "gchat: refused a webhook", "error", err)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		refuse(w, err)
 		return
 	}
 	a.learnEndpoint(r)
@@ -70,6 +70,16 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// An empty object acknowledges the event without a synchronous reply.
 	writeJSON(w, struct{}{})
+}
+
+// refuse answers a request that failed verification. When the signing keys
+// could not be fetched the sender should try again, so that is not a 401.
+func refuse(w http.ResponseWriter, err error) {
+	if errors.Is(err, chat.ErrUnauthorized) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	http.Error(w, "cannot verify the request now", http.StatusServiceUnavailable)
 }
 
 // decodeEvent decodes an interaction event in the add-on format or, for a
@@ -272,16 +282,13 @@ func (a *Adapter) handlePush(ctx context.Context, host chat.Host, push *PubSubPu
 	}
 }
 
-// reactionMessage matches the message part of a reaction's name.
-var reactionMessage = regexp.MustCompile(`^(spaces/[^/]+/messages/[^/]+)`)
-
 // handleReaction delivers a reaction. It fetches the message to find its
 // thread, which the notification does not say.
 func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notification, space string) error {
 	r := n.Reaction
-	var messageName string
-	if m := reactionMessage.FindStringSubmatch(r.Name); m != nil {
-		messageName = m[1]
+	messageName, _, _ := strings.Cut(r.Name, "/reactions/")
+	if !messageNamePattern.MatchString(messageName) {
+		messageName = ""
 	}
 	var msg *Message
 	if messageName != "" {
@@ -309,7 +316,7 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 		user = *r.User
 		userID = firstNonEmpty(user.Name, userID)
 	}
-	who := author(&user, a.cfg.BotUserID != "" && user.Name == a.cfg.BotUserID)
+	who := author(&user, a.isSelf(&user))
 	if cached, err := a.users.get(ctx, userID); err != nil {
 		host.Logger().WarnContext(ctx, "gchat: looking up the reacting user", "error", err)
 	} else if cached != nil {
@@ -375,7 +382,7 @@ func (a *Adapter) eventThreadID(space *Space, msg *Message) string {
 func (a *Adapter) parseMessage(m *Message, threadID, name, email string, raw any) *chat.Message {
 	formatted := ParseMessage(a.normalizeMentions(m))
 	isMention, checked := a.mentionsBot(m)
-	sender := author(m.Sender, a.isFromSelf(m))
+	sender := author(m.Sender, a.isSelf(m.Sender))
 	sender.UserName, sender.FullName = firstNonEmpty(name, "unknown"), firstNonEmpty(name, "unknown")
 	sender.Email = email
 	out := &chat.Message{
@@ -410,13 +417,16 @@ func (a *Adapter) normalizeMentions(m *Message) string {
 	slices.SortStableFunc(mentions, func(x, y Annotation) int { return deref(y.StartIndex, -1) - deref(x.StartIndex, -1) })
 	replacement := "@" + a.UserName()
 	for _, an := range mentions {
-		if an.StartIndex != nil && an.Length != nil {
-			start := utf16.ByteOffset(text, *an.StartIndex)
-			end := utf16.ByteOffset(text, *an.StartIndex+*an.Length)
+		u := an.UserMention.User
+		// Google leaves out a StartIndex of zero.
+		atStart := an.StartIndex == nil && strings.HasPrefix(text, "@"+u.DisplayName)
+		if (an.StartIndex != nil || atStart) && deref(an.Length, 0) > 0 {
+			at := deref(an.StartIndex, 0)
+			start, end := utf16.ByteOffset(text, at), utf16.ByteOffset(text, at+*an.Length)
 			text = text[:start] + replacement + text[end:]
 			continue
 		}
-		if u := an.UserMention.User; u.DisplayName != "" {
+		if u.DisplayName != "" {
 			text = strings.Replace(text, "@"+u.DisplayName, replacement, 1)
 		}
 	}
@@ -448,16 +458,16 @@ func (a *Adapter) isBotMention(an Annotation) bool {
 		an.UserMention != nil && an.UserMention.User != nil && an.UserMention.User.Name == a.cfg.BotUserID
 }
 
-// isFromSelf reports whether the bot sent m. Without BotUserID any app's
-// message counts, so that the bot never answers itself in a loop.
-func (a *Adapter) isFromSelf(m *Message) bool {
-	if m.Sender == nil {
+// isSelf reports whether u is the bot. Without BotUserID any app counts, so
+// that the bot never answers itself in a loop.
+func (a *Adapter) isSelf(u *User) bool {
+	if u == nil {
 		return false
 	}
 	if a.cfg.BotUserID != "" {
-		return m.Sender.Name == a.cfg.BotUserID
+		return u.Name == a.cfg.BotUserID
 	}
-	return m.Sender.Type == "BOT"
+	return u.Type == "BOT"
 }
 
 // attachment converts a message attachment. Its data is downloaded through

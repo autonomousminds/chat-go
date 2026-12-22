@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
-	"mime"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -43,10 +45,17 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := a.verify(ctx, r, body, &act); err != nil {
 		host.Logger().WarnContext(ctx, "teams: rejected webhook", "error", err)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if errors.Is(err, chat.ErrUnauthorized) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		} else {
+			// The signing keys could not be fetched: Teams should try again.
+			http.Error(w, "cannot verify the request now", http.StatusServiceUnavailable)
+		}
 		return
 	}
-	a.rememberContext(ctx, host, &act)
+	if act.Name != "application/search" || a.searches.due(act.From.ID+"|"+act.Conversation.ID, a.now()) {
+		a.rememberContext(ctx, host, &act)
+	}
 	res, err := a.dispatch(ctx, host, &act)
 	if err != nil {
 		host.Logger().ErrorContext(ctx, "teams: handling activity", "type", act.Type, "name", act.Name, "error", err)
@@ -137,7 +146,8 @@ func (a *Adapter) invoke(ctx context.Context, host chat.Host, act *Activity) (an
 }
 
 // cardAction delivers an Action.Submit: a button press, or for the added
-// Submit button one action per input.
+// Submit button one action per input, in the order of their IDs. The choices
+// of an input that takes several are in MultiValues only.
 func (a *Adapter) cardAction(ctx context.Context, host chat.Host, act *Activity, data map[string]any) {
 	e := chat.ActionEvent{
 		Adapter:   a,
@@ -157,13 +167,15 @@ func (a *Adapter) cardAction(ctx context.Context, host chat.Host, act *Activity,
 	}
 	e.MultiValues = cardMultiValues(data)
 	e.Values = singleValues(cardInputValues(data, autoSubmitKeys), e.MultiValues)
-	for key, v := range data {
+	for _, key := range slices.Sorted(maps.Keys(data)) {
 		if slices.Contains(autoSubmitKeys, key) {
 			continue
 		}
 		each := e
 		each.ActionID = key
-		each.Value, _ = submitValue(v)
+		if _, multi := e.MultiValues[key]; !multi {
+			each.Value, _ = submitValue(data[key])
+		}
 		host.ProcessAction(ctx, each)
 	}
 }
@@ -211,26 +223,32 @@ func (a *Adapter) feedback(ctx context.Context, host chat.Host, act *Activity, v
 const FeedbackActionID = "message_feedback"
 
 // dialogOpen answers a dialog button: it delivers the press as an action
-// and waits for a handler to open a dialog with OpenModal.
+// and waits for a handler to open a dialog with OpenModal, or for the
+// handlers to finish without one.
 func (a *Adapter) dialogOpen(ctx context.Context, host chat.Host, act *Activity, data map[string]any) any {
 	triggerID := rand.Text()
 	opened := make(chan openedDialog, 1)
 	a.dialogs.Store(triggerID, opened)
-	defer a.dialogs.Delete(triggerID)
 
 	actionID, _ := data["actionId"].(string)
 	value, _ := submitValue(data["value"])
-	host.ProcessAction(ctx, chat.ActionEvent{
+	multi := cardMultiValues(data)
+	e := chat.ActionEvent{
 		Adapter:     a,
 		ThreadID:    act.threadID(),
 		MessageID:   firstNonEmpty(act.ReplyToID, act.ID),
 		ActionID:    firstNonEmpty(actionID, "dialog.open"),
 		Value:       value,
-		Values:      cardInputValues(data, buttonSubmitKeys),
-		MultiValues: cardMultiValues(data),
+		Values:      singleValues(cardInputValues(data, buttonSubmitKeys), multi),
+		MultiValues: multi,
 		TriggerID:   triggerID,
 		User:        a.author(act),
 		Raw:         act,
+	}
+	handled := make(chan struct{})
+	host.Go(ctx, func(ctx context.Context) error {
+		defer close(handled)
+		return host.HandleAction(ctx, e)
 	})
 	timeout := a.cfg.DialogOpenTimeout
 	if timeout <= 0 {
@@ -238,14 +256,23 @@ func (a *Adapter) dialogOpen(ctx context.Context, host chat.Host, act *Activity,
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	var d openedDialog
+	answered := false
 	select {
-	case d := <-opened:
-		return continueResponse(firstNonEmpty(d.modal.Title, "Dialog"), ModalToAdaptiveCard(d.modal, d.contextID, a.emoji))
+	case d = <-opened:
+		answered = true
+	case <-handled:
 	case <-timer.C:
-		host.Logger().WarnContext(ctx, "teams: no dialog opened for a dialog button", "action", actionID, "timeout", timeout)
 	case <-ctx.Done():
 	}
-	return nil
+	if !answered {
+		if _, waiting := a.dialogs.LoadAndDelete(triggerID); waiting {
+			host.Logger().WarnContext(ctx, "teams: no dialog opened for a dialog button", "action", actionID)
+			return nil
+		}
+		d = <-opened // OpenModal took the trigger, so it is sending the dialog
+	}
+	return continueResponse(firstNonEmpty(d.modal.Title, "Dialog"), ModalToAdaptiveCard(d.modal, d.contextID, a.emoji))
 }
 
 const defaultDialogOpenTimeout = 5 * time.Second
@@ -285,14 +312,8 @@ func (a *Adapter) search(ctx context.Context, host chat.Host, act *Activity, val
 	}
 	results := []Object{}
 	if dataset != "" {
-		ctx, cancel := context.WithTimeout(ctx, searchTimeout)
-		defer cancel()
-		groups, err := host.ProcessOptionsLoad(ctx, chat.OptionsLoadEvent{Adapter: a, ActionID: dataset, Query: query, User: a.author(act), Raw: act})
-		if err != nil {
-			host.Logger().WarnContext(ctx, "teams: loading search options", "action", dataset, "error", err)
-		}
 		seen := map[string]bool{}
-		for _, g := range groups {
+		for _, g := range a.loadOptions(ctx, host, chat.OptionsLoadEvent{Adapter: a, ActionID: dataset, Query: query, User: a.author(act), Raw: act}) {
 			for _, o := range g.Options {
 				if len(results) < limit && !seen[o.Value] {
 					seen[o.Value] = true
@@ -302,6 +323,33 @@ func (a *Adapter) search(ctx context.Context, host chat.Host, act *Activity, val
 		}
 	}
 	return Object{"statusCode": 200, "type": "application/vnd.microsoft.search.searchResponse", "value": Object{"results": results}}
+}
+
+// loadOptions runs the options handlers. One that fails, or that takes
+// longer than searchTimeout whether or not it heeds its context, gives none.
+func (a *Adapter) loadOptions(ctx context.Context, host chat.Host, e chat.OptionsLoadEvent) []chat.OptionGroup {
+	loaded := make(chan []chat.OptionGroup, 1)
+	host.Go(ctx, func(ctx context.Context) error {
+		defer close(loaded)
+		ctx, cancel := context.WithTimeout(ctx, searchTimeout)
+		defer cancel()
+		groups, err := host.ProcessOptionsLoad(ctx, e)
+		if err != nil {
+			return fmt.Errorf("teams: loading options for %q: %w", e.ActionID, err)
+		}
+		loaded <- groups
+		return nil
+	})
+	timer := time.NewTimer(searchTimeout)
+	defer timer.Stop()
+	select {
+	case groups := <-loaded:
+		return groups
+	case <-timer.C:
+		host.Logger().WarnContext(ctx, "teams: no search options in time", "action", e.ActionID)
+	case <-ctx.Done():
+	}
+	return nil
 }
 
 const (
@@ -413,7 +461,7 @@ func (a *Adapter) message(act *Activity, threadID string) *chat.Message {
 		if att.ContentType == adaptiveCardType || att.ContentType == "text/html" && att.ContentURL == "" {
 			continue
 		}
-		m.Attachments = append(m.Attachments, a.attachment(att))
+		m.Attachments = append(m.Attachments, a.attachment(att, act.ServiceURL))
 	}
 	return m
 }
@@ -430,46 +478,6 @@ func (a *Adapter) author(act *Activity) chat.Author {
 		author.IsBot = chat.Bot
 	}
 	return author
-}
-
-// attachment describes a file sent with a message. Teams file links are
-// public download URLs or need the bot's token, so Fetch sends the token
-// only to Bot Framework hosts.
-func (a *Adapter) attachment(att ActivityAttachment) chat.Attachment {
-	c := chat.Attachment{
-		Type:     attachmentType(att.ContentType),
-		URL:      att.ContentURL,
-		Name:     att.Name,
-		MIMEType: att.ContentType,
-	}
-	if att.ContentType == "application/vnd.microsoft.teams.file.download.info" {
-		var info struct {
-			DownloadURL string `json:"downloadUrl"`
-			FileType    string `json:"fileType"`
-		}
-		if json.Unmarshal(att.Content, &info) == nil && info.DownloadURL != "" {
-			c.URL, c.Type, c.MIMEType = info.DownloadURL, chat.AttachmentFile, fileTypeMIME(info.FileType)
-			if strings.HasPrefix(c.MIMEType, "image/") {
-				c.Type = chat.AttachmentImage
-			}
-		}
-	}
-	if c.URL != "" {
-		url := c.URL
-		c.Fetch = func(ctx context.Context) (io.ReadCloser, error) { return a.download(ctx, url) }
-	}
-	return c
-}
-
-// fileTypeMIME returns the MIME type of a Teams file type, which is a file
-// name extension such as "pdf", or "" when it is not known.
-func fileTypeMIME(fileType string) string {
-	if fileType == "" {
-		return ""
-	}
-	t := mime.TypeByExtension("." + strings.ToLower(fileType))
-	t, _, _ = strings.Cut(t, ";")
-	return t
 }
 
 // rememberContext stores what later calls need to know about the sender:
@@ -493,6 +501,33 @@ func (a *Adapter) rememberContext(ctx context.Context, host chat.Host, act *Acti
 	set(tenantKey(act.From.ID), act.tenantID())
 	set("teams:aadObjectId:"+act.From.ID, act.From.AADObjectID)
 }
+
+// searchThrottle limits how often search invokes, which Teams sends for
+// every key pressed, write the user's context.
+type searchThrottle struct {
+	mu   sync.Mutex
+	last map[string]time.Time // by user and conversation
+}
+
+// due reports whether key's context should be written at now, and records
+// that it was.
+func (s *searchThrottle) due(key string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if last, ok := s.last[key]; ok && now.Sub(last) < searchContextInterval {
+		return false
+	}
+	if s.last == nil || len(s.last) >= maxSearchContexts {
+		s.last = make(map[string]time.Time)
+	}
+	s.last[key] = now
+	return true
+}
+
+const (
+	searchContextInterval = time.Minute
+	maxSearchContexts     = 1000
+)
 
 // contextTTL is how long a user's service URL and tenant are remembered.
 const contextTTL = 30 * 24 * time.Hour

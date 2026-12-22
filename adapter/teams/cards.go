@@ -109,12 +109,12 @@ func markMultiInputs(o any, ids []string) {
 	}
 }
 
-// cardFallbackText renders a card as Markdown text, for notifications and
-// clients that can't draw the card.
-func cardFallbackText(c *card.Card, emoji *chat.EmojiResolver) string {
+// cardSummary returns a card's text, for notifications and clients that
+// can't draw the card.
+func cardSummary(c *card.Card, emoji *chat.EmojiResolver) string {
 	var parts []string
 	if c.Title != "" {
-		parts = append(parts, "**"+c.Title+"**")
+		parts = append(parts, c.Title)
 	}
 	if c.Subtitle != "" {
 		parts = append(parts, c.Subtitle)
@@ -167,7 +167,7 @@ func (r *cardRenderer) child(child card.Child) ([]Object, error) {
 		}
 		return []Object{{"type": "FactSet", "facts": facts}}, nil
 	case card.Link:
-		return []Object{{"type": "TextBlock", "text": "[" + r.text(c.Label) + "](" + c.URL + ")", "wrap": true}}, nil
+		return []Object{{"type": "TextBlock", "text": "[" + r.text(c.Label) + "](" + linkURL.Replace(c.URL) + ")", "wrap": true}}, nil
 	case card.Table:
 		return r.table(c), nil
 	case card.TextInput:

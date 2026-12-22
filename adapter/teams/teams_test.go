@@ -8,12 +8,16 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"iter"
 	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -408,6 +412,111 @@ func TestStreamSendsAtMostOneRequestASecond(t *testing.T) {
 	}
 }
 
+func TestStreamSurvivesFailedUpdates(t *testing.T) {
+	refuse := func(status int, message string) func(http.ResponseWriter) {
+		return func(w http.ResponseWriter) {
+			if status == http.StatusTooManyRequests {
+				w.Header().Set("Retry-After", "3")
+			}
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"error":{"code":"ContentStreamNotAllowed","message":"`+message+`"}}`)
+		}
+	}
+	tests := []struct {
+		name string
+		fail map[int]func(http.ResponseWriter) // by call, from 1
+		want string                            // each call's method, activity type and stream sequence
+	}{
+		{"server error", map[int]func(http.ResponseWriter){2: refuse(500, "oops")},
+			"POST typing 1, POST typing 2, POST typing 3, POST message"},
+		{"error starting", map[int]func(http.ResponseWriter){1: refuse(503, "busy")},
+			"POST typing 1, POST typing 1, POST typing 2, POST message"},
+		{"rate limited", map[int]func(http.ResponseWriter){2: refuse(429, "quota")},
+			"POST typing 1, POST typing 2, POST message"},
+		{"timed out", map[int]func(http.ResponseWriter){2: refuse(403, "Content stream finished due to exceeded streaming time."), 3: refuse(403, "already completed")},
+			"POST typing 1, POST typing 2, POST message, PUT message"},
+		{"final fails once", map[int]func(http.ResponseWriter){4: refuse(502, "bad gateway")},
+			"POST typing 1, POST typing 2, POST typing 3, POST message, POST message"},
+		{"streaming not allowed", map[int]func(http.ResponseWriter){1: refuse(403, "Content stream is not allowed")},
+			"POST typing 1, POST message"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			clock := b.fakeClock()
+			calls := 0
+			b.api.fail = func(w http.ResponseWriter, _ connectorCall) bool {
+				calls++
+				if f := tt.fail[calls]; f != nil {
+					f(w)
+					return true
+				}
+				return false
+			}
+			sent, err := b.adapter.Stream(t.Context(), b.personalThread(), textEvery(clock, 2*time.Second, "a", "b", "c"), chat.StreamOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sent.ID == "" {
+				t.Error("the message has no ID")
+			}
+			var got []string
+			all := b.api.all()
+			for _, c := range all {
+				s := c.Method + " " + c.Body["type"].(string)
+				if cd, _ := c.Body["channelData"].(map[string]any); cd["streamSequence"] != nil {
+					s += fmt.Sprint(" ", cd["streamSequence"])
+				}
+				got = append(got, s)
+			}
+			if s := strings.Join(got, ", "); s != tt.want {
+				t.Errorf("calls:\n%s\nwant\n%s", s, tt.want)
+			}
+			if last := all[len(all)-1]; last.Body["text"] != "abc" {
+				t.Errorf("final text %q, want the whole reply", last.Body["text"])
+			}
+		})
+	}
+}
+
+func TestStreamThatBreaksOffSendsWhatArrived(t *testing.T) {
+	b := newTestBot(t, Config{})
+	clock := b.fakeClock()
+	broken := errors.New("model overloaded")
+	ctx, cancel := context.WithCancel(t.Context())
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		for c, err := range textEvery(clock, 2*time.Second, "Half an ", "answer") {
+			if !yield(c, err) {
+				return
+			}
+		}
+		cancel() // the final message must not need the caller's context
+		yield(chat.StreamChunk{}, broken)
+	}
+	sent, err := b.adapter.Stream(ctx, b.personalThread(), chunks, chat.StreamOptions{})
+	if !errors.Is(err, broken) {
+		t.Errorf("err = %v, want the model's", err)
+	}
+	if sent == nil || sent.ID != "act-1" {
+		t.Errorf("sent = %+v, want the streamed message", sent)
+	}
+	all := b.api.all()
+	if last := all[len(all)-1].Body; last["type"] != "message" || last["text"] != "Half an answer" {
+		t.Errorf("last activity = %v, want the final message with the text so far", last)
+	}
+}
+
+func TestStreamOfOnlySpaceSendsNothing(t *testing.T) {
+	b := newTestBot(t, Config{})
+	clock := b.fakeClock()
+	if _, err := b.adapter.Stream(t.Context(), b.personalThread(), textEvery(clock, time.Second, "\n", " "), chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if calls := b.api.all(); len(calls) != 0 {
+		t.Errorf("sent %+v, want nothing, since Teams refuses an empty message", calls)
+	}
+}
+
 func TestStreamElsewherePostsOnce(t *testing.T) {
 	b := newTestBot(t, Config{})
 	threadID := ThreadID{ConversationID: "19:chat@thread.v2", ServiceURL: b.api.srv.URL}.String()
@@ -422,6 +531,202 @@ func TestStreamElsewherePostsOnce(t *testing.T) {
 	}
 }
 
+func TestFilesGetTheTokenOnlyFromTheConnector(t *testing.T) {
+	b := newTestBot(t, Config{})
+	const connector = "https://smba.trafficmanager.net/amer/"
+	tests := []struct {
+		name, serviceURL, fileURL, auth string
+	}{
+		{"connector file", connector, "https://smba.trafficmanager.net/amer/v3/attachments/1/views/original", "Bearer bot-token"},
+		{"government connector", GCCCloud.ServiceURL, "https://smba.infra.gcc.teams.microsoft.com/v3/attachments/1", "Bearer bot-token"},
+		{"look-alike host", connector, "https://evilsmba.trafficmanager.net/x", ""},
+		{"other connector", connector, "https://api.botframework.com/x", ""},
+		{"signed link", connector, "https://contoso.sharepoint.com/f?tempauth=1", ""},
+		{"local emulator", "http://localhost:3978", "http://localhost:3978/v3/attachments/1", "Bearer bot-token"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got *http.Request
+			b.adapter.http = &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+				got = r
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data")), Header: http.Header{}, Request: r}, nil
+			})}
+			att := b.adapter.attachment(ActivityAttachment{ContentType: "image/png", ContentURL: tt.fileURL}, tt.serviceURL)
+			// The file must still download after the message was serialised.
+			att.Fetch = nil
+			body, err := b.adapter.RehydrateAttachment(att).Fetch(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			body.Close()
+			if auth := got.Header.Get("Authorization"); auth != tt.auth {
+				t.Errorf("Authorization = %q, want %q", auth, tt.auth)
+			}
+		})
+	}
+
+	forged := chat.Attachment{FetchMetadata: map[string]string{"url": "https://evil.example/x", "auth": "bot", "connectorOrigin": "https://smba.trafficmanager.net"}}
+	if _, err := b.adapter.RehydrateAttachment(forged).Fetch(t.Context()); err == nil {
+		t.Error("the token was sent to a host other than the connector")
+	}
+	if _, err := b.adapter.attachment(ActivityAttachment{ContentURL: "http://files.example/x"}, connector).Fetch(t.Context()); err == nil {
+		t.Error("a file was downloaded over plain HTTP")
+	}
+}
+
+func TestFileDownloadInfo(t *testing.T) {
+	b := newTestBot(t, Config{})
+	att := ActivityAttachment{ContentType: "application/vnd.microsoft.teams.file.download.info", ContentURL: "https://contoso.sharepoint.com/view", Name: "plan.docx"}
+	if got := b.adapter.attachment(att, ""); got.URL != "" || got.Fetch != nil || got.Type != chat.AttachmentFile {
+		t.Errorf("file without a download URL = %+v", got)
+	}
+	att.Content = json.RawMessage(`{"downloadUrl":"https://contoso.sharepoint.com/dl?t=1","fileType":"png"}`)
+	if got := b.adapter.attachment(att, ""); got.URL != "https://contoso.sharepoint.com/dl?t=1" || got.Type != chat.AttachmentImage || got.MIMEType != "image/png" {
+		t.Errorf("file = %+v", got)
+	}
+}
+
+func TestReceivedAttachmentIsSentInline(t *testing.T) {
+	b := newTestBot(t, Config{})
+	fetch := func(data string) func(context.Context) (io.ReadCloser, error) {
+		return func(context.Context) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(data)), nil }
+	}
+	image := chat.Attachment{Type: chat.AttachmentImage, MIMEType: "image/*", Name: "a.png", URL: "https://smba.trafficmanager.net/x", Fetch: fetch("\x89PNG\r\n\x1a\n")}
+	sent, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.PostableMessage{Text: "see", Attachments: []chat.Attachment{image}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := b.api.all()[0].Body
+	if got := mustJSON(t, body["attachments"]); !strings.Contains(got, `"contentUrl":"data:image/png;base64,iVBORw0KGgo="`) || strings.Contains(got, "smba") {
+		t.Errorf("attachments = %s, want the bytes inline", got)
+	}
+	if _, err := b.adapter.EditMessage(t.Context(), b.personalThread(), sent.ID, chat.PostableMessage{Text: "seen", Attachments: []chat.Attachment{image}}); err != nil {
+		t.Errorf("edit: %v", err)
+	}
+
+	big := image
+	big.Fetch = fetch(strings.Repeat("x", maxInlineImage+1))
+	if _, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.PostableMessage{Attachments: []chat.Attachment{big}}); err == nil {
+		t.Error("an image over 1 MB was sent")
+	}
+	file := chat.Attachment{Type: chat.AttachmentFile, MIMEType: "application/pdf", Fetch: fetch("%PDF")}
+	if _, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.PostableMessage{Attachments: []chat.Attachment{file}}); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("sending a file inline: %v, want ErrNotSupported", err)
+	}
+}
+
+func TestWebhookAsksForARetryWithoutSigningKeys(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.keysDown = true
+	if w := b.serve(b.activity(messageActivity("hi")), b.token(nil)); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503 so that Teams tries again", w.Code)
+	}
+}
+
+func TestSearchWritesTheUserContextOnceAMinute(t *testing.T) {
+	b := newTestBot(t, Config{})
+	clock := b.fakeClock()
+	key := serviceURLKey("29:alice")
+	search := func() bool {
+		if err := b.state.Delete(t.Context(), key); err != nil {
+			t.Fatal(err)
+		}
+		if w := b.serve(b.activity(invokeActivity("application/search", map[string]any{"queryText": "a", "dataset": "city"})), b.token(claims{"exp": clock.Add(time.Hour).Unix(), "nbf": clock.Unix()})); w.Code != http.StatusOK {
+			t.Fatalf("status %d", w.Code)
+		}
+		raw, err := b.state.Get(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw != nil
+	}
+	if !search() {
+		t.Error("the first search did not write the context")
+	}
+	if *clock = clock.Add(time.Second); search() {
+		t.Error("the next key press wrote the context again")
+	}
+	if *clock = clock.Add(time.Minute); !search() {
+		t.Error("the context was not written again after a minute")
+	}
+}
+
+func TestSearchAnswersWithoutASlowHandler(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.async = true
+	release := make(chan struct{})
+	b.chat.OnOptionsLoad("city", func(context.Context, *chat.OptionsLoadEvent) ([]chat.OptionGroup, error) {
+		<-release // heeds no context
+		return nil, nil
+	})
+	start := time.Now()
+	w := b.mustServe(b.activity(invokeActivity("application/search", map[string]any{"queryText": "a", "dataset": "city"})))
+	close(release)
+	if d := time.Since(start); d > 2*searchTimeout {
+		t.Errorf("answered after %v", d)
+	}
+	if !strings.Contains(w.Body.String(), `"results":[]`) {
+		t.Errorf("response = %s, want no results", w.Body.String())
+	}
+}
+
+func TestDialogButtonWithoutADialogIsAnsweredAtOnce(t *testing.T) {
+	b := newTestBot(t, Config{DialogOpenTimeout: time.Minute})
+	b.async = true
+	var e *chat.ActionEvent
+	b.chat.OnAction("feedback", func(_ context.Context, got *chat.ActionEvent) error { e = got; return nil })
+	start := time.Now()
+	w := b.mustServe(b.activity(invokeActivity("task/fetch", map[string]any{"data": map[string]any{
+		"actionId": "feedback", "note": "x", "regions": "eu,us", multiInputsKey: []any{"regions"}}})))
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("answered after %v, want as soon as the handler is done", d)
+	}
+	if w.Body.Len() != 0 {
+		t.Errorf("response = %s, want none", w.Body.String())
+	}
+	if _, ok := e.Values["regions"]; ok || e.Values["note"] != "x" || len(e.MultiValues["regions"]) != 2 {
+		t.Errorf("values = %v, multi = %v", e.Values, e.MultiValues)
+	}
+	if _, err := b.adapter.OpenModal(t.Context(), e.TriggerID, &card.Modal{}, ""); err == nil {
+		t.Error("OpenModal claims to open a dialog after the button was answered")
+	}
+}
+
+func TestAutoSubmitActionsComeInOrder(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got []string
+	b.chat.OnAction("", func(_ context.Context, e *chat.ActionEvent) error {
+		got = append(got, e.ActionID+"="+e.Value)
+		return nil
+	})
+	b.mustServe(b.activity(invokeActivity("adaptiveCard/action", map[string]any{"action": map[string]any{"data": map[string]any{
+		"actionId": AutoSubmitActionID, "d": "4", "b": "2%2C5,3", "a": "1", "c": "3", multiInputsKey: []any{"b"}}}})))
+	if want := []string{"a=1", "b=", "c=3", "d=4"}; !slices.Equal(got, want) {
+		t.Errorf("actions %q, want %q", got, want)
+	}
+}
+
+func TestCardHasASummary(t *testing.T) {
+	b := newTestBot(t, Config{})
+	c := &card.Card{Title: "Order 7", Children: []card.Child{card.Text{Content: "Shipped"}}}
+	if _, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.api.all()[0].Body["summary"]; got != "Order 7\n\nShipped" {
+		t.Errorf("summary = %q, want the card's text for notifications", got)
+	}
+}
+
+func TestTokenWaiterGivesUpWithItsContext(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.adapter.tokens.lock <- struct{}{} // another caller is getting a token
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := b.adapter.tokens.token(ctx, "scope"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want the context's", err)
+	}
+}
+
 // testBot is a Chat with a Teams adapter, a fake Bot Connector and a fake
 // Entra token endpoint, all on one test server.
 type testBot struct {
@@ -430,6 +735,8 @@ type testBot struct {
 	adapter *Adapter
 	api     *fakeTeams
 	key     *rsa.PrivateKey
+	state   chat.StateStore
+	async   bool // run the Chat's tasks in goroutines
 }
 
 const testAppID = "00000000-0000-0000-0000-000000000abc"
@@ -452,22 +759,67 @@ func newTestBot(t *testing.T, cfg Config) *testBot {
 		OpenIDMetadataURL: api.srv.URL + "/v1/.well-known/openidconfiguration",
 		TokenIssuer:       "https://api.botframework.com",
 	}
-	cfg.DialogOpenTimeout = 2 * time.Second
+	if cfg.DialogOpenTimeout == 0 {
+		cfg.DialogOpenTimeout = 2 * time.Second
+	}
 	a := New(cfg)
+	b := &testBot{t: t, adapter: a, api: api, key: key, state: memory.New()}
+	var tasks sync.WaitGroup
+	t.Cleanup(tasks.Wait)
 	c, err := chat.New(t.Context(), chat.Config{
 		UserName: "Bot",
 		Adapters: []chat.Adapter{a},
-		State:    memory.New(),
-		Go:       func(task func()) { task() },
-		Logger:   slog.New(slog.DiscardHandler),
-		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
+		State:    b.state,
+		Go: func(task func()) {
+			if b.async {
+				tasks.Go(task)
+			} else {
+				task()
+			}
+		},
+		Logger:  slog.New(slog.DiscardHandler),
+		OnError: func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Shutdown(context.Background()) })
-	return &testBot{t: t, chat: c, adapter: a, api: api, key: key}
+	b.chat = c
+	return b
 }
+
+// fakeClock makes the adapter read the returned clock, which sleeping moves
+// on.
+func (b *testBot) fakeClock() *time.Time {
+	clock := time.Unix(1_700_000_000, 0)
+	b.adapter.now = func() time.Time { return clock }
+	b.adapter.sleep = func(ctx context.Context, d time.Duration) error {
+		clock = clock.Add(max(d, 0))
+		return ctx.Err()
+	}
+	return &clock
+}
+
+// personalThread is a one-to-one chat with the bot.
+func (b *testBot) personalThread() string {
+	return ThreadID{ConversationID: "a:personal", ServiceURL: b.api.srv.URL, ConversationType: Personal}.String()
+}
+
+// textEvery yields texts, moving clock on by d after each.
+func textEvery(clock *time.Time, d time.Duration, texts ...string) iter.Seq2[chat.StreamChunk, error] {
+	return func(yield func(chat.StreamChunk, error) bool) {
+		for _, s := range texts {
+			if !yield(chat.TextChunk(s), nil) {
+				return
+			}
+			*clock = clock.Add(d)
+		}
+	}
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func (b *testBot) claims(extra claims) claims {
 	c := claims{
@@ -553,6 +905,10 @@ func signToken(key *rsa.PrivateKey, kid string, c claims) string {
 // and a Bot Connector that records activities.
 type fakeTeams struct {
 	srv *httptest.Server
+	// fail, if set, answers a connector call itself when it returns true.
+	fail func(w http.ResponseWriter, c connectorCall) bool
+	// keysDown makes the signing keys unavailable.
+	keysDown bool
 
 	mu    sync.Mutex
 	calls []connectorCall
@@ -573,6 +929,9 @@ func newFakeTeams(t *testing.T, pub *rsa.PublicKey) *fakeTeams {
 	}}})
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/v1/.well-known/keys" && f.keysDown:
+			http.Error(w, "down", http.StatusBadGateway)
+			return
 		case r.URL.Path == "/v1/.well-known/keys":
 			w.Write(jwks)
 			return
@@ -589,10 +948,14 @@ func newFakeTeams(t *testing.T, pub *rsa.PublicKey) *fakeTeams {
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
 		f.mu.Lock()
-		f.calls = append(f.calls, connectorCall{Method: r.Method, Path: r.URL.Path, Auth: r.Header.Get("Authorization"), Body: body})
+		call := connectorCall{Method: r.Method, Path: r.URL.Path, Auth: r.Header.Get("Authorization"), Body: body}
+		f.calls = append(f.calls, call)
 		f.next++
-		id := "act-" + string(rune('0'+f.next))
+		id := "act-" + strconv.Itoa(f.next)
 		f.mu.Unlock()
+		if f.fail != nil && f.fail(w, call) {
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"id":"` + id + `"}`))
 	}))
