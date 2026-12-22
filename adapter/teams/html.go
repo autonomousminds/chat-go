@@ -121,10 +121,10 @@ func (c *htmlConverter) end(kind, rest string) {
 		c.codeBlock(content)
 	case kind == kindCode:
 		c.write(strings.TrimSuffix(markdown.String(&markdown.InlineCode{Value: content}), "\n"))
-	case kind == kindAt:
-		c.write("@" + content)
 	case isBlock(content):
 		c.write(content)
+	case kind == kindAt:
+		c.write("@" + content)
 	case kind == kindLink:
 		c.link(content, e.href)
 	default:
@@ -170,7 +170,9 @@ func (c *htmlConverter) format(content, marker, rest string) {
 		after = firstRune(rest)
 	}
 	parent := &c.open[len(c.open)-1]
-	if last, _ := utf8.DecodeLastRuneInString(core); leading == "" && parent.marked == marker && (isWord(last) || !isWord(after)) {
+	first, _ := utf8.DecodeRuneInString(core)
+	last, _ := utf8.DecodeLastRuneInString(core)
+	if leading == "" && parent.marked == marker && isWord(first) && (isWord(last) || !isWord(after)) {
 		// It goes on from text of the same format.
 		parent.text = parent.text[:len(parent.text)-len(marker)]
 		c.write(core + marker)
@@ -182,12 +184,11 @@ func (c *htmlConverter) format(content, marker, rest string) {
 	if marker == kindItalic && (isWord(before) || isWord(after)) {
 		written = "*" // "_" does nothing inside a word
 	}
-	inner := core
 	if written[0] == '*' {
-		inner = strings.Trim(core, "*") // markers next to each other count as one
+		// Markers next to each other count as one.
+		first, _ = utf8.DecodeRuneInString(strings.TrimLeft(core, "*"))
+		last, _ = utf8.DecodeLastRuneInString(strings.TrimRight(core, "*"))
 	}
-	first, _ := utf8.DecodeRuneInString(inner)
-	last, _ := utf8.DecodeLastRuneInString(inner)
 	if before == rune(written[0]) || isWord(before) && !isWord(first) || isWord(after) && !isWord(last) {
 		c.write(content)
 		return
@@ -287,7 +288,7 @@ func firstRune(html string) rune {
 }
 
 // isBlock reports whether Markdown holds more than one paragraph's text.
-func isBlock(s string) bool { return strings.Contains(s, "\n\n") || strings.Contains(s, "```") }
+func isBlock(s string) bool { return strings.Contains(s, "```") || blankLine.MatchString(s) }
 
 // isWord reports whether r is neither white space nor punctuation, nor the
 // 0 of an end of the text.
@@ -311,6 +312,7 @@ var (
 	// outerSpace splits text from the white space around it.
 	outerSpace    = regexp.MustCompile(`(?s)^((?:\s|\x{a0}|&nbsp;)*)(.*?)((?:\s|\x{a0}|&nbsp;)*)$`)
 	hrefAttribute = regexp.MustCompile(`(?i)\shref=(?:"([^"]*)"|'([^']*)')`)
+	blankLine     = regexp.MustCompile(`\n\s*\n`)
 	// paragraphGap is what separates the end of a paragraph from the text of
 	// the next.
 	paragraphGap = regexp.MustCompile(`(?i)^\s*<p(?:\s[^>]*)?>`)
