@@ -249,7 +249,11 @@ func styledMarkdown(spans []RichText, style int, before, after rune) string {
 		if m == "*" && !isLetter(prev) && !isLetter(inside) {
 			m = "_" // a "*" could join the markers of bold text beside it
 		}
-		b.WriteString(m + styledMarkdown(core, style+1, prev, inside) + m)
+		text := styledMarkdown(core, style+1, prev, inside)
+		if isLetter(prev) && strings.HasPrefix(text, "~") || isLetter(inside) && strings.HasSuffix(text, "~") {
+			m = "" // "a**~~b~~**" is not bold, and would show the markers
+		}
+		b.WriteString(m + text + m)
 		b.WriteString(styledMarkdown(trail, style+1, '*', next))
 	}
 	return b.String()
@@ -327,11 +331,26 @@ func splitEnd(core []RichText, after rune) (rest, trail []RichText) {
 
 // mergeSpans joins neighbouring text spans that look the same in Markdown,
 // such as those that differ in color only: "**a****b**" is not bold.
+//
+// Neighbouring code becomes one span with the styles that all of it has,
+// since the backticks between two code spans would run together. An "!"
+// before a link is escaped: "![a](b)" is an image.
 func mergeSpans(spans []RichText) []RichText {
 	var out []RichText
 	for _, s := range spans {
 		if s.PlainText == "" && s.isText() {
 			continue
+		}
+		if n := len(out); n > 0 && s.isText() && out[n-1].isText() {
+			last := &out[n-1]
+			a, b := &last.Annotations, &s.Annotations
+			if a.Code && b.Code && s.url() == last.url() {
+				a.Bold, a.Italic, a.Strikethrough = a.Bold && b.Bold, a.Italic && b.Italic, a.Strikethrough && b.Strikethrough
+				s.Annotations = *a
+			}
+			if s.url() != "" && last.url() == "" && !a.Code && strings.HasSuffix(last.PlainText, "!") && !strings.HasSuffix(last.PlainText, `\!`) {
+				last.PlainText = strings.TrimSuffix(last.PlainText, "!") + `\!`
+			}
 		}
 		if n := len(out); n > 0 && s.isText() && out[n-1].isText() && s.style() == out[n-1].style() && s.url() == out[n-1].url() {
 			out[n-1].PlainText += s.PlainText
@@ -400,13 +419,17 @@ func (s *RichText) url() string {
 	return s.Href
 }
 
-// codeSpan writes text as inline code, between two backticks when it holds
-// one itself.
+// codeSpan writes text as inline code, between more backticks than it holds
+// in a row itself.
 func codeSpan(text string) string {
-	if strings.Contains(text, "`") {
-		return "`` " + text + " ``"
+	fence := "`"
+	for strings.Contains(text, fence) {
+		fence += "`"
 	}
-	return "`" + text + "`"
+	if len(fence) > 1 {
+		text = " " + text + " "
+	}
+	return fence + text + fence
 }
 
 // isPunctuation reports whether Markdown takes r for punctuation.

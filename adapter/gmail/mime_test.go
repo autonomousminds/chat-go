@@ -121,6 +121,8 @@ func TestHTMLBodies(t *testing.T) {
 		{"preformatted", "<pre>a\n  b</pre>  c  <b> d</b>", "a\n  b\n\nc d"},
 		{"mail link", `<a href="mailto:a@example.com">a@example.com</a>`, "a@example.com"},
 		{"spaces in a link", "<a href='https://x.dev'>\n <b>docs</b>\n</a>, <a href='https://x.dev'> https://x.dev </a>.", "docs [https://x.dev], https://x.dev ."},
+		{"link around a block or an image", "<a href=https://x.dev><div>Go</div></a><p><a href=https://y.dev><img src=a></a></p><ul><li><a href=https://z.dev></a></ul>", "Go\n[https://x.dev]\n\n[https://y.dev]\n\n * [https://z.dev]"},
+		{"line break written as an end tag", "a</br>b", "a\nb"},
 		{"unmatched end tags", strings.Repeat("<b>", 10) + "a</i></p>b", "ab"},
 		{"self-closing tags", `one<p/>two<script/>alert(1)</script><br/><a href=https://x.dev/>docs</a>` + strings.Repeat("<o:p/>", 300) + ".", "one\n\ntwo\ndocs [https://x.dev/]."},
 		{"centred blocks", "<center>a</center><center>b</center><main>c</main>d", "a\nb\nc\nd"},
@@ -188,6 +190,8 @@ func TestCharactersSplitOverEncodedWords(t *testing.T) {
 		}
 	}
 	for in, want := range map[string]string{
+		"=?utf-8?B?SGVsbG8?=":                "Hello", // no padding
+		"Re: =?utf-8?Q?50%=?= off":           "Re: 50%= off",
 		"=?gb2312?B?!!?= =?gb2312?B?57rD?=":  "=?gb2312?B?!!?= 绾\uFFFD",
 		"=?utf-8?Q?a?= b =?utf-8?Q?c?=":      "a b c",
 		"=?utf-8?Q?a\u00a0b?= =?utf-8?Q?c?=": "a\u00a0bc",

@@ -16,18 +16,20 @@ import (
 const maxCommentLength = 1900
 
 var (
-	quotePrefix    = regexp.MustCompile(`^(?:[\t ]*>[\t ]?)+`)
-	quoteMarker    = regexp.MustCompile(`^[\t ]*>[\t ]?`)
-	indentedCode   = regexp.MustCompile(`^(?: {4}| {0,3}\t)`)
-	headingLine    = regexp.MustCompile(`^#{1,6}\s+(.+)$`)
-	boldOrCode     = regexp.MustCompile("`[^`]*`|\\*\\*((?:[^*`]|`[^`]*`)+)\\*\\*")
+	quotePrefix  = regexp.MustCompile(`^(?:[\t ]*>[\t ]?)+`)
+	quoteMarker  = regexp.MustCompile(`^[\t ]*>[\t ]?`)
+	indentedCode = regexp.MustCompile(`^(?: {4}| {0,3}\t)`)
+	headingLine  = regexp.MustCompile(`^#{1,6}\s+(.+)$`)
+	// boldOrCode matches bold text, which may hold italic, and what its
+	// markers have no meaning in: an escape and inline code.
+	boldOrCode     = regexp.MustCompile("\\\\.|`[^`]*`|\\*\\*(?:\\\\.|`[^`]*`|\\*[^*`]+\\*|[^*`\\\\])+\\*\\*")
 	thematicBreak  = regexp.MustCompile(`^[\t ]*(?:(?:-[\t ]*){3,}|(?:\*[\t ]*){3,}|(?:_[\t ]*){3,})$`)
 	listMarker     = regexp.MustCompile(`^(?:[-*+]|\d+\.)\s+`)
 	tableSeparator = regexp.MustCompile(`^\|[-:| ]+$`)
 	tableRow       = regexp.MustCompile(`^\|(.+)\|$`)
 	// fenceOpen is the first line of a code block, after the markers of the
-	// quote or list item it is in.
-	fenceOpen = regexp.MustCompile("^([\\t >]*(?:(?:[-*+]|\\d+\\.)[\\t ]+)?)(?:(`{3,})[^`]*|(~{3,}).*)$")
+	// quotes and list items it is in.
+	fenceOpen = regexp.MustCompile("^((?:[\\t >]|(?:[-*+]|\\d+[.)])[\\t ]+)*)(?:(`{3,})[^`]*|(~{3,}).*)$")
 )
 
 // flattenMarkdown reduces Markdown to the inline Markdown Notion comments
@@ -46,6 +48,7 @@ func flatten(md string, written bool) string {
 	// A line indented like code is code after a blank line or other code,
 	// unless it goes on a list item.
 	inList, codeCanStart := false, true
+	rows := 0 // how many lines of a table end here
 	for i := 0; i < len(lines); i++ {
 		blank := strings.TrimSpace(lines[i]) == ""
 		if !inList && codeCanStart && !blank && indentedCode.MatchString(lines[i]) {
@@ -69,6 +72,14 @@ func flatten(md string, written bool) string {
 		}
 		if written && i < len(lines)-1 {
 			line = withoutHardBreak(line)
+		}
+		if rows++; !strings.HasPrefix(strings.TrimLeft(line, "\t "), "|") {
+			rows = 0
+		}
+		// The second line only separates the header: a later one that looks
+		// like it holds cells of dashes.
+		if rows <= 2 && tableSeparator.MatchString(strings.TrimLeft(line, "\t ")) {
+			line = ""
 		}
 		out = append(out, flattenLine(line))
 	}
@@ -100,9 +111,6 @@ func flattenLine(line string) string {
 			return strings.TrimSuffix(strings.TrimPrefix(s, "**"), "**")
 		}) + "**"
 	}
-	if tableSeparator.MatchString(line) {
-		return ""
-	}
 	if m := tableRow.FindStringSubmatch(line); m != nil {
 		// A "|" inside a cell is written "\|".
 		const pipe = "\x00"
@@ -123,16 +131,18 @@ func flattenLine(line string) string {
 func codeBlock(lines []string, prefix, fence string) (code string, read int) {
 	var body []string
 	quotes := strings.Count(prefix, ">")
+	// Of a list item in the innermost quote, or of one outside any.
+	indentation := len(strings.TrimPrefix(prefix[strings.LastIndexByte(prefix, '>')+1:], " "))
+	if quotes == 0 {
+		indentation = len(prefix)
+	}
 	for _, line := range lines {
 		read++
-		if quotes > 0 {
-			// Any further ">" is the code's.
-			for range quotes {
-				line = line[len(quoteMarker.FindString(line)):]
-			}
-		} else if indent := len(line) - len(strings.TrimLeft(line, "\t ")); indent > 0 {
-			line = line[min(indent, len(prefix)):]
+		for range quotes { // any further ">" is the code's
+			line = line[len(quoteMarker.FindString(line)):]
 		}
+		indent := len(line) - len(strings.TrimLeft(line, "\t "))
+		line = line[min(indent, indentation):]
 		if end := strings.Trim(line, "\t "); strings.HasPrefix(end, fence) && strings.Trim(end, fence[:1]) == "" {
 			break
 		}

@@ -730,17 +730,22 @@ func TestFlattenMarkdown(t *testing.T) {
 		"- a\n\n    # b\n\nc\n\n    # d":     "a\n\n**b**\n\nc\n\n    # d",
 		"use ```x``` here":                   "use ```x``` here",
 
-		"## **Title**":                    "**Title**",
-		"# Use **a** in `x**y**z`":        "**Use a in `x**y**z`**",
-		"> > nested":                      "nested",
-		"- a\n\n    **b**":                "a\n\n**b**",
-		"- a\n\n  | x | y |\n  |---|---|": "a\n\nx — y",
-		"> a\n>\n> b":                     "a\n\nb",
-		"| a \\| b | c |\n|---|---|":      "a | b — c",
-		"a\n\n***\n\nb":                   "a\n\n\nb",
-		"# A\r\n| x | y |\r\n":            "**A**\nx — y",
-		"- # h\n- > q\n- - a\n- > - b":    "**h**\nq\na\nb",
-		// markdown.String keeps two lists apart with an empty comment.
+		"## **Title**":                                        "**Title**",
+		"# Use **a** in `x**y**z`":                            "**Use a in `x**y**z`**",
+		"> > nested":                                          "nested",
+		"- a\n\n    **b**":                                    "a\n\n**b**",
+		"- a\n\n  | x | y |\n  |---|---|":                     "a\n\nx — y",
+		"> a\n>\n> b":                                         "a\n\nb",
+		"| a \\| b | c |\n|---|---|":                          "a | b — c",
+		"a\n\n***\n\nb":                                       "a\n\n\nb",
+		"# A\r\n| x | y |\r\n":                                "**A**\nx — y",
+		"- # h\n- > q\n- - a\n- > - b":                        "**h**\nq\na\nb",
+		"# **a *b* c** d":                                     "**a *b* c d**",
+		"# **bold *it***":                                     "**bold *it***",
+		"# **a \\* b** \\*\\*c":                               "**a \\* b \\*\\*c**",
+		"- > ```\n  > a\n  > b\n  > ```":                      "a\nb",
+		"> - ```\n>   a\n>     b\n>   ```":                    "a\n  b",
+		"| a | b |\n|---|---|\n| 1 | 2 |\n| - | - |\n| 3 | |": "a — b\n\n1 — 2\n- — -\n3",
 	}
 	for in, want := range tests {
 		if got := flattenMarkdown(in); got != want {
@@ -1035,6 +1040,10 @@ func TestRichTextMarkdownIsParsed(t *testing.T) {
 		{"brackets over two lines of a link", []RichText{{PlainText: "a [b\nc] d", Href: "https://e.com"}}, "[a \\[b](https://e.com)\n[c\\] d](https://e.com)"},
 		{"typed backticks in a link", []RichText{{PlainText: "`a[0]`", Href: "https://e.com"}}, "[\\`a\\[0\\]\\`](https://e.com)"},
 		{"typed Markdown in a link", []RichText{{PlainText: "*a_b_* &nbsp; <b> ~~c~~", Href: "https://e.com"}}, "[\\*a\\_b\\_\\* \\&nbsp; \\<b> \\~\\~c\\~\\~](https://e.com)"},
+		{"backticks in code", []RichText{{PlainText: "```", Annotations: code}}, "```` ``` ````"},
+		{"code that is partly bold", []RichText{{PlainText: "a", Annotations: code}, {PlainText: "b", Annotations: Annotations{Bold: true, Code: true}}, {PlainText: "c"}}, "`ab`c"},
+		{"bold strikethrough beside a letter", []RichText{{PlainText: "a", Annotations: Annotations{Bold: true, Strikethrough: true}}, {PlainText: "b"}}, "~~a~~b"},
+		{"an exclamation mark before a link", []RichText{{PlainText: "Look!"}, {PlainText: "docs", Href: "https://e.com"}}, "Look\\![docs](https://e.com)"},
 		{"parenthesis in a link", []RichText{{PlainText: "x", Href: "https://e.com/a)b"}}, "[x](<https://e.com/a)b>)"},
 	}
 	for _, tt := range tests {

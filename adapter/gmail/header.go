@@ -344,7 +344,8 @@ func decodeWords(s string) string {
 }
 
 // joinWords joins neighbouring encoded words of one charset, since some
-// mailers cut a text between the bytes of a character.
+// mailers cut a text between the bytes of a character. It also mends words
+// that package mime refuses, such as base64 without its padding.
 func joinWords(s string) string {
 	return wordRun.ReplaceAllStringFunc(s, func(run string) string {
 		var out []string
@@ -379,8 +380,8 @@ func joinWords(s string) string {
 
 var (
 	encodedWord = regexp.MustCompile(`=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=`)
-	// wordRun matches encoded words with only white space between them.
-	wordRun     = regexp.MustCompile(encodedWord.String() + `(?:\s+` + encodedWord.String() + `)+`)
+	// wordRun matches encoded words with only white space between them, or one.
+	wordRun     = regexp.MustCompile(encodedWord.String() + `(?:\s+` + encodedWord.String() + `)*`)
 	lineBreaks  = regexp.MustCompile(`[\r\n\x00]+`)
 	wordDecoder = mime.WordDecoder{CharsetReader: func(charset string, r io.Reader) (io.Reader, error) {
 		data, err := io.ReadAll(r)
