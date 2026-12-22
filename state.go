@@ -112,7 +112,8 @@ type Lock struct {
 
 // A QueueEntry is a message waiting for a thread's handler to finish.
 type QueueEntry struct {
-	Message    *Message
+	Message *Message
+	// EnqueuedAt is the Unix epoch for a message that was put back.
 	EnqueuedAt time.Time
 	ExpiresAt  time.Time
 }
