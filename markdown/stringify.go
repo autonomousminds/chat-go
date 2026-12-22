@@ -249,7 +249,7 @@ func (w *Writer) joinEmphasis(nodes []Node) []Node {
 }
 
 // codeMeets reports whether a ends and b starts in inline code. Without the
-// markers between them the two would read as one, as in "`a``b`".
+// markers between them the two would read as one, as in "`a“b`".
 func codeMeets(a, b Node) bool {
 	end, start := Children(a), Children(b)
 	if len(end) == 0 || len(start) == 0 {
