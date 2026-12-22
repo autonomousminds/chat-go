@@ -51,6 +51,8 @@ func flatten(md string, written bool) string {
 	rows := 0 // how many lines of a table end here
 	for i := 0; i < len(lines); i++ {
 		blank := strings.TrimSpace(lines[i]) == ""
+		before := rows
+		rows = 0
 		if !inList && codeCanStart && !blank && indentedCode.MatchString(lines[i]) {
 			out = append(out, escapeCode(lines[i]))
 			continue
@@ -73,8 +75,8 @@ func flatten(md string, written bool) string {
 		if written && i < len(lines)-1 {
 			line = withoutHardBreak(line)
 		}
-		if rows++; !strings.HasPrefix(strings.TrimLeft(line, "\t "), "|") {
-			rows = 0
+		if strings.HasPrefix(strings.TrimLeft(line, "\t "), "|") {
+			rows = before + 1
 		}
 		// The second line only separates the header: a later one that looks
 		// like it holds cells of dashes.

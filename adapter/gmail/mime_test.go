@@ -189,6 +189,13 @@ func TestCharactersSplitOverEncodedWords(t *testing.T) {
 			t.Errorf("%q: from %q, to %q, subject %q", words, e.From.Name, e.To[0].Name, e.Subject)
 		}
 	}
+	for _, address := range []string{"=?UTF-8?Q?tag?=@example.org", "=?UTF-8?Q?tag?=x@example.org"} {
+		for _, from := range []string{address, "Ann <" + address + ">", "Smith, Ann <" + address + ">"} {
+			if e := mustParse(t, "From: "+from, "", "hi"); e.From == nil || e.From.Address != address {
+				t.Errorf("From %q: %+v", from, e.From)
+			}
+		}
+	}
 	for in, want := range map[string]string{
 		"=?utf-8?B?SGVsbG8?=":                "Hello", // no padding
 		"Re: =?utf-8?Q?50%=?= off":           "Re: 50%= off",

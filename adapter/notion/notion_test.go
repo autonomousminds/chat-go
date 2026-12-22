@@ -745,6 +745,7 @@ func TestFlattenMarkdown(t *testing.T) {
 		"# **a \\* b** \\*\\*c":            "**a \\* b \\*\\*c**",
 		"- > ```\n  > a\n  > b\n  > ```":   "a\nb",
 		"> - ```\n>   a\n>     b\n>   ```": "a\n  b",
+		"|a|b|\n|-|-|\n***\n|c|d|\n|-|-|":  "a — b\n\nc — d",
 		"|a|b|\n|-|-|\n|1|2|\n|-|-|\n|3||": "a — b\n\n1 — 2\n- — -\n3",
 	}
 	for in, want := range tests {
@@ -1042,6 +1043,7 @@ func TestRichTextMarkdownIsParsed(t *testing.T) {
 		{"typed Markdown in a link", []RichText{{PlainText: "*a_b_* &nbsp; <b> ~~c~~", Href: "https://e.com"}}, "[\\*a\\_b\\_\\* \\&nbsp; \\<b> \\~\\~c\\~\\~](https://e.com)"},
 		{"backticks in code", []RichText{{PlainText: "```", Annotations: code}}, "```` ``` ````"},
 		{"code that is partly bold", []RichText{{PlainText: "a", Annotations: code}, {PlainText: "b", Annotations: Annotations{Bold: true, Code: true}}, {PlainText: "c"}}, "`ab`c"},
+		{"code in two styles on two lines", []RichText{{PlainText: "a\n", Annotations: Annotations{Bold: true, Code: true}}, {PlainText: "b", Annotations: code}}, "**`a`**\n`b`"},
 		{"bold strikethrough beside a letter", []RichText{{PlainText: "a", Annotations: Annotations{Bold: true, Strikethrough: true}}, {PlainText: "b"}}, "~~a~~b"},
 		{"an exclamation mark before a link", []RichText{{PlainText: "Look!"}, {PlainText: "docs", Href: "https://e.com"}}, "Look\\![docs](https://e.com)"},
 		{"parenthesis in a link", []RichText{{PlainText: "x", Href: "https://e.com/a)b"}}, "[x](<https://e.com/a)b>)"},
