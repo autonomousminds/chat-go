@@ -8,7 +8,10 @@
 // ```, a ``` inside an inline code span and a ``` on a blockquote line.
 package codefence
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 const fence = "```"
 
@@ -31,12 +34,12 @@ func Normalize(text string, convertText func(string) string) string {
 	textStart, cursor := 0, 0
 	movedToOwnLine := false
 	flushText := func(end int) {
-		segment := text[textStart:end]
+		segment := convertText(text[textStart:end])
 		if movedToOwnLine {
 			segment = escapeLeadingBlockMarker(segment)
 			movedToOwnLine = false
 		}
-		out.WriteString(convertText(segment))
+		out.WriteString(segment)
 	}
 
 	for cursor < len(text) {
@@ -117,6 +120,22 @@ func MapText(text string, prose, code func(string) string) string {
 	out.WriteString(prose(text[start:]))
 	return out.String()
 }
+
+// MapURLs returns text with url applied to each web address in it, without
+// the punctuation or markers after it, and rest to what is between them.
+func MapURLs(text string, url, rest func(string) string) string {
+	var out strings.Builder
+	done := 0
+	for _, loc := range webURL.FindAllStringIndex(text, -1) {
+		out.WriteString(rest(text[done:loc[0]]))
+		out.WriteString(url(text[loc[0]:loc[1]]))
+		done = loc[1]
+	}
+	out.WriteString(rest(text[done:]))
+	return out.String()
+}
+
+var webURL = regexp.MustCompile(`https?://[^\s<>|]*[^\s<>|*_~.,;:!?'")]`)
 
 // EscapeBackslashes escapes the backslashes of text without code that
 // Markdown would drop: those before a punctuation character or at the end of

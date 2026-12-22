@@ -159,18 +159,16 @@ func TestCardAutoSubmit(t *testing.T) {
 }
 
 func TestCardSelectCannotUseAButtonsKey(t *testing.T) {
-	button := card.Actions{card.Button{ID: "send", Label: "Send", Value: "1"}}
+	plain, valued := card.Button{ID: "send", Label: "Send"}, card.Button{ID: "send", Label: "Send", Value: "1"}
 	for _, tc := range []struct {
 		id      string
-		button  bool
+		button  card.Button
 		refused bool
-	}{{"value", true, true}, {"actionId", false, true}, {"value", false, false}, {"risk", true, false}} {
-		children := []card.Child{card.Section{card.Actions{card.Select{ID: tc.id, Options: []card.Option{{Label: "A", Value: "a"}}}}}}
-		if tc.button {
-			children = append(children, button)
-		}
+	}{{"value", valued, true}, {"value", plain, false}, {"actionId", plain, true}, {"risk", valued, false}} {
+		menu := card.MultiSelect{ID: tc.id, Options: []card.Option{{Label: "A", Value: "a"}}}
+		children := []card.Child{card.Section{card.Actions{menu}}, card.Actions{tc.button}}
 		if _, err := CardToAdaptiveCard(&card.Card{Children: children}, nil); (err != nil) != tc.refused {
-			t.Errorf("select %q, with a button %v: error %v", tc.id, tc.button, err)
+			t.Errorf("select %q beside a button with the value %q: error %v", tc.id, tc.button.Value, err)
 		}
 	}
 }

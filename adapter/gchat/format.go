@@ -41,28 +41,23 @@ func ToMarkdown(text string) string {
 // doubleMarkers doubles the markers of *bold* and ~strike~ in text and
 // escapes the backslashes and entities that Markdown would read, except in
 // inline code and in the fences that Normalize leaves alone, those in a quote.
-// The markers in a URL are part of it.
+// Nothing in a URL is changed.
 func doubleMarkers(text string) string {
 	mask := func(s string) string { return strings.Repeat("x", len(s)) }
 	same := func(s string) string { return s }
-	text = codefence.MapText(text, func(s string) string {
+	escape := func(s string) string {
 		return entity.ReplaceAllString(codefence.EscapeBackslashes(s), `\$0`)
-	}, same)
-	masked := codefence.MapText(text, func(s string) string {
-		return webURL.ReplaceAllStringFunc(s, mask)
-	}, mask)
+	}
+	text = codefence.MapText(text, func(s string) string { return codefence.MapURLs(s, same, escape) }, same)
+	masked := codefence.MapText(text, func(s string) string { return codefence.MapURLs(s, mask, same) }, mask)
 	markers := map[int]bool{}
 	emphasis.Find(masked, '*', `_*\`, "_*", markers)
 	emphasis.Find(masked, '~', "~", "~", markers)
 	return emphasis.Double(text, markers)
 }
 
-var (
-	// entity matches what Markdown reads as a character reference.
-	entity = regexp.MustCompile(`&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);`)
-	// webURL matches a URL without the punctuation or markers after it.
-	webURL = regexp.MustCompile(`https?://[^\s<>|]*[^\s<>|*_~.,;:!?'")]`)
-)
+// entity matches what Markdown reads as a character reference.
+var entity = regexp.MustCompile(`&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);`)
 
 // RenderMarkdown renders a Markdown tree as Google Chat text.
 func RenderMarkdown(root *markdown.Root) string {

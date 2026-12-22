@@ -215,9 +215,10 @@ func (c *htmlConverter) text(html string) {
 		return
 	}
 	s := codefence.MapText(html, func(s string) string {
-		s = codefence.EscapeBackslashes(s)
-		// "&amp;lt;" is the text "&lt;", which Markdown would decode again.
-		s = escapedEntity.ReplaceAllString(s, `\&amp;$1`)
+		s = codefence.MapURLs(s, func(url string) string { return url }, func(s string) string {
+			// "&amp;lt;" is the text "&lt;", which Markdown would decode again.
+			return escapedEntity.ReplaceAllString(codefence.EscapeBackslashes(s), `\&amp;$1`)
+		})
 		return decodeEntities(s, false)
 	}, func(s string) string { return decodeEntities(s, false) })
 	if c.inside(kindLink) {
