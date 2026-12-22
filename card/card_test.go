@@ -101,7 +101,7 @@ func TestCardJSONRoundTrip(t *testing.T) {
 
 func TestUnknownElementsAreDropped(t *testing.T) {
 	var c card.Card
-	err := json.Unmarshal([]byte(`{"type":"card","children":[{"type":"hologram"},{"type":"text","content":"kept"}]}`), &c)
+	err := json.Unmarshal([]byte(`{"type":"card","children":[{"type":"hologram"},{"type":"hologram","id":7,"label":{"en":"x"},"options":"all"},{"type":"text","content":"kept"}]}`), &c)
 	if err != nil {
 		t.Fatal(err)
 	}

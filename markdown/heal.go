@@ -30,6 +30,10 @@ func heal(s string, partial bool) string {
 	head, tail := s[:end.start], s[end.start:]
 	above := tail[:strings.LastIndexByte(tail, '\n')+1]
 	if partial {
+		if isRule(tail[len(above):]) {
+			// More often the start of bold italic text than a rule.
+			return head + above
+		}
 		tail = closeLinks(tail)
 	}
 	var underline string
@@ -174,6 +178,13 @@ func startsUnderline(line string) bool {
 	return false
 }
 
+// isRule reports whether line holds only "*" or "_" and enough of them for a
+// rule.
+func isRule(line string) bool {
+	line = strings.TrimSpace(line)
+	return len(line) >= 3 && (line[0] == '*' || line[0] == '_') && runLen(line, 0) == len(line)
+}
+
 // indentation returns the column at which the text of line starts, after the
 // markers of block quotes.
 func indentation(line string) int {
@@ -204,6 +215,7 @@ type openFence struct {
 	marker string // the characters that opened it
 	prefix string // what its closing line needs in front to stay in its containers
 	quotes int    // the block quotes around it
+	column int    // where the text of the list item it starts begins
 }
 
 func fenceIn(line string, c containers) (openFence, bool) {
@@ -221,7 +233,11 @@ func fenceIn(line string, c containers) (openFence, bool) {
 		}
 		return ' '
 	}, line[:c.width])
-	return openFence{marker: text[:n], prefix: prefix, quotes: c.quotes}, true
+	f := openFence{marker: text[:n], prefix: prefix, quotes: c.quotes}
+	if c.item {
+		f.column = columns(prefix[strings.LastIndexByte(prefix, '>')+1:])
+	}
+	return f, true
 }
 
 func (f openFence) closedBy(line string) bool {
@@ -233,10 +249,12 @@ func (f openFence) closedBy(line string) bool {
 	return len(text) >= len(f.marker) && strings.Trim(text, f.marker[:1]) == ""
 }
 
-// holds reports whether line is still inside the block quotes around f.
+// holds reports whether line is still inside the block quotes and the list
+// item around f.
 func (f openFence) holds(line string) bool {
-	_, ok := f.inside(line)
-	return ok
+	text, ok := f.inside(line)
+	code := strings.TrimLeft(text, " \t")
+	return ok && (strings.TrimSpace(code) == "" || columns(text[:len(text)-len(code)]) >= f.column)
 }
 
 // inside returns line without the markers of the block quotes around f, and
@@ -450,8 +468,8 @@ func closeInline(s string, partial bool) string {
 		in.scan(body)
 	}
 	for m := in.open; m != nil; m = m.below {
-		if strings.Trim(body[m.end:], " \t\n*_~`") == "" {
-			continue // nothing to emphasise
+		if m.literal || strings.Trim(body[m.end:], " \t\n*_~`") == "" {
+			continue // nothing to close, or to emphasise
 		}
 		if m.char == '~' && strings.Contains(closers, "~") {
 			continue // a "~~" closes the last one only
@@ -547,7 +565,7 @@ func (in *inlineScanner) firstOpen() int {
 	if in.inCode {
 		first = in.pos
 	}
-	if in.open != nil && (first < 0 || in.open.first < first) {
+	if in.open != nil && in.open.first >= 0 && (first < 0 || in.open.first < first) {
 		first = in.open.first
 	}
 	if len(in.brackets) > 0 && (first < 0 || in.brackets[0].at < first) {
@@ -625,15 +643,24 @@ type marker struct {
 	at    int     // where the run begins
 	end   int     // where the text after it begins
 	below *marker // the one open before it, if any
-	first int     // where the first open marker begins
-	count int     // how many are open, with this one
+	first int     // where the first open marker begins, or -1
+	count int     // how many are on the stack, with this one
+	// literal marks a run that was meant to open but cannot, as the first one
+	// of "a**(b)**c". It is kept so that its partner is not taken for an
+	// opening marker.
+	literal bool
+	// closes is whether the run could have closed emphasis too.
+	closes bool
 }
 
 // push returns m on top of the markers in open.
 func (m marker) push(open *marker) *marker {
-	m.below, m.first, m.count = open, m.at, 1
+	m.below, m.first, m.count = open, -1, 1
 	if open != nil {
 		m.first, m.count = open.first, open.count+1
+	}
+	if m.first < 0 && !m.literal {
+		m.first = m.at
 	}
 	return &m
 }
@@ -658,8 +685,9 @@ func delimit(open *marker, s string, i, n int) *marker {
 		canClose = right && (!left || isPunct(after))
 	}
 
+	unused := n
 	for m := open; m != nil && canClose && n > 0; m = m.below {
-		if m.char != char {
+		if m.char != char || m.literal || !pairs(m, unused, canOpen, i+unused == len(s)) {
 			continue
 		}
 		used := min(m.n, n)
@@ -671,15 +699,39 @@ func delimit(open *marker, s string, i, n int) *marker {
 			open = &rest
 		}
 	}
+	if n == unused && !unicode.IsSpace(before) && !unicode.In(before, unicode.Ps, unicode.Pi) {
+		// This run looks like the end of an emphasis. If it or its partner
+		// cannot be one by the rules, as in "**a:**b" and "a**(b)**", both are
+		// text, and nothing is left open.
+		for m := open; m != nil; m = m.below {
+			if m.char == char && m.end-m.at == n && (m.literal && canClose || !right) {
+				return m.below
+			}
+		}
+	}
+	literal := right && !left && !unicode.IsSpace(after)
+	if char == '*' && n == 1 && isWordRune(before) && isWordRune(after) {
+		literal = true // more often a multiplication than emphasis
+	}
 	switch {
-	case !canOpen || n == 0 || open != nil && open.count == maxBlockEmphasis:
+	case !canOpen && !literal || n == 0 || open != nil && open.count == maxBlockEmphasis:
 	case char == '~' && n != 2:
-	case char == '*' && n == 1 && isWordRune(before) && isWordRune(after):
-		// More often a multiplication than emphasis.
 	default:
-		open = marker{char: char, n: n, at: i, end: i + runLen(s, i)}.push(open)
+		open = marker{char: char, n: n, at: i, end: i + runLen(s, i), literal: literal, closes: canClose}.push(open)
 	}
 	return open
+}
+
+// pairs reports whether a run of n characters may close m. atEnd is whether
+// the run ends the text, so that more of it may come, and opens whether it
+// could open emphasis too.
+func pairs(m *marker, n int, opens, atEnd bool) bool {
+	size := m.end - m.at
+	if m.char == '~' {
+		return size == n || atEnd
+	}
+	// CommonMark's rule for a run that could be either: "*(**" is two starts.
+	return !m.closes && !opens || (size+n)%3 != 0 || size%3 == 0
 }
 
 // codeSpanLen returns the length of the inline code that starts at s[i]. Code
