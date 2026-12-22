@@ -1,10 +1,11 @@
 package notion
 
 import (
-	"context"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -19,7 +20,13 @@ func (a *Adapter) ParseRaw(raw *RawMessage) *chat.Message {
 	return a.message(&raw.Comment, t.String(), raw.Event)
 }
 
-// message makes the message of a comment in thread threadID.
+// commentMessage makes the message of a comment on page pageID.
+func (a *Adapter) commentMessage(c *Comment, pageID string) *chat.Message {
+	return a.message(c, ThreadID{PageID: pageID, DiscussionID: c.DiscussionID}.String(), nil)
+}
+
+// message makes the message of a comment in thread threadID. event is the
+// one that delivered it, or nil.
 func (a *Adapter) message(c *Comment, threadID string, event *WebhookEvent) *chat.Message {
 	plain := richTextPlain(c.RichText)
 	md := richTextMarkdown(c.RichText)
@@ -29,7 +36,7 @@ func (a *Adapter) message(c *Comment, threadID string, event *WebhookEvent) *cha
 	bot := a.BotUserID()
 	isMe := c.CreatedBy.ID != "" && c.CreatedBy.ID == bot || a.recent.has(c.ID, a.now())
 	botStatus := chat.NotBot
-	if c.CreatedBy.Type == "bot" || isMe {
+	if c.CreatedBy.Type == "bot" || isMe || event.byBot(c.CreatedBy.ID) {
 		botStatus = chat.Bot
 	}
 	fullName := c.CreatedBy.Name
@@ -82,7 +89,7 @@ func (a *Adapter) mentions(plain string, isMe bool) (mention, checked bool) {
 		return true, true
 	case MentionKeyword:
 		for _, k := range a.keywords {
-			if k.MatchString(plain) {
+			if matchesWord(k, plain) {
 				return true, true
 			}
 		}
@@ -97,8 +104,39 @@ func textMentions(text, name string) bool {
 	if name == "" {
 		return false
 	}
-	re := regexp.MustCompile(`(?i)@` + regexp.QuoteMeta(name) + `\b`)
-	return re.MatchString(text)
+	return matchesWord(regexp.MustCompile(`(?i)@`+regexp.QuoteMeta(name)), text)
+}
+
+// matchesWord reports whether re matches text without cutting a word in
+// two at either end. Unlike \b, it takes letters of every script as part of
+// a word, and a match may end in punctuation, as in "c++".
+func matchesWord(re *regexp.Regexp, text string) bool {
+	for from := 0; from < len(text); {
+		loc := re.FindStringIndex(text[from:])
+		if loc == nil {
+			return false
+		}
+		start, end := from+loc[0], from+loc[1]
+		before, _ := utf8.DecodeLastRuneInString(text[:start])
+		first, size := utf8.DecodeRuneInString(text[start:])
+		last, _ := utf8.DecodeLastRuneInString(text[:end])
+		after, _ := utf8.DecodeRuneInString(text[end:])
+		if !(isWordRune(before) && isWordRune(first)) && !(isWordRune(last) && isWordRune(after)) {
+			return true
+		}
+		from = start + size
+	}
+	return false
+}
+
+// isWordRune reports whether r is part of a word. Scripts that put no space
+// between words, or join particles to them, count as separators, so that
+// "@bot" is found in "@botさん".
+func isWordRune(r rune) bool {
+	if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar) {
+		return false
+	}
+	return r == '_' || r != utf8.RuneError && (unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r))
 }
 
 // richTextPlain is the plain text of rich text.
@@ -123,21 +161,21 @@ func richTextMarkdown(spans []RichText) string {
 			text = "$" + s.Equation.Expression + "$"
 		default:
 			if s.Annotations.Code {
-				text = "`" + text + "`"
+				text = codeSpan(text)
 			}
 			if s.Annotations.Bold {
-				text = "**" + text + "**"
+				text = emphasize(text, "**")
 			}
 			if s.Annotations.Italic {
-				text = "*" + text + "*"
+				text = emphasize(text, "*")
 			}
 			if s.Annotations.Strikethrough {
-				text = "~~" + text + "~~"
+				text = emphasize(text, "~~")
 			}
-			if url := s.Href; url != "" {
-				text = "[" + text + "](" + url + ")"
+			if s.Href != "" {
+				text = link(text, s.Href)
 			} else if s.Text != nil && s.Text.Link != nil && s.Text.Link.URL != "" {
-				text = "[" + text + "](" + s.Text.Link.URL + ")"
+				text = link(text, s.Text.Link.URL)
 			}
 		}
 		b.WriteString(text)
@@ -145,7 +183,31 @@ func richTextMarkdown(spans []RichText) string {
 	return b.String()
 }
 
-// commentMessage makes the message of a comment on page pageID.
-func (a *Adapter) commentMessage(_ context.Context, c *Comment, pageID string) *chat.Message {
-	return a.message(c, ThreadID{PageID: pageID, DiscussionID: c.DiscussionID}.String(), nil)
+// codeSpan writes text as inline code, between two backticks when it holds
+// one itself.
+func codeSpan(text string) string {
+	if strings.Contains(text, "`") {
+		return "`` " + text + " ``"
+	}
+	return "`" + text + "`"
+}
+
+// emphasize puts marker around text. White space at its ends stays outside,
+// where Markdown needs it.
+func emphasize(text, marker string) string {
+	core := strings.TrimSpace(text)
+	if core == "" {
+		return text
+	}
+	lead, trail, _ := strings.Cut(text, core)
+	return lead + marker + core + marker + trail
+}
+
+// link writes a Markdown link, with the URL between angle brackets when it
+// could end the link early.
+func link(text, url string) string {
+	if strings.ContainsAny(url, " ()") {
+		url = "<" + url + ">"
+	}
+	return "[" + text + "](" + url + ")"
 }

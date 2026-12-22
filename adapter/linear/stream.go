@@ -22,11 +22,7 @@ func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string
 	// flush sends the Markdown after what was sent as an activity of type
 	// typ, unless it is blank and force is not set.
 	flush := func(typ, text string, force bool) (*AgentActivity, error) {
-		delta := text
-		if strings.HasPrefix(text, sent) {
-			delta = text[len(sent):]
-		}
-		delta = strings.TrimSpace(delta)
+		delta := strings.TrimSpace(strings.TrimPrefix(text, sent))
 		if delta == "" && !force {
 			return nil, nil
 		}
@@ -56,11 +52,16 @@ func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string
 			}
 		}
 	}
-	final, err := flush("response", renderer.Finish(), true)
+	text := renderer.Finish()
+	if !strings.HasPrefix(text, sent) {
+		// Closing the Markdown left open changed text that was already sent.
+		text = renderer.Text()
+	}
+	final, err := flush("response", text, true)
 	if err != nil {
 		return nil, err
 	}
-	return a.sentActivity(ctx, t, threadID, final)
+	return a.sentActivity(ctx, t, threadID, final), nil
 }
 
 // sendTask shows a task update: an error activity when it failed,

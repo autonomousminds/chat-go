@@ -16,7 +16,12 @@ const defaultEditInterval = 1500 * time.Millisecond
 // Stream implements chat.Streamer. The reply is posted when the first
 // chunk arrives ("…" until there is text) and edited as text arrives, at
 // most once per Config.StreamingEditInterval, then a last time with the
-// whole reply. Task, plan and reasoning chunks are not shown.
+// whole reply. A reply too long for one comment stays at the first while it
+// streams, and the rest is posted in the discussion at the end. Task, plan
+// and reasoning chunks are not shown.
+//
+// An edit that fails along the way is logged and made up for by the next
+// one; a failure of the last is returned.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
@@ -32,18 +37,16 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 		shown    string
 		editedAt time.Time
 	)
-	edit := func(content string) error {
-		if content == "" || content == shown {
+	edit := func(body string) error {
+		if body == shown {
 			return nil
 		}
-		dt, err := DecodeThreadID(sent.ThreadID)
+		editedAt = a.now()
+		edited, err := a.updateComment(ctx, t, sent.ThreadID, sent.ID, body)
 		if err != nil {
 			return err
 		}
-		if _, err := a.updateComment(ctx, dt, sent.ThreadID, sent.ID, a.renderStream(content)); err != nil {
-			return err
-		}
-		shown, editedAt = content, a.now()
+		sent, shown = edited, body
 		return nil
 	}
 	for c, err := range chunks {
@@ -52,36 +55,54 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 		}
 		renderer.Push(c.Markdown)
 		if sent == nil {
-			shown = renderer.Render()
-			if shown == "" {
-				shown = "…"
+			if err := a.checkTarget(ctx, t); err != nil {
+				return nil, err
 			}
-			if sent, err = a.PostMessage(ctx, t.String(), chat.Markdown(shown)); err != nil {
+			shown = a.streamedBodies(renderer.Render())[0]
+			if sent, err = a.post(ctx, t, []string{shown}, nil); err != nil {
 				return nil, err
 			}
 			editedAt = a.now()
 			continue
 		}
-		if a.now().Sub(editedAt) >= interval {
-			if err := edit(renderer.Render()); err != nil {
+		if a.now().Sub(editedAt) < interval {
+			continue
+		}
+		if err := edit(a.streamedBodies(renderer.Render())[0]); err != nil {
+			if ctx.Err() != nil {
 				return nil, err
 			}
+			a.warn(ctx, "notion: streaming edit failed", "thread", sent.ThreadID, "error", err)
 		}
 	}
-	final := renderer.Finish()
+	bodies := a.streamedBodies(renderer.Finish())
 	if sent == nil {
-		if final == "" {
-			final = "…"
+		if err := a.checkTarget(ctx, t); err != nil {
+			return nil, err
 		}
-		return a.PostMessage(ctx, t.String(), chat.Markdown(final))
+		return a.post(ctx, t, bodies, nil)
 	}
-	if err := edit(final); err != nil {
+	if err := edit(bodies[0]); err != nil {
 		return nil, err
+	}
+	if len(bodies) > 1 {
+		discussion, err := DecodeThreadID(sent.ThreadID)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := a.post(ctx, discussion, bodies[1:], nil); err != nil {
+			return nil, err
+		}
 	}
 	return sent, nil
 }
 
-// renderStream renders streamed Markdown as a comment body.
-func (a *Adapter) renderStream(md string) string {
-	return chat.ReplaceEmojiPlaceholders(a.RenderMarkdown(markdown.Parse(md)), a.emoji.Unicode)
+// streamedBodies renders streamed Markdown as the bodies of one or more
+// comments, "…" when there is no text.
+func (a *Adapter) streamedBodies(md string) []string {
+	body := chat.ReplaceEmojiPlaceholders(a.RenderMarkdown(markdown.Parse(md)), a.emoji.Unicode)
+	if bodies := splitComment(body, maxCommentLength); len(bodies) > 0 {
+		return bodies
+	}
+	return []string{"…"}
 }

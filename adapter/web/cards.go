@@ -95,7 +95,7 @@ type storedControl struct {
 	Kind          string   `json:"kind"` // "button" or "select"
 	ActionID      string   `json:"actionId"`
 	Value         string   `json:"value,omitempty"`
-	AllowedValues []string `json:"allowedValues,omitempty"`
+	AllowedValues []string `json:"allowedValues,omitzero"`
 }
 
 func (s *storedControls) collect(children []card.Child) {
@@ -142,7 +142,7 @@ func (s *storedControls) valid() bool {
 		return false
 	}
 	for _, c := range s.Controls {
-		if c.ActionID == "" || (c.Kind != "button" && c.Kind != "select") {
+		if c.Kind != "button" && c.Kind != "select" {
 			return false
 		}
 	}

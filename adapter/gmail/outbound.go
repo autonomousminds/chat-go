@@ -76,7 +76,8 @@ func (a *Adapter) PostPrivate(ctx context.Context, threadID, to string, m chat.P
 }
 
 // Stream sends a streamed reply once it is complete: email cannot be
-// edited after it is sent. The text is capped at 1 MiB.
+// edited after it is sent. A stream without text sends nothing. The text is
+// capped at 1 MiB.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
 	var text strings.Builder
 	for c, err := range chunks {
@@ -85,8 +86,11 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 		}
 		text.WriteString(c.Markdown)
 		if text.Len() > maxStreamText {
-			return nil, fmt.Errorf("gmail: %w: the streamed email is over 1 MiB", ErrTooLarge)
+			return nil, fmt.Errorf("%w: the streamed email is over 1 MiB", ErrTooLarge)
 		}
+	}
+	if strings.TrimSpace(text.String()) == "" {
+		return &chat.SentMessage{ThreadID: threadID}, nil
 	}
 	return a.PostMessage(ctx, threadID, chat.Text(text.String()))
 }

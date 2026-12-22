@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -46,7 +45,8 @@ type Client struct {
 	Mailbox string
 	// Token supplies OAuth access tokens. Required.
 	Token TokenSource
-	// HTTP makes the requests. Nil means a client with a 30 second timeout.
+	// HTTP makes the requests, without following redirects. Nil means a
+	// client with a 30 second timeout.
 	HTTP *http.Client
 	// BaseURL is the API's base URL. Empty means DefaultAPIURL.
 	BaseURL string
@@ -173,6 +173,9 @@ func (c *Client) Profile(ctx context.Context) (*Profile, error) {
 	if err := c.do(ctx, "get profile", http.MethodGet, "profile", nil, &p); err != nil {
 		return nil, err
 	}
+	if !validHistoryID(p.HistoryID) {
+		return nil, fmt.Errorf("gmail: get profile: invalid history ID %q", p.HistoryID)
+	}
 	p.EmailAddress = strings.ToLower(p.EmailAddress)
 	return &p, nil
 }
@@ -278,6 +281,9 @@ func (c *Client) History(ctx context.Context, opts HistoryOptions) (*History, er
 	if err := c.do(ctx, "list history", http.MethodGet, "history?"+q.Encode(), nil, &h); err != nil {
 		return nil, err
 	}
+	if !validHistoryID(h.HistoryID) {
+		return nil, fmt.Errorf("gmail: list history: invalid history ID %q", h.HistoryID)
+	}
 	return &h, nil
 }
 
@@ -296,6 +302,9 @@ func (c *Client) Watch(ctx context.Context, topicName, labelID string) (*Watch, 
 	var w Watch
 	if err := c.do(ctx, "watch mailbox", http.MethodPost, "watch", body, &w); err != nil {
 		return nil, err
+	}
+	if !validHistoryID(w.HistoryID) {
+		return nil, fmt.Errorf("gmail: watch mailbox: invalid history ID %q", w.HistoryID)
 	}
 	return &w, nil
 }
@@ -464,7 +473,7 @@ func readJSON(res *http.Response, op string, out any) error {
 		return fmt.Errorf("gmail: %s: %w", op, err)
 	}
 	if len(data) > maxResponseSize {
-		return fmt.Errorf("gmail: %s: %w", op, ErrTooLarge)
+		return fmt.Errorf("%w: %s: the response is over 40 MiB", ErrTooLarge, op)
 	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("gmail: %s: invalid JSON: %w", op, err)
@@ -525,7 +534,8 @@ type OAuthConfig struct {
 	// TokenURL is Google's token endpoint. Empty means
 	// https://oauth2.googleapis.com/token.
 	TokenURL string
-	// HTTP makes the requests. Nil means a client with a 30 second timeout.
+	// HTTP makes the requests, without following redirects. Nil means a
+	// client with a 30 second timeout.
 	HTTP *http.Client
 }
 
@@ -535,20 +545,26 @@ type OAuthConfig struct {
 // consent flow: a revoked refresh token is an *APIError whose AuthFailed
 // reports true.
 func RefreshTokenSource(cfg OAuthConfig) TokenSource {
-	return &refresher{cfg: cfg}
+	return &refresher{cfg: cfg, turn: make(chan struct{}, 1)}
 }
 
 type refresher struct {
 	cfg OAuthConfig
 
-	mu      sync.Mutex
+	// turn holds a value while a caller uses the fields below. It is a
+	// channel rather than a mutex so that waiting ends with the context.
+	turn    chan struct{}
 	token   string
 	expires time.Time
 }
 
 func (r *refresher) Token(ctx context.Context) (string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	select {
+	case r.turn <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	defer func() { <-r.turn }()
 	if r.token != "" && time.Now().Before(r.expires) {
 		return r.token, nil
 	}
@@ -616,7 +632,7 @@ func prepared(raw, threadID string) (map[string]string, error) {
 		return nil, errors.New("gmail: the raw message is not base64url")
 	}
 	if base64.RawURLEncoding.DecodedLen(len(strings.TrimRight(raw, "="))) > MaxMessageSize {
-		return nil, fmt.Errorf("gmail: %w: over the 25 MB sending limit", ErrTooLarge)
+		return nil, fmt.Errorf("%w: over the 25 MB sending limit", ErrTooLarge)
 	}
 	body := map[string]string{"raw": raw}
 	if threadID != "" {
@@ -628,9 +644,14 @@ func prepared(raw, threadID string) (map[string]string, error) {
 	return body, nil
 }
 
+// httpClient returns a client like c, or the default one, that does not
+// follow redirects: Google's APIs do not redirect, and following one would
+// send an email or a client secret elsewhere.
 func httpClient(c *http.Client) *http.Client {
-	if c == nil {
-		return &http.Client{Timeout: 30 * time.Second}
+	client := http.Client{Timeout: 30 * time.Second}
+	if c != nil {
+		client = *c
 	}
-	return c
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &client
 }

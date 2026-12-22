@@ -2,6 +2,7 @@ package github
 
 import (
 	"strconv"
+	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/mdcard"
@@ -114,14 +115,17 @@ func (a *Adapter) ParseRaw(raw *RawMessage) *chat.Message {
 // parseBody makes a message of a comment's Markdown body.
 func (a *Adapter) parseBody(body string) *chat.Message {
 	formatted := markdown.Parse(body)
+	// People mention an App by its name, without the "[bot]" of its login.
+	name := strings.TrimSuffix(a.UserName(), "[bot]")
 	return &chat.Message{
 		Text:           markdown.PlainText(formatted),
 		Formatted:      formatted,
-		IsMention:      mdcard.MentionsUser(formatted, a.UserName(), a.BotUserID()),
+		IsMention:      mdcard.MentionsUser(formatted, name, a.BotUserID()),
 		MentionChecked: true,
 	}
 }
 
+// author makes the author of a message; nil is an account GitHub leaves out.
 func (a *Adapter) author(u *User) chat.Author {
 	if u == nil {
 		return chat.Author{IsBot: chat.BotUnknown}
@@ -135,6 +139,6 @@ func (a *Adapter) author(u *User) chat.Author {
 		UserName: u.Login,
 		FullName: u.Login,
 		IsBot:    bot,
-		IsMe:     u.ID != 0 && u.ID == a.botUserID.Load(),
+		IsMe:     a.isBot(u),
 	}
 }

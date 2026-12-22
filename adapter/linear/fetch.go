@@ -27,7 +27,7 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 	if err != nil {
 		return nil, err
 	}
-	return a.commentMessage(ctx, &c.Comment, c.issueID(), "")
+	return a.commentMessage(ctx, &c.Comment, "", ""), nil
 }
 
 // FetchMessages implements chat.Adapter. An issue thread holds the issue's
@@ -72,7 +72,7 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	if resp.Issue == nil {
 		return nil, ErrNotInThread
 	}
-	return a.commentPage(ctx, resp.Issue.Comments, t.IssueID, "", opts)
+	return a.commentPage(ctx, resp.Issue.Comments, t.IssueID, "", opts), nil
 }
 
 // FetchThread implements chat.Adapter. The thread's channel is its issue,
@@ -193,7 +193,7 @@ func (a *Adapter) fetchCommentThread(ctx context.Context, issueID, rootID, sessi
 	if err != nil {
 		return nil, err
 	}
-	return a.commentPage(ctx, resp.Comments, issueID, sessionID, opts)
+	return a.commentPage(ctx, resp.Comments, issueID, sessionID, opts), nil
 }
 
 // commentConnection is a page of comments.
@@ -204,21 +204,21 @@ type commentConnection struct {
 
 // commentPage makes a page of messages, oldest first, from a page of
 // comments.
-func (a *Adapter) commentPage(ctx context.Context, conn commentConnection, issueID, sessionID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
+func (a *Adapter) commentPage(ctx context.Context, conn commentConnection, issueID, sessionID string, opts chat.FetchOptions) *chat.MessagePage {
 	slices.SortStableFunc(conn.Nodes, func(x, y Comment) int { return x.CreatedAt.Compare(y.CreatedAt) })
 	page := &chat.MessagePage{NextCursor: nextCursor(conn.PageInfo, opts)}
 	for i := range conn.Nodes {
-		m, err := a.commentMessage(ctx, &conn.Nodes[i], issueID, sessionID)
-		if err != nil {
-			return nil, err
-		}
-		page.Messages = append(page.Messages, m)
+		page.Messages = append(page.Messages, a.commentMessage(ctx, &conn.Nodes[i], issueID, sessionID))
 	}
-	return page, nil
+	return page
 }
 
-// defaultLimit is the page size when FetchOptions has none.
-const defaultLimit = 50
+const (
+	// defaultLimit is the page size when FetchOptions has none.
+	defaultLimit = 50
+	// maxLimit is the largest page Linear returns.
+	maxLimit = 250
+)
 
 // pageVars are the paging arguments of a fetch. Linear returns the newest
 // items first with first/after and the oldest first with last/before, and
@@ -228,6 +228,7 @@ func pageVars(opts chat.FetchOptions) map[string]any {
 	if limit <= 0 {
 		limit = defaultLimit
 	}
+	limit = min(limit, maxLimit)
 	vars := map[string]any{}
 	if opts.Direction == chat.Forward {
 		vars["last"] = limit

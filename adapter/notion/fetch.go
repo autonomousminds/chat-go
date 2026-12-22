@@ -24,17 +24,25 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 	if err != nil {
 		return nil, err
 	}
-	return a.commentMessage(ctx, c, t.PageID), nil
+	return a.commentMessage(c, t.PageID), nil
 }
 
 // FetchMessages implements chat.Adapter. A page thread holds the page's
-// comments, a discussion thread the discussion's. Notion lists comments
-// oldest first and pages only forward, so Forward reads one page from the
-// cursor, and Backward reads up to 20 pages of 100 to return the newest
-// comments; its NextCursor is set only when it stopped before the newest,
-// and continues forward from there.
+// comments, a block thread the block's and a discussion thread the
+// discussion's. Notion lists the comments of an inline discussion only
+// under its block, which the adapter learns from webhooks and its own
+// posts; until then such a discussion reads as empty.
+//
+// Notion lists comments oldest first and pages only forward, so Forward
+// reads one page from the cursor, and Backward reads up to 20 pages of 100
+// to return the newest comments; its NextCursor is set only when it stopped
+// before the newest, and continues forward from there.
 func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := DecodeThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	source, err := a.commentSource(ctx, t)
 	if err != nil {
 		return nil, err
 	}
@@ -42,53 +50,39 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	if limit <= 0 {
 		limit = defaultLimit
 	}
-	keep := func(cs []Comment) []Comment {
-		if t.DiscussionID == "" {
-			return cs
-		}
-		var out []Comment
-		for _, c := range cs {
-			if normalizeOrKeep(c.DiscussionID) == t.DiscussionID {
-				out = append(out, c)
-			}
-		}
-		return out
-	}
 	page := &chat.MessagePage{}
 	var comments []Comment
 	if opts.Direction == chat.Forward {
-		list, err := a.listComments(ctx, t.PageID, opts.Cursor, min(limit, maxListSize))
+		list, err := a.listComments(ctx, source, opts.Cursor, min(limit, maxListSize))
 		if err != nil {
 			return nil, err
 		}
-		comments = keep(list.Results)
+		comments = inDiscussion(list.Results, t.DiscussionID)
 		comments = comments[:min(len(comments), limit)]
 		if list.HasMore {
 			page.NextCursor = list.NextCursor
 		}
 	} else {
 		cursor := opts.Cursor
-		for n := 1; ; n++ {
-			list, err := a.listComments(ctx, t.PageID, cursor, maxListSize)
+		for range maxListPages {
+			list, err := a.listComments(ctx, source, cursor, maxListSize)
 			if err != nil {
 				return nil, err
 			}
-			comments = append(comments, keep(list.Results)...)
-			if len(comments) > limit {
-				comments = comments[len(comments)-limit:]
+			comments = append(comments, inDiscussion(list.Results, t.DiscussionID)...)
+			comments = comments[max(0, len(comments)-limit):]
+			cursor = ""
+			if list.HasMore {
+				cursor = list.NextCursor
 			}
-			if !list.HasMore || list.NextCursor == "" {
-				break
-			}
-			cursor = list.NextCursor
-			if n == maxListPages {
-				page.NextCursor = cursor
+			if cursor == "" {
 				break
 			}
 		}
+		page.NextCursor = cursor
 	}
 	for i := range comments {
-		page.Messages = append(page.Messages, a.commentMessage(ctx, &comments[i], t.PageID))
+		page.Messages = append(page.Messages, a.commentMessage(&comments[i], t.PageID))
 	}
 	return page, nil
 }
@@ -105,4 +99,45 @@ func (a *Adapter) FetchThread(ctx context.Context, threadID string) (*chat.Threa
 		meta["discussionId"] = t.DiscussionID
 	}
 	return &chat.ThreadInfo{ID: threadID, ChannelID: ThreadID{PageID: t.PageID}.String(), Metadata: meta}, nil
+}
+
+// commentSource is the page or block whose comment list holds a thread's
+// comments.
+func (a *Adapter) commentSource(ctx context.Context, t ThreadID) (string, error) {
+	switch {
+	case t.DiscussionID != "":
+		block, err := a.cached(ctx, &a.discussionBlocks, "notion:discussion-block:", t.DiscussionID)
+		if err != nil {
+			return "", err
+		}
+		if block == "" {
+			break
+		}
+		// The block is only read through the discussion's own page.
+		page, err := a.cached(ctx, &a.discussionPages, "notion:discussion-page:", t.DiscussionID)
+		if err != nil {
+			return "", err
+		}
+		if page == t.PageID {
+			return block, nil
+		}
+	case t.BlockID != "":
+		return t.BlockID, a.checkTarget(ctx, t)
+	}
+	return t.PageID, nil
+}
+
+// inDiscussion returns the comments of a discussion, or all of them when
+// discussionID is "".
+func inDiscussion(comments []Comment, discussionID string) []Comment {
+	if discussionID == "" {
+		return comments
+	}
+	var out []Comment
+	for _, c := range comments {
+		if normalizeOrKeep(c.DiscussionID) == discussionID {
+			out = append(out, c)
+		}
+	}
+	return out
 }

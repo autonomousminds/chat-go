@@ -1,10 +1,12 @@
 package gitlab
 
 import (
+	"regexp"
 	"strconv"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/mdcard"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -16,11 +18,11 @@ func (a *Adapter) ParseRaw(raw *RawMessage) *chat.Message {
 // message makes the message of a note, with the given ID.
 func (a *Adapter) message(raw *RawMessage, id string) *chat.Message {
 	t := ThreadID{ProjectID: raw.ProjectID, MergeRequest: raw.NoteableType == "merge_request", IID: raw.NoteableIID, DiscussionID: raw.DiscussionID}
-	formatted := markdown.Parse(raw.Note.Body)
+	formatted, text := parseBody(raw.Note.Body)
 	return &chat.Message{
 		ID:        id,
 		ThreadID:  t.String(),
-		Text:      markdown.PlainText(formatted),
+		Text:      text,
 		Formatted: formatted,
 		Raw:       raw,
 		Author:    a.author(raw.Note.Author),
@@ -31,6 +33,25 @@ func (a *Adapter) message(raw *RawMessage, id string) *chat.Message {
 		IsMention:      mdcard.MentionsUser(formatted, a.UserName(), ""),
 		MentionChecked: true,
 	}
+}
+
+// maxParseLength is the longest comment parsed as Markdown, in UTF-16 units
+// as in the TypeScript SDK. GitLab takes comments of a million characters,
+// and parsing one made to be slow could hold up the webhook for minutes.
+const maxParseLength = 16384
+
+// parseBody returns a comment's Markdown tree and plain text. A comment over
+// maxParseLength is kept as written, as a single text node.
+func parseBody(body string) (*markdown.Root, string) {
+	if utf16.Len(body) > maxParseLength {
+		p := &markdown.Paragraph{}
+		p.Children = []markdown.Node{&markdown.Text{Value: body}}
+		root := &markdown.Root{}
+		root.Children = []markdown.Node{p}
+		return root, body
+	}
+	root := markdown.Parse(body)
+	return root, markdown.PlainText(root)
 }
 
 // rawOf is the RawMessage of a note in thread t.
@@ -57,7 +78,7 @@ func (a *Adapter) author(u User) chat.Author {
 var awardNames = map[chat.Emoji]string{
 	"thumbs_up": "thumbsup", "thumbs_down": "thumbsdown", "facepalm": "face_palm",
 	"hug": "hugging", "medal": "first_place", "memo": "pencil", "email": "e-mail",
-	"rain": "cloud_rain",
+	"rain": "cloud_rain", "thinking": "thinking", "green_circle": "green_circle", "yellow_circle": "yellow_circle",
 }
 
 // emojiOfAward is awardNames reversed.
@@ -81,8 +102,17 @@ func (a *Adapter) awardName(e chat.Emoji) string {
 	return a.emoji.Slack(e)
 }
 
-// fromAward is the emoji of a GitLab award name.
+// skinTone ends the award name of an emoji with a skin tone.
+var skinTone = regexp.MustCompile(`_tone[1-5]$`)
+
+// fromAward is the emoji of a GitLab award name. A skin tone is dropped, so
+// that a handler for thumbs up sees every thumb.
 func (a *Adapter) fromAward(name string) chat.Emoji {
+	if base := skinTone.ReplaceAllString(name, ""); base != name {
+		if e := a.fromAward(base); a.emoji.Unicode(e) != string(e) {
+			return e
+		}
+	}
 	if e, ok := emojiOfAward[name]; ok {
 		return e
 	}

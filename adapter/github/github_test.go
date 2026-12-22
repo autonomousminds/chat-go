@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -45,7 +46,7 @@ func TestThreadIDMatchesTypeScript(t *testing.T) {
 			t.Errorf("DecodeThreadID(%q) = %+v, %v", tt.want, back, err)
 		}
 	}
-	for _, bad := range []string{"", "github:acme", "github:acme/app", "github:acme/app:0", "github:acme/app:issue:4:rc:5", "slack:acme/app:1", "github:a/b/c:1", "github:acme/app:x"} {
+	for _, bad := range []string{"", "github:acme", "github:acme/app", "github:acme/app:0", "github:acme/app:issue:4:rc:5", "slack:acme/app:1", "github:a/b/c:1", "github:acme/app:x", "github:../app:1", "github:acme/..:issue:1", "github:./app:1:rc:2"} {
 		if _, err := DecodeThreadID(bad); !errors.Is(err, chat.ErrInvalidThreadID) {
 			t.Errorf("DecodeThreadID(%q) error %v", bad, err)
 		}
@@ -70,6 +71,43 @@ func TestWebhookVerification(t *testing.T) {
 	}
 	if w := b.serve("issue_comment", []byte("not json"), sign("secret", []byte("not json"))); w.Code != http.StatusBadRequest {
 		t.Errorf("invalid JSON: status %d", w.Code)
+	}
+}
+
+func TestOversizedWebhookIsRefused(t *testing.T) {
+	b := newTestBot(t, Config{Token: "pat"})
+	body := []byte(strings.Repeat(" ", maxWebhookSize+1))
+	if w := b.serve("issue_comment", body, sign("secret", body)); w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("status %d", w.Code)
+	}
+}
+
+func TestMentions(t *testing.T) {
+	tests := []struct {
+		userName, body string
+		want           bool
+	}{
+		{"test-bot", "@test-bot please review", true},
+		{"test-bot", "run `@test-bot review`", false},
+		{"test-bot", "```\n@test-bot review\n```", false},
+		{"test-bot", "> > **@test-bot**", false},
+		{"test-bot", "<!-- @test-bot -->", false},
+		{"test-bot", "<div>\n@test-bot\n</div>", false},
+		{"test-bot", "> @test-bot\n\n**@TEST-BOT**, review", true},
+		{"test-bot", "@test-botx hi", false},
+		{"test-bot", "@test-bot-extra", false},
+		{"test-bot", "mail jane@test-bot.com", false},
+		{"test-bot", "@777 please review", true},
+		// People mention an App by its name, without the "[bot]" of its login.
+		{"my-app[bot]", "@my-app please review", true},
+		{"my-app[bot]", "@my-app[bot] please review", true},
+		{"my-app[bot]", "@my-apps please review", false},
+	}
+	for _, tt := range tests {
+		a := New(Config{UserName: tt.userName, BotUserID: 777})
+		if m := a.parseBody(tt.body); m.IsMention != tt.want {
+			t.Errorf("%s: %q mentions the bot: %v, want %v", tt.userName, tt.body, m.IsMention, tt.want)
+		}
 	}
 }
 
@@ -107,6 +145,18 @@ func TestTheBotsOwnCommentsAreIgnored(t *testing.T) {
 	b.chat.OnSubscribedMessage(func(context.Context, *chat.Thread, *chat.Message) error { handled++; return nil })
 	b.chat.OnMention(func(context.Context, *chat.Thread, *chat.Message) error { handled++; return nil })
 	// The bot's user ID came from GET /user at start.
+	b.mustDeliver("issue_comment", issueCommentEvent(100, "@github-bot loop?", botID, true))
+	if handled != 0 {
+		t.Errorf("the bot's own comment was handled")
+	}
+}
+
+// The bot's user ID is looked up again when fetching it at start failed.
+func TestTheBotsOwnCommentsAreIgnoredAfterAFailedStart(t *testing.T) {
+	b := newTestBot(t, Config{Token: "pat"})
+	b.adapter.botUserID.Store(0)
+	handled := 0
+	b.chat.OnMention(func(context.Context, *chat.Thread, *chat.Message) error { handled++; return nil })
 	b.mustDeliver("issue_comment", issueCommentEvent(100, "@github-bot loop?", botID, true))
 	if handled != 0 {
 		t.Errorf("the bot's own comment was handled")
@@ -195,6 +245,127 @@ func TestMultiTenantApp(t *testing.T) {
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), "github:other/repo:1", chat.Text("x")); !errors.Is(err, ErrNoInstallation) {
 		t.Errorf("unknown repository: %v", err)
+	}
+}
+
+func TestInvalidInstallationIsNotStored(t *testing.T) {
+	for _, id := range []any{"77", -5, 1.5, nil} {
+		_, pemKey := rsaKey(t)
+		b := newTestBot(t, Config{AppID: "12", PrivateKey: pemKey, BotUserID: botID})
+		event := issueCommentEvent(100, "hi", 500, false)
+		event["installation"] = map[string]any{"id": id}
+		b.mustDeliver("issue_comment", event)
+		if inst, err := b.adapter.Installation(t.Context(), "github:acme/app:issue:42"); err != nil || inst != 0 {
+			t.Errorf("installation ID %v stored as %d, %v", id, inst, err)
+		}
+	}
+}
+
+// A user ID names no repository, so a multi-tenant App looks a user up as
+// the installation whose webhook is being handled.
+func TestFetchUserAsTheWebhooksInstallation(t *testing.T) {
+	_, pemKey := rsaKey(t)
+	b := newTestBot(t, Config{AppID: "12", PrivateKey: pemKey, BotUserID: botID})
+	b.chat.OnMention(func(ctx context.Context, _ *chat.Thread, m *chat.Message) error {
+		u, err := b.adapter.FetchUser(ctx, m.Author.UserID)
+		if err != nil || u == nil || u.UserName != "alice" {
+			t.Errorf("FetchUser in a handler = %+v, %v", u, err)
+		}
+		return nil
+	})
+	for _, inst := range []int{101, 202} {
+		event := issueCommentEvent(inst, "@github-bot hi", 500, false)
+		event["installation"] = map[string]any{"id": inst}
+		b.mustDeliver("issue_comment", event)
+	}
+	calls := b.api.callsTo("GET", "/user/500")
+	if len(calls) != 2 || calls[0].Auth != "Bearer inst-token-101" || calls[1].Auth != "Bearer inst-token-202" {
+		t.Errorf("calls %+v", calls)
+	}
+	if _, err := b.adapter.FetchUser(t.Context(), "500"); !errors.Is(err, ErrNoInstallation) {
+		t.Errorf("outside a handler: %v", err)
+	}
+}
+
+func TestRevokedInstallationTokenIsReplaced(t *testing.T) {
+	_, pemKey := rsaKey(t)
+	b := newTestBot(t, Config{AppID: "12", PrivateKey: pemKey, InstallationID: 77, BotUserID: botID})
+	refusals := 1
+	b.api.override = func(w http.ResponseWriter, r *http.Request) bool {
+		if !strings.HasSuffix(r.URL.Path, "/comments") || refusals == 0 {
+			return false
+		}
+		refusals--
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+		return true
+	}
+	post := func() error {
+		_, err := b.adapter.PostMessage(t.Context(), "github:acme/app:42", chat.Text("x"))
+		return err
+	}
+	if err := post(); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.api.callsTo("POST", "/app/installations/77/access_tokens")); n != 2 {
+		t.Errorf("%d tokens requested, want 2", n)
+	}
+	// One retry only.
+	refusals = 2
+	var api *APIError
+	if err := post(); !errors.As(err, &api) || api.StatusCode != http.StatusUnauthorized {
+		t.Errorf("refused twice: %v", err)
+	}
+}
+
+// A slow token request holds up neither other installations nor a caller
+// whose context ends.
+func TestTokenRequestsDoNotBlockEachOther(t *testing.T) {
+	_, pemKey := rsaKey(t)
+	b := newTestBot(t, Config{AppID: "12", PrivateKey: pemKey, BotUserID: botID})
+	started, release := make(chan struct{}), make(chan struct{})
+	b.api.override = func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/app/installations/1/access_tokens" {
+			close(started)
+			<-release
+		}
+		return false
+	}
+	slow := make(chan error)
+	go func() {
+		_, err := b.adapter.token(context.Background(), 1, "")
+		slow <- err
+	}()
+	<-started
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if token, err := b.adapter.token(ctx, 2, ""); err != nil || token != "inst-token-2" {
+		t.Errorf("other installation: %q, %v", token, err)
+	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := b.adapter.token(ended, 1, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("ended context: %v", err)
+	}
+	close(release)
+	if err := <-slow; err != nil {
+		t.Error(err)
+	}
+}
+
+func TestAppBeforeInitialize(t *testing.T) {
+	_, pemKey := rsaKey(t)
+	a := New(Config{AppID: "12", PrivateKey: pemKey, InstallationID: 77, WebhookSecret: "s"})
+	if _, err := a.PostMessage(t.Context(), "github:acme/app:1", chat.Text("x")); !errors.Is(err, errNoHost) {
+		t.Errorf("error %v", err)
+	}
+}
+
+func TestPrivateKeyWithEscapedNewlines(t *testing.T) {
+	_, pemKey := rsaKey(t)
+	b := newTestBot(t, Config{AppID: "12", PrivateKey: strings.ReplaceAll(pemKey, "\n", `\n`), InstallationID: 77, BotUserID: botID})
+	if _, err := b.adapter.PostMessage(t.Context(), "github:acme/app:1", chat.Text("x")); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -322,6 +493,28 @@ func TestRemoveReactionPagesToTheBotsReaction(t *testing.T) {
 	}
 }
 
+// Without a user ID to go by, the bot's reaction is told by the response
+// that added it, or not at all.
+func TestRemoveReactionWithInstallationToken(t *testing.T) {
+	b := newTestBot(t, Config{InstallationToken: func(context.Context) (string, error) { return "connect-token", nil }})
+	b.api.reactions = func(string) (string, string) {
+		return `[{"id":32,"content":"eyes","user":{"id":9999}}]`, ""
+	}
+	const thread, path = "github:acme/app:42", "/repos/acme/app/issues/comments/5/reactions"
+	if err := b.adapter.RemoveReaction(t.Context(), thread, "5", "eyes"); err == nil {
+		t.Error("no error for a reaction that could not be found")
+	}
+	if err := b.adapter.AddReaction(t.Context(), thread, "5", "eyes"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.adapter.RemoveReaction(t.Context(), thread, "5", "eyes"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.api.callsTo("DELETE", path+"/32")); n != 1 {
+		t.Errorf("%d reactions deleted; calls %q", n, b.api.paths())
+	}
+}
+
 func TestReactionNames(t *testing.T) {
 	a := New(Config{})
 	for e, want := range map[chat.Emoji]string{
@@ -337,19 +530,27 @@ func TestFetchMessages(t *testing.T) {
 	b := newTestBot(t, Config{Token: "pat"})
 	ctx := t.Context()
 
-	// Backward starts at the last page and pages toward the first.
-	page, err := b.adapter.FetchMessages(ctx, "github:acme/app:42", chat.FetchOptions{Limit: 2})
+	// Backward starts with a full page of the newest comments, though the
+	// API's last page holds only one, and goes on to the oldest.
+	var pages []string
+	opts := chat.FetchOptions{Limit: 2}
+	for {
+		page, err := b.adapter.FetchMessages(ctx, "github:acme/app:42", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pages = append(pages, ids(page))
+		if opts.Cursor = page.NextCursor; opts.Cursor == "" {
+			break
+		}
+	}
+	if fmt.Sprint(pages) != "[[4 5] [3] [1 2]]" {
+		t.Errorf("backward pages %v", pages)
+	}
+	page, err := b.adapter.FetchMessages(ctx, "github:acme/app:42", chat.FetchOptions{Limit: 2, Direction: chat.Forward})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ids(page) != "[5]" || page.NextCursor != "2" {
-		t.Errorf("last page %s, cursor %q", ids(page), page.NextCursor)
-	}
-	page, _ = b.adapter.FetchMessages(ctx, "github:acme/app:42", chat.FetchOptions{Limit: 2, Cursor: "2"})
-	if ids(page) != "[3 4]" || page.NextCursor != "1" {
-		t.Errorf("middle page %s, cursor %q", ids(page), page.NextCursor)
-	}
-	page, _ = b.adapter.FetchMessages(ctx, "github:acme/app:42", chat.FetchOptions{Limit: 2, Direction: chat.Forward})
 	if ids(page) != "[1 2]" || page.NextCursor != "2" {
 		t.Errorf("first page %s, cursor %q", ids(page), page.NextCursor)
 	}
@@ -361,6 +562,38 @@ func TestFetchMessages(t *testing.T) {
 	}
 	if ids(page) != "[200 201]" || page.NextCursor != "" {
 		t.Errorf("review thread %s", ids(page))
+	}
+}
+
+func TestFetchMessagesFindsAThreadInABusyPullRequest(t *testing.T) {
+	b := newTestBot(t, Config{Token: "pat"})
+	const pages = 12
+	b.api.override = func(w http.ResponseWriter, r *http.Request) bool {
+		page := max(1, atoi(r.URL.Query().Get("page")))
+		if page < pages {
+			w.Header().Set("Link", fmt.Sprintf(`<%s%s?page=%d>; rel="next"`, b.api.srv.URL, r.URL.Path, page+1))
+			_, _ = io.WriteString(w, `[{"id":1,"body":"other thread","user":{"id":500}}]`)
+			return true
+		}
+		_, _ = io.WriteString(w, `[{"id":200,"body":"root","user":{"id":500}}]`)
+		return true
+	}
+	page, err := b.adapter.FetchMessages(t.Context(), "github:acme/app:42:rc:200", chat.FetchOptions{})
+	if err != nil || ids(page) != "[200]" {
+		t.Errorf("page %v, %v", page, err)
+	}
+}
+
+// GitHub's API leaves out the user of some deleted accounts' comments.
+func TestFetchMessagesKeepsCommentsWithoutAUser(t *testing.T) {
+	b := newTestBot(t, Config{Token: "pat"})
+	b.api.override = func(w http.ResponseWriter, r *http.Request) bool {
+		_, _ = io.WriteString(w, `[{"id":7,"body":"still here","user":null}]`)
+		return true
+	}
+	page, err := b.adapter.FetchMessages(t.Context(), "github:acme/app:42", chat.FetchOptions{})
+	if err != nil || ids(page) != "[7]" || page.Messages[0].Author.IsBot != chat.BotUnknown {
+		t.Errorf("page %+v, %v", page, err)
 	}
 }
 
@@ -391,12 +624,68 @@ func TestFetchMessageChecksItsThread(t *testing.T) {
 }
 
 func TestRateLimit(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	reset := strconv.FormatInt(now.Add(10*time.Minute).Unix(), 10)
+	tests := []struct {
+		name    string
+		status  int
+		header  map[string]string
+		message string
+		want    time.Duration
+	}{
+		{"Retry-After", 403, map[string]string{"Retry-After": "30", "X-Ratelimit-Remaining": "0", "X-Ratelimit-Reset": reset}, "", 30 * time.Second},
+		{"primary", 403, map[string]string{"X-Ratelimit-Remaining": "0", "X-Ratelimit-Reset": reset}, "", 10 * time.Minute},
+		// The reset time is the primary limit's, which is not used up.
+		{"secondary", 403, map[string]string{"X-Ratelimit-Remaining": "4000", "X-Ratelimit-Reset": reset}, "You have exceeded a secondary rate limit", time.Minute},
+		{"no headers", 429, nil, "", time.Minute},
+	}
+	for _, tt := range tests {
+		b := newTestBot(t, Config{Token: "pat"})
+		b.adapter.now = func() time.Time { return now }
+		b.api.override = func(w http.ResponseWriter, _ *http.Request) bool {
+			for k, v := range tt.header {
+				w.Header().Set(k, v)
+			}
+			w.WriteHeader(tt.status)
+			_, _ = fmt.Fprintf(w, `{"message":%q}`, tt.message)
+			return true
+		}
+		_, err := b.adapter.PostMessage(t.Context(), "github:acme/app:1", chat.Text("x"))
+		var rl *chat.RateLimitError
+		var api *APIError
+		if !errors.As(err, &rl) || rl.RetryAfter != tt.want || !errors.As(err, &api) || api.StatusCode != tt.status {
+			t.Errorf("%s: error %v, want a wait of %s", tt.name, err, tt.want)
+		}
+	}
+}
+
+func TestValidationErrorsSayWhatIsWrong(t *testing.T) {
 	b := newTestBot(t, Config{Token: "pat"})
-	_, err := b.adapter.PostMessage(t.Context(), "github:acme/limited:1", chat.Text("x"))
-	var rl *chat.RateLimitError
-	var api *APIError
-	if !errors.As(err, &rl) || rl.RetryAfter != 60*time.Second || !errors.As(err, &api) || api.StatusCode != 403 {
+	b.api.override = func(w http.ResponseWriter, _ *http.Request) bool {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = io.WriteString(w, `{"message":"Validation Failed","errors":[{"code":"unprocessable","message":"Body is too long"}]}`)
+		return true
+	}
+	_, err := b.adapter.PostMessage(t.Context(), "github:acme/app:1", chat.Text("x"))
+	if err == nil || !strings.Contains(err.Error(), "Validation Failed") || !strings.Contains(err.Error(), "Body is too long") {
 		t.Errorf("error %v", err)
+	}
+}
+
+// net/http follows a 301 with a GET, whose success must not pass for the
+// deletion's.
+func TestRedirectThatDropsTheMethodIsAnError(t *testing.T) {
+	b := newTestBot(t, Config{Token: "pat"})
+	b.api.override = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodDelete {
+			http.Redirect(w, r, "/repositories/1/issues/comments/5", http.StatusMovedPermanently)
+			return true
+		}
+		_, _ = io.WriteString(w, `{"id":5}`)
+		return true
+	}
+	if err := b.adapter.DeleteMessage(t.Context(), "github:acme/old:42", "5"); err == nil {
+		t.Error("no error for a comment that was not deleted")
 	}
 }
 
@@ -409,8 +698,16 @@ func TestListThreads(t *testing.T) {
 	if len(page.Threads) != 2 || page.Threads[0].ID != "github:acme/app:8" || page.Threads[0].RootMessage.Text != "Add dark mode" || page.NextCursor != "2" {
 		t.Errorf("page %+v", page)
 	}
-	if _, err := b.adapter.ListThreads(t.Context(), "github:acme", "", 0); !errors.Is(err, chat.ErrInvalidThreadID) {
-		t.Errorf("bad channel: %v", err)
+	if _, err := b.adapter.ListThreads(t.Context(), "github:acme/app", "", 500); err != nil {
+		t.Fatal(err)
+	}
+	if calls := b.api.callsTo("GET", "/repos/acme/app/pulls"); !strings.Contains(calls[1].Query, "per_page=100") {
+		t.Errorf("a limit of 500 asks for %q, want GitHub's most", calls[1].Query)
+	}
+	for _, bad := range []string{"github:acme", "github:../app", "github:acme/.."} {
+		if _, err := b.adapter.ListThreads(t.Context(), bad, "", 0); !errors.Is(err, chat.ErrInvalidThreadID) {
+			t.Errorf("bad channel %q: %v", bad, err)
+		}
 	}
 }
 
@@ -545,8 +842,8 @@ func verifyJWT(t *testing.T, pub *rsa.PublicKey, token string) map[string]any {
 
 // fakeGitHub is the GitHub REST API. It knows repository acme/app, whose
 // pull request 42 has issue comments 1 to 5 and review thread 200 (200,
-// 201) beside thread 300; acme/limited is rate limited. GET /user answers
-// a personal access token with the bot (9999), and refuses others.
+// 201) beside thread 300. GET /user answers a personal access token with
+// the bot (9999), and refuses others.
 type fakeGitHub struct {
 	srv *httptest.Server
 
@@ -554,6 +851,8 @@ type fakeGitHub struct {
 	calls []apiCall
 	// reactions returns a page of reactions and the next page number.
 	reactions func(page string) (body, next string)
+	// override, when set, answers a request itself or returns false.
+	override func(w http.ResponseWriter, r *http.Request) bool
 }
 
 type apiCall struct {
@@ -575,6 +874,9 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.calls = append(f.calls, call)
 	f.mu.Unlock()
+	if f.override != nil && f.override(w, r) {
+		return
+	}
 
 	bot := `{"id":9999,"login":"github-bot[bot]","type":"Bot"}`
 	comment := func(id int, extra string) string {
@@ -597,11 +899,8 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/app/installations/"):
 		inst := strings.Split(path, "/")[3]
 		_, _ = io.WriteString(w, `{"token":"inst-token-`+inst+`","expires_at":"2099-01-01T00:00:00Z"}`)
-	case strings.HasPrefix(path, "/repos/acme/limited/"):
-		w.Header().Set("X-Ratelimit-Remaining", "0")
-		w.Header().Set("Retry-After", "60")
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = io.WriteString(w, `{"message":"API rate limit exceeded"}`)
+	case path == "/user/500":
+		_, _ = io.WriteString(w, `{"id":500,"login":"alice","type":"User"}`)
 	case r.Method == "GET" && strings.HasSuffix(path, "/reactions"):
 		body, next := f.reactions(page)
 		if next != "" {
@@ -635,7 +934,7 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			{"number":5,"title":"Fix","state":"open","user":{"id":500,"login":"alice"},"created_at":"2026-12-19T10:00:00Z","updated_at":"2026-12-20T10:00:00Z"}]`)
 	case r.Method == "POST" && strings.HasSuffix(path, "/reactions"):
 		w.WriteHeader(http.StatusCreated)
-		_, _ = io.WriteString(w, `{"id":1,"content":"eyes"}`)
+		_, _ = io.WriteString(w, `{"id":1,"content":"eyes","user":`+bot+`}`)
 	case r.Method == "POST", r.Method == "PATCH":
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"id":777001,"body":"x","user":`+bot+`,"created_at":"2026-12-21T11:00:00Z","updated_at":"2026-12-21T11:00:00Z"}`)
@@ -683,3 +982,8 @@ func (f *fakeGitHub) paths() []string {
 }
 
 func decodeSegment(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString(s) }
+
+func atoi(s string) int {
+	n, _ := strconv.Atoi(s)
+	return n
+}

@@ -41,7 +41,7 @@ func OrganizationFrom(ctx context.Context) (string, bool) {
 func (a *Adapter) ForOrganization(ctx context.Context, orgID string) (context.Context, error) {
 	if !a.multiTenant() {
 		id := a.identityOf(ctx)
-		id.organizationID = orgID
+		id.organizationID = firstNonEmpty(orgID, id.organizationID)
 		return withTenant(ctx, tenant{identity: id}), nil
 	}
 	inst, err := a.Installation(ctx, orgID)
@@ -54,7 +54,11 @@ func (a *Adapter) ForOrganization(ctx context.Context, orgID string) (context.Co
 	if inst, err = a.refresh(ctx, inst); err != nil {
 		return ctx, err
 	}
-	return withTenant(ctx, tenant{identity: identity{botUserID: inst.BotUserID, organizationID: orgID}, token: inst.AccessToken}), nil
+	return withTenant(ctx, tenant{
+		identity:  identity{botUserID: inst.BotUserID, organizationID: orgID},
+		token:     inst.AccessToken,
+		expiresAt: inst.ExpiresAt,
+	}), nil
 }
 
 // OAuthResult is what HandleOAuthCallback installed.
@@ -66,7 +70,8 @@ type OAuthResult struct {
 // HandleOAuthCallback completes Linear's OAuth flow for a multi-tenant app:
 // it exchanges the code in r's query for tokens, learns the app user and
 // organization, and saves the installation with SetInstallation.
-// redirectURI must be the one the flow started with.
+// redirectURI must be the one the flow started with. It does not check the
+// state parameter: compare it with the one the flow started with first.
 func (a *Adapter) HandleOAuthCallback(ctx context.Context, r *http.Request, redirectURI string) (*OAuthResult, error) {
 	if !a.multiTenant() {
 		return nil, errors.New("linear: ClientID and ClientSecret are required for OAuth")
@@ -229,24 +234,31 @@ func (a *Adapter) open(raw json.RawMessage) (string, error) {
 // renewed.
 const refreshMargin = 5 * time.Minute
 
+// expiring reports whether a token that expires at t, or never when t is
+// zero, is about to.
+func (a *Adapter) expiring(t time.Time) bool {
+	return !t.IsZero() && !t.After(a.now().Add(refreshMargin))
+}
+
 // refresh renews inst's access token when it is about to expire, and saves
 // the renewed installation.
 func (a *Adapter) refresh(ctx context.Context, inst *Installation) (*Installation, error) {
-	if inst.RefreshToken == "" || inst.ExpiresAt.IsZero() || inst.ExpiresAt.After(a.now().Add(refreshMargin)) {
+	if inst.RefreshToken == "" || !a.expiring(inst.ExpiresAt) {
 		return inst, nil
 	}
 	a.refreshMu.Lock()
 	defer a.refreshMu.Unlock()
-	// Another request may have renewed it while this one waited.
-	current, err := a.Installation(ctx, inst.OrganizationID)
+	// Another request may have renewed or deleted it while this one waited.
+	orgID := inst.OrganizationID
+	inst, err := a.Installation(ctx, orgID)
 	if err != nil {
 		return nil, err
 	}
-	if current != nil && current.ExpiresAt.After(a.now().Add(refreshMargin)) {
-		return current, nil
+	if inst == nil {
+		return nil, fmt.Errorf("linear: organization %s: %w", orgID, ErrNoInstallation)
 	}
-	if current != nil {
-		inst = current
+	if inst.RefreshToken == "" || !a.expiring(inst.ExpiresAt) {
+		return inst, nil
 	}
 	tok, err := a.fetchToken(ctx, url.Values{
 		"grant_type":    {"refresh_token"},
@@ -255,7 +267,7 @@ func (a *Adapter) refresh(ctx context.Context, inst *Installation) (*Installatio
 		"client_secret": {a.cfg.ClientSecret},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("linear: renewing the token of organization %s: %w", inst.OrganizationID, err)
+		return nil, fmt.Errorf("linear: renewing the token of organization %s: %w", orgID, err)
 	}
 	renewed := *inst
 	renewed.AccessToken = tok.AccessToken
@@ -263,7 +275,9 @@ func (a *Adapter) refresh(ctx context.Context, inst *Installation) (*Installatio
 	if tok.RefreshToken != "" {
 		renewed.RefreshToken = tok.RefreshToken
 	}
-	if err := a.SetInstallation(ctx, renewed); err != nil {
+	// Linear has replaced the refresh token, so the new one is saved even when
+	// the request that needed it has gone.
+	if err := a.SetInstallation(context.WithoutCancel(ctx), renewed); err != nil {
 		return nil, err
 	}
 	return &renewed, nil

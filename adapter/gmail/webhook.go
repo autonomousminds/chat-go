@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/jwt"
@@ -20,11 +21,16 @@ import (
 // maxNotificationSize caps a Pub/Sub push body.
 const maxNotificationSize = 32 << 10
 
+// maxPushSync bounds the Sync a push starts, which outlives the request.
+const maxPushSync = 10 * time.Minute
+
 // ServeHTTP receives the Pub/Sub pushes that say the mailbox changed. It
 // verifies the push subscription's ID token, or Config.VerifyRequest,
 // checks the subscription and mailbox, and runs Sync before answering: 204
 // once the changes are accounted for, 503 when Sync fails, so that Pub/Sub
-// retries. Do not acknowledge a push from a goroutine that may not finish.
+// retries. The Sync goes on when Pub/Sub hangs up at its deadline, so that a
+// long one ends. Do not acknowledge a push from a goroutine that may not
+// finish.
 func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host, err := a.hostOf()
 	if err != nil {
@@ -47,7 +53,9 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unexpected Gmail mailbox", http.StatusForbidden)
 		return
 	}
-	if err := a.Sync(ctx); err != nil {
+	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maxPushSync)
+	defer cancel()
+	if err := a.Sync(syncCtx); err != nil {
 		host.Logger().ErrorContext(ctx, "gmail: synchronization failed", "error", err)
 		http.Error(w, "Gmail synchronization unavailable", http.StatusServiceUnavailable)
 		return
@@ -145,8 +153,8 @@ func (a *Adapter) verifyPush(ctx context.Context, r *http.Request) (*Notificatio
 // verifyIDToken checks the push's Google ID token: signed by Google, for
 // Config.PubSubAudience, from the verified Config.PubSubServiceAccountEmail.
 func (a *Adapter) verifyIDToken(ctx context.Context, r *http.Request) error {
-	raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || raw == "" {
+	scheme, raw, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !strings.EqualFold(scheme, "Bearer") || raw == "" {
 		return fmt.Errorf("%w: no bearer token", chat.ErrUnauthorized)
 	}
 	var claims struct {

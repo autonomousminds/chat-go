@@ -94,7 +94,15 @@ func TestHTMLBodies(t *testing.T) {
 		name, html, want string
 	}{
 		{"formatting", "<p>Hello <strong>world</strong></p>", "Hello world"},
-		{"blocks and links", `<div>Hi</div><p>See <a href="https://x.dev">the docs</a></p><ul><li>one</li><li>two</li></ul><script>alert(1)</script>`, "Hi\nSee the docs [https://x.dev]\n\n * one\n * two"},
+		{"blocks and links", `<div>Hi</div><p>See <a href="https://x.dev">the docs</a></p><ul><li>one</li><li>two</li></ul><script>alert(1)</script>`, "Hi\n\nSee the docs [https://x.dev]\n\n * one\n * two"},
+		{"blocks after text", "Hello<div>World</div><div><br></div><div>Bye</div>", "Hello\nWorld\n\nBye"},
+		{"end tags left out", "<head><title>t</title><p>One<p>Two<ul><li>a<li>b</ul><table><tr><td>c<td>d<tr><td>e</table>", "One\n\nTwo\n\n * a\n * b\n\nc\td\ne"},
+		{"many unclosed paragraphs", strings.Repeat("<p>a", 300), strings.TrimSpace(strings.Repeat("a\n\n", 300))},
+		{"escaped markup", "<p>&amp;lt;b&amp;gt; &lt;i&gt; a?b=1&amp;copy=2</p>", "&lt;b&gt; <i> a?b=1&copy=2"},
+		{"quotes and numbers", "<ol><li>a</li><li>b</li></ol><blockquote>old<div>text</div></blockquote>new", " 1. a\n 2. b\n\n> old\n> text\n\nnew"},
+		{"preformatted", "<pre>a\n  b</pre>  c  <b> d</b>", "a\n  b\n\nc d"},
+		{"mail link", `<a href="mailto:a@example.com">a@example.com</a>`, "a@example.com"},
+		{"unmatched end tags", strings.Repeat("<b>", 10) + "a</i></p>b", "ab"},
 		{"below the depth limit", strings.Repeat("<span>", 64) + "nested" + strings.Repeat("</span>", 64), "nested"},
 	}
 	for _, tt := range tests {
@@ -125,6 +133,170 @@ func TestCharsetsAndEncodings(t *testing.T) {
 		"", "D=E9j=E0 vu, soft=", "break")
 	if e.From.Name != "André" || e.Subject != "café" || e.Text != "Déjà vu, softbreak" {
 		t.Errorf("parsed %q %q %q", e.From.Name, e.Subject, e.Text)
+	}
+}
+
+func TestAddressesMailClientsAccept(t *testing.T) {
+	tests := []struct {
+		name, header string
+		want         []Address
+	}{
+		{"address as name", "ann@example.com <ann@example.com>", []Address{{"ann@example.com", "ann@example.com"}}},
+		{"brackets in name", "Ann Lee [Acme] <ann@example.com>", []Address{{"ann@example.com", "Ann Lee [Acme]"}}},
+		{"comma in name", "Acme, Inc. <a@example.com>, b@example.com", []Address{{"a@example.com", "Acme, Inc."}, {Address: "b@example.com"}}},
+		{"entry without an address", "undisclosed, b@example.com, <c@example.com>", []Address{{Address: "b@example.com"}, {Address: "c@example.com"}}},
+		{"group", "Team: a@example.com, b@example.com;, c@example.com", []Address{{Address: "a@example.com"}, {Address: "b@example.com"}, {Address: "c@example.com"}}},
+		{"group with a malformed entry", "Team: a@example.com, oops;, c@example.com", []Address{{Address: "a@example.com"}, {Address: "c@example.com"}}},
+		{"empty group", "undisclosed-recipients:;", nil},
+		{"unknown charset", "=?x-none?Q?Bob?= <b@example.com>", []Address{{"b@example.com", "Bob"}}},
+		{"comma in an encoded word", "=?utf-8?Q?Lee,_Ann?= <a@example.com>", []Address{{"a@example.com", "Lee, Ann"}}},
+		{"encoded word in quotes", `"=?utf-8?Q?Lee,_J=C3=B6rg?=" <a@example.com>`, []Address{{"a@example.com", "Lee, Jörg"}}},
+		{"separators in quotes", `"Lee, <x@example.com>" <a@example.com>, oops`, []Address{{"a@example.com", "Lee, <x@example.com>"}}},
+		{"unclosed quote", `"Bob <b@example.com>`, []Address{{"b@example.com", "Bob"}}},
+		{"comment as name", "b@example.com (Bob Lee), oops", []Address{{"b@example.com", "Bob Lee"}}},
+		{"dots phones allow", "a..b.@example.com", []Address{{Address: "a..b.@example.com"}}},
+		{"line break in a name", "=?utf-8?Q?a=0D=0ABcc:_x?= <a@example.com>", []Address{{"a@example.com", "a Bcc: x"}}},
+		{"no address", "<>", nil},
+	}
+	for _, tt := range tests {
+		if got := mustParse(t, "To: "+tt.header, "", "x").To; !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s: %+v, want %+v", tt.name, got, tt.want)
+		}
+	}
+	two := mustParse(t, "To: a@example.com", "To: b@example.com", "", "x")
+	if got := addresses(two.To); !reflect.DeepEqual(got, []string{"a@example.com", "b@example.com"}) {
+		t.Errorf("two To headers: %v", got)
+	}
+}
+
+func TestReplyToMalformedMail(t *testing.T) {
+	source := mustParse(t, "From: ann@example.com <ann@example.com>",
+		"Reply-To: a..b.@example.com",
+		"To: agent@example.com, a..b.@example.com, bob@example.com",
+		"Subject: =?utf-8?Q?plan=0D=0ABcc:_evil@example.com?=",
+		"Message-ID: <m1@example.com> (added by relay)",
+		"References: <"+strings.Repeat("a", maxHeaderLen)+"> <m0@example.com>",
+		"", "hi")
+	c, err := ExtractContinuation(source, "agent@example.com", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := mustCompose(t, Outgoing{From: "agent@example.com", Continuation: c, Text: "x"})
+	if got := addresses(reply.To); !reflect.DeepEqual(got, []string{"ann@example.com", "bob@example.com"}) {
+		t.Errorf("To %v", got)
+	}
+	if reply.Subject != "plan Bcc: evil@example.com" || reply.References != "<m0@example.com> <m1@example.com>" {
+		t.Errorf("subject %q, references %q", reply.Subject, reply.References)
+	}
+}
+
+func TestMalformedHeaders(t *testing.T) {
+	for name, src := range map[string]string{
+		"mbox line":      "From a@example.com Mon Jan  1\nFrom: a@example.com\nSubject: hi\n\nbody",
+		"junk line":      "From: a@example.com\njunk\n more junk\nSubject: hi\n\nbody",
+		"space in name":  "From: a@example.com\nX Foo: bar\nSubject : hi\n\nbody",
+		"folded subject": "From: a@example.com\nSubject:\n hi\n\nbody",
+	} {
+		if e := mustParse(t, src); e.From == nil || e.Subject != "hi" || e.Text != "body" {
+			t.Errorf("%s: %+v", name, e)
+		}
+	}
+	if e := mustParse(t, "From: a@example.com", "Subject: caf\xe9"); e.Subject != "café" || e.Text != "" {
+		t.Errorf("no body: subject %q, text %q", e.Subject, e.Text)
+	}
+}
+
+func TestBodies(t *testing.T) {
+	multi := func(subtype string, parts ...string) string {
+		return "Content-Type: multipart/" + subtype + "; boundary=\"b\"\n\n--b\n" + strings.Join(parts, "\n--b\n") + "\n--b--\n"
+	}
+	tests := []struct{ name, src, want string }{
+		{"unquoted boundary", "Content-Type: multipart/mixed; boundary=----=_Part_1\n\n------=_Part_1\nContent-Type: text/plain\n\nhello\n------=_Part_1--\n", "hello"},
+		{"cut off", "Content-Type: multipart/mixed; boundary=b\n\n--b\n\nhello", "hello"},
+		{"no boundary", "Content-Type: multipart/mixed\n\nhello", "hello"},
+		{"longer boundary line", multi("mixed", "\none\n--bc\ntwo"), "one\n--bc\ntwo"},
+		{"nested", multi("mixed", "Content-Type: multipart/alternative; boundary=bb\n\n--bb\n\nplain\n--bb\nContent-Type: text/html\n\n<p>html</p>", "\nafter"), "plain\nafter"},
+		{"malformed part header", multi("mixed", "Content-Type: text/plain\njunk\n\nhello"), "hello"},
+		{"part without a header", multi("mixed", "hello"), "hello"},
+		{"blank plain text", multi("alternative", "Content-Type: text/plain\n\n \n", "Content-Type: text/html\n\n<p>full</p>"), "full"},
+		{"alternative of an attachment", multi("alternative", "Content-Type: text/calendar\n\nBEGIN"), ""},
+		{"plain then HTML", multi("mixed", "\nplain", "Content-Type: text/html\n\n<p>footer</p>"), "plain\nfooter"},
+		{"named text", multi("mixed", "\none", "Content-Type: text/plain; name=notes.txt\n\ntwo"), "one\ntwo"},
+		{"stray parameter", "Content-Type: text/html; charset=utf-8; foo\n\n<p>hi</p>", "hi"},
+		{"no subtype", "Content-Type: text\n\nhello", "hello"},
+		{"comment", "Content-Type: text/plain; charset=iso-8859-2 (Latin 2)\n\n\xb1", "ą"},
+		{"CRLF", "Content-Transfer-Encoding: base64\n\nYQ0KYg==", "a\nb"},
+		{"byte order mark", "Content-Type: text/plain; charset=utf-8\n\n\uFEFFhi", "hi"},
+		{"base64 without padding", "Content-Transfer-Encoding: base64\n\naGVsbG8", "hello"},
+		{"base64 with junk and joined blocks", "Content-Transfer-Encoding: base64\n\naGV*sbG8=\n aGVsbG8=", "hellohello"},
+		{"quoted-printable errors", "Content-Transfer-Encoding: quoted-printable\n\na =ZZ \x01 =c3=a9 \n100% =  \ndone=", "a =ZZ \x01 é\n100% done"},
+		{"undeclared Latin 1", "Content-Type: text/plain; charset=us-ascii\n\ncaf\xe9", "café"},
+		{"flowed", "Content-Type: text/plain; format=flowed\n\nA long \nline.\n> quoted \n> more \n-- \nsig\n from", "A long line.\n> quoted more \n-- \nsig\nfrom"},
+		{"flowed DelSp", "Content-Type: text/plain; format=flowed; delsp=yes\n\n日本 \n語", "日本語"},
+	}
+	for _, tt := range tests {
+		if got := mustParse(t, tt.src).Text; got != tt.want {
+			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestAttachmentHeaders(t *testing.T) {
+	tests := []struct{ name, header, wantName, wantType string }{
+		{"unquoted spaces", "Content-Type: application/pdf; name=my file.pdf\nContent-Disposition: attachment; filename=my file.pdf", "my file.pdf", "application/pdf"},
+		{"RFC 2231 charset", "Content-Type: application/pdf\nContent-Disposition: attachment; filename*=iso-8859-1'en'caf%E9.pdf", "café.pdf", "application/pdf"},
+		{"RFC 2231 sections", "Content-Type: application/pdf\nContent-Disposition: attachment; filename*1=\".pdf\";\n filename*0*=utf-8''caf%C3%A9", "café.pdf", "application/pdf"},
+		{"encoded word", "Content-Type: application/pdf; name=\"=?utf-8?B?Y2Fmw6kucGRm?=\"", "café.pdf", "application/pdf"},
+		{"semicolon in quotes", "Content-Type: image/png; name=\"a;b \\\"c\\\".png\"", `a;b "c".png`, "image/png"},
+		{"Windows path", "Content-Type: image/png; name=\"C:\\tmp\\a.png\"", `C:\tmp\a.png`, "image/png"},
+		{"no name", "Content-Type: image/png", "attachment", "image/png"},
+		{"text file", "Content-Type: text/plain\nContent-Disposition: ATTACHMENT; filename=\"a.txt\"", "a.txt", "text/plain"},
+	}
+	for _, tt := range tests {
+		e := mustParse(t, "Content-Type: multipart/mixed; boundary=b\n\n--b\n\nhello\n--b\n"+tt.header+"\nContent-Transfer-Encoding: quoted-printable\n\na\r\nb\n--b--\n")
+		if e.Text != "hello" || len(e.Attachments) != 1 {
+			t.Errorf("%s: text %q, %d attachments", tt.name, e.Text, len(e.Attachments))
+			continue
+		}
+		if f := e.Attachments[0]; f.Filename != tt.wantName || f.MIMEType != tt.wantType || string(f.Data) != "a\r\nb" {
+			t.Errorf("%s: %q %s %q", tt.name, f.Filename, f.MIMEType, f.Data)
+		}
+	}
+}
+
+func TestComposeKeepsLinesShort(t *testing.T) {
+	c := &Continuation{Mailbox: "agent@example.com", ThreadID: "t", MessageID: "m", Subject: strings.Repeat("ж", maxHeaderLen), InReplyTo: "<m@example.com>"}
+	for range maxRecipients {
+		c.To = append(c.To, Address{Address: "someone@example.com", Name: "Zoë Someone"})
+		c.References = append(c.References, "<"+strings.Repeat("r", 60)+"@example.com>")
+	}
+	raw, err := Compose(Outgoing{From: "agent@example.com", Continuation: c, Text: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := decodeRaw(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.SplitSeq(string(src), "\r\n") {
+		if len(line) > maxHeaderLen {
+			t.Errorf("a line of %d bytes: %.40s…", len(line), line)
+		}
+	}
+	e := mustCompose(t, Outgoing{From: "agent@example.com", Continuation: c, Text: "x"})
+	if e.Subject != c.Subject || len(e.To) != maxRecipients || e.To[99].Name != "Zoë Someone" || e.References != strings.Join(c.References, " ") {
+		t.Errorf("the folded headers read back as %.80q, %d recipients", e.Subject, len(e.To))
+	}
+}
+
+func TestComposeKeepsAttachmentParameters(t *testing.T) {
+	raw, err := Compose(Outgoing{From: "agent@example.com", To: []Address{{Address: "a@example.com"}}, Text: "x",
+		Attachments: []File{{Filename: "a.csv", MIMEType: "text/csv; charset=utf-16", Data: []byte("x")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src, _ := decodeRaw(raw); !strings.Contains(string(src), "Content-Type: text/csv; charset=utf-16; name=a.csv\r\n") {
+		t.Errorf("composed %s", src)
 	}
 }
 
@@ -159,6 +331,10 @@ func TestParseLimits(t *testing.T) {
 	huge := strings.Repeat("A", base64.RawURLEncoding.EncodedLen(MaxMessageSize+1))
 	if _, err := ParseMessage(&Message{Raw: huge}); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("huge message: %v", err)
+	}
+	parts := "Content-Type: multipart/mixed; boundary=b\n\n" + strings.Repeat("--b\n\n", maxParts+1)
+	if _, err := ParseMessage(&Message{Raw: base64.RawURLEncoding.EncodeToString([]byte(parts))}); !errors.Is(err, ErrFormat) {
+		t.Errorf("too many parts: %v", err)
 	}
 	bigHeader := base64.RawURLEncoding.EncodeToString([]byte("X-Big: " + strings.Repeat("a", maxHeaderSize) + "\r\n\r\nbody"))
 	if _, err := ParseMessage(&Message{Raw: bigHeader}); !errors.Is(err, ErrFormat) {

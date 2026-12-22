@@ -30,7 +30,7 @@ func (a *Adapter) GraphQL(ctx context.Context, query string, variables map[strin
 	}
 	err = a.graphQL(ctx, cred, query, variables, out)
 	var api *APIError
-	if a.cfg.ClientCredentials != nil && errors.As(err, &api) && api.StatusCode == http.StatusUnauthorized && cred.renewable {
+	if cred.renewable && errors.As(err, &api) && api.StatusCode == http.StatusUnauthorized {
 		// A client credentials token can be revoked before it expires.
 		if _, err := a.clientCredentialsToken(ctx, true); err != nil {
 			return err
@@ -106,19 +106,20 @@ func (a *Adapter) graphQL(ctx context.Context, cred credential, query string, va
 //
 // See https://linear.app/developers/rate-limiting.
 func rateLimited(resp *http.Response, api *APIError) error {
-	if api.Code != "RATELIMITED" && resp.StatusCode != http.StatusTooManyRequests {
+	if api.Code != "RATELIMITED" && api.Type != "ratelimited" && resp.StatusCode != http.StatusTooManyRequests {
 		return api
 	}
+	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s >= 0 {
+		return &chat.RateLimitError{RetryAfter: time.Duration(s) * time.Second, Err: api}
+	}
+	// Any of the limits may be the one that was reached.
 	var wait time.Duration
 	for _, h := range []string{"X-RateLimit-Requests-Reset", "X-RateLimit-Complexity-Reset", "X-RateLimit-Endpoint-Requests-Reset"} {
 		if ms, err := strconv.ParseInt(resp.Header.Get(h), 10, 64); err == nil {
 			wait = max(wait, time.Until(time.UnixMilli(ms)))
 		}
 	}
-	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && wait == 0 {
-		wait = time.Duration(s) * time.Second
-	}
-	return &chat.RateLimitError{RetryAfter: max(wait, 0), Err: api}
+	return &chat.RateLimitError{RetryAfter: wait, Err: api}
 }
 
 // credential is how one API call authenticates.
@@ -146,6 +147,8 @@ type identity struct {
 type tenant struct {
 	identity
 	token string
+	// expiresAt is when token expires; zero when it does not.
+	expiresAt time.Time
 }
 
 type tenantKey struct{}
@@ -162,6 +165,14 @@ func tenantFrom(ctx context.Context) (tenant, bool) {
 // credentials returns the credential for a call made with ctx.
 func (a *Adapter) credentials(ctx context.Context) (credential, error) {
 	if t, ok := tenantFrom(ctx); ok && t.token != "" {
+		if a.expiring(t.expiresAt) {
+			// The work has outlived the token it started with.
+			ctx, err := a.ForOrganization(ctx, t.organizationID)
+			if err != nil {
+				return credential{}, err
+			}
+			t, _ = tenantFrom(ctx)
+		}
 		return credential{token: t.token}, nil
 	}
 	switch {

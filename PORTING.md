@@ -175,10 +175,14 @@ GitHub, not yet ported or different on purpose:
 - `fetchSubject` is not ported (the Go core has no subjects); `FetchRepository`
   returns the repository in place of `fetchChannelInfo`, as the Go
   `ChannelFetcher` also needs channel messages, which GitHub has not.
-- History pages for real: backward from the last page of comments with the
-  page number as cursor, where TypeScript returns the first page only.
+- History pages for real: backward starts with a full page of the newest
+  comments, and its cursor counts the older ones left; forward's cursor is
+  the page number. TypeScript returns the first page only.
 - A message with files returns `ErrNotSupported` instead of dropping them.
-- `FetchUser` returns `ErrNoInstallation` in multi-tenant mode.
+- `FetchUser` in multi-tenant mode acts as the installation whose webhook is
+  being handled; outside a handler it returns `ErrNoInstallation`, where
+  TypeScript returns null.
+- An App named `x[bot]` is also mentioned as `@x`.
 
 GitLab, not yet ported or different on purpose:
 
@@ -187,7 +191,12 @@ GitLab, not yet ported or different on purpose:
 - `fetchSubject` is not ported; `FetchProject` returns the project in place
   of `fetchChannelInfo`, as for GitHub.
 - `Request(ctx, method, path, body, out)` takes the query in the path.
-- Attachments by URL return `ErrNotSupported`; files are uploaded.
+- Attachments by URL return `ErrNotSupported`; files are uploaded, in edits
+  too.
+- Discussion threads are paged, with a page number as cursor, and pages
+  without public comments are skipped.
+- A message of only quick actions (`/close`) returns `ErrNoComment`.
+- Skin tones are dropped from a reaction's emoji; `RawEmoji` keeps them.
 
 Linear, not yet ported or different on purpose:
 
@@ -204,6 +213,11 @@ Linear, not yet ported or different on purpose:
 - Streaming into a comment thread is left to the Chat's post-and-edit
   stream; the adapter remembers the comments it posted, so editing them
   needs no ownership lookup.
+- Comments by an external user or a deleted account (author "unknown") are
+  returned, where TypeScript fails the fetch. A fetched comment counts as
+  edited only when Linear reports `editedAt`.
+- Signed webhooks without a `webhookTimestamp` are refused, and every
+  credential type retries learning the bot user on the next webhook.
 - Issue thread IDs cannot contain a colon. `fetchSubject` and
   `fetchChannelInfo` are not ported; `FetchThread` has the issue.
 - Messages with files return `ErrNotSupported`. `Message.Text` is plain
@@ -249,9 +263,13 @@ Gmail, not yet ported or different on purpose:
   the email counts as delivered.
 - `hasMixedThreadHistory` has no Go equivalent yet: it only matters to
   `ai.decide`, which is not ported.
-- The MIME parser is the standard library's, with `golang.org/x/text` for
-  charsets; HTML-only email is read with `golang.org/x/net/html`'s tokenizer
-  instead of html-to-text. A sent message's `Raw` is its `*Reference`, not
+- Headers, addresses and multiparts are read by a lenient parser of its own
+  (`header.go`, `mime.go`), because net/mail rejects malformed mail that
+  people do send; charsets use `golang.org/x/text`, and HTML-only email is
+  read with `golang.org/x/net/html`'s tokenizer instead of html-to-text.
+- Blank streams send nothing, malformed reply-all and Reply-To addresses are
+  skipped, and `Email.HTML` holds only the HTML parts.
+- A sent message's `Raw` is its `*Reference`, not
   the composed email parsed back.
 
 X, not yet ported or different on purpose:
@@ -290,6 +308,9 @@ Web, not yet ported or different on purpose:
 - A handler's error reaches the client as a generic message, not the
   error's own text, which can hold internal details; `Config.ErrorMessage`
   chooses the text. The error is logged.
+- Cross-origin requests must be `application/json`, for messages as well as
+  actions.
+- A turn stopped by `AbortTurn` ends the response normally.
 - Requests are identified before their body is read, only POST is served,
   and bodies are capped by `Config.MaxBodyBytes` (10 MiB).
 - Files and attachments in a posted message return an error wrapping
@@ -306,6 +327,13 @@ Notion, not yet ported or different on purpose:
 - More than three files is an error, not a list of "📎 name" links, and a
   file that fails to upload returns its error. URL attachments that Notion
   cannot import are still linked.
+- An inline discussion's history is read from its block, recorded under the
+  state key `notion:discussion-block:{id}`, which TypeScript ignores. Until a
+  webhook or the bot's own post records the block, that history is empty.
+- A streamed reply over 1,900 characters continues in further comments once
+  complete. Attachments with only `Fetch` are uploaded and count towards the
+  three files.
+- Code blocks keep their content when flattened; thematic breaks are dropped.
 - The stream edits as chunks arrive once the interval has passed, with no
   timer. Reactions return `ErrNotSupported`. `fetchSubject` and the
   single-page mode are not ported.

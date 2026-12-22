@@ -13,12 +13,13 @@ import (
 
 // Render renders a card as Markdown: a bold title, its elements separated
 // by blank lines, buttons as bold labels (a comment cannot be clicked) and
-// link buttons as links. Labels and values are escaped; Text content is
-// Markdown and passes through. escapeURL, when not nil, escapes link and
-// image URLs.
+// link buttons as links. Labels and values are escaped, except for emoji
+// placeholders; Text content is Markdown and passes through. escapeURL
+// escapes link and image URLs; when nil, only what would end the link early
+// is escaped.
 func Render(c *card.Card, escapeURL func(string) string) string {
 	if escapeURL == nil {
-		escapeURL = func(u string) string { return u }
+		escapeURL = escapeLinkURL
 	}
 	var lines []string
 	if c.Title != "" {
@@ -95,6 +96,10 @@ func renderChild(child card.Child, escapeURL func(string) string) []string {
 	case card.Section:
 		var lines []string
 		for _, item := range c {
+			if _, ok := item.(card.Divider); ok && len(lines) > 0 {
+				// Right under text, a rule would make that text a heading.
+				lines = append(lines, "")
+			}
 			lines = append(lines, renderChild(item, escapeURL)...)
 		}
 		return lines
@@ -156,12 +161,35 @@ func gfmTable(t card.Table) []string {
 	return lines
 }
 
+var tableCell = strings.NewReplacer(`\`, `\\`, `|`, `\|`, "\r\n", " ", "\r", " ", "\n", " ")
+
+// escapeLinkURL escapes the characters that end a link's URL: spaces, angle
+// brackets and unbalanced parentheses.
+func escapeLinkURL(u string) string {
+	u = linkSpecial.Replace(u)
+	if strings.Count(u, "(") != strings.Count(u, ")") {
+		u = parentheses.Replace(u)
+	}
+	return u
+}
+
 var (
-	special   = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `_`, `\_`, `[`, `\[`, `]`, `\]`)
-	tableCell = strings.NewReplacer(`\`, `\\`, `|`, `\|`, "\r\n", " ", "\r", " ", "\n", " ")
+	linkSpecial = strings.NewReplacer(" ", "%20", "\n", "%0A", "\r", "%0D", "<", "%3C", ">", "%3E")
+	parentheses = strings.NewReplacer("(", "%28", ")", "%29")
 )
 
-func escape(s string) string { return special.Replace(s) }
+// escape makes text literal in Markdown and leaves emoji placeholders as
+// they are, for the adapter to replace.
+func escape(s string) string {
+	return special.ReplaceAllStringFunc(s, func(m string) string {
+		if len(m) > 1 {
+			return m
+		}
+		return `\` + m
+	})
+}
+
+var special = regexp.MustCompile("\\{\\{emoji:[^{}]+\\}\\}|[\\\\*_\\[\\]<`]")
 
 // mentionableText is a document's text without code, quotes and HTML,
 // which still separate their neighbours.

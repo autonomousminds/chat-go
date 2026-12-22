@@ -47,7 +47,8 @@ type Config struct {
 	// access to issues and pull requests.
 	Token string
 
-	// AppID and PrivateKey (PEM) authenticate as a GitHub App.
+	// AppID and PrivateKey (PEM) authenticate as a GitHub App. The key's
+	// line breaks may be written "\n", as environment variables often are.
 	AppID      string
 	PrivateKey string
 	// InstallationID is the App's installation, for an App installed once.
@@ -69,12 +70,13 @@ type Config struct {
 	VerifyWebhook func(r *http.Request, body []byte) error
 
 	// UserName is the bot's login, such as "my-bot" or "my-app[bot]", for
-	// @-mentions. Default "github-bot".
+	// @-mentions; an App is also mentioned without "[bot]". Default
+	// "github-bot".
 	UserName string
 	// BotUserID is the bot's numeric user ID, to tell its own comments. By
 	// default it is fetched from GitHub, or with InstallationToken learnt
-	// from the first comment the bot posts: set it then, or the bot may
-	// answer its own comments until it has posted one.
+	// from the first comment or reaction the bot makes: set it then, or
+	// the bot may answer its own comments until it has made one.
 	BotUserID int64
 
 	// APIURL replaces https://api.github.com, such as
@@ -100,10 +102,10 @@ type Adapter struct {
 
 	// botUserID is the bot's user ID, 0 until known.
 	botUserID atomic.Int64
-	detectMu  sync.Mutex
+	detecting semaphore
 
 	tokensMu sync.Mutex
-	tokens   map[int64]installationToken
+	tokens   map[int64]*installationToken
 
 	now func() time.Time
 }
@@ -128,12 +130,13 @@ func New(cfg Config) *Adapter {
 		emoji = chat.NewEmojiResolver(nil)
 	}
 	a := &Adapter{
-		cfg:    cfg,
-		api:    strings.TrimRight(firstNonEmpty(cfg.APIURL, "https://api.github.com"), "/"),
-		http:   httpClient,
-		emoji:  emoji,
-		tokens: map[int64]installationToken{},
-		now:    time.Now,
+		cfg:       cfg,
+		api:       strings.TrimRight(firstNonEmpty(cfg.APIURL, "https://api.github.com"), "/"),
+		http:      httpClient,
+		emoji:     emoji,
+		detecting: make(semaphore, 1),
+		tokens:    map[int64]*installationToken{},
+		now:       time.Now,
 	}
 	a.botUserID.Store(cfg.BotUserID)
 	return a
@@ -155,7 +158,7 @@ func (a *Adapter) BotUserID() string {
 
 // Initialize implements chat.Adapter. It checks the configuration and,
 // except in multi-tenant mode, fetches the bot's user ID; failing to is
-// only logged, as the bot can still answer.
+// only logged, as it is tried again when a comment arrives.
 func (a *Adapter) Initialize(ctx context.Context, host chat.Host) error {
 	if a.cfg.WebhookSecret == "" && a.cfg.VerifyWebhook == nil {
 		return errors.New("github: WebhookSecret or VerifyWebhook is required")
@@ -175,7 +178,7 @@ func (a *Adapter) Initialize(ctx context.Context, host chat.Host) error {
 		return fmt.Errorf("github: invalid InstallationID %d", a.cfg.InstallationID)
 	}
 	if a.cfg.PrivateKey != "" {
-		key, err := jwt.ParsePrivateKey(a.cfg.PrivateKey)
+		key, err := jwt.ParsePrivateKey(strings.ReplaceAll(a.cfg.PrivateKey, `\n`, "\n"))
 		if err != nil {
 			return fmt.Errorf("github: PrivateKey: %w", err)
 		}
@@ -186,7 +189,7 @@ func (a *Adapter) Initialize(ctx context.Context, host chat.Host) error {
 	a.mu.Unlock()
 	if !a.multiTenant() {
 		if err := a.detectBotUserID(ctx, 0); err != nil {
-			host.Logger().WarnContext(ctx, "github: could not learn the bot's user ID; set Config.BotUserID", "error", err)
+			host.Logger().WarnContext(ctx, "github: could not learn the bot's user ID", "error", err)
 		}
 	}
 	return nil
@@ -235,8 +238,6 @@ func (a *Adapter) hostOrErr() (chat.Host, error) {
 	return a.host, nil
 }
 
-var errNoHost = errors.New("github: adapter is not initialized")
-
 // ThreadID identifies a GitHub conversation.
 type ThreadID struct {
 	Owner, Repo string
@@ -266,7 +267,7 @@ var threadPattern = regexp.MustCompile(`^github:([^/:]+)/([^/:]+):(?:(issue):)?(
 // DecodeThreadID parses a thread ID made by ThreadID.String.
 func DecodeThreadID(id string) (ThreadID, error) {
 	m := threadPattern.FindStringSubmatch(id)
-	if m == nil || m[3] != "" && m[5] != "" {
+	if m == nil || m[3] != "" && m[5] != "" || !validName(m[1]) || !validName(m[2]) {
 		return ThreadID{}, fmt.Errorf("%w: %q", chat.ErrInvalidThreadID, id)
 	}
 	n, err := strconv.Atoi(m[4])
@@ -286,11 +287,15 @@ func DecodeThreadID(id string) (ThreadID, error) {
 func decodeChannelID(id string) (owner, repo string, err error) {
 	rest, ok := strings.CutPrefix(id, "github:")
 	owner, repo, found := strings.Cut(rest, "/")
-	if !ok || !found || owner == "" || repo == "" || strings.ContainsAny(repo, "/:") || strings.Contains(owner, ":") {
+	if !ok || !found || !validName(owner) || !validName(repo) || strings.ContainsAny(repo, "/:") || strings.Contains(owner, ":") {
 		return "", "", fmt.Errorf("%w: channel %q", chat.ErrInvalidThreadID, id)
 	}
 	return owner, repo, nil
 }
+
+// validName reports whether s can be an owner's or repository's name: one
+// that is a dot segment would change which API path a request goes to.
+func validName(s string) bool { return s != "" && s != "." && s != ".." }
 
 // commentID parses a message ID that is a comment ID.
 func commentID(msgID string) (int64, error) {

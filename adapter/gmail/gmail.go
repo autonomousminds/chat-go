@@ -293,7 +293,7 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 		}
 		i := indexOf(th.Messages, cursor)
 		if i < 0 {
-			return nil, fmt.Errorf("gmail: the cursor's message is no longer in the thread; restart paging")
+			return nil, errors.New("gmail: the cursor's message is no longer in the thread; restart paging")
 		}
 		pos = i
 		if forward {

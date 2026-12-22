@@ -148,22 +148,28 @@ func (a *Adapter) discussionPage(ctx context.Context, discussionID, claimedPage 
 		if err != nil {
 			return "", err
 		}
-		found := false
-		for _, c := range list.Results {
+		// The page is taken from the comment, not from the claim: Notion
+		// lists a block's comments too, when the claimed page is a block.
+		var found *Comment
+		for i, c := range list.Results {
 			id, err := NormalizeID(c.DiscussionID)
 			if err != nil {
 				continue
 			}
 			if id == discussionID {
-				found = true
-			} else {
+				found = &list.Results[i]
+			} else if page, err := NormalizeID(c.Parent.PageID); err == nil {
 				// Only in memory, so that one lookup on a busy page does
 				// not write hundreds of state keys.
-				a.discussionPages.Store(id, claimedPage)
+				a.discussionPages.Store(id, page)
 			}
 		}
-		if found {
-			return claimedPage, a.rememberDiscussion(ctx, discussionID, claimedPage)
+		if found != nil {
+			page, err := a.commentPage(ctx, found, nil, false)
+			if err != nil {
+				return "", err
+			}
+			return page, a.rememberDiscussion(ctx, found, page)
 		}
 		if !list.HasMore || list.NextCursor == "" {
 			break
@@ -174,17 +180,26 @@ func (a *Adapter) discussionPage(ctx context.Context, discussionID, claimedPage 
 	return "", nil
 }
 
-// rememberDiscussion records the page a discussion is on, as Notion
-// reported it.
-func (a *Adapter) rememberDiscussion(ctx context.Context, discussionID, pageID string) error {
-	d, err := NormalizeID(discussionID)
+// rememberDiscussion records the page the discussion of c is on, as Notion
+// reported it, and its block when it is an inline discussion.
+func (a *Adapter) rememberDiscussion(ctx context.Context, c *Comment, pageID string) error {
+	d, err := NormalizeID(c.DiscussionID)
 	if err != nil {
 		return err
+	}
+	if c.Parent.Type == "block_id" {
+		block, err := NormalizeID(c.Parent.BlockID)
+		if err != nil {
+			return err
+		}
+		if err := a.remember(ctx, &a.discussionBlocks, "notion:discussion-block:", d, block); err != nil {
+			return err
+		}
 	}
 	return a.remember(ctx, &a.discussionPages, "notion:discussion-page:", d, pageID)
 }
 
-// cached looks a page up in memory, then in the state store. It returns
+// cached looks the page or block of id up in memory, then in the state store. It returns
 // "" when neither has it.
 func (a *Adapter) cached(ctx context.Context, mem *sync.Map, prefix, id string) (string, error) {
 	if v, ok := mem.Load(id); ok {
@@ -196,28 +211,28 @@ func (a *Adapter) cached(ctx context.Context, mem *sync.Map, prefix, id string) 
 	}
 	raw, err := host.State().Get(ctx, prefix+id)
 	if err != nil {
-		return "", fmt.Errorf("notion: reading the page of %s: %w", id, err)
+		return "", fmt.Errorf("notion: reading %s%s: %w", prefix, id, err)
 	}
-	var page string
-	if raw == nil || json.Unmarshal(raw, &page) != nil {
+	var place string
+	if raw == nil || json.Unmarshal(raw, &place) != nil {
 		return "", nil
 	}
-	if page != "" {
-		mem.Store(id, page)
+	if place != "" {
+		mem.Store(id, place)
 	}
-	return page, nil
+	return place, nil
 }
 
-// remember records a page in memory and in the state store.
-func (a *Adapter) remember(ctx context.Context, mem *sync.Map, prefix, id, page string) error {
-	mem.Store(id, page)
+// remember records the page or block of id in memory and in the state store.
+func (a *Adapter) remember(ctx context.Context, mem *sync.Map, prefix, id, place string) error {
+	mem.Store(id, place)
 	host, err := a.hostOrErr()
 	if err != nil {
 		return err
 	}
-	raw, _ := json.Marshal(page)
+	raw, _ := json.Marshal(place)
 	if err := host.State().Set(ctx, prefix+id, raw, 0); err != nil {
-		return fmt.Errorf("notion: recording the page of %s: %w", id, err)
+		return fmt.Errorf("notion: recording %s%s: %w", prefix, id, err)
 	}
 	return nil
 }

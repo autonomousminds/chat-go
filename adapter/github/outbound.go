@@ -2,7 +2,7 @@ package github
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -78,8 +78,12 @@ func (a *Adapter) AddReaction(ctx context.Context, threadID, msgID string, e cha
 	if err != nil {
 		return err
 	}
-	_, err = a.request(ctx, inst, "POST", path, map[string]string{"content": a.reaction(e)}, nil)
-	return err
+	var r Reaction
+	if _, err := a.request(ctx, inst, "POST", path, map[string]string{"content": a.reaction(e)}, &r); err != nil {
+		return err
+	}
+	a.learnBotUserID(r.User)
+	return nil
 }
 
 // RemoveReaction implements chat.Adapter: it finds the bot's reaction
@@ -92,7 +96,10 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, msgID string, e 
 	if err := a.detectBotUserID(ctx, inst); err != nil {
 		return err
 	}
-	content, bot := a.reaction(e), a.botUserID.Load()
+	if a.botUserID.Load() == 0 {
+		return errors.New("github: the bot's user ID is not known, so its reaction cannot be told from others; set Config.BotUserID")
+	}
+	content := a.reaction(e)
 	for page := path; page != ""; {
 		var reactions []Reaction
 		h, err := a.request(ctx, inst, "GET", page, nil, &reactions)
@@ -100,7 +107,7 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, msgID string, e 
 			return err
 		}
 		for _, r := range reactions {
-			if r.Content == content && r.User != nil && r.User.ID == bot {
+			if r.Content == content && a.isBot(r.User) {
 				_, err := a.request(ctx, inst, "DELETE", path+"/"+strconv.FormatInt(r.ID, 10), nil, nil)
 				return err
 			}
@@ -130,7 +137,7 @@ func (a *Adapter) render(m chat.PostableMessage) (string, error) {
 	}
 	body = chat.ReplaceEmojiPlaceholders(body, a.emoji.Unicode)
 	if strings.TrimSpace(body) == "" {
-		return "", fmt.Errorf("github: empty comment")
+		return "", errors.New("github: empty comment")
 	}
 	return body, nil
 }
@@ -141,8 +148,7 @@ func (a *Adapter) sent(c *Comment, t ThreadID) *chat.SentMessage {
 	if t.ReviewCommentID != 0 {
 		kind = rawReviewComment
 	}
-	repo := Repository{Name: t.Repo, FullName: t.Owner + "/" + t.Repo, Owner: User{Login: t.Owner, Type: "User"}}
-	m := a.parseComment(c, kind, repo, t)
+	m := a.parseComment(c, kind, repositoryOf(t.Owner, t.Repo), t)
 	return &chat.SentMessage{ID: m.ID, ThreadID: m.ThreadID, Raw: m.Raw}
 }
 

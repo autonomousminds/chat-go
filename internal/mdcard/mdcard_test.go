@@ -31,6 +31,22 @@ func TestRender(t *testing.T) {
 			&card.Card{Children: []card.Child{card.Table{Headers: []string{"Command"}, Rows: [][]string{{"a | b"}}}, card.TextInput{ID: "notes", Label: "Notes"}}},
 			"| Command |\n| --- |\n| a \\| b |\n\nNotes",
 		},
+		{"emoji placeholder in a title", &card.Card{Title: "{{emoji:thumbs_up}} my_job"}, `**{{emoji:thumbs_up}} my\_job**`},
+		{
+			"HTML and code in a value",
+			&card.Card{Children: []card.Child{card.Fields{{Label: "Type", Value: "List<T> `x`"}}}},
+			"**Type:** List\\<T> \\`x\\`",
+		},
+		{
+			"divider in a section",
+			&card.Card{Children: []card.Child{card.Section{card.Text{Content: "Above"}, card.Divider{}, card.Text{Content: "Below"}}}},
+			"Above\n\n---\nBelow",
+		},
+		{
+			"URLs that would end the link",
+			&card.Card{Children: []card.Child{card.Section{card.Link{Label: "a", URL: "https://example.com/a b"}, card.Link{Label: "b", URL: "https://example.com/b)c"}}}},
+			"[a](https://example.com/a%20b)\n[b](https://example.com/b%29c)",
+		},
 		{
 			"everything else",
 			&card.Card{Children: []card.Child{

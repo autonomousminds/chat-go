@@ -64,11 +64,11 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid webhook", http.StatusBadRequest)
 		return
 	}
-	if a.cfg.VerifyWebhook == nil && env.WebhookTimestamp != nil {
-		if age := a.now().Sub(time.UnixMilli(*env.WebhookTimestamp)).Abs(); age > timestampTolerance {
-			http.Error(w, "Invalid webhook", http.StatusBadRequest)
-			return
-		}
+	if a.cfg.VerifyWebhook == nil && a.now().Sub(time.UnixMilli(env.WebhookTimestamp)).Abs() > timestampTolerance {
+		// Also when the timestamp is missing: Linear signs one into every
+		// webhook.
+		http.Error(w, "Invalid webhook", http.StatusBadRequest)
+		return
 	}
 	host, err := a.hostOrErr()
 	if err != nil {
@@ -145,7 +145,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvel
 // multi-tenant app has no installation there.
 func (a *Adapter) webhookTenant(ctx context.Context, host chat.Host, orgID string) (context.Context, bool, error) {
 	if !a.multiTenant() {
-		if a.cfg.TokenSource != nil && a.BotUserID() == "" {
+		if a.BotUserID() == "" {
 			// Learning the bot failed at Initialize. Without it the bot
 			// would answer its own comments, so the webhook fails and
 			// Linear retries it.
@@ -178,8 +178,8 @@ func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent
 			host.ProcessMessage(ctx, a, m.ThreadID, m)
 		}
 	case "update":
-		var before string
-		if json.Unmarshal(e.UpdatedFrom["body"], &before) != nil || e.Data.Body == nil || before == *e.Data.Body {
+		var before *string
+		if json.Unmarshal(e.UpdatedFrom["body"], &before) != nil || before == nil || e.Data.Body == nil || *before == *e.Data.Body {
 			// Resolving or reacting to a comment also updates it.
 			return
 		}
@@ -188,7 +188,7 @@ func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent
 			return
 		}
 		raw := *m.Raw.(*RawMessage)
-		raw.Comment.Body = before
+		raw.Comment.Body = *before
 		raw.Comment.UpdatedAt = previousEdit(e)
 		host.ProcessMessageUpdated(ctx, a, m.ThreadID, m, a.message(ctx, &raw))
 	case "remove":
@@ -318,6 +318,10 @@ func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEve
 	user.IsMe = user.UserID != "" && user.UserID == a.identityOf(ctx).botUserID
 	host.Go(ctx, func(ctx context.Context) error {
 		c, err := a.comment(ctx, d.CommentID)
+		if errors.Is(err, ErrNotInThread) {
+			// The comment has been deleted since.
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("linear: looking up the comment of a reaction: %w", err)
 		}

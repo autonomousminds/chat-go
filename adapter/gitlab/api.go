@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"sort"
 	"strconv"
@@ -18,10 +20,11 @@ import (
 )
 
 const (
-	// maxResponseSize caps how much of an API response is read.
+	// maxResponseSize is the largest API response accepted.
 	maxResponseSize = 16 << 20
-	// maxPages bounds how many pages requestAll reads.
-	maxPages   = 20
+	// maxPages bounds how many pages of a list one call reads.
+	maxPages = 20
+	// maxPerPage is the largest page GitLab returns.
 	maxPerPage = 100
 )
 
@@ -74,7 +77,11 @@ func requestAll[T any](ctx context.Context, a *Adapter, path string) ([]T, error
 func (a *Adapter) upload(ctx context.Context, projectID int64, f chat.FileUpload) (string, error) {
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
-	part, err := w.CreateFormFile("file", f.Filename)
+	header := textproto.MIMEHeader{
+		"Content-Disposition": {multipart.FileContentDisposition("file", f.Filename)},
+		"Content-Type":        {firstNonEmpty(f.MIMEType, "application/octet-stream")},
+	}
+	part, err := w.CreatePart(header)
 	if err != nil {
 		return "", err
 	}
@@ -90,26 +97,35 @@ func (a *Adapter) upload(ctx context.Context, projectID int64, f chat.FileUpload
 	if _, err := a.do(ctx, "POST", "/projects/"+strconv.FormatInt(projectID, 10)+"/uploads", &buf, w.FormDataContentType(), &out); err != nil {
 		return "", err
 	}
+	if out.Markdown == "" {
+		return "", fmt.Errorf("gitlab: uploading %q: the response has no Markdown reference", f.Filename)
+	}
 	return out.Markdown, nil
 }
 
+// do sends a request with the adapter's token, decodes the response into
+// out when it is not nil, and returns the response headers.
 func (a *Adapter) do(ctx context.Context, method, path string, body io.Reader, contentType string, out any) (http.Header, error) {
+	op := method + " " + opPath(path)
 	req, err := http.NewRequestWithContext(ctx, method, a.api+path, body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("gitlab: %s: %w", op, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
 	req.Header.Set("Accept", "application/json")
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	op := method + " " + opPath(path)
 	resp, err := a.http.Do(req)
 	if err != nil {
 		return nil, &chat.PlatformError{Adapter: "gitlab", Op: op, Err: err}
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
+	if resp.Request != nil && resp.Request.Method != req.Method {
+		// The client followed a redirect with a GET, so nothing was written.
+		return nil, &chat.PlatformError{Adapter: "gitlab", Op: op, Err: errors.New("the request was redirected; check Config.APIURL")}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
 	if err != nil {
 		return nil, &chat.PlatformError{Adapter: "gitlab", Op: op, StatusCode: resp.StatusCode, Err: err}
 	}
@@ -123,6 +139,9 @@ func (a *Adapter) do(ctx context.Context, method, path string, body io.Reader, c
 			return resp.Header, &chat.RateLimitError{RetryAfter: wait, Err: apiErr}
 		}
 		return resp.Header, apiErr
+	}
+	if len(data) > maxResponseSize {
+		return resp.Header, &chat.PlatformError{Adapter: "gitlab", Op: op, StatusCode: resp.StatusCode, Err: fmt.Errorf("the response is larger than %d bytes", maxResponseSize)}
 	}
 	if out != nil && len(data) > 0 && resp.StatusCode != http.StatusNoContent {
 		if err := json.Unmarshal(data, out); err != nil {
