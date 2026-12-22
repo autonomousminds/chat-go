@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -54,8 +53,14 @@ type tokenSource struct {
 	keyID    string
 	tokenURL string
 
-	mu     sync.Mutex
+	// lock guards tokens. It is a channel, not a mutex, so that a caller
+	// waiting while another gets a token can give up when its context ends.
+	lock   chan struct{}
 	tokens map[string]accessToken // by scopes and subject
+}
+
+func newTokenSource(cfg Config, httpClient *http.Client, now func() time.Time) *tokenSource {
+	return &tokenSource{custom: cfg.Token, http: httpClient, now: now, lock: make(chan struct{}, 1), tokens: map[string]accessToken{}}
 }
 
 type accessToken struct {
@@ -103,8 +108,12 @@ func (s *tokenSource) token(ctx context.Context, scopes []string, subject string
 		return "", errors.New("gchat: no credentials")
 	}
 	cacheKey := strings.Join(scopes, " ") + "|" + subject
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	select {
+	case s.lock <- struct{}{}:
+		defer func() { <-s.lock }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 	if t, ok := s.tokens[cacheKey]; ok && s.now().Before(t.expires.Add(-tokenRefreshMargin)) {
 		return t.value, nil
 	}
@@ -146,9 +155,6 @@ func (s *tokenSource) token(ctx context.Context, scopes []string, subject string
 	if resp.StatusCode != http.StatusOK || body.AccessToken == "" {
 		return "", &chat.PlatformError{Adapter: "gchat", Op: "token", Code: body.Error, StatusCode: resp.StatusCode, Err: errors.New(body.Description)}
 	}
-	if s.tokens == nil {
-		s.tokens = map[string]accessToken{}
-	}
 	s.tokens[cacheKey] = accessToken{value: body.AccessToken, expires: now.Add(time.Duration(body.ExpiresIn) * time.Second)}
 	return body.AccessToken, nil
 }
@@ -186,8 +192,8 @@ type idTokenClaims struct {
 }
 
 // verifyWebhook verifies a direct webhook's bearer token: as an ID token
-// for EndpointURL, then as a Chat token for ProjectNumber. Failures wrap
-// chat.ErrUnauthorized.
+// for EndpointURL, then as a Chat token for ProjectNumber. An invalid token
+// wraps chat.ErrUnauthorized; not being able to tell does not.
 func (a *Adapter) verifyWebhook(ctx context.Context, r *http.Request) error {
 	raw, err := bearerToken(r)
 	if err != nil {
@@ -220,6 +226,11 @@ func (a *Adapter) verifyWebhook(ctx context.Context, r *http.Request) error {
 			return nil
 		}
 		errs = append(errs, err)
+	}
+	for _, err := range errs {
+		if !errors.Is(err, chat.ErrUnauthorized) {
+			return err // the keys that may have signed it are out of reach
+		}
 	}
 	return errors.Join(errs...)
 }

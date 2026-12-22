@@ -80,7 +80,7 @@ func (s *Store) AcquireLock(ctx context.Context, id string, ttl time.Duration) (
 	// Start the local deadline before the round trip, so it never runs past
 	// the one Redis keeps.
 	expires := time.Now().Add(ttl)
-	ok, err := s.client.SetNX(ctx, s.key("lock", id), token, ttl).Result()
+	ok, err := s.client.SetNX(ctx, s.key("lock", id), token, lockExpiry(ttl)).Result()
 	if err != nil || !ok {
 		return nil, err
 	}
@@ -89,14 +89,13 @@ func (s *Store) AcquireLock(ctx context.Context, id string, ttl time.Duration) (
 
 // ExtendLock implements chat.StateStore.
 func (s *Store) ExtendLock(ctx context.Context, lock *chat.Lock, ttl time.Duration) (bool, error) {
-	n, err := extendScript.Run(ctx, s.client, []string{s.key("lock", lock.ID)}, lock.Token, ttl.Milliseconds()).Int()
-	if err != nil {
+	expires := time.Now().Add(ttl)
+	n, err := extendScript.Run(ctx, s.client, []string{s.key("lock", lock.ID)}, lock.Token, lockExpiry(ttl).Milliseconds()).Int()
+	if err != nil || n == 0 {
 		return false, err
 	}
-	if n == 1 {
-		lock.ExpiresAt = time.Now().Add(ttl)
-	}
-	return n == 1, nil
+	lock.ExpiresAt = expires
+	return true, nil
 }
 
 // ReleaseLock implements chat.StateStore.
@@ -123,12 +122,12 @@ func (s *Store) Get(ctx context.Context, key string) (json.RawMessage, error) {
 
 // Set implements chat.StateStore.
 func (s *Store) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
-	return s.client.Set(ctx, s.key("cache", key), []byte(value), ttl).Err()
+	return s.client.Set(ctx, s.key("cache", key), []byte(value), expiry(ttl)).Err()
 }
 
 // SetIfNotExists implements chat.StateStore.
 func (s *Store) SetIfNotExists(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) (bool, error) {
-	return s.client.SetNX(ctx, s.key("cache", key), []byte(value), ttl).Result()
+	return s.client.SetNX(ctx, s.key("cache", key), []byte(value), expiry(ttl)).Result()
 }
 
 // SetMax implements chat.StateStore. It returns an error for NaN and
@@ -138,7 +137,7 @@ func (s *Store) SetMax(ctx context.Context, key string, value float64, ttl time.
 		return fmt.Errorf("redis: SetMax of %v: value must be finite", value)
 	}
 	v := strconv.FormatFloat(value, 'f', -1, 64)
-	return setMaxScript.Run(ctx, s.client, []string{s.key("cache", key)}, v, ttl.Milliseconds()).Err()
+	return setMaxScript.Run(ctx, s.client, []string{s.key("cache", key)}, v, expiry(ttl).Milliseconds()).Err()
 }
 
 // Delete implements chat.StateStore.
@@ -148,7 +147,7 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 
 // AppendToList implements chat.StateStore.
 func (s *Store) AppendToList(ctx context.Context, key string, value json.RawMessage, maxLength int, ttl time.Duration) error {
-	return appendScript.Run(ctx, s.client, []string{s.listKey(key)}, []byte(value), maxLength, ttl.Milliseconds()).Err()
+	return appendScript.Run(ctx, s.client, []string{s.listKey(key)}, []byte(value), maxLength, expiry(ttl).Milliseconds()).Err()
 }
 
 // List implements chat.StateStore.
@@ -203,8 +202,22 @@ func (s *Store) listKey(key string) string { return s.prefix + ":list:" + key }
 
 func (s *Store) subscriptionsKey() string { return s.prefix + ":subscriptions" }
 
+// expiry returns ttl in the whole milliseconds Redis counts in. Anything but
+// zero stays at least one, so that a short or already past ttl is not taken
+// for zero, which keeps a key until it is deleted.
+func expiry(ttl time.Duration) time.Duration {
+	if ttl == 0 {
+		return 0
+	}
+	return max(ttl.Truncate(time.Millisecond), time.Millisecond)
+}
+
+// lockExpiry is expiry for a lock, which always expires.
+func lockExpiry(ttl time.Duration) time.Duration { return max(expiry(ttl), time.Millisecond) }
+
 // The scripts are the TypeScript SDK's, so both SDKs agree on what a lock or
-// a trimmed list is.
+// a trimmed list is. Unlike there, appending without a TTL clears the list's
+// expiry.
 var (
 	releaseScript = redis.NewScript(`
 if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -242,6 +255,8 @@ if tonumber(ARGV[2]) > 0 then
 end
 if tonumber(ARGV[3]) > 0 then
   redis.call("pexpire", KEYS[1], tonumber(ARGV[3]))
+else
+  redis.call("persist", KEYS[1])
 end
 return 1`)
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 )
 
 // Stream streams a reply. In a one-to-one chat it uses Teams' streaming
@@ -17,6 +18,11 @@ import (
 // channels and group chats, or when Teams refuses to stream, the reply is
 // posted once, complete, rather than edited as it grows.
 //
+// An update that fails is skipped: the next one, or the final message,
+// carries its text. When chunks ends with an error or ctx is done, the text
+// that arrived is still sent, and Stream returns the message together with
+// the error.
+//
 // Task and reasoning chunks are not shown.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
@@ -24,66 +30,47 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 		return nil, err
 	}
 	// Teams takes at most one request a second on a stream.
+	// A stream paces and repeats its requests itself.
+	ctx = oneshot.Context(ctx)
 	s := &teamsStream{a: a, thread: t, native: t.isPersonal(), interval: max(opts.UpdateInterval, minStreamInterval)}
+	var streamErr error
 	for c, err := range chunks {
 		if err != nil {
-			return nil, err
+			streamErr = err
+			break
 		}
 		if c.Markdown == "" {
 			continue
 		}
 		s.text.WriteString(c.Markdown)
-		if err := s.update(ctx); err != nil {
-			return nil, err
-		}
+		s.update(ctx)
 	}
-	text := s.text.String()
-	if text == "" {
+	if streamErr == nil {
+		// A producer may also end quietly when ctx does.
+		streamErr = context.Cause(ctx)
+	}
+	if strings.TrimSpace(s.text.String()) == "" {
+		if streamErr != nil {
+			return nil, streamErr
+		}
 		return &chat.SentMessage{ThreadID: threadID}, nil
 	}
-	if s.id == "" {
-		return a.PostMessage(ctx, threadID, chat.PostableMessage{Markdown: text, AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons})
-	}
-	if err := s.a.sleep(ctx, s.lastSent.Add(minStreamInterval).Sub(a.now())); err != nil {
-		return nil, err
-	}
-	final := Object{
-		"type":        "message",
-		"id":          s.id,
-		"text":        unicodeEmoji(text, a.emoji),
-		"textFormat":  "markdown",
-		"channelData": Object{"streamId": s.id, "streamType": "final"},
-		"entities":    []Object{{"type": "streaminfo", "streamId": s.id, "streamType": "final"}},
-	}
-	if opts.AIGenerated {
-		final["entities"] = append(final["entities"].([]Object), aiGeneratedEntity())
-	}
-	if opts.FeedbackButtons {
-		final["channelData"].(Object)["feedbackLoop"] = Object{"type": "default"}
-	}
-	if _, err := a.sendActivity(ctx, t, final); err != nil {
-		if !streamTimedOut(err) {
-			return nil, err
-		}
-		// Teams ends a stream ten minutes after it starts; the message is
-		// then updated in place instead.
-		delete(final, "entities")
-		final["channelData"] = Object{}
-		if opts.AIGenerated {
-			final["entities"] = []Object{aiGeneratedEntity()}
-		}
-		if opts.FeedbackButtons {
-			final["channelData"] = Object{"feedbackLoop": Object{"type": "default"}}
-		}
-		if err := a.updateActivity(ctx, t, s.id, final); err != nil {
-			return nil, err
-		}
-	}
-	return &chat.SentMessage{ID: s.id, ThreadID: threadID, Raw: final}, nil
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), streamFinishTimeout)
+	defer cancel()
+	sent, err := s.finish(ctx, threadID, opts)
+	return sent, errors.Join(streamErr, err)
 }
 
-// minStreamInterval is the shortest time between two requests on a stream.
-const minStreamInterval = time.Second
+const (
+	// minStreamInterval is the shortest time between two requests on a
+	// stream.
+	minStreamInterval = time.Second
+	// streamFinishTimeout limits how long sending the final message may
+	// take, retries included, since it goes on after the caller's context.
+	streamFinishTimeout = time.Minute
+	// finalAttempts is how often the final message of a stream is tried.
+	finalAttempts = 4
+)
 
 // teamsStream is one reply streamed into a one-to-one chat.
 type teamsStream struct {
@@ -96,26 +83,28 @@ type teamsStream struct {
 	sent     string // the text of the last update
 	id       string // the streamed message, once Teams has started it
 	sequence int
-	lastSent time.Time
+	next     time.Time // when Teams takes another request
+	nextPoll time.Time // when the next update is due
 }
 
 // update sends the text so far, unless one was sent within the interval.
-// Teams refusing the first update turns streaming off for this reply.
-func (s *teamsStream) update(ctx context.Context) error {
+// Teams refusing an update turns streaming off for the rest of this reply;
+// any other failure only delays the next one.
+func (s *teamsStream) update(ctx context.Context) {
 	now := s.a.now()
-	if !s.native || now.Sub(s.lastSent) < s.interval {
-		return nil
+	if !s.native || now.Before(s.nextPoll) {
+		return
 	}
 	// Each update must start with the text Teams accepted before, so an
 	// emoji placeholder still arriving is held back rather than sent as
 	// text and replaced once it is complete.
 	text := withoutOpenPlaceholder(s.text.String())
-	if text == s.sent || text == "" {
-		return nil
+	if text == s.sent || strings.TrimSpace(text) == "" {
+		return
 	}
-	s.sequence++
-	channelData := Object{"streamType": "streaming", "streamSequence": s.sequence}
-	info := Object{"type": "streaminfo", "streamType": "streaming", "streamSequence": s.sequence}
+	sequence := s.sequence + 1
+	channelData := Object{"streamType": "streaming", "streamSequence": sequence}
+	info := Object{"type": "streaminfo", "streamType": "streaming", "streamSequence": sequence}
 	activity := Object{
 		"type":        "typing",
 		"text":        unicodeEmoji(text, s.a.emoji),
@@ -126,25 +115,114 @@ func (s *teamsStream) update(ctx context.Context) error {
 		activity["id"], channelData["streamId"], info["streamId"] = s.id, s.id, s.id
 	}
 	id, err := s.a.sendActivity(ctx, s.thread, activity)
-	switch {
-	case err == nil:
-		s.lastSent, s.sent = now, text
-		if s.id == "" {
-			s.id = id
-		}
-		return nil
-	case s.id == "" && streamRefused(err):
+	s.next, s.nextPoll = now.Add(minStreamInterval), now.Add(s.interval)
+	if err == nil && s.id == "" && id == "" {
+		err = errors.New("teams: the stream has no ID")
 		s.native = false
-		host, herr := s.a.hostOf()
-		if herr == nil {
-			host.Logger().WarnContext(ctx, "teams: streaming refused; posting the reply when it is complete", "error", err)
+	}
+	if err == nil {
+		s.sent, s.sequence = text, sequence
+		s.id = firstNonEmpty(s.id, id)
+		return
+	}
+	if s.id != "" {
+		// Teams may have taken the update even so, and drops a sequence
+		// number it has seen. A stream always starts at 1, though.
+		s.sequence = sequence
+	}
+	if isRefused(err) {
+		s.native = false
+	}
+	if limited := (*chat.RateLimitError)(nil); errors.As(err, &limited) {
+		s.next = now.Add(max(limited.RetryAfter, minStreamInterval))
+		s.nextPoll = now.Add(max(limited.RetryAfter, s.interval))
+	}
+	if ctx.Err() != nil {
+		return // the reply is being stopped
+	}
+	if host, herr := s.a.hostOf(); herr == nil {
+		host.Logger().WarnContext(ctx, "teams: a streamed update failed", "streaming", s.native, "error", err)
+	}
+}
+
+// finish sends the whole reply: as the stream's final message, or as an
+// ordinary message when no stream was started.
+func (s *teamsStream) finish(ctx context.Context, threadID string, opts chat.StreamOptions) (*chat.SentMessage, error) {
+	text := s.text.String()
+	if s.id == "" {
+		var sent *chat.SentMessage
+		// Teams may have posted a message whose request failed some other
+		// way, so only a rate limit makes it safe to post again.
+		err := s.retry(ctx, isRateLimited, func() (err error) {
+			sent, err = s.a.PostMessage(ctx, threadID, chat.PostableMessage{Markdown: text, AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons})
+			return err
+		})
+		return sent, err
+	}
+	message := func(final bool) Object {
+		channelData, entities := Object{}, []Object{}
+		if final {
+			channelData["streamId"], channelData["streamType"] = s.id, "final"
+			entities = append(entities, Object{"type": "streaminfo", "streamId": s.id, "streamType": "final"})
 		}
-		return nil
-	case streamTimedOut(err):
-		s.native = false // the final message updates it in place
-		return nil
+		if opts.AIGenerated {
+			entities = append(entities, aiGeneratedEntity())
+		}
+		if opts.FeedbackButtons {
+			channelData["feedbackLoop"] = Object{"type": "default"}
+		}
+		return Object{
+			"type":        "message",
+			"id":          s.id,
+			"text":        unicodeEmoji(text, s.a.emoji),
+			"textFormat":  "markdown",
+			"channelData": channelData,
+			"entities":    entities,
+		}
+	}
+	activity := message(true)
+	err := s.retry(ctx, isTemporary, func() error {
+		_, err := s.a.sendActivity(ctx, s.thread, activity)
+		return err
+	})
+	if isRefused(err) {
+		// Teams ended the stream itself, ten minutes after it started, or an
+		// earlier attempt did get through. The message is then updated in
+		// place.
+		activity = message(false)
+		err = s.retry(ctx, isTemporary, func() error { return s.a.updateActivity(ctx, s.thread, s.id, activity) })
+	}
+	return &chat.SentMessage{ID: s.id, ThreadID: threadID, Raw: activity}, err
+}
+
+// retry calls send, once Teams takes another request, until it succeeds,
+// fails with an error that again does not accept, or has failed
+// finalAttempts times.
+func (s *teamsStream) retry(ctx context.Context, again func(error) bool, send func() error) error {
+	var err error
+	for attempt := range finalAttempts {
+		if serr := s.a.sleep(ctx, s.next.Sub(s.a.now())); serr != nil {
+			return errors.Join(err, serr)
+		}
+		if err = send(); err == nil || !again(err) {
+			return err
+		}
+		wait := minStreamInterval << attempt
+		if limited := (*chat.RateLimitError)(nil); errors.As(err, &limited) {
+			wait = max(wait, limited.RetryAfter)
+		}
+		s.next = s.a.now().Add(wait)
 	}
 	return err
+}
+
+func isRateLimited(err error) bool { return errors.Is(err, chat.ErrRateLimited) }
+
+// isTemporary reports whether an activity that names its message, which is
+// safe to send twice, may succeed when it is sent again.
+func isTemporary(err error) bool {
+	var pe *chat.PlatformError
+	return isRateLimited(err) || errors.As(err, &pe) && pe.StatusCode/100 != 4
 }
 
 // withoutOpenPlaceholder cuts text before a trailing "{{" that has not been
@@ -156,17 +234,12 @@ func withoutOpenPlaceholder(text string) string {
 	return strings.TrimSuffix(text, "{")
 }
 
-// streamRefused reports whether Teams refused to start a stream: 400 for
-// a bad stream, 403 when streaming isn't allowed for the user or bot.
-func streamRefused(err error) bool {
+// isRefused reports whether Teams refused a stream's activity for good: 400
+// for a bad one, 403 when streaming isn't allowed for the user or bot, or
+// when the stream has ended.
+//
+// See https://learn.microsoft.com/microsoftteams/platform/bots/streaming-ux#error-codes
+func isRefused(err error) bool {
 	var pe *chat.PlatformError
-	return errors.As(err, &pe) && (pe.StatusCode == http.StatusBadRequest || pe.StatusCode == http.StatusForbidden) && !streamTimedOut(err)
-}
-
-// streamTimedOut reports whether Teams ended the stream for running longer
-// than ten minutes.
-func streamTimedOut(err error) bool {
-	var pe *chat.PlatformError
-	return errors.As(err, &pe) && pe.StatusCode == http.StatusForbidden && pe.Err != nil &&
-		strings.Contains(strings.ToLower(pe.Err.Error()), "exceeded streaming time")
+	return errors.As(err, &pe) && (pe.StatusCode == http.StatusBadRequest || pe.StatusCode == http.StatusForbidden)
 }

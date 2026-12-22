@@ -6,10 +6,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/state/pg"
@@ -55,6 +58,36 @@ func TestCleanupDeletesExpiredRows(t *testing.T) {
 	if v, err := s.Get(ctx, "kept"); err != nil || v == nil {
 		t.Errorf("Get(kept) = %s, %v after Cleanup", v, err)
 	}
+}
+
+func TestCreateSchemaFromManyInstances(t *testing.T) {
+	ctx := context.Background()
+	db := open(t)
+	schema := "chat_go_test_" + strings.ToLower(rand.Text())
+	if _, err := db.ExecContext(ctx, `CREATE SCHEMA `+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.ExecContext(context.Background(), `DROP SCHEMA `+schema+` CASCADE`); err != nil {
+			t.Error(err)
+		}
+	})
+	cfg, err := pgx.ParseConfig(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RuntimeParams["search_path"] = schema
+	fresh := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { fresh.Close() })
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if err := pg.New(fresh, pg.Options{}).CreateSchema(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestGetReadsNonJSONAsString(t *testing.T) {

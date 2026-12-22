@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,8 +36,15 @@ func Run(t *testing.T, newStore func(t *testing.T) chat.StateStore) {
 		{"ValueExpiry", testValueExpiry},
 		{"SetIfNotExists", testSetIfNotExists},
 		{"SetMax", testSetMax},
+		{"SetMaxRefusesNonFinite", testSetMaxRefusesNonFinite},
+		{"ShortTTLs", testShortTTLs},
 		{"Lists", testLists},
+		{"ListExpiry", testListExpiry},
+		{"ConcurrentAppends", testConcurrentAppends},
 		{"Queues", testQueues},
+		{"ConcurrentEnqueues", testConcurrentEnqueues},
+		{"ConcurrentDequeues", testConcurrentDequeues},
+		{"KeepsValues", testKeepsValues},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) { tt.fn(t, newStore(t)) })
@@ -179,6 +187,50 @@ func testSetMax(t *testing.T, s chat.StateStore) {
 	expectJSON(t, val(s.Get(ctx, "m"))(t), `7.5`)
 }
 
+func testSetMaxRefusesNonFinite(t *testing.T, s chat.StateStore) {
+	ctx := context.Background()
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if err := s.SetMax(ctx, "m", v, 0); err == nil {
+			t.Errorf("SetMax(%v) succeeded; JSON cannot hold it", v)
+		}
+	}
+	if v := val(s.Get(ctx, "m"))(t); v != nil {
+		t.Errorf("a refused SetMax stored %s", v)
+	}
+}
+
+// testShortTTLs checks that a TTL a store cannot express is not taken for
+// zero, which would keep the value forever.
+func testShortTTLs(t *testing.T, s chat.StateStore) {
+	ctx := context.Background()
+	one := json.RawMessage(`1`)
+	for _, ttl := range []time.Duration{time.Microsecond, -1, -time.Minute} {
+		must(t, s.Set(ctx, fmt.Sprint("set", ttl), one, ttl))
+		val(s.SetIfNotExists(ctx, fmt.Sprint("nx", ttl), one, ttl))(t)
+		must(t, s.SetMax(ctx, fmt.Sprint("max", ttl), 1, ttl))
+		must(t, s.AppendToList(ctx, fmt.Sprint("list", ttl), one, 0, ttl))
+	}
+	for _, ttl := range []time.Duration{time.Microsecond, 0, -1} {
+		val(s.AcquireLock(ctx, fmt.Sprint("lock", ttl), ttl))(t)
+	}
+	time.Sleep(50 * time.Millisecond)
+	for _, ttl := range []time.Duration{time.Microsecond, -1, -time.Minute} {
+		for _, kind := range []string{"set", "nx", "max"} {
+			if v := val(s.Get(ctx, fmt.Sprint(kind, ttl)))(t); v != nil {
+				t.Errorf("%s with ttl %v never expired", kind, ttl)
+			}
+		}
+		if l := val(s.List(ctx, fmt.Sprint("list", ttl)))(t); len(l) != 0 {
+			t.Errorf("list with ttl %v never expired", ttl)
+		}
+	}
+	for _, ttl := range []time.Duration{time.Microsecond, 0, -1} {
+		if val(s.AcquireLock(ctx, fmt.Sprint("lock", ttl), time.Minute))(t) == nil {
+			t.Errorf("lock with ttl %v never expired", ttl)
+		}
+	}
+}
+
 func testLists(t *testing.T, s chat.StateStore) {
 	ctx := context.Background()
 	if l := val(s.List(ctx, "l"))(t); len(l) != 0 {
@@ -190,6 +242,55 @@ func testLists(t *testing.T, s chat.StateStore) {
 	l := val(s.List(ctx, "l"))(t)
 	if got := fmt.Sprint(rawStrings(l)); got != "[2 3 4]" {
 		t.Fatalf("List = %s, want the 3 newest, oldest first: [2 3 4]", got)
+	}
+}
+
+func testListExpiry(t *testing.T, s chat.StateStore) {
+	ctx := context.Background()
+	add := func(key, v string, ttl time.Duration) {
+		t.Helper()
+		must(t, s.AppendToList(ctx, key, json.RawMessage(v), 0, ttl))
+	}
+	add("gone", `1`, 50*time.Millisecond)
+	// A later append sets the expiry of the whole list.
+	add("renewed", `1`, 50*time.Millisecond)
+	add("renewed", `2`, time.Minute)
+	add("kept", `1`, 50*time.Millisecond)
+	add("kept", `2`, 0)
+	add("shortened", `1`, time.Minute)
+	add("shortened", `2`, 50*time.Millisecond)
+	time.Sleep(120 * time.Millisecond)
+	add("gone", `2`, time.Minute) // starts a new list
+	for key, want := range map[string]string{"gone": "[2]", "renewed": "[1 2]", "kept": "[1 2]", "shortened": "[]"} {
+		if got := fmt.Sprint(rawStrings(val(s.List(ctx, key))(t))); got != want {
+			t.Errorf("list %q = %s, want %s", key, got, want)
+		}
+	}
+}
+
+func testConcurrentAppends(t *testing.T, s chat.StateStore) {
+	ctx := context.Background()
+	const workers, each, limit = 8, 25, 10
+	parallel(workers, func(w int) {
+		for i := range each {
+			v := json.RawMessage(fmt.Sprint(w*each + i))
+			if err := s.AppendToList(ctx, "all", v, 0, time.Minute); err != nil {
+				t.Error(err)
+			}
+			if err := s.AppendToList(ctx, "trimmed", v, limit, time.Minute); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	seen := make(map[string]bool)
+	for _, v := range val(s.List(ctx, "all"))(t) {
+		seen[string(v)] = true
+	}
+	if len(seen) != workers*each {
+		t.Errorf("the list holds %d of %d appended values", len(seen), workers*each)
+	}
+	if n := len(val(s.List(ctx, "trimmed"))(t)); n != limit {
+		t.Errorf("the trimmed list holds %d values, want %d", n, limit)
 	}
 }
 
@@ -224,6 +325,90 @@ func testQueues(t *testing.T, s chat.StateStore) {
 	if d := val(s.QueueDepth(ctx, "q"))(t); d != 0 {
 		t.Fatalf("QueueDepth after draining = %d", d)
 	}
+}
+
+func testConcurrentEnqueues(t *testing.T, s chat.StateStore) {
+	ctx := context.Background()
+	const limit = 5
+	parallel(8, func(w int) {
+		for i := range 25 {
+			depth, err := s.Enqueue(ctx, "q", queueEntry(fmt.Sprint(w, "-", i)), limit)
+			if err != nil {
+				t.Error(err)
+			}
+			if depth < 1 || depth > limit {
+				t.Errorf("Enqueue returned depth %d, want 1 to %d", depth, limit)
+			}
+		}
+	})
+	if n := val(s.QueueDepth(ctx, "q"))(t); n != limit {
+		t.Errorf("QueueDepth = %d, want %d", n, limit)
+	}
+}
+
+func testConcurrentDequeues(t *testing.T, s chat.StateStore) {
+	ctx := context.Background()
+	const workers, each = 8, 10
+	for i := range workers * each {
+		val(s.Enqueue(ctx, "q", queueEntry(fmt.Sprint(i)), 0))(t)
+	}
+	var mu sync.Mutex
+	seen := make(map[string]int)
+	parallel(workers, func(int) {
+		// There is an entry for every call, so none may report an empty queue.
+		for range each {
+			e, err := s.Dequeue(ctx, "q")
+			if err != nil {
+				t.Error(err)
+				continue
+			}
+			if e == nil {
+				t.Error("Dequeue reported an empty queue while entries were left")
+				continue
+			}
+			mu.Lock()
+			seen[e.Message.ID]++
+			mu.Unlock()
+		}
+	})
+	for id, n := range seen {
+		if n > 1 {
+			t.Errorf("entry %s was dequeued %d times", id, n)
+		}
+	}
+}
+
+// testKeepsValues checks that a store neither rewrites values nor shares
+// memory with its caller.
+func testKeepsValues(t *testing.T, s chat.StateStore) {
+	ctx := context.Background()
+	for i, v := range []string{`{"b": 1,  "a": [ ]}`, `"\u0000 \ud83d\ude00 é <&>"`, `12345678901234567890.10`, `null`, `""`} {
+		key, in := fmt.Sprint("k", i), json.RawMessage(v)
+		must(t, s.Set(ctx, key, in, 0))
+		must(t, s.AppendToList(ctx, key, in, 0, 0))
+		clear(in)
+		clear(val(s.Get(ctx, key))(t))
+		expectJSON(t, val(s.Get(ctx, key))(t), v)
+		l := val(s.List(ctx, key))(t)
+		if len(l) != 1 {
+			t.Fatalf("List(%s) holds %d values, want 1", key, len(l))
+		}
+		expectJSON(t, l[0], v)
+	}
+}
+
+func queueEntry(id string) chat.QueueEntry {
+	now := time.Now()
+	return chat.QueueEntry{Message: &chat.Message{ID: id, ThreadID: "q"}, EnqueuedAt: now, ExpiresAt: now.Add(time.Minute)}
+}
+
+// parallel runs fn(0) to fn(n-1) at once and waits for them.
+func parallel(n int, fn func(int)) {
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() { fn(i) })
+	}
+	wg.Wait()
 }
 
 // val checks a call's error and returns its value:

@@ -89,7 +89,11 @@ func (a *Adapter) refresh(ctx context.Context, refreshToken string) (tokenstore.
 			Description string `json:"error_description"`
 		}
 		_ = json.Unmarshal(data, &e) // the status is the error; the body only describes it
-		return tokenstore.Token{}, fmt.Errorf("%w: HTTP %d %s (the refresh token may have been revoked or already rotated)", ErrRefreshFailed, res.StatusCode, firstNonEmpty(e.Description, e.Error))
+		err := fmt.Errorf("%w: HTTP %d %s", ErrRefreshFailed, res.StatusCode, firstNonEmpty(e.Description, e.Error))
+		if res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnauthorized {
+			err = fmt.Errorf("%w: %w (it may have been revoked or already rotated)", err, tokenstore.ErrRejected)
+		}
+		return tokenstore.Token{}, err
 	}
 	var tok struct {
 		AccessToken  string `json:"access_token"`

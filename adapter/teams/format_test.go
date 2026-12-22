@@ -49,6 +49,10 @@ func TestRenderMarkdown(t *testing.T) {
 		{"- > first line\n  >\n  > second line", "- > first line\n  >\n  > second line"},
 		{"> Thanks.\n>\n> 1. Open **Settings**.\n> 2. Save.", "> Thanks.\n>\n> 1. Open **Settings**.\n> 2. Save."},
 		{"```go\nx := 1\n```", "```go\nx := 1\n```"},
+		{"````md\n```\ncode\n```\n````", "````md\n```\ncode\n```\n````"},
+		{"`` a`b ``", "``a`b``"},
+		{"[docs](<https://example.com/a (b)>)", "[docs](https://example.com/a%20%28b%29)"},
+		{"![chart](https://example.com/c.png)", "![chart](https://example.com/c.png)"},
 	}
 	for _, tt := range tests {
 		if got := renderMarkdown(markdown.Parse(tt.in)); got != tt.want {

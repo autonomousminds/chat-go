@@ -162,6 +162,8 @@ type Adapter struct {
 	// OpenModal, by trigger ID.
 	dialogs sync.Map // string -> chan openedDialog
 
+	searches searchThrottle
+
 	// now is the clock for token checks and stream pacing, and sleep waits
 	// for a stream's next request; tests replace them.
 	now   func() time.Time
@@ -175,6 +177,8 @@ var (
 	_ chat.DMChecker     = (*Adapter)(nil)
 	_ chat.ModalOpener   = (*Adapter)(nil)
 	_ chat.ChannelPoster = (*Adapter)(nil)
+
+	_ chat.AttachmentRehydrater = (*Adapter)(nil)
 )
 
 // New returns a Teams adapter. Errors in cfg are reported by Initialize.
@@ -199,7 +203,7 @@ func New(cfg Config) *Adapter {
 	if a.emoji == nil {
 		a.emoji = chat.NewEmojiResolver(nil)
 	}
-	a.tokens = &tokenSource{cfg: cfg, cloud: cloud, http: httpClient, now: func() time.Time { return a.now() }}
+	a.tokens = newTokenSource(cfg, cloud, httpClient, func() time.Time { return a.now() })
 	a.verifier = newTokenVerifier(cfg.AppID, cloud, httpClient, func() time.Time { return a.now() })
 	return a
 }
@@ -298,7 +302,7 @@ func DecodeThreadID(threadID string) (ThreadID, error) {
 	conv, err1 := decodeBase64URL(parts[1])
 	svc, err2 := decodeBase64URL(parts[2])
 	if err := errors.Join(err1, err2); err != nil {
-		return ThreadID{}, fmt.Errorf("%w: %q: %v", chat.ErrInvalidThreadID, threadID, err)
+		return ThreadID{}, fmt.Errorf("%w: %q: %w", chat.ErrInvalidThreadID, threadID, err)
 	}
 	id := ThreadID{ConversationID: conv, ServiceURL: svc}
 	if len(parts) == 4 {

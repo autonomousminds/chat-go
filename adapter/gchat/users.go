@@ -74,9 +74,7 @@ func (c *userCache) set(ctx context.Context, u *User) error {
 		entry.Email = firstNonEmpty(entry.Email, existing.Email)
 		entry.AvatarURL = firstNonEmpty(entry.AvatarURL, existing.AvatarURL)
 	}
-	c.mu.Lock()
-	c.memory[u.Name] = entry
-	c.mu.Unlock()
+	entry = c.remember(u.Name, entry)
 	raw, _ := json.Marshal(entry) // strings and a bool always encode
 	return c.state.Set(ctx, userKey(u.Name), raw, userCacheTTL)
 }
@@ -113,9 +111,7 @@ func (c *userCache) get(ctx context.Context, id string) (*cachedUser, error) {
 			stored.IsBot = inMemory.IsBot
 		}
 	}
-	c.mu.Lock()
-	c.memory[id] = stored
-	c.mu.Unlock()
+	c.remember(id, stored)
 	return &stored, nil
 }
 
@@ -154,10 +150,30 @@ func (c *userCache) rememberName(ctx context.Context, id, name string, cached *c
 		entry = *cached
 		entry.DisplayName = name
 	}
-	c.mu.Lock()
-	c.memory[id] = entry
-	c.mu.Unlock()
+	entry = c.remember(id, entry)
 	raw, _ := json.Marshal(entry)
 	_, err := c.state.SetIfNotExists(ctx, userKey(id), raw, userCacheTTL)
 	return err
 }
+
+// remember keeps a user in memory, which starts over when it is full. It
+// fills in what u lacks and another call stored since u was looked up, and
+// returns the result.
+func (c *userCache) remember(id string, u cachedUser) cachedUser {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.memory) >= maxUsersInMemory {
+		clear(c.memory)
+	}
+	known := c.memory[id]
+	u.Email = firstNonEmpty(u.Email, known.Email)
+	u.AvatarURL = firstNonEmpty(u.AvatarURL, known.AvatarURL)
+	if u.IsBot == nil {
+		u.IsBot = known.IsBot
+	}
+	c.memory[id] = u
+	return u
+}
+
+// maxUsersInMemory caps the users kept in memory.
+const maxUsersInMemory = 10_000

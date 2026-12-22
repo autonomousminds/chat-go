@@ -70,6 +70,12 @@ func TestMessages(t *testing.T) {
 	if _, err := Messages(t.Context(), broken, MessagesOptions{}); err == nil || !strings.Contains(err.Error(), "gone") {
 		t.Errorf("a failed download: %v", err)
 	}
+	broken[0].Text = "look"
+	var failed error
+	got, err = Messages(t.Context(), broken, MessagesOptions{OnAttachmentError: func(err error, _ chat.Attachment, _ *chat.Message) { failed = err }})
+	if err != nil || failed == nil || len(got) != 1 || got[0].Content != "look" || got[0].Files != nil {
+		t.Errorf("a failed download with OnAttachmentError: %+v, %v, %v", got, err, failed)
+	}
 }
 
 func TestToolsScope(t *testing.T) {
@@ -136,6 +142,20 @@ func TestToolsRun(t *testing.T) {
 		t.Error("an unknown body was posted")
 	}
 
+	for _, input := range []map[string]any{
+		{"threadId": "test:C1:T1"},
+		{"threadId": "test:C1:T1", "message": nil},
+		{"threadId": "test:C1:T1", "message": ""},
+		{"message": "hi"},
+	} {
+		if _, err := run(t, tools, PostMessage, input); err == nil {
+			t.Errorf("postMessage accepted %v", input)
+		}
+	}
+	if n := len(a.Posts()); n != 3 {
+		t.Errorf("%d posts after invalid calls, want 3", n)
+	}
+
 	if _, err := run(t, tools, AddReaction, map[string]any{"threadId": "test:C1:T1", "messageId": "m1", "emoji": "thumbs_up"}); err != nil {
 		t.Fatal(err)
 	}
@@ -179,8 +199,8 @@ func TestToolsPresetsAndApproval(t *testing.T) {
 		t.Errorf("reader tools %v", got)
 	}
 	for _, tl := range reader {
-		if tl.NeedsApproval {
-			t.Errorf("%s needs approval", tl.Name)
+		if tl.NeedsApproval != (tl.Name == FetchMessages) {
+			t.Errorf("%s NeedsApproval = %v", tl.Name, tl.NeedsApproval)
 		}
 	}
 	both, _ := Tools(bot, ToolsOptions{Unscoped: true, Presets: []Preset{Reader, Messenger}})
@@ -189,6 +209,9 @@ func TestToolsPresetsAndApproval(t *testing.T) {
 	}
 	if _, err := Tools(bot, ToolsOptions{Unscoped: true, Presets: []Preset{"admin"}}); err == nil {
 		t.Error("an unknown preset was accepted")
+	}
+	if _, err := Tools(bot, ToolsOptions{Unscoped: true, Approval: map[string]bool{"deleteMesage": true}}); err == nil {
+		t.Error("an approval for an unknown tool was accepted")
 	}
 }
 

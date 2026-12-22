@@ -18,8 +18,9 @@ func (n *Root) MarshalJSON() ([]byte, error) {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
-// UnmarshalJSON decodes mdast JSON. Node types this package does not model,
-// such as footnotes, are kept as their text.
+// UnmarshalJSON decodes mdast JSON. References are resolved to the links and
+// images they stand for, as Parse does. Node types this package does not
+// model are kept as their text.
 func (n *Root) UnmarshalJSON(data []byte) error {
 	var j jsonNode
 	if err := json.Unmarshal(data, &j); err != nil {
@@ -28,14 +29,18 @@ func (n *Root) UnmarshalJSON(data []byte) error {
 	if j.Type != "root" {
 		return fmt.Errorf("markdown: decoding mdast: want type %q, got %q", "root", j.Type)
 	}
-	n.Children = decodeAll(j.Children)
+	d := decoder{definitions: make(map[string]*jsonNode)}
+	d.define(&j)
+	n.Children = d.nodes(j.Children)
 	return nil
 }
 
 // jsonNode is the union of the fields of every mdast node.
 type jsonNode struct {
-	Type     string      `json:"type"`
-	Children []*jsonNode `json:"children,omitempty"`
+	Type string `json:"type"`
+	// Children is nil for a node that cannot have any. A parent without
+	// children keeps its empty array, which mdast requires.
+	Children []*jsonNode `json:"children,omitzero"`
 	Value    *string     `json:"value,omitempty"`
 	Depth    int         `json:"depth,omitempty"`
 	Ordered  *bool       `json:"ordered,omitempty"`
@@ -48,6 +53,9 @@ type jsonNode struct {
 	Title    string      `json:"title,omitempty"`
 	Alt      string      `json:"alt,omitempty"`
 	Align    []*string   `json:"align,omitempty"`
+
+	// Identifier names a definition, and what refers to it.
+	Identifier string `json:"identifier,omitempty"`
 }
 
 func encode(n Node) *jsonNode {
@@ -91,19 +99,36 @@ func encode(n Node) *jsonNode {
 	return j
 }
 
-func decodeAll(js []*jsonNode) []Node {
+// decoder turns JSON nodes into ours.
+type decoder struct {
+	definitions map[string]*jsonNode // by identifier
+}
+
+// define records the definitions under j. The first of a name wins.
+func (d decoder) define(j *jsonNode) {
+	if _, ok := d.definitions[j.Identifier]; !ok && j.Type == "definition" {
+		d.definitions[j.Identifier] = j
+	}
+	for _, c := range j.Children {
+		if c != nil {
+			d.define(c)
+		}
+	}
+}
+
+func (d decoder) nodes(js []*jsonNode) []Node {
 	out := make([]Node, 0, len(js))
 	for _, j := range js {
 		if j != nil {
-			out = append(out, decode(j)...)
+			out = append(out, d.node(j)...)
 		}
 	}
 	return out
 }
 
-func decode(j *jsonNode) []Node {
+func (d decoder) node(j *jsonNode) []Node {
 	value := deref(j.Value)
-	kids := Container{decodeAll(j.Children)}
+	kids := Container{d.nodes(j.Children)}
 	switch j.Type {
 	case "paragraph":
 		return []Node{&Paragraph{kids}}
@@ -139,6 +164,17 @@ func decode(j *jsonNode) []Node {
 		return []Node{&Break{}}
 	case "link":
 		return []Node{&Link{Container: kids, URL: deref(j.URL), Title: j.Title}}
+	case "footnoteReference":
+		return []Node{&Text{Value: "[^" + j.Identifier + "]"}}
+	case "linkReference":
+		if def, ok := d.definitions[j.Identifier]; ok {
+			return []Node{&Link{Container: kids, URL: deref(def.URL), Title: def.Title}}
+		}
+	case "imageReference":
+		if def, ok := d.definitions[j.Identifier]; ok {
+			return []Node{&Image{URL: deref(def.URL), Title: def.Title, Alt: j.Alt}}
+		}
+		return []Node{&Text{Value: j.Alt}}
 	case "image":
 		return []Node{&Image{URL: deref(j.URL), Title: j.Title, Alt: j.Alt}}
 	case "table":

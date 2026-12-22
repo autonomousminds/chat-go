@@ -43,11 +43,11 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "reading body", http.StatusBadRequest)
 		return
 	}
-	var u Update
 	var id struct {
 		UpdateID *int64 `json:"update_id"`
 	}
-	if json.Unmarshal(body, &u) != nil || json.Unmarshal(body, &id) != nil {
+	var u Update
+	if json.Unmarshal(body, &id) != nil {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return
 	}
@@ -57,6 +57,13 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if err := json.Unmarshal(body, &u); err != nil {
+		// Refusing an update the adapter cannot read would have Telegram
+		// send it again and hold up those after it.
+		host.Logger().ErrorContext(ctx, "telegram: skipped an undecodable update", "update_id", id.UpdateID, "error", err)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	if id.UpdateID != nil {
 		if a.webhookScope() == "" {
 			if err := a.ensureIdentity(ctx); err != nil {

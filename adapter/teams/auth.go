@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -25,8 +24,14 @@ type tokenSource struct {
 	http  *http.Client
 	now   func() time.Time
 
-	mu     sync.Mutex
+	// lock guards tokens. It is a channel, not a mutex, so that a caller
+	// waiting while another gets a token can give up when its context ends.
+	lock   chan struct{}
 	tokens map[string]accessToken // by scope
+}
+
+func newTokenSource(cfg Config, cloud Cloud, httpClient *http.Client, now func() time.Time) *tokenSource {
+	return &tokenSource{cfg: cfg, cloud: cloud, http: httpClient, now: now, lock: make(chan struct{}, 1), tokens: map[string]accessToken{}}
 }
 
 type accessToken struct {
@@ -46,8 +51,12 @@ func (s *tokenSource) token(ctx context.Context, scope string) (string, error) {
 		}
 		return t, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	select {
+	case s.lock <- struct{}{}:
+		defer func() { <-s.lock }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 	if t, ok := s.tokens[scope]; ok && s.now().Before(t.expires.Add(-tokenRefreshMargin)) {
 		return t.value, nil
 	}
@@ -84,9 +93,6 @@ func (s *tokenSource) token(ctx context.Context, scope string) (string, error) {
 	if resp.StatusCode != http.StatusOK || body.AccessToken == "" {
 		return "", &chat.PlatformError{Adapter: "teams", Op: "token", Code: body.Error, StatusCode: resp.StatusCode, Err: errors.New(body.Description)}
 	}
-	if s.tokens == nil {
-		s.tokens = map[string]accessToken{}
-	}
 	s.tokens[scope] = accessToken{value: body.AccessToken, expires: s.now().Add(time.Duration(body.ExpiresIn) * time.Second)}
 	return body.AccessToken, nil
 }
@@ -115,8 +121,9 @@ func newTokenVerifier(appID string, cloud Cloud, httpClient *http.Client, now fu
 // verify checks the bearer token of an inbound activity: its RS256
 // signature against Bot Framework's keys, that the key is endorsed for the
 // activity's channel, its issuer, its audience (the app), its lifetime, and
-// that it was issued for the activity's service URL. Failures wrap
-// chat.ErrUnauthorized.
+// that it was issued for the activity's service URL. A bad token gives an
+// error wrapping chat.ErrUnauthorized; not being able to fetch the keys does
+// not.
 //
 // See https://learn.microsoft.com/azure/bot-service/rest-api/bot-framework-rest-connector-authentication#connector-to-bot
 func (v *tokenVerifier) verify(ctx context.Context, authorization, serviceURL, channelID string) error {
