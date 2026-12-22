@@ -1,6 +1,8 @@
 package discord
 
 import (
+	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -56,6 +58,8 @@ func TestRenderMarkdownSource(t *testing.T) {
 		{"see [1] (or [2])", "see [1] (or [2])"},
 		{"[docs](<https://x.dev/a b>)", "[docs](https://x.dev/a%20b)"},
 		{`[docs](https://x.dev/a\)b)`, "[docs](https://x.dev/a%29b)"},
+		{"[![Build *1*](https://x.dev/a.svg)](https://x.dev/ci)", `[Build 1](https://x.dev/ci)`},
+		{"by [@bob](https://github.com/bob) and @ann", "by [@bob](https://github.com/bob) and <@ann>"},
 		{"![a](<https://x.dev/a b.png>)", "[a](https://x.dev/a%20b.png)"},
 	}
 	for _, tt := range tests {
@@ -82,11 +86,56 @@ func TestCodeInAMessageIsKept(t *testing.T) {
 		{"`||a||", "`[spoiler: a]"},
 		{"it`s\n\n||a|| and `b`", "it`s\n\n[spoiler: a] and `b`"},
 		{"```\na\n\n||b||\n```", "```\na\n\n||b||\n```"},
+		{"a:\n\n    b &amp; c\n    ---", "a:\n\n    b &amp; c\n    ---"},
 		{"a\x00||b||", "a[spoiler: b]"},
 	}
 	for _, tt := range tests {
 		if got := ToMarkdown(tt.in); got != tt.want {
 			t.Errorf("ToMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestCodeBlocksEndWhereDiscordEndsThem(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"```js\nf()``` why?", "```js\nf()\n```\n why?"},
+		{"look: ```js\nf()\n```", "look: \n```js\nf()\n```"},
+		{"```let a = 1\nlet b = 2```", "```\nlet a = 1\nlet b = 2\n```"},
+		{"```\na\n``` `b`", "```\na\n```\n `b`"},
+		{"> ```js\n> f()``` why?", "> ```js\n> f()\n> ```\n>  why?"},
+		{">>> ```\na\n\nb```\n<@1>", "> ```\n> a\n> \n> b\n> ```\n> @1"},
+		{"- ```\n  a\n  ```", "- ```\n  a\n  ```"},
+		{"- ```\n  a\n  ``` ok", "- \n```\n  a\n  ```\n ok"},
+		{"```a```", "```a```"},
+		{"```py\nx\n---\n&amp;", "```py\nx\n---\n&amp;"}, // never closed
+	}
+	for _, tt := range tests {
+		if got := ToMarkdown(tt.in); got != tt.want {
+			t.Errorf("ToMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+// TestMessagesReadAsShown puts random lines together, whose text Discord
+// shows as it is written.
+func TestMessagesReadAsShown(t *testing.T) {
+	lines := []struct{ in, shown string }{
+		{"hello", "hello"}, {"2.", "2."}, {"1)", "1)"}, {"1) one", "1) one"}, {"-", "-"}, {"+", "+"}, {"+ 5 points", "+ 5 points"},
+		{"#", "#"}, {"#### four", "#### four"}, {"---", "---"}, {"***", "***"}, {"===", "==="}, {"~~~", "~~~"},
+		{"[done]: yes", "[done]: yes"}, {"&amp; and &#35;", "&amp; and &#35;"}, {"https://x.dev/?a=1&b;=2", "https://x.dev/?a=1&b;=2"},
+		{"<div>", "<div>"}, {"<!-- **a** &lt; -->", "<!-- a &lt; -->"}, {"<https://x.dev/?a&lt;>", "https://x.dev/?a&lt;"}, {`\&amp; \<b> \---`, "&amp; <b> ---"}, {"```go\na()\n---```", "a()\n---"}, {"see ```\n2.\n``` ok", "see 2. ok"}, {"> ---", "---"}, {"", ""},
+	}
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 20000 {
+		var in, want []string
+		for range 1 + r.IntN(5) {
+			l := lines[r.IntN(len(lines))]
+			in = append(in, l.in)
+			want = append(want, strings.Fields(l.shown)...)
+		}
+		src := strings.Join(in, "\n")
+		if got := strings.Fields(markdown.PlainText(ParseMessage(src))); !slices.Equal(got, want) {
+			t.Fatalf("%q reads %q, want %q", src, got, want)
 		}
 	}
 }

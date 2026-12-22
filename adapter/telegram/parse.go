@@ -88,7 +88,7 @@ func messageText(raw *Message) string {
 }
 
 // describeContent describes the kinds of message that carry neither text
-// nor a file. The details stay on Message.Raw.
+// nor a file, or may not show it. The details stay on Message.Raw.
 func describeContent(raw *Message) string {
 	switch {
 	// Telegram sets location beside venue, so venue goes first.
@@ -101,6 +101,18 @@ func describeContent(raw *Message) string {
 		return strings.TrimSpace("👤 " + name + " " + raw.Contact.PhoneNumber)
 	case raw.Poll != nil:
 		return "📊 " + raw.Poll.Question
+	case raw.Checklist != nil:
+		s := "☑️ " + raw.Checklist.Title + "\n"
+		for _, task := range raw.Checklist.Tasks {
+			box := "[ ] "
+			if task.CompletionDate != 0 {
+				box = "[x] "
+			}
+			s += "\n- " + box + task.Text
+		}
+		return s
+	case raw.PaidMedia != nil:
+		return "⭐ Paid media"
 	case raw.Dice != nil:
 		return raw.Dice.Emoji + " " + strconv.Itoa(raw.Dice.Value)
 	case raw.Game != nil:
@@ -253,6 +265,17 @@ func (a *Adapter) attachments(raw *Message) []chat.Attachment {
 	}
 	if v := raw.Video; v != nil {
 		out = append(out, a.attachment(chat.AttachmentVideo, v.File, v.FileName, v.MIMEType, v.Width, v.Height))
+	}
+	if raw.PaidMedia != nil {
+		for _, m := range raw.PaidMedia.Media {
+			if n := len(m.Photo); n > 0 {
+				p := m.Photo[n-1]
+				out = append(out, a.attachment(chat.AttachmentImage, p.File, "", "image/jpeg", p.Width, p.Height))
+			}
+			if v := m.Video; v != nil {
+				out = append(out, a.attachment(chat.AttachmentVideo, v.File, v.FileName, v.MIMEType, v.Width, v.Height))
+			}
+		}
 	}
 	if v := raw.Audio; v != nil {
 		out = append(out, a.attachment(chat.AttachmentAudio, v.File, v.FileName, v.MIMEType, 0, 0))

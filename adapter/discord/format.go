@@ -31,23 +31,115 @@ func ParseMessage(text string) *markdown.Root {
 
 // ToMarkdown converts Discord's extensions to plain Markdown: <@id> and
 // <@!id> become @id, <#id> becomes #id, <@&id> becomes @&id, custom emoji
-// become :name:, and ||spoilers|| become [spoiler: text]. Code is kept as it
-// is.
+// become :name:, and ||spoilers|| become [spoiler: text]. What Markdown reads
+// as markup and Discord does not, such as "2." alone, is escaped. The content
+// of code is kept as it is.
 func ToMarkdown(text string) string {
-	text, code := cutCode(text)
+	return toMarkdown(cutCode(text))
+}
+
+// toMarkdown converts text and the code that cutCode took out of it.
+func toMarkdown(text string, code []string) string {
+	if at := quoteRest.FindStringIndex(text); at != nil {
+		before := strings.Count(text[:at[0]], codeMark)
+		return toMarkdown(text[:at[0]], code[:before]) + "> " +
+			strings.ReplaceAll(toMarkdown(text[at[1]:], code[before:]), "\n", "\n> ")
+	}
 	text = userMention.ReplaceAllString(text, "@$1")
 	text = channelMention.ReplaceAllString(text, "#$1")
 	text = roleMention.ReplaceAllString(text, "@&$1")
 	text = customEmoji.ReplaceAllString(text, ":$1:")
 	text = spoiler.ReplaceAllString(text, "[spoiler: $1]")
+	text = escapeUnread(text)
 	var b strings.Builder
-	for i, s := range strings.Split(text, codeMark) {
-		if i > 0 {
-			b.WriteString(code[i-1])
-		}
-		b.WriteString(s)
+	pieces := strings.Split(text, codeMark)
+	b.WriteString(pieces[0])
+	for i, after := range pieces[1:] {
+		written := b.String()
+		line := written[strings.LastIndexByte(written, '\n')+1:]
+		rest, _, ends := strings.Cut(after, "\n")
+		ends = strings.TrimSpace(rest) == "" && (ends || i == len(code)-1)
+		b.WriteString(fenceLines(code[i], line, ends))
+		b.WriteString(after)
 	}
 	return b.String()
+}
+
+// fenceLines returns code, which follows line, the start of its line; ends
+// says that nothing follows it on its last line. A block's fences get lines of
+// their own, which Markdown needs and Discord does not.
+func fenceLines(code, line string, ends bool) string {
+	size := len(code) - len(strings.TrimLeft(code, "`"))
+	content := code[size : len(code)-size]
+	first, _, block := strings.Cut(content, "\n")
+	if size < 3 || !block {
+		return code
+	}
+	fence := code[:size]
+	last := content[strings.LastIndexByte(content, '\n')+1:]
+	closes := strings.Trim(last, "> \t") == "" // the closing fence has its own line
+	if ends && closes && last != "" && language.MatchString(first) && listMarker.MatchString(line) {
+		return code // indented as Markdown wants it in a list item
+	}
+	quote := ""
+	if strings.HasPrefix(line, "> ") {
+		quote = "> "
+	}
+	var b strings.Builder
+	if strings.Trim(line, "> \t") != "" {
+		b.WriteString("\n" + quote)
+	}
+	b.WriteString(fence)
+	if !language.MatchString(first) {
+		b.WriteString("\n" + quote) // the code starts beside the fence
+	}
+	b.WriteString(content)
+	if !closes {
+		b.WriteString("\n" + quote)
+	}
+	b.WriteString(fence)
+	if !ends {
+		b.WriteString("\n" + quote)
+	}
+	return b.String()
+}
+
+// escapeUnread escapes what Markdown reads as markup and Discord shows as
+// text, line by line. It leaves indented lines and what follows a fence that is
+// never closed as they are, which Markdown reads as code.
+func escapeUnread(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if openFence.MatchString(line) {
+			break
+		}
+		if !indented.MatchString(line) {
+			lines[i] = escapeUnreadLine(line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// escapeUnreadLine escapes list markers and "#" with nothing after them,
+// rules, underlined headings, "+" and "1)" lists, headings below the third
+// level, link definitions, "~~~" fences, HTML and character references.
+func escapeUnreadLine(line string) string {
+	if markerLine.MatchString(line) {
+		return marker.ReplaceAllString(line, `\$0`)
+	}
+	line = otherMarker.ReplaceAllString(line, `$1$2\$3`)
+	var b strings.Builder
+	last := 0
+	for _, at := range tagOrReference.FindAllStringIndex(line, -1) {
+		word := line[strings.LastIndexAny(line[:at[0]], " \t")+1 : at[0]]
+		escaped := (len(word)-len(strings.TrimRight(word, `\`)))%2 == 1
+		if escaped || strings.Contains(word, "://") || autolink.MatchString(line[at[0]:]) {
+			continue // escaped already, part of a URL, or one in brackets
+		}
+		b.WriteString(line[last:at[0]] + `\`)
+		last = at[0]
+	}
+	return b.String() + line[last:]
 }
 
 // codeMark stands for code that cutCode took out of a text.
@@ -117,11 +209,17 @@ type renderer struct {
 	// bold, italic and strike are set inside such text: Discord reads a
 	// second pair of the same marks as the end of the first.
 	bold, italic, strike bool
+	// inLink is set inside a link's label, where Discord shows neither
+	// mentions nor another link.
+	inLink bool
 }
 
 func (r renderer) node(n markdown.Node) string {
 	switch n := n.(type) {
 	case *markdown.Text:
+		if r.inLink {
+			return escapeMarks(n.Value)
+		}
 		return escapeMarks(mention.ReplaceBare(n.Value, func(_, name string) string { return "<@" + name + ">" }))
 	case *markdown.Strong:
 		return r.wrap("**", n, &r.bold)
@@ -134,11 +232,15 @@ func (r renderer) node(n markdown.Node) string {
 	case *markdown.Code:
 		return codeBlock(n.Lang, n.Value)
 	case *markdown.Image:
+		if r.inLink {
+			return escapeMarks(n.Alt)
+		}
 		if n.Alt == "" {
 			return n.URL
 		}
 		return "[" + n.Alt + "](" + linktext.Destination(n.URL) + ")"
 	case *markdown.Link:
+		r.inLink = true
 		text := markdown.RenderChildren(n, r.node)
 		label := markdown.PlainText(&markdown.Paragraph{Container: n.Container}) // without escapes
 		if strings.TrimSpace(text) == "" {
@@ -271,6 +373,16 @@ var (
 	channelMention       = regexp.MustCompile(`<#(\w+)>`)
 	roleMention          = regexp.MustCompile(`<@&(\w+)>`)
 	backticks            = regexp.MustCompile("`+")
+	quoteRest            = regexp.MustCompile(`(?m)^>>> `) // quotes the rest of the message
+	listMarker           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-*]|\d+\.)[ \t]+$`)
+	language             = regexp.MustCompile(`^[\w+\-.#]*$`)
+	openFence            = regexp.MustCompile("^(?:> )?[ \t]*```[^`]*$")
+	indented             = regexp.MustCompile(`^(?:> )?(?: {4}| {0,3}\t)`)
+	markerLine           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-+*]|\d{1,9}[.)]|#{1,6}|=+|-+|(?:[-*_][ \t]*){3,}|~{3,}.*)[ \t]*$`)
+	marker               = regexp.MustCompile(`[-+*.)#=_~]`)
+	otherMarker          = regexp.MustCompile(`^((?:> )?[ \t]*)(\d{1,9})?(\+[ \t]|\)[ \t]|#{4,6}[ \t]|\[[^\]\n]+\]:)`)
+	tagOrReference       = regexp.MustCompile(`<[A-Za-z/!?]|&(?:#\d+|#[xX][0-9a-fA-F]+|\w+);`)
+	autolink             = regexp.MustCompile(`^<(?:[A-Za-z][A-Za-z0-9+.\-]+:[^\s<>]*|[^\s<>@]+@[^\s<>]+)>`)
 	blankLine            = regexp.MustCompile(`\n[ \t]*\n`)
 	customEmoji          = regexp.MustCompile(`<a?:(\w+):\d+>`)
 	customEmojiID        = regexp.MustCompile(`^<a?:(\w+:\d+)>$`)

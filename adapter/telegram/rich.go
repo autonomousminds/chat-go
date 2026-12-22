@@ -65,6 +65,7 @@ func joinBlocks(blocks []RichBlock, render func(RichBlock) string, sep string) s
 var (
 	markdownPunctuation = regexp.MustCompile("[!-/:-@\\[-`{-~]")
 	backtickRuns        = regexp.MustCompile("`+")
+	orderedLabel        = regexp.MustCompile(`^\d{1,9}[.)]$`)
 )
 
 // richText renders t as inline Markdown.
@@ -362,9 +363,18 @@ func richCaption(c *RichCaption, text func(*RichText) string) string {
 	return s
 }
 
-// richItem renders a list item. The Markdown form keeps empty blocks; the
-// plain one (dropEmpty) leaves them out.
-func richItem(item RichItem, render func(RichBlock) string, sep string, dropEmpty bool) string {
+// richItem renders a list item. The Markdown form keeps empty blocks, has a
+// marker that Markdown knows, and indents what follows to stay in the item; the
+// plain one leaves empty blocks out.
+func richItem(item RichItem, render func(RichBlock) string, sep string, plain bool) string {
+	label, indent := item.Label, "  "
+	if !plain {
+		if utf8.RuneCountInString(label) <= 1 {
+			label = "-" // "•" and the like
+		} else if orderedLabel.MatchString(label) {
+			indent = strings.Repeat(" ", len(label)+1)
+		}
+	}
 	checked := ""
 	if item.HasCheckbox {
 		checked = "[ ] "
@@ -375,13 +385,13 @@ func richItem(item RichItem, render func(RichBlock) string, sep string, dropEmpt
 	var parts []string
 	for _, b := range item.Blocks {
 		s := render(b)
-		if s == "" && dropEmpty {
+		if s == "" && plain {
 			continue
 		}
 		parts = append(parts, s)
 	}
-	content := strings.ReplaceAll(strings.Join(parts, sep), "\n", "\n  ")
-	return strings.TrimRight(item.Label+" "+checked+content, " \t\n")
+	content := strings.ReplaceAll(strings.Join(parts, sep), "\n", "\n"+indent)
+	return strings.TrimRight(label+" "+checked+content, " \t\n")
 }
 
 func quote(s string) string {
@@ -410,8 +420,11 @@ func richBlock(b RichBlock) string {
 			items[i] = richItem(item, richBlock, "\n\n", false)
 		}
 		return strings.Join(items, "\n")
-	case "blockquote":
+	case "blockquote", "expandable_blockquote":
 		content := allBlocks(b.Blocks, richBlock, "\n\n")
+		if len(b.Blocks) == 0 {
+			content = richText(b.Text)
+		}
 		if b.Credit != nil {
 			content += "\n\n" + richText(b.Credit)
 		}
@@ -426,9 +439,11 @@ func richBlock(b RichBlock) string {
 		return joinNonEmpty("\n\n", joinBlocksRaw(b.Blocks, richBlock), richCaption(b.Caption, richText))
 	case "table":
 		return richTable(b)
+	case "buttons":
+		return richButtons(b.Buttons, richText)
 	case "details":
 		return richText(b.Summary) + "\n\n" + allBlocks(b.Blocks, richBlock, "\n\n")
-	case "map", "animation", "audio", "photo", "video", "voice_note":
+	case "map", "animation", "audio", "document", "photo", "video", "voice_note":
 		return richCaption(b.Caption, richText)
 	}
 	return ""
@@ -446,8 +461,11 @@ func plainBlock(b RichBlock) string {
 			items[i] = richItem(item, plainBlock, "\n", true)
 		}
 		return strings.Join(items, "\n")
-	case "blockquote":
+	case "blockquote", "expandable_blockquote":
 		content := joinBlocksRaw(b.Blocks, plainBlock)
+		if len(b.Blocks) == 0 {
+			content = plainText(b.Text)
+		}
 		if b.Credit != nil {
 			content += "\n\n" + plainText(b.Credit)
 		}
@@ -474,12 +492,23 @@ func plainBlock(b RichBlock) string {
 			return plainText(b.TableCaption) + "\n\n" + content
 		}
 		return content
+	case "buttons":
+		return richButtons(b.Buttons, plainText)
 	case "details":
 		return plainText(b.Summary) + "\n\n" + joinBlocksRaw(b.Blocks, plainBlock)
-	case "map", "animation", "audio", "photo", "video", "voice_note":
+	case "map", "animation", "audio", "document", "photo", "video", "voice_note":
 		return richCaption(b.Caption, plainText)
 	}
 	return ""
+}
+
+// richButtons renders the labels of a row of buttons.
+func richButtons(buttons []RichButton, text func(*RichText) string) string {
+	labels := make([]string, len(buttons))
+	for i := range buttons {
+		labels[i] = text(&buttons[i].Text)
+	}
+	return joinNonEmpty(" / ", labels...)
 }
 
 // allBlocks renders and joins blocks, keeping empty ones.
@@ -565,7 +594,7 @@ func richMedia(blocks []RichBlock, out []richFile) []richFile {
 			for _, item := range b.Items {
 				out = richMedia(item.Blocks, out)
 			}
-		case "blockquote", "collage", "slideshow", "details":
+		case "blockquote", "expandable_blockquote", "collage", "slideshow", "details":
 			out = richMedia(b.Blocks, out)
 		case "animation":
 			if m := b.Animation; m != nil {
@@ -578,6 +607,10 @@ func richMedia(blocks []RichBlock, out []richFile) []richFile {
 		case "audio":
 			if m := b.Audio; m != nil {
 				out = append(out, richFile{m.File, chat.AttachmentAudio, m.FileName, m.MIMEType, 0, 0})
+			}
+		case "document":
+			if m := b.Document; m != nil {
+				out = append(out, richFile{m.File, chat.AttachmentFile, m.FileName, m.MIMEType, 0, 0})
 			}
 		case "photo":
 			if n := len(b.Photo); n > 0 {

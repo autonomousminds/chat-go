@@ -40,6 +40,26 @@ func TestCardAsEmbed(t *testing.T) {
 	}
 }
 
+func TestCardTextThatDiscordWouldShowLiterally(t *testing.T) {
+	c := &card.Card{Children: []card.Child{
+		card.Link{Label: "https://x.dev", URL: "https://x.dev"},
+		card.Link{Label: "Docs", URL: "https://x.dev/a b)"},
+		card.Text{Content: "Updated today\n", Style: card.Muted},
+		card.Text{Content: " Done ", Style: card.Bold},
+		card.Fields{{Value: "no label"}},
+	}}
+	p, err := RenderCard(c, ContentComponentsV2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"https://x.dev", "[Docs](https://x.dev/a%20b%29)", "*Updated today*", "**Done**", "no label"}
+	for i, shown := range p.Components[0].Components {
+		if shown.Content != want[i] {
+			t.Errorf("shown as %q, want %q", shown.Content, want[i])
+		}
+	}
+}
+
 func TestCardButtonsWrapAtFive(t *testing.T) {
 	var actions card.Actions
 	for _, id := range []string{"a", "b", "c", "d", "e", "f", "g"} {
