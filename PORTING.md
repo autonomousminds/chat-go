@@ -21,7 +21,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-shared` | `internal/...` | 🟡 per helper, as adapters need them: `callback` (button data), `codefence`, `meta` (Meta webhooks), `secret`, `utf16` (platform length limits) |
 | `state-memory`, `state-redis`, `state-ioredis`, `state-pg` | `state/memory`, `state/redis`, `state/pg` | ✅ all pass the `statetest` conformance suite; redis uses go-redis (any `UniversalClient`), pg uses `database/sql` with any driver. ioredis needs no port. |
 | `adapter-slack` (16.5k) | `adapter/slack` | 🟡 core ported: webhooks, events, interactivity, slash commands, posting, cards, modals, fetching, multi-workspace installs, native streaming, agent view (agent sessions: per-message DM threads, processing/active states, Stop cancelling the turn, session titles and renames) |
-| `adapter-teams` (9k) | `adapter/teams` | 🟡 core ported: Bot Framework token checks, messages, edits, reactions, card actions, dialogs, typeahead, feedback, installs, posting, DMs, native streaming in 1:1 chats |
+| `adapter-teams` (9k) | `adapter/teams` | 🟡 core ported: Bot Framework token checks, messages, edits, reactions, card actions, dialogs, typeahead, feedback, installs, posting, DMs, native streaming in 1:1 chats and, as the answer to a message, in channels and group chats |
 | `adapter-whatsapp` (4k) | `adapter/whatsapp` | ✅ webhooks with signature checks, messages, media both ways, reply buttons and call-to-action cards, templates, reactions, typing and read receipts, delivery statuses, user-ID (BSUID) identity linking |
 | `adapter-twilio` (3k) | `adapter/twilio` | ✅ SMS, MMS, RCS and WhatsApp over Programmable Messaging: signed webhooks, media both ways, rich cards through the Content API (cached by hash, plain-text fallback), templates, button taps, typing on WhatsApp/RCS, two-way history. Voice (TwiML) not yet ported |
 | `adapter-gchat` (≈5k) | `adapter/gchat` | ✅ HTTP endpoint (add-on event format) and Pub/Sub pushes of Workspace Events, each verified by its own token check (endpoint ID token, project-number token, push ID token); mentions, card clicks with form inputs, reactions, cards v2, posting in threads, ephemeral messages, edits, DMs (find or set up), history and thread listing, Workspace Events subscriptions kept alive per space, user name cache |
@@ -308,6 +308,13 @@ Teams, different on purpose:
 - Dialogs can have `Checkboxes` and `MultiSelect`, a disabled button is
   drawn as text, since Teams would let it be pressed, and an updated dialog without a title is called "Dialog".
 
+- A streamed reply shows the newest task in progress, or the plan's title,
+  until its first text. If no text comes, the stream is ended with that title
+  and the message deleted, as only one stream may be open in a conversation.
+- Replies stream in channels and group chats too, as the answer to the message
+  being handled or `teams.StreamOptions.ReplyToID`. Teams no longer has a stop
+  button (Microsoft's SDKs dropped it in November 2026), so there is no
+  counterpart to Slack's `stopped_by_user`.
 - A streamed reply survives a failed update: updates are skipped while Teams
   refuses them, `Retry-After` is respected and the final message is retried.
   When the producer fails or the context ends, the text so far is sent and
