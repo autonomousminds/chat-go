@@ -237,7 +237,7 @@ func TestQueueStrategyHandlesLatestWithSkipped(t *testing.T) {
 	for i, text := range []string{"two", "three", "four"} {
 		a.Receive(ctx, "test:C1:T1", text)
 		// Wait for each enqueue so the queue order is the send order.
-		waitFor(t, func() bool { d, _ := bot.State().QueueDepth(ctx, "test:C1:T1"); return d == i+1 })
+		waitFor(t, func() bool { d, _ := a.Host().State().QueueDepth(ctx, "test:C1:T1"); return d == i+1 })
 	}
 	close(release)
 	shutdown(t, bot)

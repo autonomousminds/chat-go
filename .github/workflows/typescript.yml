@@ -1,0 +1,40 @@
+# Compares this module with the TypeScript Chat SDK, so that bots in both
+# languages can share a state store.
+name: TypeScript
+
+on:
+  pull_request:
+    paths: ["*.go", "card/**", "markdown/**", "internal/tscompare/**", ".github/workflows/typescript.yml"]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # What pull requests compare with. The weekly run takes the newest version.
+  CHAT_VERSION: 4.49.0
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Run the TypeScript SDK
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: ${{ github.event_name == 'schedule' && 'latest' || env.CHAT_VERSION }}
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund "chat@$VERSION" commonmark.json@0.31.0
+          cp "$GITHUB_WORKSPACE/internal/tscompare/generate.mjs" .
+          node generate.mjs > cases.json
+      - run: go test ./internal/tscompare
+        env:
+          TYPESCRIPT_CASES: ${{ runner.temp }}/cases.json

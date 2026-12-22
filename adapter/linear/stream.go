@@ -61,7 +61,7 @@ func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string
 			return nil, err
 		}
 		msg := a.sentActivity(ctx, t, threadID, last)
-		msg.Delivered = delivered
+		msg.Delivered = new(delivered)
 		return msg, err
 	}
 

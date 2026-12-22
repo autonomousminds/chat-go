@@ -148,19 +148,19 @@ func (a *Adapter) dispatchEvent(ctx context.Context, host chat.Host, ev *event) 
 		host.Go(ctx, func(ctx context.Context) error { return a.sessionStopped(ctx, host, ev) })
 	case "agent_session_title_changed":
 		if ev.ThreadTS != "" {
-			host.ProcessEvent(ctx, &chat.AgentSessionTitleChangedEvent{
+			host.ProcessEvent(ctx, &AgentSessionTitleChangedEvent{
 				Adapter: a, ThreadID: ThreadID{Channel: ev.Channel, ThreadTS: ev.ThreadTS}.String(),
 				ChannelID: ev.Channel, ThreadTS: ev.ThreadTS, UserID: ev.User, Title: ev.Title, PreviousTitle: ev.PreviousTitle,
 			})
 		}
 	case "app_home_opened":
 		if ev.Tab == "home" || a.cfg.AgentView {
-			host.ProcessEvent(ctx, &chat.AppHomeOpenedEvent{
+			host.ProcessEvent(ctx, &AppHomeOpenedEvent{
 				Adapter: a, ChannelID: ev.Channel, UserID: ev.User, Tab: ev.Tab, Entities: contextEntities(ev.Context),
 			})
 		}
 	case "app_context_changed":
-		host.ProcessEvent(ctx, &chat.AppContextChangedEvent{
+		host.ProcessEvent(ctx, &AppContextChangedEvent{
 			Adapter: a, ChannelID: ev.Channel, UserID: ev.User, Entities: contextEntities(ev.Context), Raw: ev.raw,
 		})
 	case "member_joined_channel":
@@ -331,17 +331,17 @@ func (a *Adapter) assistantEvent(ctx context.Context, host chat.Host, ev *event)
 		return
 	}
 	threadID := ThreadID{Channel: t.ChannelID, ThreadTS: t.ThreadTS}.String()
-	actx := chat.AssistantContext{
+	actx := AssistantContext{
 		ChannelID: t.Context.ChannelID, TeamID: t.Context.TeamID, EnterpriseID: t.Context.EnterpriseID,
 		ThreadEntryPoint: t.Context.ThreadEntryPoint, ForceSearch: t.Context.ForceSearch,
 	}
 	if ev.Type == "assistant_thread_started" {
-		host.ProcessEvent(ctx, &chat.AssistantThreadStartedEvent{
+		host.ProcessEvent(ctx, &AssistantThreadStartedEvent{
 			Adapter: a, ThreadID: threadID, ChannelID: t.ChannelID, ThreadTS: t.ThreadTS, UserID: t.UserID, Context: actx,
 		})
 		return
 	}
-	host.ProcessEvent(ctx, &chat.AssistantContextChangedEvent{
+	host.ProcessEvent(ctx, &AssistantContextChangedEvent{
 		Adapter: a, ThreadID: threadID, ChannelID: t.ChannelID, ThreadTS: t.ThreadTS, UserID: t.UserID, Context: actx,
 	})
 }

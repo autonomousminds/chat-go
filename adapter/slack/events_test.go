@@ -138,8 +138,8 @@ func TestMemberJoinedChannel(t *testing.T) {
 
 func TestAppContextChanged(t *testing.T) {
 	b := newTestBot(t, Config{AgentView: true})
-	var got *chat.AppContextChangedEvent
-	chat.On(b.chat, func(_ context.Context, e *chat.AppContextChangedEvent) error {
+	var got *AppContextChangedEvent
+	chat.On(b.chat, func(_ context.Context, e *AppContextChangedEvent) error {
 		got = e
 		return nil
 	})
@@ -153,7 +153,7 @@ func TestAppContextChanged(t *testing.T) {
 	if got == nil {
 		t.Fatal("no AppContextChangedEvent")
 	}
-	want := []chat.AppContextEntity{
+	want := []AppContextEntity{
 		{Kind: "channel", ChannelID: "C1", TeamID: "T0"},
 		{Kind: "canvas", CanvasID: "F1"},
 		{Kind: "list", ListID: "F2"},
@@ -179,7 +179,7 @@ func TestAppHomeOpened(t *testing.T) {
 	for _, tt := range tests {
 		b := newTestBot(t, Config{AgentView: tt.agentView})
 		opened := 0
-		chat.On(b.chat, func(context.Context, *chat.AppHomeOpenedEvent) error {
+		chat.On(b.chat, func(context.Context, *AppHomeOpenedEvent) error {
 			opened++
 			return nil
 		})
