@@ -638,7 +638,7 @@ func newFakeDiscord(t *testing.T) *fakeDiscord {
 		case r.Method == http.MethodPost && strings.HasSuffix(path, "/messages"),
 			r.Method == http.MethodPatch, strings.HasPrefix(path, "/webhooks/"):
 			_, _ = io.WriteString(w, `{"id":"sent-1","channel_id":"1","content":"","timestamp":"2026-12-21T10:00:00+00:00","author":{"id":"`+testAppID+`","username":"Bot"}}`)
-		case r.Method == http.MethodPut || r.Method == http.MethodDelete:
+		case r.Method == http.MethodPut, r.Method == http.MethodDelete, strings.HasPrefix(path, "/interactions/"):
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusNotFound)
