@@ -106,7 +106,7 @@ func (b *blockScanner) startsTable(c *cursor) bool {
 		return false
 	}
 	b.ruled = cellCount(row) != cellCount(b.header)
-	return !b.ruled && c.indentation() < 4
+	return !b.ruled && c.indentation() < 4 && dashedCells.MatchString(row)
 }
 
 // match moves c over the marks of the open containers, and returns how many of
@@ -328,6 +328,10 @@ func lastCell(row string) int {
 func cellCount(row string) int {
 	return len(cells(text.NewSegment(0, len(row)), []byte(row)))
 }
+
+// dashedCells matches a row whose every cell is dashes, with or without colons
+// around them.
+var dashedCells = regexp.MustCompile(`^\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?$`)
 
 // linkDefinition matches a line that gives the address of a [label], but not a
 // footnote.
