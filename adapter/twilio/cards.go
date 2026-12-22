@@ -214,12 +214,12 @@ func RenderRichCard(c *card.Card) *Content {
 }
 
 // splitActions returns the buttons that can be pressed and the link buttons
-// of a card.
+// of a card. A disabled button would be pressable, so it is left out.
 func splitActions(c *card.Card) (buttons []card.Button, links []card.LinkButton) {
 	for _, a := range actions(c.Children) {
 		switch a := a.(type) {
 		case card.Button:
-			if a.ID != "" {
+			if a.ID != "" && !a.Disabled {
 				buttons = append(buttons, a)
 			}
 		case card.LinkButton:

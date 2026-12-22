@@ -10,6 +10,7 @@
 package wamarkup
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -94,7 +95,10 @@ func Literal(texts ...string) string {
 }
 
 // Render renders a Markdown tree as WhatsApp markup. Headings
-// become bold lines, rules a line of "━━━" and tables monospace blocks. Links
+// become bold lines, rules a line of "━━━" and tables monospace blocks. A code
+// block loses its language, which WhatsApp would show as code, and formatting
+// that touches a letter or digit, as in **un**do, loses its markers, which
+// WhatsApp would show as they are. Links
 // and images, which WhatsApp has no markup for, are written "label (url)".
 func Render(root *markdown.Root) string {
 	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{
@@ -157,6 +161,21 @@ func Escape(value, before, after string) string {
 	return value
 }
 
+// Wrap puts marker around each line of s: WhatsApp formats no span of several
+// lines, and shows its markers.
+func Wrap(s, marker string) string {
+	if !strings.Contains(s, "\n") {
+		return marker + s + marker
+	}
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if text := strings.TrimSpace(line); text != "" {
+			lines[i] = marker + text + marker
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 const fence = "```"
 
 var handlers = map[string]func(*markdown.Writer, markdown.Node) string{
@@ -177,8 +196,9 @@ var handlers = map[string]func(*markdown.Writer, markdown.Node) string{
 	},
 	"thematicBreak": func(*markdown.Writer, markdown.Node) string { return "━━━" },
 	"table": func(w *markdown.Writer, n markdown.Node) string {
-		return w.Node(markdown.CodeBlock(markdown.TableASCII(n.(*markdown.Table)), ""))
+		return codeBlock(markdown.TableASCII(n.(*markdown.Table)))
 	},
+	"code":     func(_ *markdown.Writer, n markdown.Node) string { return codeBlock(n.(*markdown.Code).Value) },
 	"strong":   wrap("*"),
 	"emphasis": wrap("_"),
 	"delete":   wrap("~"),
@@ -200,14 +220,17 @@ var handlers = map[string]func(*markdown.Writer, markdown.Node) string{
 // markers.
 func wrap(marker string) func(*markdown.Writer, markdown.Node) string {
 	return func(w *markdown.Writer, n markdown.Node) string {
-		return marker + inline(w, markdown.Children(n), marker, marker) + marker
+		return Wrap(inline(w, markdown.Children(n), marker, marker), marker)
 	}
 }
+
+func codeBlock(text string) string { return fence + "\n" + text + "\n" + fence }
 
 // inline writes inline nodes that sit between the text before and after.
 // Text is escaped knowing the characters next to it, so it is rendered
 // after its siblings.
 func inline(w *markdown.Writer, nodes []markdown.Node, before, after string) string {
+	nodes = dropInWordFormatting(w, nodes, before, after)
 	out := make([]string, len(nodes))
 	for i, n := range nodes {
 		if _, ok := n.(*markdown.Text); !ok {
@@ -233,6 +256,60 @@ func inline(w *markdown.Writer, nodes []markdown.Node, before, after string) str
 		out[i] = escapeText(t.Value, lastRune(prev), firstRune(next))
 	}
 	return strings.Join(out, "")
+}
+
+// dropInWordFormatting replaces each formatting node of nodes that touches a
+// letter or digit outside it by its children: WhatsApp formats whole words
+// only.
+func dropInWordFormatting(w *markdown.Writer, nodes []markdown.Node, before, after string) []markdown.Node {
+	dropped := make([]bool, len(nodes))
+	// edge returns the text a neighbour shows next to a node.
+	edge := func(i int) string {
+		switch {
+		case i < 0:
+			return before
+		case i == len(nodes):
+			return after
+		case isFormatting(nodes[i]) && !dropped[i]:
+			return "*" // a marker, whichever it is
+		}
+		if dropped[i] || nodes[i].Kind() == "text" {
+			return markdown.PlainText(nodes[i])
+		}
+		return w.Node(nodes[i]) // such as code, in backticks, or a link, ending in ")"
+	}
+	drop := func(i int) {
+		if isFormatting(nodes[i]) && (isWord(lastRune(edge(i-1))) || isWord(firstRune(edge(i+1)))) {
+			dropped[i] = true
+		}
+	}
+	// A node that loses its markers can touch the next one on either side.
+	for i := range nodes {
+		drop(i)
+	}
+	for i := range slices.Backward(nodes) {
+		drop(i)
+	}
+	if !slices.Contains(dropped, true) {
+		return nodes
+	}
+	var out []markdown.Node
+	for i, n := range nodes {
+		if dropped[i] {
+			out = append(out, dropInWordFormatting(w, markdown.Children(n), edge(i-1), edge(i+1))...)
+		} else {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func isFormatting(n markdown.Node) bool {
+	switch n.(type) {
+	case *markdown.Strong, *markdown.Emphasis, *markdown.Delete:
+		return true
+	}
+	return false
 }
 
 const inlineMarkers = "*_~`"
@@ -431,6 +508,8 @@ func boundary(c string) string {
 	}
 	return c
 }
+
+func isWord(c string) bool { return isWordRuneAt(c, 0) }
 
 func isMarker(c string) bool { return len(c) == 1 && strings.Contains(inlineMarkers, c) }
 

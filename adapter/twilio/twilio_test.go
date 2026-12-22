@@ -81,6 +81,28 @@ func TestOpenDMPicksTheSender(t *testing.T) {
 	}
 }
 
+func TestOpenDMStaysOnOneChannel(t *testing.T) {
+	const sms, whatsApp, rcs = "+15550000002", "whatsapp:+15550000002", "rcs:+15550000002"
+	tests := []struct {
+		cfg  Config
+		user string
+		want ThreadID
+	}{
+		{Config{PhoneNumber: "+15550000001"}, whatsApp, ThreadID{"whatsapp:+15550000001", whatsApp}},
+		{Config{PhoneNumber: "whatsapp:+15550000001"}, sms, ThreadID{"whatsapp:+15550000001", whatsApp}},
+		{Config{PhoneNumber: "whatsapp:+15550000001"}, whatsApp, ThreadID{"whatsapp:+15550000001", whatsApp}},
+		{Config{MessagingServiceSID: "MG1"}, whatsApp, ThreadID{"MG1", whatsApp}},
+		{Config{PhoneNumber: "+15550000001", MessagingServiceSID: "MG1", RCSSenderID: "agent"}, rcs, ThreadID{"MG1", rcs}},
+		{Config{PhoneNumber: "+15550000001", RCSSenderID: "agent"}, rcs, ThreadID{"rcs:agent", rcs}},
+	}
+	for _, tt := range tests {
+		got, err := New(tt.cfg).OpenDM(t.Context(), tt.user)
+		if err != nil || got != tt.want.String() {
+			t.Errorf("OpenDM(%q) with %+v = %q, %v; want %q", tt.user, tt.cfg, got, err, tt.want)
+		}
+	}
+}
+
 func TestBadSignatureIsRejected(t *testing.T) {
 	b := newTestBot(t, Config{})
 	form := smsForm("SM1", "hello")
@@ -883,6 +905,14 @@ func TestRichCardsFitTwilioLimits(t *testing.T) {
 				t.Errorf("sent %d messages, the text %q, want %q before the rich card", len(sends), got, tt.intro)
 			}
 		})
+	}
+}
+
+func TestDisabledButtonsCannotBePressed(t *testing.T) {
+	c := &card.Card{Title: "T", Children: []card.Child{card.Actions{card.Button{ID: "off", Label: "Off", Disabled: true}, card.Button{ID: "on", Label: "On"}}}}
+	acts := RenderRichCard(c).Types["twilio/card"].(cardContent).Actions
+	if len(acts) != 1 || acts[0].Title != "On" {
+		t.Errorf("actions = %+v", acts)
 	}
 }
 
