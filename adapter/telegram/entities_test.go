@@ -27,6 +27,8 @@ func TestParseMessage(t *testing.T) {
 		{"see it", []MessageEntity{entity("text_link", 4, 2)}, "see [it](https://d.io/a_b)"},
 		{"see x.dev, a@x.dev", []MessageEntity{entity("url", 4, 5), entity("email", 11, 7)}, "see [x.dev](http://x.dev), <a@x.dev>"},
 		{"run a_b now", []MessageEntity{entity("code", 4, 3), entity("underline", 0, 11)}, "run `a_b` now"},
+		{"run:   x  now", []MessageEntity{entity("code", 5, 4)}, "run: `   x  ` now"},
+		{" x", []MessageEntity{entity("code", 0, 2)}, "` x`"},
 		{"run\nx := 1\nnow", []MessageEntity{{Type: "pre", Offset: 4, Length: 6, Language: "go"}}, "run\n\n```go\nx := 1\n```\n\nnow"},
 		{"a\nwise\n\nwords\nb", []MessageEntity{entity("blockquote", 2, 11), entity("italic", 2, 4)}, "a\n\n> *wise*\n>\n> words\n\nb"},
 		{"😀 hi", []MessageEntity{entity("bold", 3, 2)}, "😀 **hi**"},

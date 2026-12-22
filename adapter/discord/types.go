@@ -116,9 +116,14 @@ type Poll struct {
 	} `json:"answers"`
 }
 
-// PollMedia is the text of a poll's question or of an answer.
+// PollMedia is what a poll's question or an answer shows. An answer may be
+// an emoji alone, which has an ID when it is a custom one.
 type PollMedia struct {
-	Text string `json:"text,omitempty"`
+	Text  string `json:"text,omitempty"`
+	Emoji *struct {
+		ID   string `json:"id,omitempty"`
+		Name string `json:"name,omitempty"`
+	} `json:"emoji,omitempty"`
 }
 
 // Channel is a Discord channel: a guild text channel, a thread or a DM.

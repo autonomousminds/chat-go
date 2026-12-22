@@ -69,7 +69,7 @@ func (r reader) read(src string) []markdown.Node {
 	for i := 0; i < len(src); {
 		var nodes []markdown.Node
 		n := 0
-		if i == 0 || src[i-1] == '\n' {
+		if !r.inLink && (i == 0 || src[i-1] == '\n') { // a link's label stays in the link
 			nodes, n = r.block(src[i:])
 		}
 		if n == 0 {
@@ -174,7 +174,7 @@ func (r reader) inline(src string, i int) ([]markdown.Node, int) {
 	one := func(n markdown.Node, size int) ([]markdown.Node, int) { return []markdown.Node{n}, size }
 	switch rest[0] {
 	case '`':
-		if m := codeBlockSyntax.FindStringSubmatch(rest); m != nil {
+		if m := codeBlockSyntax.FindStringSubmatch(rest); m != nil && !r.inLink {
 			return one(markdown.CodeBlock(m[2], m[1]), len(m[0]))
 		}
 		if code, n := codeSpan(rest); n > 0 {

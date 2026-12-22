@@ -103,6 +103,7 @@ type editedStream struct {
 	posted  *chat.SentMessage // nil until there is something to show
 	content string            // what the message shows
 	at      time.Time         // when it was last written
+	cut     bool              // whether the last edit cut the text
 
 	// A rate limit, rateErr, holds edits back until blockedUntil.
 	blockedUntil time.Time
@@ -146,23 +147,22 @@ func (e *editedStream) finish(ctx context.Context, source string, streamErr erro
 	case !e.changes(final) && !e.a.splits(final):
 		return e.posted, streamErr
 	}
-	sent, err := e.write(ctx, final)
+	sent, err := e.write(ctx, final, !e.a.richOff.Load())
 	return sent, errors.Join(streamErr, err)
 }
 
 // write makes the message show the whole reply, or its first part, with the
 // others in messages of their own, when it is to be split. It returns the last
-// message of the reply.
-func (e *editedStream) write(ctx context.Context, final string) (*chat.SentMessage, error) {
+// message of the reply. rich is whether to size the parts for rich messages.
+func (e *editedStream) write(ctx context.Context, final string, rich bool) (*chat.SentMessage, error) {
 	var parts []chat.PostableMessage
-	rich := !e.a.richOff.Load()
 	if e.a.splits(final) {
 		parts = e.a.splitLong(chat.Markdown(final), rich)
 	}
 	if len(parts) < 2 {
 		err := e.lastEdit(ctx, chat.Markdown(final), final)
-		if err == nil && rich && e.a.richOff.Load() && e.a.splits(final) {
-			return e.write(ctx, final) // it was cut, as it could not be a rich message
+		if err == nil && rich && e.cut && e.a.splits(final) {
+			return e.write(ctx, final, false)
 		}
 		return e.posted, err
 	}
@@ -178,6 +178,9 @@ func (e *editedStream) write(ctx context.Context, final string) (*chat.SentMessa
 	}
 	if err := e.lastEdit(ctx, parts[0], shown[0]); err != nil {
 		return e.posted, err
+	}
+	if rich && e.cut {
+		return e.write(ctx, final, false)
 	}
 	sent, err := e.a.PostMessage(ctx, e.threadID, chat.FromAST(rest))
 	if err == nil {
@@ -214,7 +217,7 @@ func (e *editedStream) post(ctx context.Context, m chat.PostableMessage, content
 }
 
 func (e *editedStream) edit(ctx context.Context, m chat.PostableMessage, content string) error {
-	sent, err := e.a.EditMessage(ctx, e.posted.ThreadID, e.posted.ID, m)
+	sent, cut, err := e.a.editMessage(ctx, e.posted.ThreadID, e.posted.ID, m)
 	if rl, ok := errors.AsType[*chat.RateLimitError](err); ok {
 		e.blockedUntil = laterOf(e.blockedUntil, e.a.now().Add(max(rl.RetryAfter, time.Second)))
 		e.rateErr = err
@@ -222,7 +225,7 @@ func (e *editedStream) edit(ctx context.Context, m chat.PostableMessage, content
 	if err != nil {
 		return err
 	}
-	e.posted, e.content, e.at = sent, content, e.a.now()
+	e.posted, e.content, e.at, e.cut = sent, content, e.a.now(), cut
 	e.blockedUntil, e.rateErr = time.Time{}, nil
 	return nil
 }

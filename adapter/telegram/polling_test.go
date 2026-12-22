@@ -311,21 +311,25 @@ func TestMarkupWithoutTextLeavesThePlaceholder(t *testing.T) {
 }
 
 func TestLongStreamsAreSplitWhenTheyEnd(t *testing.T) {
-	want := strings.TrimSpace(strings.Repeat(strings.Repeat("a", 999)+"\n\n", 9))
+	reply := func(paragraphs int) string {
+		return strings.TrimSpace(strings.Repeat(strings.Repeat("a", 999)+"\n\n", paragraphs))
+	}
 	for name, tt := range map[string]struct {
 		config  Config
 		thread  string
 		richOff bool
+		want    string
 	}{
-		"edited":                    {Config{}, "telegram:-100", true},
-		"edited, first long answer": {Config{}, "telegram:-100", false}, // learns that rich messages are refused
-		"draft":                     {Config{NativeStreaming: true}, "telegram:500", true},
+		"edited":                           {Config{}, "telegram:-100", true, reply(9)},
+		"edited, first long answer":        {Config{}, "telegram:-100", false, reply(9)}, // learns that rich messages are refused
+		"edited, more than a rich message": {Config{}, "telegram:-100", false, reply(36)},
+		"draft":                            {Config{NativeStreaming: true}, "telegram:500", true, reply(9)},
 	} {
 		tt.config.LongMessages = LongMessagesSplit
 		b := newTestBot(t, tt.config)
 		b.adapter.richOff.Store(tt.richOff)
 		b.adapter.sleep = func(context.Context, time.Duration) error { return nil }
-		sent, err := b.adapter.Stream(t.Context(), tt.thread, chat.TextChunks(textStream("aaaa", want[4:])), chat.StreamOptions{})
+		sent, err := b.adapter.Stream(t.Context(), tt.thread, chat.TextChunks(textStream("aaaa", tt.want[4:])), chat.StreamOptions{})
 		if err != nil {
 			t.Fatal(name, err)
 		}
@@ -344,7 +348,7 @@ func TestLongStreamsAreSplitWhenTheyEnd(t *testing.T) {
 		for _, id := range ids {
 			got = append(got, shown[id])
 		}
-		if strings.Join(got, "\n\n") != want {
+		if strings.Join(got, "\n\n") != tt.want {
 			t.Errorf("%s: %d messages do not hold the whole reply", name, len(got))
 		}
 		if _, last, _ := strings.Cut(sent.ID, ":"); last != ids[len(ids)-1] {

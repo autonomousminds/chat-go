@@ -231,13 +231,25 @@ func describeContent(poll *Poll, stickers []Sticker) string {
 	if poll != nil {
 		lines = append(lines, "📊 "+poll.Question.Text)
 		for _, answer := range poll.Answers {
-			lines = append(lines, "- "+answer.PollMedia.Text)
+			lines = append(lines, "- "+describePollMedia(answer.PollMedia))
 		}
 	}
 	for _, s := range stickers {
 		lines = append(lines, cmp.Or(s.Name, "sticker"))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// describePollMedia returns the emoji and the text of a poll's answer.
+func describePollMedia(m PollMedia) string {
+	if m.Emoji == nil || m.Emoji.Name == "" {
+		return m.Text
+	}
+	emoji := m.Emoji.Name
+	if m.Emoji.ID != "" {
+		emoji = ":" + emoji + ":"
+	}
+	return strings.TrimSpace(emoji + " " + m.Text)
 }
 
 // stickerImage returns a sticker as an image to download.

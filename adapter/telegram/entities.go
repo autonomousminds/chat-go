@@ -106,6 +106,16 @@ func (r entityReader) paragraphs(from, to int, spans []readSpan) []markdown.Node
 	add := func(text string) {
 		end := from + len([]rune(text))
 		if start, stop := r.trim(from, end); start < stop {
+			for _, s := range spans {
+				if s.Type == "code" { // whose white space counts
+					if s.from < start && s.to > start {
+						start = max(s.from, from)
+					}
+					if s.from < stop && s.to > stop {
+						stop = min(s.to, end)
+					}
+				}
+			}
 			out = append(out, markdown.P(r.inline(start, stop, clip(spans, start, stop), nil)...))
 		}
 		from = end
@@ -135,6 +145,9 @@ func (r entityReader) inline(from, to int, spans []readSpan, inside []string) []
 		kind := nodeKind(s.Type)
 		if s.from < from || start >= end || kind == "" || slices.Contains(inside, kind) {
 			continue
+		}
+		if s.Type == "code" {
+			start, end = s.from, s.to
 		}
 		content := func() []markdown.Node {
 			return r.inline(start, end, clip(spans[i+1:], start, end), append(slices.Clip(inside), kind))

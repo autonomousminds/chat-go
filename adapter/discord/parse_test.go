@@ -59,6 +59,8 @@ func TestMessagesAreReadByDiscordsRules(t *testing.T) {
 		{"link", "[a *b*](https://x.dev/a_(b) \"t\")!", nodes(markdown.P(markdown.A("https://x.dev/a_(b)", markdown.T("a "), markdown.I(markdown.T("b"))), markdown.T("!")))},
 		{"link without a preview", "[a](<https://x.dev>)", nodes(markdown.P(markdown.A("https://x.dev", markdown.T("a"))))},
 		{"no link", "f[0](x) and [RFC](below)", nodes(p("f[0](x) and [RFC](below)"))},
+		{"link that looks like a heading", "[# News](https://x.dev)", nodes(markdown.P(markdown.A("https://x.dev", markdown.T("# News"))))},
+		{"link around a code block", "[```x```](https://x.dev)", nodes(markdown.P(markdown.A("https://x.dev", markdown.C("x"))))},
 		{"link after an exclamation mark", "Look![a](https://x.dev)", nodes(markdown.P(markdown.T("Look!"), markdown.A("https://x.dev", markdown.T("a"))))},
 		{"address", "(https://x.dev/__init__.py), ok", nodes(markdown.P(markdown.T("("), address("https://x.dev/__init__.py"), markdown.T("), ok")))},
 		{"address in brackets", "<https://x.dev/?a&lt;>", nodes(markdown.P(address("https://x.dev/?a&lt;")))},
