@@ -922,6 +922,9 @@ func TestEmoji(t *testing.T) {
 	r := chat.NewEmojiResolver(map[chat.Emoji]chat.EmojiFormats{
 		"parrot":             {Slack: []string{"Party_Parrot"}, Unicode: []string{"🦜"}},
 		chat.EmojiThumbsDown: {Slack: []string{"nope"}},
+		"pride":              {Unicode: []string{"\U0001F3F3\uFE0F\u200D\U0001F308"}},
+		"Rocket":             {Slack: []string{"company-launch"}},
+		"dark-ok":            {Unicode: []string{"👌🏿"}},
 	})
 	for _, tt := range []struct{ got, want string }{
 		{string(r.FromSlack(":+1:")), "thumbs_up"}, {string(r.FromSlack("party_parrot")), "parrot"}, {string(r.FromSlack("ours")), "ours"},
@@ -934,6 +937,9 @@ func TestEmoji(t *testing.T) {
 		{chat.EmojiPizza.String(), "{{emoji:pizza}}"},
 		{chat.ReplaceEmojiPlaceholders("a {{emoji:thumbs_up}} {{EMOJI:Pizza}} b", r.Slack), "a +1 pizza b"},
 		{chat.ReplaceEmojiPlaceholders(chat.Emoji("party-parrot").String()+" "+chat.Emoji("LGTM").String(), r.Slack), "party-parrot LGTM"},
+		{chat.ReplaceEmojiPlaceholders("{{emoji:Rocket}} {{emoji:rocket}} {{emoji:Parrot}}", r.Slack), "company-launch rocket Party_Parrot"},
+		{string(r.FromUnicode("\U0001F3F3\u200D\U0001F308")), "pride"},
+		{string(r.FromUnicode("👌🏿")), "dark-ok"}, {string(r.FromUnicode("👌🏽")), "ok_hand"},
 		{chat.ReplaceEmojiPlaceholders("no {{emoji: placeholder", r.Slack), "no {{emoji: placeholder"},
 	} {
 		if tt.got != tt.want {
@@ -944,6 +950,9 @@ func TestEmoji(t *testing.T) {
 		if r.Matches(raw, chat.EmojiThumbsUp) != want {
 			t.Errorf("Matches(%q) = %v", raw, !want)
 		}
+	}
+	if r.Matches("👌🏽", "dark-ok") {
+		t.Error("an emoji mapped with a skin tone matches another tone")
 	}
 	if !r.Matches("ours", "ours") {
 		t.Error("an unknown emoji does not match itself")

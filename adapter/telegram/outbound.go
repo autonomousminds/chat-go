@@ -419,7 +419,7 @@ func (a *Adapter) markdownV2(root *markdown.Root) string {
 }
 
 // escapedPlaceholder is an emoji placeholder with MarkdownV2's escapes.
-var escapedPlaceholder = regexp.MustCompile(`(?i)\\\{\\\{emoji:(?:[a-z0-9]|\\_)+\\\}\\\}`)
+var escapedPlaceholder = regexp.MustCompile(`(?i)\\\{\\\{emoji:(?:[^{}\s\\]|\\[^{}\s])+\\\}\\\}`)
 
 func (a *Adapter) unicode(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
 
