@@ -104,6 +104,9 @@ The core differs from the TypeScript SDK in these ways:
 - When a handler outlives its lock, the messages of other threads that were
   taken from the same queue go back to it until the lock is free.
 - A cancelled stream ends at once, not at the source's next chunk.
+- When the last edit of a streamed reply fails, other than for a rate limit,
+  the reply is posted as a new message and the unfinished one deleted. Slack
+  refuses edits longer than one message, which used to lose the reply.
 - The identity resolver also runs for skipped messages.
 - The context of a modal outlives the modals pushed over it.
 - `Reply` and `PostEphemeral` clear the typing indicator, and a thread knows

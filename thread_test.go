@@ -173,23 +173,45 @@ func TestFallbackStreamSurvivesFailingEdits(t *testing.T) {
 	}
 }
 
-func TestFallbackStreamSaysWhatArrived(t *testing.T) {
-	a := newFullAdapter()
-	a.noStreaming = true
-	bot, _ := newFullBot(t, a, chat.Config{StreamingUpdateInterval: time.Millisecond})
-	chunks := func(yield func(string, error) bool) {
-		if !yield("One.\n\n", nil) {
-			return
-		}
-		waitFor(t, func() bool { return len(a.Edits()) > 0 })
-		a.mu.Lock()
-		a.editErr = errPlatform
-		a.mu.Unlock()
-		yield("Two.", nil)
-	}
-	sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(chunks), chat.StreamOptions{})
-	if !errors.Is(err, errPlatform) || sent == nil || strings.TrimSpace(sent.Text) != "One." {
-		t.Errorf("Stream = %+v, %v; want the text that was shown and the error", sent, err)
+// A platform may refuse the last edit for good, as Slack does when the reply
+// has become longer than a message. The reply is then posted instead.
+func TestStreamWhoseLastEditFails(t *testing.T) {
+	limited := &chat.RateLimitError{RetryAfter: time.Hour}
+	for name, tt := range map[string]struct {
+		editErr, postErr error
+		posts, deletes   int
+		text             string
+	}{
+		"too long":     {errPlatform, nil, 2, 1, "One.\n\nTwo."},
+		"rate limited": {limited, nil, 1, 0, "One."},
+		"all fails":    {errPlatform, errStore, 2, 0, "One."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newFullAdapter()
+			a.noStreaming, a.nothingSent = true, true
+			bot, _ := newFullBot(t, a, chat.Config{StreamingUpdateInterval: time.Millisecond})
+			chunks := func(yield func(string, error) bool) {
+				if !yield("One.\n\n", nil) {
+					return
+				}
+				waitFor(t, func() bool { return len(a.Edits()) > 0 })
+				a.mu.Lock()
+				a.editErr, a.sendErr = tt.editErr, tt.postErr
+				a.mu.Unlock()
+				yield("Two.", nil)
+			}
+			sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(chunks), chat.StreamOptions{})
+			if sent == nil || strings.TrimSpace(sent.Text) != tt.text || a.postCalls != tt.posts || len(a.Deletes()) != tt.deletes {
+				t.Fatalf("Stream = %+v after %d posts and %d deletes", sent, a.postCalls, len(a.Deletes()))
+			}
+			if tt.deletes > 0 {
+				if err != nil || a.Deletes()[0] == sent.ID {
+					t.Errorf("error %v, deleted %v; want only the first message deleted", err, a.Deletes())
+				}
+			} else if !errors.Is(err, tt.editErr) || !errors.Is(err, tt.postErr) && tt.postErr != nil {
+				t.Errorf("error = %v, want why each attempt failed", err)
+			}
+		})
 	}
 }
 

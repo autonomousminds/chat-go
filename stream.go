@@ -283,11 +283,38 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 			t.chat.reportError(ctx, fmt.Errorf("chat: adding feedback buttons in %s: %w", t.id, err))
 			return s.msg, m, streamErr
 		}
+		if !empty && !errors.Is(err, ErrRateLimited) {
+			sent, rerr := s.repost(ctx, m)
+			if sent != nil {
+				t.chat.log.WarnContext(ctx, "chat: posted a streamed reply again because its last edit failed", "thread", t.id, "error", err)
+				return sent, m, errors.Join(streamErr, rerr)
+			}
+			err = errors.Join(err, rerr)
+		}
 		sent := *s.msg
 		sent.Delivered = s.shown
 		return &sent, m, errors.Join(streamErr, err)
 	}
 	return s.msg, m, streamErr
+}
+
+// repost replaces the streamed message with a new one, for a reply that the
+// platform does not take as an edit, such as one longer than a message:
+// PostMessage splits those. It returns nil, and leaves the streamed message,
+// if nothing was posted.
+func (s *editedStream) repost(ctx context.Context, m PostableMessage) (sent *SentMessage, err error) {
+	a := s.thread.adapter
+	err = guard(ctx, func(ctx context.Context) (err error) {
+		sent, err = a.PostMessage(ctx, s.threadID(), m)
+		return err
+	})
+	if sent == nil {
+		return nil, err
+	}
+	if derr := a.DeleteMessage(ctx, s.threadID(), s.msg.ID); derr != nil {
+		s.thread.chat.reportError(ctx, fmt.Errorf("chat: deleting the unfinished stream %s: %w", s.msg.ID, derr))
+	}
+	return sent, err
 }
 
 func (s *editedStream) edit(ctx context.Context, m PostableMessage) error {
