@@ -58,6 +58,12 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), streamFinishTimeout)
 	defer cancel()
 	sent, err := s.finish(ctx, threadID, opts)
+	if sent != nil {
+		sent.Delivered = s.text.String()
+		if err != nil {
+			sent.Delivered = s.sent // the last update is what the user sees
+		}
+	}
 	return sent, errors.Join(streamErr, err)
 }
 
