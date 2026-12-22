@@ -91,8 +91,8 @@ func (a *Adapter) Redeliver(ctx context.Context, m *chat.Message) {
 	a.mu.Lock()
 	host := a.host
 	a.mu.Unlock()
-	copy := *m
-	host.ProcessMessage(ctx, a, m.ThreadID, &copy)
+	delivered := *m
+	host.ProcessMessage(ctx, a, m.ThreadID, &delivered)
 }
 
 // Host returns the Host the adapter was initialised with, to deliver other
