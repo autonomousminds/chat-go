@@ -204,25 +204,26 @@ func (c *Chat) startQueue(ctx context.Context, hb *heartbeat, a Adapter, s Strat
 	if err != nil {
 		c.reportError(ctx, err) // m can still be handled
 	}
-	var left, since []*Message
-	for _, e := range queued {
-		if e.EnqueuedAt.Before(started.Truncate(time.Millisecond)) { // stores keep milliseconds
-			left = append(left, e.Message)
-		} else {
-			since = append(since, e.Message)
-		}
+	i := slices.IndexFunc(queued, func(e *QueueEntry) bool {
+		return !e.EnqueuedAt.Before(started.Truncate(time.Millisecond)) // stores keep milliseconds
+	})
+	if i < 0 {
+		i = len(queued)
 	}
+	left, since := messagesOf(queued[:i]), queued[i:]
 	// The messages left behind have a turn of their own, as they would have
 	// had before m came in.
 	if c.dispatchBatch(ctx, hb, a, left); len(hb.unhandled) > 0 || hb.lost() {
-		hb.unhandled = append(append(hb.unhandled, m), since...)
+		hb.unhandled = append(append(hb.unhandled, m), messagesOf(since)...)
 		return nil
 	}
 	if c.dispatchBatch(ctx, hb, a, []*Message{m}); len(hb.unhandled) > 0 {
-		hb.unhandled = append(hb.unhandled, since...)
+		hb.unhandled = append(hb.unhandled, messagesOf(since)...)
 		return nil
 	}
-	return c.drainQueue(ctx, hb, a, lockKey, since, false)
+	// Those that came in since waited for m's turn, like any in the queue.
+	since = slices.DeleteFunc(since, func(e *QueueEntry) bool { return c.expired(ctx, e, false) })
+	return c.drainQueue(ctx, hb, a, lockKey, messagesOf(since), false)
 }
 
 // withQueue is withLock for a lock whose queue fn empties. A message that is
@@ -484,11 +485,7 @@ func (c *Chat) dispatchBatch(ctx context.Context, hb *heartbeat, a Adapter, batc
 // live does not count.
 func (c *Chat) dequeueAll(ctx context.Context, a Adapter, lockKey string, waited bool) ([]*Message, error) {
 	entries, err := c.dequeueEntries(ctx, a, lockKey, waited)
-	out := make([]*Message, len(entries))
-	for i, e := range entries {
-		out[i] = e.Message
-	}
-	return out, err
+	return messagesOf(entries), err
 }
 
 // dequeueEntries is dequeueAll with the time each message was queued.
@@ -510,13 +507,30 @@ func (c *Chat) dequeueEntries(ctx context.Context, a Adapter, lockKey string, wa
 		if e.Message == nil {
 			continue
 		}
-		if now := time.Now(); now.After(e.ExpiresAt) || !waited && now.Sub(e.EnqueuedAt) > c.cfg.Concurrency.QueueEntryTTL {
-			c.log.InfoContext(ctx, "chat: queued message expired", "thread", e.Message.ThreadID, "message", e.Message.ID)
+		if c.expired(ctx, e, waited) {
 			continue
 		}
 		e.Message = c.rehydrate(a, e.Message)
 		out = append(out, e)
 	}
+}
+
+// expired reports whether e has waited too long to be handled, and logs it.
+func (c *Chat) expired(ctx context.Context, e *QueueEntry, waited bool) bool {
+	now := time.Now()
+	if !now.After(e.ExpiresAt) && (waited || now.Sub(e.EnqueuedAt) <= c.cfg.Concurrency.QueueEntryTTL) {
+		return false
+	}
+	c.log.InfoContext(ctx, "chat: queued message expired", "thread", e.Message.ThreadID, "message", e.Message.ID)
+	return true
+}
+
+func messagesOf(entries []*QueueEntry) []*Message {
+	out := make([]*Message, len(entries))
+	for i, e := range entries {
+		out[i] = e.Message
+	}
+	return out
 }
 
 func (c *Chat) handleConcurrent(ctx context.Context, a Adapter, threadID string, m *Message) error {

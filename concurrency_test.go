@@ -365,6 +365,28 @@ func TestFollowUpDuringTheFirstDequeue(t *testing.T) {
 	}
 }
 
+// Such a follow-up expires like one that is still in the queue.
+func TestFollowUpDuringTheFirstDequeueExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBotWith(t, a, chat.Config{State: &slowDequeue{StateStore: memory.New()}, Concurrency: chat.Concurrency{
+			Strategy: chat.Queue, QueueEntryTTL: 2 * time.Second,
+		}})
+		var turns callLog
+		bot.OnMessage(nil, func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+			time.Sleep(5 * time.Second)
+			return turns.add(m.Text)
+		})
+		go a.Receive(t.Context(), "test:C1:T1", "Tuesday")
+		time.Sleep(time.Second / 2)
+		a.Receive(t.Context(), "test:C1:T1", "Wednesday")
+		time.Sleep(time.Minute)
+		if got := turns.all(); !slices.Equal(got, []string{"Tuesday"}) {
+			t.Errorf("turns = %q, want only the first message's", got)
+		}
+	})
+}
+
 // slowDequeue is a state store whose queue takes a second to answer.
 type slowDequeue struct{ chat.StateStore }
 
