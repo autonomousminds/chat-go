@@ -153,6 +153,26 @@ func TestSplitMarkdownKeepsCodeBlocksWhole(t *testing.T) {
 	}
 }
 
+func TestForEnterprise(t *testing.T) {
+	b := newMultiWorkspaceBot(t, installations{"E1": {BotToken: "xoxe-e1"}})
+	ctx, err := b.adapter.ForEnterprise(t.Context(), "E1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := EnterpriseFrom(ctx); id != "E1" || !ok {
+		t.Errorf("EnterpriseFrom = %q, %t", id, ok)
+	}
+	if token, ok := TokenFrom(ctx); token != "xoxe-e1" || !ok {
+		t.Errorf("TokenFrom = %q, %t", token, ok)
+	}
+	if id, ok := EnterpriseFrom(t.Context()); id != "" || ok {
+		t.Errorf("EnterpriseFrom without a workspace = %q, %t", id, ok)
+	}
+	if _, err := b.adapter.ForEnterprise(t.Context(), "E9"); !errors.Is(err, ErrNoInstallation) {
+		t.Errorf("ForEnterprise(E9): err = %v, want ErrNoInstallation", err)
+	}
+}
+
 func TestForWorkspaceScopesCallsAndCaches(t *testing.T) {
 	api := newFakeSlack(t)
 	a := New(Config{

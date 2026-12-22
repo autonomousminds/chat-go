@@ -59,6 +59,21 @@ func TestCallsToSlack(t *testing.T) {
 			method: "chat.deleteScheduledMessage", args: map[string]string{"channel": "C1", "scheduled_message_id": "Q1"},
 		},
 		{
+			name: "suggested prompts",
+			call: func(ctx context.Context, a *Adapter) (string, error) {
+				return "", a.SetSuggestedPrompts(ctx, thread, "Try", []SuggestedPrompt{{Title: "Sum", Message: "Summarise"}})
+			},
+			method: "assistant.threads.setSuggestedPrompts",
+			args:   map[string]string{"channel_id": "C1", "thread_ts": "1.2", "title": "Try", "prompts": `[{"title":"Sum","message":"Summarise"}]`},
+		},
+		{
+			name: "assistant title",
+			call: func(ctx context.Context, a *Adapter) (string, error) {
+				return "", a.SetAssistantTitle(ctx, thread, "Plans")
+			},
+			method: "assistant.threads.setTitle", args: map[string]string{"channel_id": "C1", "thread_ts": "1.2", "title": "Plans"},
+		},
+		{
 			name:   "open a DM",
 			call:   func(ctx context.Context, a *Adapter) (string, error) { return a.OpenDM(ctx, "U2") },
 			reply:  map[string]any{"ok": true, "channel": map[string]any{"id": "D9"}},
@@ -346,6 +361,86 @@ func TestDeletedMessage(t *testing.T) {
 		}
 		if (e.PreviousMessage == nil) != (tt.text == "") || e.PreviousMessage != nil && e.PreviousMessage.Text != tt.text {
 			t.Errorf("%s: previous message %+v", name, e.PreviousMessage)
+		}
+	}
+}
+
+func TestAttachmentKinds(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got []string
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		for _, att := range m.Attachments {
+			got = append(got, string(att.Type)+" "+att.Name)
+		}
+		return nil
+	})
+	b.mustServe(b.signedJSON(eventJSON("Ev1", `{"type":"app_mention","user":"U1","channel":"C1","ts":"1.1","text":"<@UBOT> look","files":[
+		{"name":"a.png","mimetype":"image/png"},{"name":"b.mp4","mimetype":"video/mp4"},{"name":"c.mp3","mimetype":"audio/mpeg"},{"name":"d.pdf","mimetype":"application/pdf"}]}`)))
+	if want := []string{"image a.png", "video b.mp4", "audio c.mp3", "file d.pdf"}; !slices.Equal(got, want) {
+		t.Errorf("attachments %q, want %q", got, want)
+	}
+}
+
+// A file Slack refuses is an error, not an empty file.
+func TestFileThatCannotBeFetched(t *testing.T) {
+	b := newTestBot(t, Config{})
+	files := httptest.NewServer(http.NotFoundHandler())
+	att := b.adapter.RehydrateAttachment(chat.Attachment{URL: files.URL + "/a.png"})
+	_, err := att.Fetch(t.Context())
+	if platform, ok := errors.AsType[*chat.PlatformError](err); !ok || platform.StatusCode != http.StatusNotFound {
+		t.Errorf("missing file: err = %v, want a PlatformError with status 404", err)
+	}
+	files.Close()
+	if _, err := att.Fetch(t.Context()); err == nil {
+		t.Error("no error from a host that is down")
+	}
+	if att := b.adapter.RehydrateAttachment(chat.Attachment{Name: "a.png"}); att.Fetch != nil {
+		t.Error("an attachment without an address has a Fetch")
+	}
+}
+
+func TestReactionWhoseThreadIsUnknown(t *testing.T) {
+	for name, tt := range map[string]struct {
+		replies any
+		want    string
+	}{
+		"a reply":       {map[string]any{"ok": true, "messages": []any{map[string]any{"thread_ts": "1.1"}}}, "slack:C1:1.1"},
+		"lookup failed": {slackError("missing_scope"), "slack:C1:1.3"},
+	} {
+		b := newTestBot(t, Config{})
+		b.api.respond("conversations.replies", func(url.Values) any { return tt.replies })
+		b.api.respond("users.info", func(url.Values) any {
+			return map[string]any{"ok": true, "user": map[string]any{"name": "ci", "is_bot": true}}
+		})
+		var got *chat.ReactionEvent
+		b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error { got = e; return nil })
+		b.mustServe(b.signedJSON(eventJSON("Ev1", `{"type":"reaction_added","user":"U5","reaction":"+1","item":{"type":"message","channel":"C1","ts":"1.3"}}`)))
+		if got == nil || got.ThreadID != tt.want || got.MessageID != "1.3" || got.User.IsBot != chat.Bot {
+			t.Errorf("%s: event %+v, want thread %s", name, got, tt.want)
+		}
+	}
+}
+
+func TestInitializeIdentifiesTheBot(t *testing.T) {
+	api := newFakeSlack(t)
+	a := New(Config{BotToken: "xoxb-test", SigningSecret: testSigningSecret, APIURL: api.srv.URL + "/api/"})
+	api.respond("auth.test", func(url.Values) any {
+		return map[string]any{"ok": true, "user_id": "UBOT", "bot_id": "B1", "user": "helper"}
+	})
+	if err := a.Initialize(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if a.BotUserID() != "UBOT" || a.UserName() != "helper" {
+		t.Errorf("bot is %q, named %q", a.BotUserID(), a.UserName())
+	}
+	api.respond("auth.test", func(url.Values) any { return slackError("invalid_auth") })
+	for name, a := range map[string]*Adapter{
+		"no secret": New(Config{BotToken: "xoxb-test"}),
+		"bad key":   New(Config{SigningSecret: "s", EncryptionKey: "short"}),
+		"bad token": New(Config{BotToken: "xoxb-bad", SigningSecret: "s", APIURL: api.srv.URL + "/api/"}),
+	} {
+		if err := a.Initialize(t.Context(), nil); err == nil {
+			t.Errorf("%s: no error", name)
 		}
 	}
 }

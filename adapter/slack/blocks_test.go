@@ -36,6 +36,17 @@ func TestCardToBlocks(t *testing.T) {
 				{"text":{"text":"*loud*","type":"mrkdwn"},"type":"section"}]`,
 		},
 		{
+			name: "images and a disabled button",
+			card: card.Card{Children: []card.Child{
+				card.Image{URL: "https://x.com/a.png", Alt: "A chart"},
+				card.Image{URL: "https://x.com/b.png"},
+				card.Actions{card.Button{ID: "off", Label: "Off", Disabled: true}, card.Button{ID: "on", Label: "On", Style: card.Primary}},
+			}},
+			want: `[{"alt_text":"A chart","image_url":"https://x.com/a.png","type":"image"},
+				{"alt_text":"Image","image_url":"https://x.com/b.png","type":"image"},
+				{"elements":[{"action_id":"on","style":"primary","text":{"emoji":true,"text":"On","type":"plain_text"},"type":"button"}],"type":"actions"}]`,
+		},
+		{
 			name: "buttons",
 			card: card.Card{Children: []card.Child{card.Actions{
 				card.Button{ID: "approve", Label: "Approve", Style: card.Primary},
@@ -115,6 +126,18 @@ func TestCardToBlocks(t *testing.T) {
 				t.Errorf("blocks\n got %s\nwant %s", got, wantJSON)
 			}
 		})
+	}
+}
+
+func TestLongLinkKeepsItsAddress(t *testing.T) {
+	c := &card.Card{Children: []card.Child{card.Link{URL: "https://x.com", Label: strings.Repeat("a", 2*sectionTextMax)}}}
+	blocks, err := CardToBlocks(c, emoji())
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := blocks[0]["text"].(map[string]any)["text"].(string)
+	if n := textLen(text); n > sectionTextMax || !strings.HasPrefix(text, "<https://x.com|aaa") || !strings.HasSuffix(text, "a…>") {
+		t.Errorf("a link of %d characters: %s … %s", n, text[:20], text[len(text)-10:])
 	}
 }
 

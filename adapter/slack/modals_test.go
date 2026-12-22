@@ -40,6 +40,53 @@ func TestModalToView(t *testing.T) {
 	}
 }
 
+func TestModalElements(t *testing.T) {
+	options := []card.Option{{Label: "A", Value: "a"}, {Label: "B", Value: "b"}}
+	tests := []struct {
+		name  string
+		child card.ModalChild
+		want  string // the block as JSON
+	}{
+		{"menu", card.Select{ID: "s", Label: "S", Placeholder: "Pick", Options: options, InitialOption: "b", DispatchAction: true},
+			`{"block_id":"s","dispatch_action":true,"element":{"action_id":"s","initial_option":` + optionB + `,"options":[` + optionA + `,` + optionB + `],"placeholder":{"text":"Pick","type":"plain_text"},"type":"static_select"},` + labelled("S")},
+		{"menu for several", card.MultiSelect{ID: "m", Label: "M", Options: options, InitialOptions: []string{"a"}},
+			`{"block_id":"m","element":{"action_id":"m","initial_options":[` + optionA + `],"options":[` + optionA + `,` + optionB + `],"type":"multi_static_select"},` + labelled("M")},
+		{"radio buttons", card.RadioSelect{ID: "r", Label: "R", Options: options, InitialOption: "a"},
+			`{"block_id":"r","element":{"action_id":"r","initial_option":` + markup(optionA) + `,"options":[` + markup(optionA) + `,` + markup(optionB) + `],"type":"radio_buttons"},` + labelled("R")},
+		{"text with a value", card.TextInput{ID: "t", Label: "T", InitialValue: "draft"},
+			`{"block_id":"t","element":{"action_id":"t","initial_value":"draft","multiline":false,"type":"plain_text_input"},` + labelled("T")},
+		{"date with a value", card.DateInput{ID: "d", Label: "D", InitialValue: "2026-02-28"},
+			`{"block_id":"d","element":{"action_id":"d","initial_date":"2026-02-28","type":"datepicker"},` + labelled("D")},
+		{"text", card.Text{Content: "**Read** this"}, `{"text":{"text":"*Read* this","type":"mrkdwn"},"type":"section"}`},
+		{"fields", card.Fields{{Label: "Env", Value: "prod"}}, `{"fields":[{"text":"*Env*\nprod","type":"mrkdwn"}],"type":"section"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			view, err := ModalToView(&card.Modal{CallbackID: "x", Title: "X", Children: []card.ModalChild{tt.child}}, "", emoji())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _ := json.Marshal(view["blocks"])
+			if want := "[" + tt.want + "]"; string(got) != want {
+				t.Errorf("block\n got %s\nwant %s", got, want)
+			}
+		})
+	}
+}
+
+const (
+	optionA = `{"text":{"text":"A","type":"plain_text"},"value":"a"}`
+	optionB = `{"text":{"text":"B","type":"plain_text"},"value":"b"}`
+)
+
+// markup turns an option's plain label into mrkdwn, which radio buttons take.
+func markup(option string) string { return strings.Replace(option, "plain_text", "mrkdwn", 1) }
+
+// labelled is the end of a required input block with that label.
+func labelled(label string) string {
+	return `"label":{"text":"` + label + `","type":"plain_text"},"optional":false,"type":"input"}`
+}
+
 func TestModalToViewRejectsTooManyCheckboxes(t *testing.T) {
 	opts := make([]card.Option, 11)
 	m := &card.Modal{CallbackID: "x", Title: "X", Children: []card.ModalChild{card.Checkboxes{ID: "c", Options: opts}}}
@@ -55,6 +102,9 @@ func TestModalLabel(t *testing.T) {
 		{strings.Repeat("s", 21) + "👩🏽‍💻 Send", strings.Repeat("s", 21) + "…"},
 		{strings.Repeat("c", 21) + "🚀 Close", strings.Repeat("c", 21) + "🚀…"},
 		{strings.Repeat("a", 22) + "🚀", strings.Repeat("a", 22) + "🚀"},
+		{strings.Repeat("g", 19) + "🇩🇪🇫🇷", strings.Repeat("g", 19) + "🇩🇪…"},
+		{strings.Repeat("e", 22) + "e\u0301 done", strings.Repeat("e", 22) + "…"},
+		{strings.Repeat("h", 22) + "❤\ufe0f more", strings.Repeat("h", 22) + "…"},
 		{strings.Repeat("f", 22) + "🇩🇪🇫🇷", strings.Repeat("f", 22) + "…"},
 	}
 	for _, tt := range tests {
