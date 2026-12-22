@@ -224,6 +224,9 @@ Teams, different on purpose:
   the six oldest reactions.
 - Line breaks and paragraphs in a message's HTML become newlines, where
   TypeScript joins the words on either side.
+- Formatted HTML text reads the same as in Teams: nested formatting, spaces
+  inside `<b>` and code blocks survive, and formatting Markdown can't express
+  is dropped, where TypeScript shows the asterisks.
 - Dialogs can have `Checkboxes` and `MultiSelect`, a disabled button is
   drawn as text, since Teams would let it be pressed, and an updated dialog without a title is called "Dialog".
 
@@ -289,6 +292,11 @@ Google Chat, not yet ported or different on purpose:
 - A subscription about to expire is renewed and a suspended one is
   reactivated, since Google allows an app only one per space. A failed
   operation is returned as an error.
+- The reminders Google sends before a subscription expires renew it, so that
+  a space where nobody writes for a day is still heard. TypeScript ignores
+  them.
+- All text between code fences is code, also on the line of the opening one,
+  and lines of dashes stay text. TypeScript drops both.
 - Editing a message to a card clears the text it had.
 - Batched Workspace Events (`message.v1.batchCreated` and those of
   reactions), which Google sends in place of single ones when several happen

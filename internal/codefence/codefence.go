@@ -1,5 +1,5 @@
 // Package codefence rewrites the ``` code fences of Slack-style chat markup
-// (WhatsApp, Twilio) into CommonMark fences.
+// (WhatsApp, Twilio, Google Chat) into CommonMark fences.
 //
 // Those platforms treat the text right after an opening ``` as code, where
 // CommonMark reads it as the fence's info string and drops it. Normalize
@@ -84,6 +84,51 @@ func Normalize(text string, convertText func(string) string) string {
 	}
 	flushText(len(text))
 	return out.String()
+}
+
+// EscapeRules escapes the lines of Markdown text, outside code fences, that
+// hold nothing but dashes, equals signs, asterisks or underscores. Markdown
+// reads one as a rule, or as making a heading of the line above, and its
+// characters are then gone from the text.
+func EscapeRules(text string) string {
+	lines := strings.Split(text, "\n")
+	open := "" // the marker of the fence the line is in
+	for i, line := range lines {
+		rest := strings.TrimLeft(line, " ")
+		if open != "" {
+			if end, ok := strings.CutPrefix(strings.TrimSpace(line), open); ok && strings.Trim(end, open[:1]) == "" {
+				open = ""
+			}
+			continue
+		}
+		if open = opensFence(rest); open == "" && len(line)-len(rest) < 4 && isRule(rest) {
+			lines[i] = line[:len(line)-len(rest)] + `\` + rest
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// opensFence returns the marker of the code fence that line opens, also in a
+// list item or a quote, or "".
+func opensFence(line string) string {
+	line = strings.TrimLeft(line, " \t>-+*.)0123456789")
+	for _, char := range []string{"`", "~"} {
+		info := strings.TrimLeft(line, char)
+		if n := len(line) - len(info); n >= len(fence) && !(char == "`" && strings.Contains(info, char)) {
+			return line[:n]
+		}
+	}
+	return ""
+}
+
+// isRule reports whether line is one or more of the same character that can
+// draw a rule or underline a heading, with blanks between or after them.
+func isRule(line string) bool {
+	line = strings.TrimRight(line, " \t\r")
+	if line == "" || strings.IndexByte("-=*_", line[0]) < 0 {
+		return false
+	}
+	return strings.Trim(line, line[:1]+" \t") == "" && (line[0] != '=' || strings.Trim(line, "=") == "")
 }
 
 // InlineCodeEnd returns the index after the backtick closing the inline code

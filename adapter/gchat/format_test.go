@@ -33,6 +33,12 @@ func TestRenderMarkdown(t *testing.T) {
 	}
 }
 
+func TestLinkWithABarKeepsItsURL(t *testing.T) {
+	if got, want := RenderMarkdown(markdown.Parse("[a](https://x.y/?q=1|2)")), "<https://x.y/?q=1%7C2|a>"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestRenderMarkdownTableIsAFence(t *testing.T) {
 	got := RenderMarkdown(markdown.Parse("| Name | Age |\n|------|-----|\n| Alice | 30 |"))
 	if !strings.HasPrefix(got, "```") || !strings.Contains(got, "Name") || !strings.Contains(got, "Alice") {
@@ -55,6 +61,24 @@ func TestToMarkdown(t *testing.T) {
 	for _, tt := range tests {
 		if got := ToMarkdown(tt.in); got != tt.want {
 			t.Errorf("ToMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestParseMessageKeepsAllText(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"```foo\nbar```", "foo\nbar"},
+		{"see ```a\nb``` then", "see\n\na\nb\n\nthen"},
+		{"```\ncode\n``` more *text*", "code\n\nmore text"},
+		{"Status\n---", "Status\n---"},
+		{"Status\n===\nok", "Status\n===\nok"},
+		{"```\n---\n```", "---"},
+		{"> ```\n> *ptr*\n> ```\n*b*", "*ptr*\n\nb"},
+		{"```\r\nx\r\n```", "x"},
+	}
+	for _, tt := range tests {
+		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {
+			t.Errorf("plain text of %q = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }

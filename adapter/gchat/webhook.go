@@ -263,6 +263,10 @@ var pushEventTypes = map[string]string{
 // again. An error means that nothing was dispatched and the push should be
 // sent again.
 func (a *Adapter) handlePush(ctx context.Context, host chat.Host, push *PubSubPush) error {
+	if t := push.Message.Attributes["ce-type"]; t == subscriptionReminder || t == subscriptionSuspended {
+		name := strings.TrimPrefix(push.Message.Attributes["ce-subject"], "//workspaceevents.googleapis.com/")
+		return a.handleLifecycle(ctx, host, t, name)
+	}
 	if t := push.Message.Attributes["ce-type"]; t != "" && pushEventTypes[t] == "" {
 		return nil
 	}
