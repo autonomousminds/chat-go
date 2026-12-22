@@ -108,6 +108,8 @@ func scanBlocks(s string, partial bool) blockEnd {
 		case end.underline:
 		case partial && cutOff && para && saysNothing(line):
 			end.stop = pos
+		case isRuleLine(text) && !(partial && cutOff), para && c.quotes == quotes && isUnderline(text) && !cutOff:
+			end.start, para = next, false
 		case text == "":
 			end.start, para = next, false
 		case isHeadingLine(text):
@@ -191,15 +193,26 @@ func startsUnderline(line string) bool {
 }
 
 // saysNothing reports whether line, of which more may come, is too short to
-// tell what it is: blank so far, or a character that could mark a list item
-// or a heading as well as emphasis or text.
+// tell what it is: blank so far, or characters that could begin a list item,
+// a rule or a heading as well as emphasis or text.
 func saysNothing(line string) bool {
 	switch text := strings.TrimLeft(line, "> \t"); text {
-	case "", "*", "+":
+	case "", "*", "+", "--", "---":
 		return true
 	default:
 		return strings.Trim(text, "#") == ""
 	}
+}
+
+// isRuleLine reports whether text, a line without the marks of its containers,
+// is a rule.
+func isRuleLine(text string) bool {
+	return len(text) >= 3 && strings.ContainsRune("*-_", rune(text[0])) && runLen(text, 0) == len(text)
+}
+
+// isUnderline reports whether text makes the paragraph above it a heading.
+func isUnderline(text string) bool {
+	return text != "" && (text[0] == '-' || text[0] == '=') && runLen(text, 0) == len(text)
 }
 
 // isRule reports whether line holds only "*" or "_" and enough of them for a

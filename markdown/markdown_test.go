@@ -315,6 +315,13 @@ func TestHeal(t *testing.T) {
 		{"> *a\nb", "> *a\nb*"},
 		{"a\n> *b\nc", "a\n> *b\nc*"},
 
+		{"> *a\n---\nb", "> *a\n---\nb"},
+		{"> *a\n***\nb", "> *a\n***\nb"},
+		{"*a\n---\nb", "*a\n---\nb"},
+		{"*a\n===\nb", "*a\n===\nb"},
+		{"> *a\n===\nb", "> *a\n===\nb*"},
+		{"> *a\n--", "> *a*\n"},
+
 		// A line that may go on with the paragraph is not shown until it is
 		// clear that it does.
 		{"**a\n*", "**a**\n"},
@@ -347,6 +354,8 @@ func TestFinishLeavesCompleteTextAlone(t *testing.T) {
 		"-\t```\n    x\n    ```\n",
 		"> -\t```\n>   x\n>   ```\n",
 		"> *a\nb* c",
+		"> *a\n---",
+		"> *a\n---\nb",
 		"**a\n> ",
 		"- [x",
 	} {

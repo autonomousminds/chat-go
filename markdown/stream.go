@@ -80,7 +80,8 @@ func (r *StreamRenderer) Render() string {
 		}
 	}
 	if r.finished {
-		return text[:r.block] + closeMarkers(text[r.block:])
+		start := r.healFrom(text)
+		return text[:start] + closeMarkers(text[start:])
 	}
 	switch {
 	case r.table == tableHeld:
@@ -88,9 +89,24 @@ func (r *StreamRenderer) Render() string {
 	case r.table == noTable && strings.HasPrefix(strings.TrimLeft(text[r.line:], " \t"), "|"):
 		text = text[:r.line] // the header row is arriving
 	}
-	// Everything before block is complete, so only the rest needs healing.
-	block := min(r.block, len(text))
-	return text[:block] + Heal(text[block:])
+	start := r.healFrom(text)
+	return text[:start] + Heal(text[start:])
+}
+
+// healFrom returns where the part of text that may need healing starts.
+// Everything before block is complete, except a heading right before the end:
+// it has no more lines, but may lack a closing marker.
+func (r *StreamRenderer) healFrom(text string) int {
+	start := min(r.block, len(text))
+	if start < len(text) || !strings.HasSuffix(text, "\n") {
+		return start
+	}
+	last := strings.LastIndexByte(text[:len(text)-1], '\n') + 1
+	line := text[last:]
+	if isHeadingLine(strings.TrimSpace(line[scanContainers(line).width:])) {
+		return last
+	}
+	return start
 }
 
 // Committable returns the Markdown that is safe to send to a platform that
@@ -145,7 +161,7 @@ func (r *StreamRenderer) scanLine(line string, end int) {
 	r.table = noTable
 	c := scanContainers(line)
 	switch text := strings.TrimSpace(line[c.width:]); {
-	case text == "" || strings.HasPrefix(text, "#"):
+	case text == "" || isHeadingLine(text) || isRuleLine(text):
 		r.block, r.quotes = end, c.quotes
 	case c.item || c.quotes > r.quotes:
 		r.block, r.quotes = r.line, c.quotes
