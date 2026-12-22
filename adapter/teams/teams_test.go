@@ -672,6 +672,43 @@ func TestReceivedAttachmentIsSentInline(t *testing.T) {
 	}
 }
 
+func TestFilesMustBeImagesTeamsTakesInline(t *testing.T) {
+	png := "\x89PNG\r\n\x1a\n"
+	tests := []struct {
+		name string
+		file chat.FileUpload
+		want string // the content type sent, or "" for ErrNotSupported
+	}{
+		{"image", chat.FileUpload{Filename: "a.png", MIMEType: "image/png", Data: []byte(png)}, "image/png"},
+		{"image without a type", chat.FileUpload{Filename: "a", Data: []byte(png)}, "image/png"},
+		{"document", chat.FileUpload{Filename: "a.pdf", MIMEType: "application/pdf", Data: []byte("%PDF-1.7")}, ""},
+		{"large image", chat.FileUpload{Filename: "a.png", MIMEType: "image/png", Data: []byte(png + strings.Repeat("x", maxInlineImage))}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			m := chat.PostableMessage{Text: "see", Files: []chat.FileUpload{tt.file}}
+			_, postErr := b.adapter.PostMessage(t.Context(), b.personalThread(), m)
+			_, editErr := b.adapter.EditMessage(t.Context(), b.personalThread(), "act-1", m)
+			calls := b.api.all()
+			if tt.want == "" {
+				if !errors.Is(postErr, chat.ErrNotSupported) || !errors.Is(editErr, chat.ErrNotSupported) || len(calls) != 0 {
+					t.Errorf("post: %v, edit: %v, %d calls; want ErrNotSupported and none", postErr, editErr, len(calls))
+				}
+				return
+			}
+			if postErr != nil || editErr != nil || len(calls) != 2 {
+				t.Fatalf("post: %v, edit: %v, %d calls", postErr, editErr, len(calls))
+			}
+			for _, c := range calls {
+				if got := mustJSON(t, c.Body["attachments"]); !strings.Contains(got, `"contentType":"`+tt.want+`"`) {
+					t.Errorf("%s attachments = %s, want %s", c.Method, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
 func TestWebhookAsksForARetryWithoutSigningKeys(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.keysDown = true

@@ -103,7 +103,7 @@ func outboundAttachments(ctx context.Context, attachments []chat.Attachment) ([]
 		o := Object{"contentType": firstNonEmpty(att.MIMEType, "application/octet-stream"), "contentUrl": att.URL, "name": att.Name}
 		switch {
 		case att.Fetch != nil:
-			mimeType, data, err := inlineImage(ctx, att)
+			mimeType, data, err := fetchImage(ctx, att)
 			if err != nil {
 				return nil, fmt.Errorf("teams: attachment %q: %w", att.Name, err)
 			}
@@ -116,10 +116,10 @@ func outboundAttachments(ctx context.Context, attachments []chat.Attachment) ([]
 	return out, nil
 }
 
-// inlineImage downloads an image to send inline.
-func inlineImage(ctx context.Context, att chat.Attachment) (mimeType string, data []byte, err error) {
+// fetchImage downloads an image to send inline.
+func fetchImage(ctx context.Context, att chat.Attachment) (mimeType string, data []byte, err error) {
 	if att.Type != chat.AttachmentImage && !strings.HasPrefix(att.MIMEType, "image/") {
-		return "", nil, fmt.Errorf("%w: Teams takes only images inline; send a link to the file", chat.ErrNotSupported)
+		return "", nil, errOnlyImages
 	}
 	body, err := att.Fetch(ctx)
 	if err != nil {
@@ -130,20 +130,45 @@ func inlineImage(ctx context.Context, att chat.Attachment) (mimeType string, dat
 	if err != nil {
 		return "", nil, err
 	}
-	if len(data) > maxInlineImage {
-		return "", nil, fmt.Errorf("%w: image is over the %d bytes Teams takes inline", chat.ErrNotSupported, maxInlineImage)
+	mimeType, err = inlineType(att.MIMEType, data)
+	return mimeType, data, err
+}
+
+// fileAttachments converts the files of a message being sent, which must be
+// images Teams takes inline.
+func fileAttachments(files []chat.FileUpload) ([]Object, error) {
+	var out []Object
+	for _, f := range files {
+		mimeType, err := inlineType(f.MIMEType, f.Data)
+		if err != nil {
+			return nil, fmt.Errorf("teams: file %q: %w", f.Filename, err)
+		}
+		out = append(out, Object{"contentType": mimeType, "contentUrl": dataURL(mimeType, f.Data), "name": f.Filename})
 	}
-	mimeType = att.MIMEType
+	return out, nil
+}
+
+// inlineType returns the MIME type to send data inline with: the one given,
+// or the data's own when that names no image type, as Teams' "image/*" for
+// pasted images does not. Data that Teams does not take inline is an error.
+func inlineType(mimeType string, data []byte) (string, error) {
 	if !strings.HasPrefix(mimeType, "image/") || strings.HasSuffix(mimeType, "*") {
-		// Teams names a pasted image's type "image/*".
 		mimeType = http.DetectContentType(data)
 	}
-	return mimeType, data, nil
+	if !strings.HasPrefix(mimeType, "image/") {
+		return "", errOnlyImages
+	}
+	if len(data) > maxInlineImage {
+		return "", fmt.Errorf("%w: image is over the %d bytes Teams takes inline", chat.ErrNotSupported, maxInlineImage)
+	}
+	return mimeType, nil
 }
+
+var errOnlyImages = fmt.Errorf("%w: Teams takes only images inline; send a link to the file", chat.ErrNotSupported)
 
 // maxInlineImage is the largest image Teams takes inline.
 //
-// See https://learn.microsoft.com/microsoftteams/platform/bots/how-to/bots-filesv4
+// See https://learn.microsoft.com/microsoftteams/platform/bots/how-to/agents-inline-images
 const maxInlineImage = 1 << 20
 
 func dataURL(mimeType string, data []byte) string {

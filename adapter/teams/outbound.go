@@ -10,8 +10,9 @@ import (
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
-// PostMessage posts a message to the thread. Files are sent inline as data
-// URLs; a card is sent as an Adaptive Card.
+// PostMessage posts a message to the thread. Files are sent inline, which
+// Teams supports only for images of up to 1 MB; any other file gives an error
+// wrapping chat.ErrNotSupported. A card is sent as an Adaptive Card.
 func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
@@ -213,14 +214,11 @@ func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage) (
 		return nil, err
 	}
 	attachments = append(attachments, existing...)
-	for _, f := range m.Files {
-		mime := firstNonEmpty(f.MIMEType, "application/octet-stream")
-		attachments = append(attachments, Object{
-			"contentType": mime,
-			"contentUrl":  dataURL(mime, f.Data),
-			"name":        f.Filename,
-		})
+	files, err := fileAttachments(m.Files)
+	if err != nil {
+		return nil, err
 	}
+	attachments = append(attachments, files...)
 	if len(attachments) > 0 {
 		activity["attachments"] = attachments
 	}
