@@ -106,7 +106,8 @@ func scanBlocks(s string, partial bool, items itemColumns) blockEnd {
 		}
 
 		cutOff := !strings.HasSuffix(line, "\n")
-		end.underline = cutOff && para && c.quotes == quotes && startsUnderline(line) && indentation(line) >= items.around(c.quotes, maxColumn)
+		sameItem := c.quotes == quotes && indentation(line) >= items.around(c.quotes, maxColumn)
+		end.underline = cutOff && para && sameItem && startsUnderline(line)
 		if !end.underline {
 			items = items.next(line, c, para && c.quotes <= quotes)
 		}
@@ -115,7 +116,7 @@ func scanBlocks(s string, partial bool, items itemColumns) blockEnd {
 		case partial && cutOff && para && saysNothing(line):
 			end.stop = pos
 		case !(partial && cutOff) && !c.indented(line, items) &&
-			(isRuleLine(text) || para && !cutOff && c.quotes == quotes && isUnderline(text)):
+			(isRuleLine(text) || para && !cutOff && sameItem && isUnderline(text)):
 			end.start, para = next, false
 		case text == "", !para && c.indented(line, items): // or code
 			end.start, para = next, false
@@ -258,11 +259,16 @@ func (items itemColumns) next(line string, c containers, para bool) itemColumns 
 		col := columns(lead[:at])
 		open := items.open(quotes, col)
 		for at < len(lead) { // each marker starts an item
-			text := at + listMarkerLen(lead[at:])
-			text += len(lead[text:]) - len(strings.TrimLeft(lead[text:], " \t"))
-			col = columnAfter(col, lead[at:text])
+			n := listMarkerLen(lead[at:])
+			marker, rest := lead[at:at+n], lead[at+n:]
+			padding := rest[:len(rest)-len(strings.TrimLeft(rest, " \t"))]
+			end := columnAfter(col, marker)
+			if col = columnAfter(end, padding); col > end+4 {
+				open = append(open, end+1) // the item starts with code
+				break
+			}
 			open = append(open, col)
-			at = text
+			at += n + len(padding)
 		}
 		out = append(out, open)
 	}
