@@ -204,6 +204,20 @@ func TestEditThatChangesNothingSucceeds(t *testing.T) {
 	}
 }
 
+func TestStreamThatFailsBeforeAnyTextLeavesNoPlaceholder(t *testing.T) {
+	b := newTestBot(t, Config{})
+	failed := errors.New("model failed")
+	sent, err := b.adapter.Stream(t.Context(), "telegram:-100", func(yield func(chat.StreamChunk, error) bool) {
+		yield(chat.StreamChunk{}, failed)
+	}, chat.StreamOptions{})
+	if sent != nil || !errors.Is(err, failed) {
+		t.Errorf("got %+v, %v", sent, err)
+	}
+	if deleted := b.api.callsTo("deleteMessage"); len(deleted) != 1 {
+		t.Errorf("deleted %v, want the placeholder", deleted)
+	}
+}
+
 func TestStreamErrorKeepsTheTextThatArrived(t *testing.T) {
 	broken := errors.New("model overloaded")
 	chunks := func(yield func(chat.StreamChunk, error) bool) {

@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -86,7 +87,9 @@ func TestButtonPressBecomesAnAction(t *testing.T) {
 		t.Errorf("response %q", w.Body.String())
 	}
 	pick := interaction(InteractionMessageComponent, `{"custom_id":"env","component_type":3,"values":["prod"]}`)
+	pick = bytes.Replace(pick, []byte(`"id":"1"`), []byte(`"id":"2"`), 1)
 	b.serveSigned(pick)
+	b.serveSigned(pick) // delivered again
 	if len(got) != 2 {
 		t.Fatalf("%d actions", len(got))
 	}
@@ -393,10 +396,23 @@ func TestFetchMessagesOldestFirst(t *testing.T) {
 
 func TestRateLimit(t *testing.T) {
 	b := newTestBot(t, Config{})
-	_, err := b.adapter.PostMessage(t.Context(), "discord:111:429", chat.Text("x"))
-	var rl *chat.RateLimitError
-	if !errors.As(err, &rl) || rl.RetryAfter != 1500*time.Millisecond {
-		t.Errorf("error %v", err)
+	// The first call is refused for a moment, the second goes through.
+	if _, err := b.adapter.PostMessage(t.Context(), "discord:111:429", chat.Text("x")); err != nil {
+		t.Errorf("after a short rate limit: %v", err)
+	}
+	sends := b.api.callsTo(http.MethodPost, "/channels/429/messages")
+	if len(sends) != 2 || sends[1].JSON["content"] != "x" {
+		t.Errorf("sends %v", sends)
+	}
+	// A wait of minutes is the caller's to decide.
+	_, err := b.adapter.PostMessage(t.Context(), "discord:111:4290", chat.Text("x"))
+	if rl, ok := errors.AsType[*chat.RateLimitError](err); !ok || rl.RetryAfter != 300500*time.Millisecond {
+		t.Errorf("after a long rate limit: %v", err)
+	}
+	// An indicator shown late is worth nothing.
+	err = b.adapter.StartTyping(t.Context(), "discord:111:429", chat.TypingOptions{})
+	if _, ok := errors.AsType[*chat.RateLimitError](err); !ok {
+		t.Errorf("typing: %v", err)
 	}
 }
 
@@ -549,10 +565,12 @@ func newFakeDiscord(t *testing.T) *fakeDiscord {
 			_, _ = io.WriteString(w, `{"id":"333","type":11,"parent_id":"222","guild_id":"111","name":"deploys"}`)
 		case r.Method == http.MethodGet && path == "/channels/222":
 			_, _ = io.WriteString(w, `{"id":"222","type":0,"guild_id":"111","name":"general"}`)
-		case path == "/channels/429/messages":
-			w.Header().Set("Retry-After", "2")
+		case path == "/channels/429/typing", path == "/channels/429/messages" && len(f.callsTo(r.Method, path)) == 1:
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"message":"You are being rate limited.","retry_after":1.5,"global":false}`)
+			_, _ = io.WriteString(w, `{"message":"You are being rate limited.","retry_after":0.01,"global":false}`)
+		case path == "/channels/4290/messages":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"message":"You are being rate limited.","retry_after":300.5,"global":false}`)
 		case r.Method == http.MethodGet && path == "/channels/333/messages":
 			_, _ = io.WriteString(w, `[`+
 				`{"id":"602","channel_id":"333","content":"second","timestamp":"2026-12-21T10:01:00+00:00","edited_timestamp":"2026-12-21T10:02:00+00:00","author":{"id":"`+testAppID+`","username":"Bot","bot":true}},`+

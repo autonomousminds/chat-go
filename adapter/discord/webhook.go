@@ -132,13 +132,14 @@ func (a *Adapter) handleComponent(ctx context.Context, host chat.Host, in *Inter
 		value = data.Values[0]
 	}
 	ev := chat.ActionEvent{
-		Adapter:   a,
-		ThreadID:  a.interactionThreadID(in),
-		MessageID: in.Message.ID,
-		ActionID:  actionID,
-		Value:     firstNonEmpty(value, actionID),
-		User:      a.author(user),
-		Raw:       in,
+		Adapter:    a,
+		ThreadID:   a.interactionThreadID(in),
+		MessageID:  in.Message.ID,
+		ActionID:   actionID,
+		Value:      firstNonEmpty(value, actionID),
+		User:       a.author(user),
+		Raw:        in,
+		DeliveryID: in.ID,
 	}
 	if len(data.Values) > 0 {
 		ev.Values = map[string]string{actionID: data.Values[0]}
@@ -169,12 +170,13 @@ func (a *Adapter) commandEvent(ctx context.Context, host chat.Host, in *Interact
 		reply.flags = a.cfg.InteractionFlags(InteractionContext{ChannelID: channelID, Command: command, Text: text, User: *user, Interaction: in})
 	}
 	ev := chat.SlashCommandEvent{
-		Adapter:   a,
-		ChannelID: channelID,
-		Command:   command,
-		Text:      text,
-		User:      a.author(user),
-		Raw:       in,
+		Adapter:    a,
+		ChannelID:  channelID,
+		Command:    command,
+		Text:       text,
+		User:       a.author(user),
+		Raw:        in,
+		DeliveryID: in.ID,
 	}
 	return ev, reply, true
 }

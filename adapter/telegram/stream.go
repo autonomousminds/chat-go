@@ -9,15 +9,16 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
 const (
 	// draftInterval is how often a native draft is updated.
 	draftInterval = 250 * time.Millisecond
-	// finalEditRetryCap is the longest rate-limit wait the last edit of a
-	// stream sits out before giving up.
-	finalEditRetryCap = 5 * time.Second
+	// finalEditMaxWait is the longest wait, left over from a rate limited
+	// edit, that the last edit of a stream sits out before giving up.
+	finalEditMaxWait = 2 * time.Minute
 	// streamPlaceholder is posted before the first text arrives.
 	streamPlaceholder = "..."
 )
@@ -52,9 +53,9 @@ func (a *Adapter) editInterval(threadID string, opts chat.StreamOptions) time.Du
 // editStream posts a message and edits it as text arrives. An edit that
 // fails mid-stream is skipped, as the next one carries its text; one that
 // is rate limited holds edits back until Telegram's wait is over. The last
-// edit waits for the pacing interval and, once, for a rate limit of up to
-// five seconds, and its failure is returned. When chunks end in an error,
-// the text that did arrive is still written.
+// edit waits for the pacing interval and for a rate limit, and its failure
+// is returned. When chunks end in an error or ctx is cancelled, the text that
+// did arrive is still written; without any, the placeholder is deleted.
 func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
 	interval := a.editInterval(threadID, opts)
 	placeholder := streamPlaceholder
@@ -78,7 +79,7 @@ func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.S
 		}
 		lastContent, lastAt = placeholder, a.now()
 	}
-	apply := func(content string) error {
+	apply := func(ctx context.Context, content string) error {
 		sent, err := a.EditMessage(ctx, posted.ThreadID, posted.ID, chat.Markdown(content))
 		if err != nil {
 			var rl *chat.RateLimitError
@@ -100,7 +101,6 @@ func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.S
 	for chunk, err := range chunks {
 		if err != nil {
 			streamErr = err
-			ctx = context.WithoutCancel(ctx)
 			break
 		}
 		if chunk.Markdown == "" {
@@ -120,11 +120,12 @@ func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.S
 		now := a.now()
 		if !now.Before(blockedUntil) && now.Sub(lastAt) >= interval {
 			if content := r.Render(); changed(content) {
-				_ = apply(content) // skipped: the next edit carries this text
+				_ = apply(oneshot.Context(ctx), content) // skipped: the next edit carries this text
 			}
 		}
 	}
 
+	ctx = context.WithoutCancel(ctx)
 	final := r.Finish()
 	if posted == nil {
 		if strings.TrimSpace(accumulated.String()) == "" {
@@ -133,30 +134,21 @@ func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.S
 		sent, err := a.PostMessage(ctx, threadID, chat.Markdown(accumulated.String()))
 		return sent, errors.Join(streamErr, err)
 	}
+	if streamErr != nil && strings.TrimSpace(final) == "" {
+		return nil, errors.Join(streamErr, a.DeleteMessage(ctx, posted.ThreadID, posted.ID))
+	}
 	if !changed(final) {
 		return posted, streamErr
 	}
 	lastEdit := func() error {
 		blocked := blockedUntil.Sub(a.now())
-		if blocked > finalEditRetryCap && rateErr != nil {
+		if blocked > finalEditMaxWait && rateErr != nil {
 			return rateErr
 		}
 		if err := a.sleep(ctx, max(blocked, interval-a.now().Sub(lastAt))); err != nil {
 			return err
 		}
-		err := apply(final)
-		var rl *chat.RateLimitError
-		if !errors.As(err, &rl) {
-			return err
-		}
-		wait := max(rl.RetryAfter, time.Second)
-		if wait > finalEditRetryCap {
-			return err
-		}
-		if err := a.sleep(ctx, wait); err != nil {
-			return err
-		}
-		return apply(final)
+		return apply(ctx, final)
 	}
 	err := lastEdit()
 	return posted, errors.Join(streamErr, err)
@@ -200,7 +192,6 @@ func (a *Adapter) draftStream(ctx context.Context, threadID string, chunks iter.
 	for chunk, err := range chunks {
 		if err != nil {
 			streamErr = err
-			ctx = context.WithoutCancel(ctx)
 			d.enabled = false
 			break
 		}
@@ -218,7 +209,7 @@ func (a *Adapter) draftStream(ctx context.Context, threadID string, chunks iter.
 		return nil, cmp.Or(streamErr, ErrEmptyMessage)
 	}
 	d.flush()
-	sent, err := d.send(ctx)
+	sent, err := d.send(context.WithoutCancel(ctx))
 	return sent, errors.Join(streamErr, err)
 }
 
@@ -321,7 +312,7 @@ func (d *draft) flush() {
 		if text == d.last {
 			return
 		}
-		err := d.a.call(d.ctx, method, p, nil)
+		err := d.a.call(oneshot.Context(d.ctx), method, p, nil)
 		switch {
 		case err == nil:
 			d.last, d.lastAt = text, d.a.now()

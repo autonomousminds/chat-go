@@ -12,6 +12,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/mention"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 )
 
@@ -255,7 +256,7 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, _ chat.Typin
 	if err != nil {
 		return err
 	}
-	return a.call(ctx, "POST /channels/{id}/typing", http.MethodPost, "/channels/"+target+"/typing", nil, nil)
+	return a.call(oneshot.Context(ctx), "POST /channels/{id}/typing", http.MethodPost, "/channels/"+target+"/typing", nil, nil)
 }
 
 // OpenDM implements chat.DMOpener.

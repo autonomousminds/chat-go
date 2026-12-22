@@ -14,6 +14,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/tokenstore"
 )
 
@@ -129,8 +130,17 @@ func helix[T any](ctx context.Context, a *Adapter, kind tokenKind, method, path 
 	return &out, nil
 }
 
-// send makes one request with token.
-func (a *Adapter) send(ctx context.Context, method, path, target string, body []byte, token string) ([]byte, error) {
+// send makes a request with token. One refused because of a rate limit is
+// sent again after the wait Twitch asks for, unless that is minutes away.
+func (a *Adapter) send(ctx context.Context, method, path, target string, body []byte, token string) (data []byte, err error) {
+	err = retry.Do(ctx, func(ctx context.Context) error {
+		data, err = a.sendOnce(ctx, method, path, target, body, token)
+		return err
+	})
+	return data, err
+}
+
+func (a *Adapter) sendOnce(ctx context.Context, method, path, target string, body []byte, token string) ([]byte, error) {
 	op := method + " " + path
 	var reader io.Reader
 	if body != nil {

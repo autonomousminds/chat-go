@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 )
 
 // The Gateway is the WebSocket over which Discord sends a bot its messages
@@ -431,7 +432,8 @@ func (g *gateway) gatewayURL(ctx context.Context) (string, error) {
 			ResetAfter int64 `json:"reset_after"` // milliseconds
 		} `json:"session_start_limit"`
 	}
-	err := g.a.call(ctx, op, http.MethodGet, "/gateway/bot", nil, &info)
+	// RunGateway waits out a rate limit itself.
+	err := g.a.call(oneshot.Context(ctx), op, http.MethodGet, "/gateway/bot", nil, &info)
 	if hasStatus(err, http.StatusUnauthorized) {
 		return "", fmt.Errorf("%w: %w", ErrGatewayClosed, err)
 	}

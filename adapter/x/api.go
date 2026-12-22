@@ -14,6 +14,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // APIError is an error response from the X API.
@@ -209,8 +210,17 @@ func (a *Adapter) do(ctx context.Context, method, path string, body []byte, cont
 	return data, err
 }
 
-// send sends one request with token.
-func (a *Adapter) send(ctx context.Context, method, path string, body []byte, contentType, token string) ([]byte, error) {
+// send makes a request with token. One refused because of a rate limit is
+// sent again after the wait X asks for, unless that is minutes away.
+func (a *Adapter) send(ctx context.Context, method, path string, body []byte, contentType, token string) (data []byte, err error) {
+	err = retry.Do(ctx, func(ctx context.Context) error {
+		data, err = a.sendOnce(ctx, method, path, body, contentType, token)
+		return err
+	})
+	return data, err
+}
+
+func (a *Adapter) sendOnce(ctx context.Context, method, path string, body []byte, contentType, token string) ([]byte, error) {
 	op := method + " " + opPath(path)
 	var reader io.Reader
 	if body != nil {

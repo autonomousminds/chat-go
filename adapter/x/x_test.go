@@ -554,13 +554,13 @@ func TestHistoryShareABudget(t *testing.T) {
 func TestAPIErrors(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.fail = func(w http.ResponseWriter) {
-		w.Header().Set("x-rate-limit-reset", fmt.Sprint(time.Now().Add(90*time.Second).Unix()))
+		w.Header().Set("x-rate-limit-reset", fmt.Sprint(time.Now().Add(10*time.Minute).Unix()))
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = io.WriteString(w, `{"title":"Too Many Requests","detail":"Too Many Requests"}`)
 	}
 	_, err := b.adapter.PostMessage(t.Context(), "x:post:500", chat.Text("hi"))
 	var rl *chat.RateLimitError
-	if !errors.As(err, &rl) || rl.RetryAfter < 80*time.Second || rl.RetryAfter > 90*time.Second {
+	if !errors.As(err, &rl) || rl.RetryAfter < 9*time.Minute || rl.RetryAfter > 10*time.Minute {
 		t.Errorf("rate limit: %v", err)
 	}
 	b.api.fail = func(w http.ResponseWriter) {

@@ -58,7 +58,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) {
 		a.callbackQuery(ctx, host, u.CallbackQuery)
 	}
 	if u.MessageReaction != nil {
-		a.reaction(ctx, host, u.MessageReaction)
+		a.reaction(ctx, host, u.UpdateID, u.MessageReaction)
 	}
 	if a.cfg.BusinessMode && business != nil {
 		isEdit := u.BusinessMessage == nil
@@ -147,6 +147,8 @@ func (a *Adapter) slashCommand(ctx context.Context, host chat.Host, m *Message, 
 		Text:      text,
 		User:      parsed.Author,
 		Raw:       m,
+		// A business chat numbers its messages apart from the bot's own.
+		DeliveryID: threadID + ":" + parsed.ID,
 	})
 	return true
 }
@@ -187,13 +189,14 @@ func (a *Adapter) callbackQuery(ctx context.Context, host chat.Host, q *Callback
 	threadID := threadOf(q.Message, &ThreadID{BusinessConnectionID: q.Message.BusinessConnectionID}).String()
 	actionID, value := DecodeCallbackData(q.Data)
 	host.ProcessAction(ctx, chat.ActionEvent{
-		Adapter:   a,
-		ThreadID:  threadID,
-		MessageID: messageID(strconv.FormatInt(q.Message.Chat.ID, 10), q.Message.MessageID),
-		ActionID:  actionID,
-		Value:     value,
-		User:      a.author(&q.From),
-		Raw:       q,
+		Adapter:    a,
+		ThreadID:   threadID,
+		MessageID:  messageID(strconv.FormatInt(q.Message.Chat.ID, 10), q.Message.MessageID),
+		ActionID:   actionID,
+		Value:      value,
+		User:       a.author(&q.From),
+		Raw:        q,
+		DeliveryID: q.ID,
 	})
 	host.Go(ctx, func(ctx context.Context) error {
 		return a.call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": q.ID}, nil)
@@ -201,8 +204,8 @@ func (a *Adapter) callbackQuery(ctx context.Context, host chat.Host, q *Callback
 }
 
 // reaction delivers the reactions a user added to and removed from a
-// message.
-func (a *Adapter) reaction(ctx context.Context, host chat.Host, r *MessageReactionUpdated) {
+// message, in the update with the given ID.
+func (a *Adapter) reaction(ctx context.Context, host chat.Host, updateID int64, r *MessageReactionUpdated) {
 	chatID := strconv.FormatInt(r.Chat.ID, 10)
 	msgID := messageID(chatID, r.MessageID)
 	// The update does not say whether the message is in a topic: it goes to
@@ -225,14 +228,15 @@ func (a *Adapter) reaction(ctx context.Context, host chat.Host, r *MessageReacti
 				continue
 			}
 			host.ProcessReaction(ctx, chat.ReactionEvent{
-				Adapter:   a,
-				ThreadID:  threadID,
-				MessageID: msgID,
-				Emoji:     a.reactionEmoji(rt),
-				RawEmoji:  key,
-				Added:     added,
-				User:      user,
-				Raw:       r,
+				Adapter:    a,
+				ThreadID:   threadID,
+				MessageID:  msgID,
+				Emoji:      a.reactionEmoji(rt),
+				RawEmoji:   key,
+				Added:      added,
+				User:       user,
+				Raw:        r,
+				DeliveryID: fmt.Sprintf("%d:%s:%t", updateID, key, added),
 			})
 		}
 	}

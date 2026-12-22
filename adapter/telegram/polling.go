@@ -10,6 +10,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 )
 
 // PollingConfig configures RunPolling. The zero value polls with
@@ -138,20 +139,21 @@ type poller struct {
 
 // poll makes one getUpdates call and delivers its updates.
 func (p *poller) poll(ctx context.Context) error {
+	once := oneshot.Context(ctx) // RunPolling waits out a rate limit itself
 	if p.webhookSet {
-		if err := p.a.DeleteWebhook(ctx, p.cfg.DropPendingUpdates); err != nil {
+		if err := p.a.DeleteWebhook(once, p.cfg.DropPendingUpdates); err != nil {
 			return err
 		}
 		p.webhookSet = false
 	}
 	// The identity tells mentions apart.
-	if err := p.a.ensureIdentity(ctx); err != nil {
+	if err := p.a.ensureIdentity(once); err != nil {
 		return err
 	}
 	// Each update is decoded on its own, so that one the adapter cannot
 	// read does not hold up those after it.
 	var updates []json.RawMessage
-	if err := p.getUpdates(ctx, p.cfg.Limit, p.cfg.Timeout, &updates); err != nil {
+	if err := p.getUpdates(once, p.cfg.Limit, p.cfg.Timeout, &updates); err != nil {
 		return err
 	}
 	for _, raw := range updates {
@@ -184,7 +186,7 @@ func (p *poller) confirm(ctx context.Context) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), confirmTimeout)
 	defer cancel()
-	if err := p.getUpdates(ctx, 1, 0, nil); err != nil {
+	if err := p.getUpdates(oneshot.Context(ctx), 1, 0, nil); err != nil {
 		p.host.Logger().WarnContext(ctx, "telegram: could not confirm the last updates; they will be delivered again", "error", err)
 	}
 }
