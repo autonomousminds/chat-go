@@ -168,9 +168,10 @@ func renderSection(section card.Section, escapeURL func(string) string) []string
 // table, and content with a block that goes on over blank lines stay as they
 // are.
 func emphasize(content, marker string) string {
-	content = unixLines.Replace(content)
-	paragraphs := blankLines.Split(strings.TrimSpace(content), -1)
-	blocks := markdown.Parse(strings.TrimSpace(content)).Children
+	// The indent of the first line stays, as it can make the line code.
+	content = strings.TrimRight(leadingLines.ReplaceAllString(unixLines.Replace(content), ""), " \t\n")
+	paragraphs := blankLines.Split(content, -1)
+	blocks := markdown.Parse(content).Children
 	if len(blocks) != len(paragraphs) {
 		return content
 	}
@@ -253,6 +254,9 @@ var tildeAtEdge = regexp.MustCompile(`^()~(\s|$)|(\s)~()$`)
 // starAtEnd matches a word with a "*" after it, as in "Email *" or "Total*",
 // which would run into the marker.
 var starAtEnd = regexp.MustCompile(`((?:^|\s)[\pL\pN()]*)\*$`)
+
+// leadingLines matches the blank lines that text starts with.
+var leadingLines = regexp.MustCompile(`^(?:[ \t]*\n)+`)
 
 var blankLines = regexp.MustCompile(`\n(?:[ \t]*\n)+`)
 
@@ -380,16 +384,24 @@ func escapeCells(c card.Chart) card.Chart {
 // escaping only before a pipe.
 func tableCell(s string) string {
 	s = cellLines.Replace(s)
-	ticks := backticks.FindAllStringIndex(s, -1)
 	var b strings.Builder
-	done := 0
-	for i := 0; i < len(ticks); i++ {
-		opening := ticks[i]
-		for j := i + 1; j < len(ticks); j++ {
-			if closing := ticks[j]; closing[1]-closing[0] == opening[1]-opening[0] {
-				b.WriteString(cellText.Replace(s[done:opening[0]]))
-				b.WriteString(cellCode.ReplaceAllString(s[opening[0]:closing[1]], `$1$1\|`))
-				done, i = closing[1], j
+	done, from := 0, 0
+	for {
+		at := cellToken.FindStringIndex(s[from:])
+		if at == nil {
+			break
+		}
+		start, end := from+at[0], from+at[1]
+		from = end
+		if s[start] != '`' {
+			continue
+		}
+		for _, closing := range backticks.FindAllStringIndex(s[end:], -1) {
+			if closing[1]-closing[0] == end-start {
+				from = end + closing[1]
+				b.WriteString(cellText.Replace(s[done:start]))
+				b.WriteString(cellCode.ReplaceAllString(s[start:from], `$1$1\|`))
+				done = from
 				break
 			}
 		}
@@ -404,6 +416,9 @@ var (
 	// cellCode matches a pipe and the backslashes before it.
 	cellCode  = regexp.MustCompile(`(\\*)\|`)
 	backticks = regexp.MustCompile("`+")
+	// cellToken matches backticks that can start code, and what to pass over: a
+	// link's URL or an HTML tag, where they are only characters.
+	cellToken = regexp.MustCompile("`+|\\]\\([^\\s()]*\\)|<[A-Za-z/][^<>]*>")
 )
 
 // escapeLinkURL escapes the characters that end a link's URL: spaces, angle

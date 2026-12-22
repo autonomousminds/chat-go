@@ -256,6 +256,20 @@ func TestRender(t *testing.T) {
 			"| `C:\\dir` | C:\\\\dir |\n| --- | --- |\n| ``a`\\d\\|b`` \\\\ `\\.` | a ` \\\\ \\| |",
 		},
 		{
+			"backtick in a link in a cell",
+			&card.Card{Children: []card.Child{card.Table{Headers: []string{"[a](https://a.b/`c) C:\\* `\\d`"}}}},
+			"| [a](https://a.b/`c) C:\\\\* `\\d` |\n| --- |",
+		},
+		{
+			"indented code at the start of styled text",
+			&card.Card{Children: []card.Child{
+				card.Text{Content: "\n    a\n\n    b\n", Style: card.Bold},
+				card.Text{Content: "    a", Style: card.Muted},
+				card.Text{Content: "\n  a", Style: card.Muted},
+			}},
+			"    a\n\n    b\n\n    a\n\n_a_",
+		},
+		{
 			"URLs that would end the link",
 			&card.Card{Children: []card.Child{card.Section{card.Link{Label: "a", URL: "https://example.com/a b"}, card.Link{Label: "b", URL: "https://example.com/b)c"}, card.Link{Label: "c", URL: "https://example.com/)c("}, card.Link{Label: "d", URL: "https://example.com/\t\\"}}}},
 			"[a](https://example.com/a%20b)  \n[b](https://example.com/b%29c)  \n[c](https://example.com/%29c%28)  \n[d](https://example.com/%09%5C)",
