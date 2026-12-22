@@ -54,61 +54,78 @@ func toMarkdown(text string, code []string, quoted bool) string {
 	text = roleMention.ReplaceAllString(text, "@&$1")
 	text = customEmoji.ReplaceAllString(text, ":$1:")
 	text = spoiler.ReplaceAllString(text, "[spoiler: $1]")
-	text = escapeUnread(text)
+	text, code = fenceLines(text, code)
+	pieces := strings.Split(escapeUnread(text), codeMark)
 	var b strings.Builder
+	b.WriteString(pieces[0])
+	for i, after := range pieces[1:] {
+		b.WriteString(code[i] + after)
+	}
+	return b.String()
+}
+
+// fenceLines gives the fences of code blocks lines of their own, which Markdown
+// needs and Discord does not. What starts a line only then is escaped where
+// Markdown would read it as markup.
+func fenceLines(text string, code []string) (string, []string) {
+	code = slices.Clone(code)
 	pieces := strings.Split(text, codeMark)
+	var b strings.Builder
 	b.WriteString(pieces[0])
 	for i, after := range pieces[1:] {
 		written := b.String()
 		line := written[strings.LastIndexByte(written, '\n')+1:]
 		rest, _, ends := strings.Cut(after, "\n")
 		ends = strings.TrimSpace(rest) == "" && (ends || i == len(code)-1)
-		b.WriteString(fenceLines(code[i], line, ends))
-		if !strings.HasSuffix(b.String(), "`") {
-			after = escapeMoved(rest) + after[len(rest):]
+		block, ok := fencedBlock(code[i], line, ends)
+		if !ok {
+			b.WriteString(codeMark + after)
+			continue
+		}
+		code[i] = block
+		newLine := "\n"
+		if strings.HasPrefix(line, "> ") {
+			newLine = "\n> "
+		}
+		if strings.Trim(line, "> \t") != "" {
+			b.WriteString(newLine)
+		}
+		b.WriteString(codeMark)
+		if !ends {
+			b.WriteString(newLine)
+			after = lineStart.ReplaceAllString(after, `$1$2\$3`)
 		}
 		b.WriteString(after)
 	}
-	return b.String()
+	return b.String(), code
 }
 
-// fenceLines returns code, which follows line, the start of its line; ends
-// says that nothing follows it on its last line. A block's fences get lines of
-// their own, which Markdown needs and Discord does not.
-func fenceLines(code, line string, ends bool) string {
+// fencedBlock returns code, which follows line, the start of its line, as a
+// block whose fences stand alone; ends says that nothing follows it on its last
+// line. It reports false for code that is no block or that Markdown reads as is.
+func fencedBlock(code, line string, ends bool) (string, bool) {
 	size := len(code) - len(strings.TrimLeft(code, "`"))
 	content := code[size : len(code)-size]
 	first, _, block := strings.Cut(content, "\n")
 	if size < 3 || !block {
-		return code
+		return "", false
 	}
-	ticks := code[:size]
 	last := content[strings.LastIndexByte(content, '\n')+1:]
 	closes := strings.Trim(last, "> \t") == "" // the closing fence has its own line
 	if ends && closes && last != "" && language.MatchString(first) && listMarker.MatchString(line) {
-		return code // indented as Markdown wants it in a list item
+		return "", false // indented as Markdown wants it in a list item
 	}
-	quote := ""
+	newLine := "\n"
 	if strings.HasPrefix(line, "> ") {
-		quote = "> "
+		newLine = "\n> "
 	}
-	var b strings.Builder
-	if strings.Trim(line, "> \t") != "" {
-		b.WriteString("\n" + quote)
-	}
-	b.WriteString(ticks)
 	if !language.MatchString(first) {
-		b.WriteString("\n" + quote) // the code starts beside the fence
+		content = newLine + content // the code starts beside the fence
 	}
-	b.WriteString(content)
 	if !closes {
-		b.WriteString("\n" + quote)
+		content += newLine
 	}
-	b.WriteString(ticks)
-	if !ends {
-		b.WriteString("\n" + quote)
-	}
-	return b.String()
+	return code[:size] + content + code[:size], true
 }
 
 // escapeUnread escapes what Markdown reads as markup and Discord shows as
@@ -158,12 +175,6 @@ func escapeFence(line string) string {
 		return line
 	}
 	return line[:at[2]] + strings.Repeat("\\`", at[3]-at[2]) + line[at[3]:]
-}
-
-// escapeMoved escapes text that fenceLines moved to the start of a line, where
-// Markdown reads markup and Discord, which has it in a line, does not.
-func escapeMoved(text string) string {
-	return lineStart.ReplaceAllString(escapeFence(escapeUnreadLine(text)), `$1$2\$3`)
 }
 
 // codeMark stands for code that cutCode took out of a text.
