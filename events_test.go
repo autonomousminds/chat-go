@@ -200,24 +200,27 @@ func TestModals(t *testing.T) {
 }
 
 func TestOpenModalErrors(t *testing.T) {
-	full, plain := newFullAdapter(), chattest.New("test")
+	full, broken, plain := newFullAdapter(), newFullAdapter(), chattest.New("test")
 	fullBot, _ := newFullBot(t, full, chat.Config{})
 	plainBot, _ := newBot(t, plain, chat.Concurrency{})
-	storeBot, _ := newFullBot(t, full, chat.Config{State: failingStore{memory.New(), "modal-context:"}})
+	storeBot, _ := newFullBot(t, broken, chat.Config{State: failingStore{memory.New(), "modal-context:"}})
 	for name, tt := range map[string]struct {
 		bot     *chat.Chat
-		adapter chat.Adapter
+		adapter interface {
+			chat.Adapter
+			Host() chat.Host
+		}
 		trigger string
 		want    string
 	}{
 		"no trigger ID": {fullBot, full, "", "needs a trigger ID"},
 		"no modals":     {plainBot, plain, "tr", "not supported"},
-		"store is down": {storeBot, full, "tr", "store is down"},
+		"store is down": {storeBot, broken, "tr", "store is down"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var got error
 			tt.bot.OnAction(name, func(_ context.Context, e *chat.ActionEvent) error { _, got = e.OpenModal(&card.Modal{}); return nil })
-			if err := tt.bot.HandleAction(t.Context(), chat.ActionEvent{Adapter: tt.adapter, ActionID: name, TriggerID: tt.trigger}); err != nil {
+			if err := tt.adapter.Host().HandleAction(t.Context(), chat.ActionEvent{Adapter: tt.adapter, ActionID: name, TriggerID: tt.trigger}); err != nil {
 				t.Fatal(err)
 			}
 			if got == nil || !strings.Contains(got.Error(), tt.want) {
@@ -235,12 +238,12 @@ func TestOpenModalErrors(t *testing.T) {
 
 func TestCorruptModalContextIsAnError(t *testing.T) {
 	a := newFullAdapter()
-	bot, state := newFullBot(t, a, chat.Config{})
+	_, state := newFullBot(t, a, chat.Config{})
 	for i, stored := range []string{`"text"`, `{"thread":{"adapterName":"gone"}}`, `{"channel":{"adapterName":"gone"}}`, `{"thread":{"adapterName":"test","id":"test:C1:T1"},"message":"text"}`} {
 		if err := state.Set(t.Context(), "modal-context:test:x", json.RawMessage(stored), time.Hour); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := bot.ProcessModalSubmit(t.Context(), chat.ModalSubmitEvent{Adapter: a, ContextID: "x"}); err == nil {
+		if _, err := a.Host().ProcessModalSubmit(t.Context(), chat.ModalSubmitEvent{Adapter: a, ContextID: "x"}); err == nil {
 			t.Errorf("context %d was accepted", i)
 		}
 	}
@@ -276,8 +279,9 @@ func TestOptionsLoad(t *testing.T) {
 			t.Errorf("%s %q: %q, %v; want %q, %v", tt.action, tt.query, label, err, tt.want, tt.err)
 		}
 	}
-	quiet, _ := newBot(t, chattest.New("test"), chat.Concurrency{})
-	if groups, err := quiet.ProcessOptionsLoad(t.Context(), chat.OptionsLoadEvent{Adapter: a}); groups != nil || err != nil {
+	quiet := chattest.New("test")
+	newBot(t, quiet, chat.Concurrency{})
+	if groups, err := quiet.Host().ProcessOptionsLoad(t.Context(), chat.OptionsLoadEvent{Adapter: a}); groups != nil || err != nil {
 		t.Errorf("without handlers: %v, %v", groups, err)
 	}
 }
@@ -298,7 +302,7 @@ func TestMentionDetection(t *testing.T) {
 	bot.OnMention(func(context.Context, *chat.Thread, *chat.Message) error { mentioned = true; return nil })
 	for _, tt := range tests {
 		mentioned = false
-		if err := bot.HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: tt.text}); err != nil {
+		if err := a.Host().HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: tt.text}); err != nil {
 			t.Fatal(err)
 		}
 		if mentioned != tt.want {
@@ -313,7 +317,7 @@ func TestBotNameComesFromTheConfigWhenTheAdapterHasNone(t *testing.T) {
 	bot, _ := newBot(t, a, chat.Concurrency{})
 	mentioned := false
 	bot.OnMention(func(context.Context, *chat.Thread, *chat.Message) error { mentioned = true; return nil })
-	if err := bot.HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: "@bot"}); err != nil || !mentioned {
+	if err := a.Host().HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: "@bot"}); err != nil || !mentioned {
 		t.Errorf("mentioned = %v, %v", mentioned, err)
 	}
 }
@@ -332,7 +336,7 @@ func TestIdentity(t *testing.T) {
 		return nil
 	})
 	for _, m := range []chat.Message{{Author: chat.Author{UserID: "U1"}}, {Author: chat.Author{UserID: "U2"}}, {UserKey: "known"}} {
-		if err := bot.HandleMessage(t.Context(), a, "test:C1:T1", &m); err != nil {
+		if err := a.Host().HandleMessage(t.Context(), a, "test:C1:T1", &m); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -346,10 +350,10 @@ func TestFilterAndStoreErrorsAreReturned(t *testing.T) {
 	bot, _ := newBot(t, a, chat.Concurrency{})
 	bot.OnMessage(regexp.MustCompile("x"), func(context.Context, *chat.Thread, *chat.Message) error { return nil },
 		chat.WithFilter(func(context.Context, *chat.Thread, *chat.Message) (bool, error) { return false, errPlatform }))
-	if err := bot.HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: "x"}); !errors.Is(err, errPlatform) {
+	if err := a.Host().HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: "x"}); !errors.Is(err, errPlatform) {
 		t.Errorf("error = %v, want the filter's", err)
 	}
-	if err := bot.HandleMessage(t.Context(), a, "nonsense", &chat.Message{Text: "x"}); !errors.Is(err, chat.ErrInvalidThreadID) {
+	if err := a.Host().HandleMessage(t.Context(), a, "nonsense", &chat.Message{Text: "x"}); !errors.Is(err, chat.ErrInvalidThreadID) {
 		t.Errorf("error = %v, want ErrInvalidThreadID", err)
 	}
 }
@@ -357,7 +361,7 @@ func TestFilterAndStoreErrorsAreReturned(t *testing.T) {
 func TestLockScope(t *testing.T) {
 	errScope := errors.New("no scope")
 	a := chattest.New("test")
-	bot, state := newBotWith(t, a, chat.Config{LockScope: func(_ context.Context, _ chat.Adapter, threadID, channelID string, isDM bool) (chat.LockScope, error) {
+	_, state := newBotWith(t, a, chat.Config{LockScope: func(_ context.Context, _ chat.Adapter, threadID, channelID string, isDM bool) (chat.LockScope, error) {
 		if isDM {
 			return "", errScope
 		}
@@ -366,20 +370,20 @@ func TestLockScope(t *testing.T) {
 	if _, err := state.AcquireLock(t.Context(), "test:C1", time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if err := bot.HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{}); !errors.Is(err, chat.ErrLocked) {
+	if err := a.Host().HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{}); !errors.Is(err, chat.ErrLocked) {
 		t.Errorf("message in a busy channel: %v, want ErrLocked", err)
 	}
-	if err := bot.HandleMessage(t.Context(), a, "test:C2:T1", &chat.Message{}); err != nil {
+	if err := a.Host().HandleMessage(t.Context(), a, "test:C2:T1", &chat.Message{}); err != nil {
 		t.Errorf("message in another channel: %v", err)
 	}
-	if err := bot.HandleMessage(t.Context(), a, "test:D1:T1", &chat.Message{}); !errors.Is(err, errScope) {
+	if err := a.Host().HandleMessage(t.Context(), a, "test:D1:T1", &chat.Message{}); !errors.Is(err, errScope) {
 		t.Errorf("error = %v, want LockScope's", err)
 	}
 }
 
 func TestForceLock(t *testing.T) {
 	a := chattest.New("test")
-	bot, state := newBotWith(t, a, chat.Config{OnLockConflict: func(_ context.Context, _ string, m *chat.Message) chat.LockConflict {
+	_, state := newBotWith(t, a, chat.Config{OnLockConflict: func(_ context.Context, _ string, m *chat.Message) chat.LockConflict {
 		if m.Text == "urgent" {
 			return chat.ForceLock
 		}
@@ -388,10 +392,10 @@ func TestForceLock(t *testing.T) {
 	if _, err := state.AcquireLock(t.Context(), "test:C1:T1", time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if err := bot.HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: "hi"}); !errors.Is(err, chat.ErrLocked) {
+	if err := a.Host().HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: "hi"}); !errors.Is(err, chat.ErrLocked) {
 		t.Errorf("ordinary message: %v, want ErrLocked", err)
 	}
-	if err := bot.HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: "urgent"}); err != nil {
+	if err := a.Host().HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: "urgent"}); err != nil {
 		t.Errorf("urgent message: %v", err)
 	}
 }
@@ -421,7 +425,7 @@ func TestMaxConcurrent(t *testing.T) {
 		// One that gives up waiting for its turn is not handled.
 		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 		defer cancel()
-		if err := bot.HandleMessage(ctx, a, "test:C1:T1", &chat.Message{}); !errors.Is(err, context.DeadlineExceeded) {
+		if err := a.Host().HandleMessage(ctx, a, "test:C1:T1", &chat.Message{}); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("HandleMessage = %v, want DeadlineExceeded", err)
 		}
 		shutdown(t, bot)
@@ -449,7 +453,7 @@ func TestMessageFromIsTheMessageBeingHandled(t *testing.T) {
 				return nil
 			})
 			if strategy == chat.Drop {
-				if err := bot.HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: "Bob"}); err != nil {
+				if err := a.Host().HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: "Bob"}); err != nil {
 					t.Error(err)
 				}
 			} else {

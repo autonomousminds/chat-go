@@ -514,6 +514,9 @@ Go additions beyond the TypeScript SDK:
   A send refused for a rate limit is repeated, and a button press or
   reaction whose webhook is delivered again reaches handlers once.
 - `UserInfo.TimeZone`, filled by Slack.
+- What adapters call (`ProcessMessage` and the rest of `Host`) is not part
+  of `Chat`: an adapter gets its `Host` in `Initialize`, and a test gets it
+  from `chattest.Adapter.Host`.
 - `Host.HandleMessage` and `Host.HandleAction` run handlers in the
   caller's goroutine and return their error, for platforms whose reply is
   the response to the request (the web adapter). TypeScript's

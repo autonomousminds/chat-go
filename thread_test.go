@@ -604,7 +604,7 @@ func TestLookups(t *testing.T) {
 	ctx := t.Context()
 	a := newFullAdapter()
 	bot, state := newFullBot(t, a, chat.Config{})
-	if bot.Adapter("test") != chat.Adapter(a) || bot.Adapter("other") != nil || bot.State() != state || bot.Logger() == nil {
+	if bot.Adapter("test") != chat.Adapter(a) || bot.Adapter("other") != nil || a.Host().State() != state || a.Host().Logger() == nil {
 		t.Error("accessors do not return what the Chat was made with")
 	}
 	for _, id := range []string{"other:C1", "nonsense", ""} {

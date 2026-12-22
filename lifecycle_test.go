@@ -358,7 +358,7 @@ func BenchmarkHandleMessage(b *testing.B) {
 	text := strings.Repeat("a message that is not for the bot ", 10)
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := bot.HandleMessage(b.Context(), a, "test:C1:T1", &chat.Message{ID: "1", ThreadID: "test:C1:T1", Text: text}); err != nil {
+		if err := a.Host().HandleMessage(b.Context(), a, "test:C1:T1", &chat.Message{ID: "1", ThreadID: "test:C1:T1", Text: text}); err != nil {
 			b.Fatal(err)
 		}
 	}

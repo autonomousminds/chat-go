@@ -32,11 +32,6 @@ func (c *Chat) Shutdown(ctx context.Context) error {
 	return err
 }
 
-// Go implements Host. It runs task like the Chat's own background work.
-func (c *Chat) Go(ctx context.Context, task func(ctx context.Context) error) {
-	c.background(ctx, task)
-}
-
 // closeAll closes the adapters that hold connections.
 func closeAll(ctx context.Context, adapters []Adapter) error {
 	var errs []error
