@@ -300,15 +300,15 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 
 // repost replaces the streamed message with a new one, for a reply that the
 // platform does not take as an edit, such as one longer than a message:
-// PostMessage splits those. It returns nil, and leaves the streamed message,
-// if nothing was posted.
+// PostMessage splits those. If that fails it returns nil and leaves the
+// streamed message, unless that shows no text and part of m was posted.
 func (s *editedStream) repost(ctx context.Context, m PostableMessage) (sent *SentMessage, err error) {
 	a := s.thread.adapter
 	err = guard(ctx, func(ctx context.Context) (err error) {
 		sent, err = a.PostMessage(ctx, s.threadID(), m)
 		return err
 	})
-	if sent == nil {
+	if sent == nil || err != nil && s.shown != "" {
 		return nil, err
 	}
 	if derr := a.DeleteMessage(ctx, s.threadID(), s.msg.ID); derr != nil {

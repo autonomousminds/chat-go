@@ -181,14 +181,16 @@ func TestStreamWhoseLastEditFails(t *testing.T) {
 		editErr, postErr error
 		posts, deletes   int
 		text             string
+		partSent         bool
 	}{
-		"too long":     {errPlatform, nil, 2, 1, "One.\n\nTwo."},
-		"rate limited": {limited, nil, 1, 0, "One."},
-		"all fails":    {errPlatform, errStore, 2, 0, "One."},
+		"too long":     {errPlatform, nil, 2, 1, "One.\n\nTwo.", false},
+		"rate limited": {limited, nil, 1, 0, "One.", false},
+		"all fails":    {errPlatform, errStore, 2, 0, "One.", false},
+		"part sent":    {errPlatform, errStore, 2, 0, "One.", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newFullAdapter()
-			a.noStreaming, a.nothingSent = true, true
+			a.noStreaming, a.nothingSent = true, !tt.partSent
 			bot, _ := newFullBot(t, a, chat.Config{StreamingUpdateInterval: time.Millisecond})
 			chunks := func(yield func(string, error) bool) {
 				if !yield("One.\n\n", nil) {

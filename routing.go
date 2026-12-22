@@ -217,12 +217,36 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 // withQueue is withLock for a lock whose queue fn empties. A message that is
 // queued after fn has found the queue empty, but before the lock is free,
 // has nobody to handle it, so withQueue looks again once the lock is free.
+// It also takes the lock again for messages that fn could not handle before
+// it lost the lock.
 func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock, fn func(*heartbeat) error) error {
+	lockKey := lock.ID
 	for {
-		if err := c.withLock(ctx, lock, fn); err != nil {
+		var left []*Message
+		err := c.withLock(ctx, lock, func(hb *heartbeat) error {
+			defer func() { left = hb.unhandled }()
+			return fn(hb)
+		})
+		if len(left) > 0 {
+			if err != nil {
+				c.reportError(ctx, err)
+			}
+			if lock, err = c.waitForLock(ctx, lockKey); err != nil {
+				// Better answered without the lock than not at all.
+				c.dispatchBatch(ctx, unlocked(), a, left)
+				return fmt.Errorf("chat: locking %s again: %w", lockKey, err)
+			}
+			fn = func(hb *heartbeat) error {
+				if c.dispatchBatch(ctx, hb, a, left); hb.lost() {
+					return nil
+				}
+				return c.drain(ctx, hb, a, s, lockKey)
+			}
+			continue
+		}
+		if err != nil {
 			return err
 		}
-		lockKey := lock.ID
 		depth, err := c.state.QueueDepth(ctx, lockKey)
 		if err != nil || depth == 0 {
 			return err
@@ -231,6 +255,19 @@ func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock,
 			return err // a new holder handles the queue
 		}
 		fn = func(hb *heartbeat) error { return c.drain(ctx, hb, a, s, lockKey) }
+	}
+}
+
+// waitForLock takes the lock on lockKey as soon as it is free.
+func (c *Chat) waitForLock(ctx context.Context, lockKey string) (*Lock, error) {
+	for {
+		lock, err := c.state.AcquireLock(ctx, lockKey, lockTTL)
+		if err != nil || lock != nil {
+			return lock, err
+		}
+		if err := sleep(ctx, time.Second); err != nil {
+			return nil, err
+		}
 	}
 }
 
@@ -281,7 +318,7 @@ func (c *Chat) drainQueue(ctx context.Context, hb *heartbeat, a Adapter, lockKey
 		if err != nil || len(pending) == 0 {
 			return err
 		}
-		c.dispatchBatch(ctx, hb, a, lockKey, pending)
+		c.dispatchBatch(ctx, hb, a, pending)
 		waited = false
 	}
 	c.log.WarnContext(ctx, "chat: stopped draining the queue after losing the lock", "lock", lockKey)
@@ -320,16 +357,20 @@ func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockK
 		if len(batch) == 0 {
 			return nil
 		}
-		c.dispatchBatch(ctx, hb, a, lockKey, batch)
+		c.dispatchBatch(ctx, hb, a, batch)
 		batch = nil
+		if hb.lost() {
+			return nil // without another wait, so that withQueue can go on
+		}
 	}
 }
 
 // dispatchBatch runs a turn for each thread that has messages in batch,
 // which is not empty: the thread's newest message, with its others as
 // Skipped. Under LockChannel a queue holds the messages of several threads;
-// if one thread's turn outlives the lock, the others' messages go back.
-func (c *Chat) dispatchBatch(ctx context.Context, hb *heartbeat, a Adapter, lockKey string, batch []*Message) {
+// if one thread's turn outlives the lock, it leaves the others' messages in
+// hb.unhandled.
+func (c *Chat) dispatchBatch(ctx context.Context, hb *heartbeat, a Adapter, batch []*Message) {
 	for len(batch) > 0 {
 		newest := slices.IndexFunc(batch, func(m *Message) bool {
 			all := sameThread(batch, m.ThreadID)
@@ -341,30 +382,10 @@ func (c *Chat) dispatchBatch(ctx context.Context, hb *heartbeat, a Adapter, lock
 		}
 		batch = slices.DeleteFunc(batch, func(o *Message) bool { return o.ThreadID == m.ThreadID })
 		if len(batch) > 0 && hb.lost() {
-			batch = c.requeue(ctx, a, lockKey, batch)
+			hb.unhandled = batch
+			return
 		}
 	}
-}
-
-// requeue puts the messages of batch back in the queue, before any that came
-// later, for whoever has the lock next. It returns those that the store did
-// not take: they are better handled without the lock than not at all.
-func (c *Chat) requeue(ctx context.Context, a Adapter, lockKey string, batch []*Message) []*Message {
-	later, err := c.dequeueAll(ctx, a, lockKey, true)
-	if err != nil {
-		c.reportError(ctx, err)
-		return batch
-	}
-	batch = append(batch, later...)
-	for i, m := range batch {
-		now := time.Now()
-		e := QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(c.cfg.Concurrency.QueueEntryTTL + c.cfg.Concurrency.Debounce)}
-		if _, err := c.state.Enqueue(ctx, lockKey, e, max(len(batch), c.cfg.Concurrency.MaxQueueSize)); err != nil {
-			c.reportError(ctx, fmt.Errorf("chat: queueing %s again: %w", lockKey, err))
-			return batch[i:]
-		}
-	}
-	return nil
 }
 
 // dequeueAll empties the queue and returns its unexpired messages, oldest

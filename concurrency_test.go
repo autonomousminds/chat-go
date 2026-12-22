@@ -106,7 +106,7 @@ func TestChannelQueueWaitsForALapsedLock(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				a := chattest.New("test")
 				a.TraitsValue.LockScope = chat.LockChannel
-				state := &failRequeue{StateStore: memory.New()}
+				state := &failRelock{StateStore: memory.New()}
 				errs := &errorLog{}
 				bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: errs.add, Concurrency: chat.Concurrency{
 					Strategy: chat.Queue, MaxQueueSize: 2, MaxLockLifetime: time.Minute,
@@ -142,7 +142,7 @@ func TestChannelQueueWaitsForALapsedLock(t *testing.T) {
 				a.Receive(t.Context(), "test:C1:TA", "a")
 				time.Sleep(10 * time.Minute)
 				shutdown(t, bot)
-				want := []string{"a0", "b0", "c21", "d0", "e0"}
+				want := []string{"a0", "b0", "c10", "c20", "d0", "e0"}
 				if got := turns.sorted(); !slices.Equal(got, want) {
 					t.Errorf("turns = %q, want %q", got, want)
 				}
@@ -184,6 +184,38 @@ func TestBurstExpiresFollowUps(t *testing.T) {
 			t.Errorf("turns = %q, want the stale message dropped", got)
 		}
 	})
+}
+
+// Nobody else takes the lapsed lock, and the wait is longer than the time to
+// live of a queued message.
+func TestLapsedLockIsTakenAgain(t *testing.T) {
+	for _, strategy := range queueing {
+		synctest.Test(t, func(t *testing.T) {
+			a := chattest.New("test")
+			a.TraitsValue.LockScope = chat.LockChannel
+			bot, _ := newBot(t, a, chat.Concurrency{
+				Strategy: strategy, Debounce: 5 * time.Second, QueueEntryTTL: 2 * time.Second, MaxLockLifetime: time.Minute,
+			})
+			var turns callLog
+			bot.OnMessage(nil, func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+				turns.add(m.Text)
+				if m.Text == "b" {
+					time.Sleep(3 * time.Minute)
+				}
+				time.Sleep(time.Second)
+				return nil
+			})
+			for _, m := range []string{"a", "b", "c"} {
+				a.Receive(t.Context(), "test:C1:T"+m, m)
+				synctest.Wait()
+			}
+			time.Sleep(10 * time.Minute)
+			shutdown(t, bot)
+			if got := turns.sorted(); !slices.Equal(got, []string{"a", "b", "c"}) {
+				t.Errorf("%s: turns = %q, want one for each thread", strategy, got)
+			}
+		})
+	}
 }
 
 func TestWaitDoesNotMakeAMessageStale(t *testing.T) {
@@ -339,15 +371,15 @@ func (s *failAfterDequeue) QueueDepth(ctx context.Context, id string) (int, erro
 	return s.StateStore.QueueDepth(ctx, id)
 }
 
-// failRequeue is a state store whose Enqueue fails while it is down.
-type failRequeue struct {
+// failRelock is a state store whose AcquireLock fails while it is down.
+type failRelock struct {
 	chat.StateStore
 	down atomic.Bool
 }
 
-func (s *failRequeue) Enqueue(ctx context.Context, id string, e chat.QueueEntry, maxSize int) (int, error) {
+func (s *failRelock) AcquireLock(ctx context.Context, id string, ttl time.Duration) (*chat.Lock, error) {
 	if s.down.Load() {
-		return 0, errStore
+		return nil, errStore
 	}
-	return s.StateStore.Enqueue(ctx, id, e, maxSize)
+	return s.StateStore.AcquireLock(ctx, id, ttl)
 }

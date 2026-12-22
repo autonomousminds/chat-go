@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"time"
 )
@@ -119,6 +120,16 @@ type heartbeat struct {
 	overdue  chan struct{} // has a value when the lock should be extended at once
 	until    atomic.Int64  // when the lock lapses unless extended, in Unix nanoseconds
 	turn     atomic.Int64  // when the running handler started, or 0 when none is
+
+	unhandled []*Message // dequeued under a lock that was then lost
+}
+
+// unlocked returns a heartbeat without a lock, for handlers that run even
+// though there is no way to get one.
+func unlocked() *heartbeat {
+	hb := &heartbeat{}
+	hb.until.Store(math.MaxInt64)
+	return hb
 }
 
 // startTurn restarts the clock of Concurrency.MaxLockLifetime, which limits
