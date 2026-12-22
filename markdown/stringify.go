@@ -2,6 +2,7 @@ package markdown
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -35,7 +36,7 @@ func String(n Node, opts ...StringifyOptions) string {
 	if o.Emphasis == 0 {
 		o.Emphasis = '*'
 	}
-	w := &Writer{opts: o}
+	w := &Writer{opts: o, emphasised: map[byte]int{}}
 	return w.Node(n) + "\n"
 }
 
@@ -45,6 +46,8 @@ type Writer struct {
 	opts StringifyOptions
 	// Whether the node being written is, or may be put, in one.
 	strong, emphasis, deleted, link bool
+	// How many bold and italic nodes were written with each marker.
+	emphasised map[byte]int
 }
 
 // Node returns the Markdown for n.
@@ -109,32 +112,17 @@ func (w *Writer) Node(n Node) string {
 // close the wrong pair, as in "***a**b**c**d*". The other character keeps them
 // apart.
 func (w *Writer) emphasise(nodes []Node, size int) string {
-	marker := string(w.opts.Emphasis)
+	marker := w.opts.Emphasis
+	before := w.emphasised[marker]
 	s := w.Inline(nodes)
 	text := strings.TrimSpace(s)
-	atEnd := strings.HasSuffix(text, marker) && !escapedAt(text, len(text)-1)
-	if (atEnd || strings.HasPrefix(text, marker)) && countEmphasis(nodes, 3-size) > 1 {
-		marker = string(w.otherEmphasis().opts.Emphasis)
+	atStart := strings.HasPrefix(text, string(marker))
+	atEnd := strings.HasSuffix(text, string(marker)) && !escapedAt(text, len(text)-1)
+	if (atStart || atEnd) && w.emphasised[marker]-before > 1 {
+		marker = w.otherEmphasis().opts.Emphasis
 	}
-	return wrap(s, strings.Repeat(marker, size))
-}
-
-// countEmphasis returns how many nodes in the trees under nodes take markers of
-// size characters: 1 for italic, 2 for bold.
-func countEmphasis(nodes []Node, size int) int {
-	kind := "emphasis"
-	if size == 2 {
-		kind = "strong"
-	}
-	count := 0
-	for _, root := range nodes {
-		for n := range All(root) {
-			if n.Kind() == kind {
-				count++
-			}
-		}
-	}
-	return count
+	w.emphasised[marker]++
+	return wrap(s, strings.Repeat(string(marker), size))
 }
 
 // set sets on, and returns a function that puts back what it was.
@@ -262,8 +250,16 @@ func (w *Writer) writeMarkup(nodes []Node) []string {
 		if _, isText := n.(*Text); isText && !w.custom(n) {
 			continue
 		}
+		if i == 0 || !w.emphasises(n) || !w.emphasises(nodes[i-1]) {
+			written[i] = w.Node(n)
+			continue
+		}
+		before := maps.Clone(w.emphasised)
 		written[i] = w.Node(n)
-		if i > 0 && w.emphasises(n) && w.emphasises(nodes[i-1]) && markersMeet(written[i-1], written[i]) {
+		nested := w.emphasised[w.opts.Emphasis]-before[w.opts.Emphasis] > 1
+		if markersMeet(written[i-1], written[i], nested) {
+			clear(w.emphasised) // what is written again counts once
+			maps.Copy(w.emphasised, before)
 			written[i] = w.otherEmphasis().Node(n)
 		}
 	}
@@ -430,13 +426,14 @@ func (w *Writer) linkAddresses(nodes []Node) []Node {
 // markersMeet reports whether the markers of a and b, two emphasised nodes as
 // written, would run together and one of them not work: the "***" of
 // "**a***`b`*" closes and opens nothing, nor does "_" between two letters. In
-// a longer run CommonMark may pair the markers another way.
-func markersMeet(a, b string) bool {
+// a longer run CommonMark may pair the markers another way, and also where b
+// has nested emphasis with the same marker, as in "**a***b**c***".
+func markersMeet(a, b string, nested bool) bool {
 	if a == "" || b == "" || a[len(a)-1] != b[0] || b[0] != '*' && b[0] != '_' {
 		return false
 	}
 	run := len(a) - len(strings.TrimRight(a, b[:1])) + runLen(b, 0)
-	if b[0] == '_' || run > 3 {
+	if b[0] == '_' || run > 3 || nested {
 		return true
 	}
 	before, _ := utf8.DecodeLastRuneInString(strings.TrimRight(a, b[:1]))
