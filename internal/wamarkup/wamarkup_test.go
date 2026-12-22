@@ -82,6 +82,12 @@ func TestRenderEscapesMarkersThatWouldPairWithFormatting(t *testing.T) {
 		"~5 min, ~~10 min~~":                            `\~5 min, ~10 min~`,
 		"**Total** 5* and *more*":                       "*Total* 5* and _more_",
 		"2 * **3**":                                     "2 * *3*",
+		"**from ~$50** ~~$80~~":                         `*from \~$50* ~$80~`,
+		"[*a](https://x.dev) **b**":                     `\*a (https://x.dev) *b*`,
+		"# 4* Hotel":                                    `*4\* Hotel*`,
+		`**4\* Hotel** and more`:                        `*4\* Hotel* and more`,
+		"~~[5~ deal](https://x.dev) now~~":              `~5\~ deal (https://x.dev) now~`,
+		"# `5*` https://x.dev/a_b_ 2*3 5 * 3":           "*`5*` https://x.dev/a_b_ 2*3 5 * 3*",
 	} {
 		if got := Render(markdown.Parse(in)); got != want {
 			t.Errorf("Render(%q) = %q, want %q", in, got, want)
@@ -96,6 +102,13 @@ func TestRenderKeepsAFenceInsideACodeBlock(t *testing.T) {
 		if fences := strings.Count(got, "```"); fences != 2 || strings.ReplaceAll(got, "\u200b", "") != "```\n"+inner+"go\nx := 1\n"+inner+"\n```" {
 			t.Errorf("Render = %q, with %d fences, want 2", got, fences)
 		}
+	}
+}
+
+func TestRenderWritesCodeWithBackticksAsText(t *testing.T) {
+	in, want := "Use `` ``` `` to open, `` ``` `` to close, ``a`b`` or `c`", "Use \\`\\`\\` to open, \\`\\`\\` to close, a`b or `c`"
+	if got := Render(markdown.Parse(in)); got != want {
+		t.Errorf("Render(%q) = %q, want %q", in, got, want)
 	}
 }
 
@@ -283,6 +296,8 @@ func TestParseKeepsWhatWhatsAppShowsAsItIs(t *testing.T) {
 		"`config`    C:\\.cache":     `config    C:\.cache`,
 		"> Use ``` to start.\n\nOpen C:\\.cache.\n\n> Use ``` to end.": "Use ``` to start.\n\nOpen C:\\.cache.\n\nUse ``` to end.",
 		"    `a` C:\\.b":           "`a` C:\\.b",
+		"~~~ party\nsee you":       "~~~ party\nsee you",
+		"- a\n  ~~~~":              "a\n~~~~",
 		"- a\n\n      C:\\.b":      "a\nC:\\.b",
 		`https://x.dev/a\_b \*c\*`: `https://x.dev/a\_b \c\`,
 	} {

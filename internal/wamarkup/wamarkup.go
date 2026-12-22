@@ -11,6 +11,8 @@ package wamarkup
 
 import (
 	"iter"
+	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -30,8 +32,8 @@ const maxParseLength = 16 << 10
 // Parse reads the text of an incoming WhatsApp message as a Markdown
 // tree: *bold* becomes strong and ~strike~ becomes deleted text, and code
 // fences are moved onto their own lines so the first line of code is kept.
-// What WhatsApp shows as it is, such as "# 1", a line of dashes or a backslash,
-// stays text.
+// What WhatsApp shows as it is, such as "# 1", a line of dashes or tildes, or a
+// backslash, stays text.
 func Parse(text string) *markdown.Root {
 	if len(text) > maxParseLength {
 		return markdown.Doc(markdown.P(markdown.T(text)))
@@ -48,7 +50,8 @@ func Parse(text string) *markdown.Root {
 func ToMarkdown(text string) string {
 	return codefence.EscapeRules(codefence.Normalize(text, func(s string) string {
 		s = replaceMarkers(s, '*', "**", `\*`)
-		return replaceMarkers(s, '~', "~~", `\~`)
+		s = replaceMarkers(s, '~', "~~", `\~`)
+		return tildeFence.ReplaceAllString(s, `$1\~\~\~`)
 	}))
 }
 
@@ -106,11 +109,28 @@ func Literal(texts ...string) string {
 // WhatsApp would show as they are. Links
 // and images, which WhatsApp has no markup for, are written "label (url)".
 func Render(root *markdown.Root) string {
-	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{
-		Bullet:   '-',
-		Emphasis: '_',
-		Handlers: handlers,
-	}))
+	return render(root, handlers)
+}
+
+// RenderEmoji is Render with emoji, which converts the placeholders in a text,
+// applied to the cells of tables before their columns are lined up. Elsewhere
+// placeholders are left as they are.
+func RenderEmoji(root *markdown.Root, emoji func(string) string) string {
+	withEmoji := maps.Clone(handlers)
+	withEmoji["table"] = func(_ *markdown.Writer, n markdown.Node) string {
+		table := &markdown.Table{}
+		for _, row := range markdown.Children(n) {
+			r := &markdown.TableRow{}
+			for _, cell := range markdown.Children(row) {
+				c := &markdown.TableCell{}
+				c.Children = []markdown.Node{markdown.T(emoji(markdown.PlainText(cell)))}
+				r.Children = append(r.Children, c)
+			}
+			table.Children = append(table.Children, r)
+		}
+		return codeBlock(markdown.TableASCII(table))
+	}
+	return render(root, withEmoji)
 }
 
 // Split splits WhatsApp markup into pieces of at most limit UTF-16 code
@@ -168,19 +188,28 @@ func Escape(value, before, after string) string {
 
 // Wrap puts marker around the text of each line of s: WhatsApp shows the
 // markers around a span of several lines, a blank one, or one with white space
-// at an end.
+// at an end. A marker in s that would end the span early, as in 4* Hotel, is
+// escaped.
 func Wrap(s, marker string) string {
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
 		if text := strings.TrimSpace(line); text != "" {
 			before, after, _ := strings.Cut(line, text)
-			lines[i] = before + marker + text + marker + after
+			lines[i] = before + marker + escapeClosing(text, marker[0]) + marker + after
 		}
 	}
 	return strings.Join(lines, "\n")
 }
 
 const fence = "```"
+
+// tildeFence matches the start of a line, after the blanks and the markers of
+// quotes and list items, where three tildes open a code block in Markdown.
+var tildeFence = regexp.MustCompile(`(?m)^((?:[ \t>]|[-+*][ \t]|\d{1,9}[.)][ \t])*)~~~`)
+
+func render(root *markdown.Root, handlers map[string]func(*markdown.Writer, markdown.Node) string) string {
+	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{Bullet: '-', Emphasis: '_', Handlers: handlers}))
+}
 
 var handlers = map[string]func(*markdown.Writer, markdown.Node) string{
 	"paragraph": func(w *markdown.Writer, n markdown.Node) string {
@@ -257,7 +286,7 @@ func codeBlock(text string) string {
 // Text is escaped knowing the characters next to it, so it is rendered
 // after its siblings.
 func inline(w *markdown.Writer, nodes []markdown.Node, before, after string) string {
-	nodes = dropInWordFormatting(w, nodes, before, after)
+	nodes = dropInWordFormatting(w, withoutBackticksInCode(nodes), before, after)
 	out := make([]string, len(nodes))
 	for i, n := range nodes {
 		if _, ok := n.(*markdown.Text); !ok {
@@ -286,34 +315,70 @@ func inline(w *markdown.Writer, nodes []markdown.Node, before, after string) str
 	return strings.Join(out, "")
 }
 
-// escapeStrayMarkers escapes the markers of the texts among nodes, written as
-// out, that WhatsApp would pair with those of a formatting node, as the first
-// star of "*VAT excluded. *Call us*".
+// withoutBackticksInCode returns nodes with inline code that holds a backtick,
+// as in Markdown about Markdown, turned into text: the backtick would end the
+// code, and three would start a block.
+func withoutBackticksInCode(nodes []markdown.Node) []markdown.Node {
+	out := slices.Clone(nodes)
+	for i, n := range out {
+		if c, ok := n.(*markdown.InlineCode); ok && strings.Contains(c.Value, "`") {
+			out[i] = markdown.T(c.Value)
+		}
+	}
+	return out
+}
+
+// escapeStrayMarkers escapes the literal markers in out, the written nodes,
+// that WhatsApp would pair with those of a formatting node beside them, as the
+// first star of "*VAT excluded. *Call us*" and the first tilde of "*~5* ~9~".
 func escapeStrayMarkers(nodes []markdown.Node, out []string) {
 	if len(nodes) < 2 {
 		return
 	}
 	for _, marker := range []byte("*_~") {
-		var stray []int // indexes of texts
-		joined := strings.Join(out, "")
-		for offset, ofSpan := range markers(joined, marker) {
-			if !ofSpan {
-				continue
-			}
-			i := 0
-			for offset >= len(out[i]) {
-				offset -= len(out[i])
-				i++
-			}
-			escaped := offset > 0 && out[i][offset-1] == '\\'
-			if nodes[i].Kind() == "text" && !escaped && !slices.Contains(stray, i) {
-				stray = append(stray, i)
-			}
-		}
-		for _, i := range stray {
-			out[i] = escapeOutsideURLs(out[i], marker)
+		for escapeFirstStray(nodes, out, marker) { // which changes what pairs
 		}
 	}
+}
+
+// escapeFirstStray escapes the first marker that escapeStrayMarkers looks for,
+// and reports whether there was one. In a text it escapes them all.
+func escapeFirstStray(nodes []markdown.Node, out []string, marker byte) bool {
+	masked := make([]string, len(out))
+	for i, s := range out {
+		masked[i] = strings.ReplaceAll(s, `\`+string(marker), `\\`) // is escaped already
+	}
+	for offset, ofSpan := range markers(strings.Join(masked, ""), marker) {
+		if !ofSpan {
+			continue
+		}
+		i := 0
+		for offset >= len(out[i]) {
+			offset -= len(out[i])
+			i++
+		}
+		if nodes[i].Kind() == "text" {
+			if escaped := escapeOutsideURLs(out[i], marker); escaped != out[i] {
+				out[i] = escaped
+				return true
+			}
+		} else if !inSpan(masked[i], offset, marker) {
+			out[i] = out[i][:offset] + `\` + out[i][offset:]
+			return true
+		}
+	}
+	return false
+}
+
+// inSpan reports whether the marker at offset pairs with another in s alone,
+// as those of a formatting node do.
+func inSpan(s string, offset int, marker byte) bool {
+	for i, ofSpan := range markers(s, marker) {
+		if i == offset {
+			return ofSpan
+		}
+	}
+	return false
 }
 
 // dropInWordFormatting replaces each formatting node of nodes that touches a
@@ -392,6 +457,31 @@ func escapeOutsideURLs(s string, marker byte) string {
 		b.WriteByte(s[i])
 	}
 	return b.String()
+}
+
+// escapeClosing escapes each marker in s, one line of a span between two of
+// them, that WhatsApp would take for the end of the span.
+func escapeClosing(s string, marker byte) string {
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			if end := codefence.InlineCodeEnd(s, i); end != -1 {
+				i = end - 1
+			}
+			continue
+		}
+		if end := literalEnd(s, i); end > i {
+			i = end - 1
+			continue
+		}
+		if s[i] == marker && i > 0 && !isSpaceByte(s[i-1]) && s[i-1] != '\\' && !isWordRuneAt(s, i+1) {
+			b.WriteString(s[last:i])
+			b.WriteByte('\\')
+			last = i
+		}
+	}
+	return b.String() + s[last:]
 }
 
 // formsPair reports whether s holds marker…marker that WhatsApp would

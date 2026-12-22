@@ -19,6 +19,7 @@ import (
 	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -481,6 +482,21 @@ func TestCardCaptionKeepsItsImages(t *testing.T) {
 	}
 }
 
+func TestTableOfATreeLinesUpWithItsEmoji(t *testing.T) {
+	b := newTestBot(t, Config{})
+	root := markdown.Parse("| A | B |\n|---|---|\n| {{emoji:thumbs_up}} | 1 |")
+	if _, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.PostableMessage{Body: chat.ASTBody{Root: root}}); err != nil {
+		t.Fatal(err)
+	}
+	got := b.api.callsTo("/v25.0/1234567890/messages")[0].Body["text"].(map[string]any)["body"]
+	if want := "```\nA | B\n--|--\n👍 | 1\n```"; got != want {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	if cell := markdown.PlainText(root); !strings.Contains(cell, "{{emoji:thumbs_up}}") {
+		t.Errorf("the caller's tree was changed to %q", cell)
+	}
+}
+
 func TestMediaTypes(t *testing.T) {
 	const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 	files := []struct{ name, mimeType, data, wantMIME, wantKind string }{
@@ -495,6 +511,8 @@ func TestMediaTypes(t *testing.T) {
 		{"a", "image/jpg", "x", "image/jpeg", "image"},
 		{"a", "audio/x-m4a", "x", "audio/mp4", "audio"},
 		{"a", "audio/mp3", "x", "audio/mpeg", "audio"},
+		{"a", "", "OggS\x00", "audio/ogg", "audio"},
+		{"a.ogg", "application/ogg", "OggS\x00", "audio/ogg", "audio"},
 	}
 	for _, f := range files {
 		mimeType := inferMIMEType(f.name, f.mimeType, []byte(f.data))
@@ -574,6 +592,22 @@ func TestFetchedMediaIsSentAsWhatItsBytesShow(t *testing.T) {
 		uploadedAs := b.api.callsTo("/v25.0/1234567890/media")[0].FileType
 		if kind := b.api.callsTo("/v25.0/1234567890/messages")[0].Body["type"]; kind != tt.wantKind || uploadedAs != tt.wantAs {
 			t.Errorf("%s %q is sent as %v %s, want %s %s", tt.kind, tt.data, kind, uploadedAs, tt.wantKind, tt.wantAs)
+		}
+	}
+}
+
+func TestAudioTypedByItsContainerIsSentAsAudio(t *testing.T) {
+	for mimeType, wantAs := range map[string]string{"application/ogg": "audio/ogg", "video/mp4": "audio/mp4"} {
+		b := newTestBot(t, Config{})
+		m := chat.PostableMessage{Attachments: []chat.Attachment{{Type: chat.AttachmentAudio, MIMEType: mimeType, Fetch: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("x")), nil
+		}}}}
+		if _, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", m); err != nil {
+			t.Fatal(err)
+		}
+		uploadedAs := b.api.callsTo("/v25.0/1234567890/media")[0].FileType
+		if kind := b.api.callsTo("/v25.0/1234567890/messages")[0].Body["type"]; kind != "audio" || uploadedAs != wantAs {
+			t.Errorf("audio typed %s is sent as %v %s, want audio %s", mimeType, kind, uploadedAs, wantAs)
 		}
 	}
 }
