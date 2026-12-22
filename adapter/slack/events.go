@@ -222,8 +222,8 @@ func (a *Adapter) messageEvent(ctx context.Context, host chat.Host, ev *event) {
 		if err != nil {
 			return err
 		}
-		host.ProcessMessage(ctx, a, threadID, m)
-		if newSession {
+		// A failure went to Config.OnError.
+		if taken := host.ProcessMessage(ctx, a, threadID, m) == nil; taken && newSession {
 			return a.titleSession(ctx, ev, m)
 		}
 		return nil
@@ -312,7 +312,7 @@ func (a *Adapter) reactionEvent(ctx context.Context, host chat.Host, ev *event) 
 			user.IsBot = chat.Bot
 		}
 	}
-	host.ProcessReaction(ctx, chat.ReactionEvent{
+	_ = host.ProcessReaction(ctx, chat.ReactionEvent{
 		Adapter:    a,
 		ThreadID:   ThreadID{Channel: ev.Item.Channel, ThreadTS: parent}.String(),
 		MessageID:  ev.Item.TS,
@@ -322,7 +322,7 @@ func (a *Adapter) reactionEvent(ctx context.Context, host chat.Host, ev *event) 
 		User:       user,
 		Raw:        ev.raw,
 		DeliveryID: ev.deliveryID,
-	})
+	}) // a failure went to Config.OnError
 	return nil
 }
 

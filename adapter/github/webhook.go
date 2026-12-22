@@ -97,7 +97,10 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// The bot's own comments are not delivered, so it never answers itself.
 	if m != nil && !a.isBot(p.Sender) {
-		host.ProcessMessage(ctx, a, m.ThreadID, m)
+		if err := host.ProcessMessage(ctx, a, m.ThreadID, m); err != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 }

@@ -574,6 +574,7 @@ type testBot struct {
 	adapter *Adapter
 	api     *fakeTelegram
 	tasks   *sync.WaitGroup
+	onError func(error) // for the Chat's errors, which fail the test by default
 }
 
 // asyncTasks runs the Chat's background tasks on goroutines.
@@ -581,7 +582,7 @@ func asyncTasks(b *testBot) { b.tasks = &sync.WaitGroup{} }
 
 func newTestBot(t *testing.T, cfg Config, opts ...func(*testBot)) *testBot {
 	t.Helper()
-	b := &testBot{t: t, api: newFakeTelegram(t)}
+	b := &testBot{t: t, api: newFakeTelegram(t), onError: func(err error) { t.Errorf("chat error: %v", err) }}
 	for _, opt := range opts {
 		opt(b)
 	}
@@ -598,7 +599,7 @@ func newTestBot(t *testing.T, cfg Config, opts ...func(*testBot)) *testBot {
 		State:    memory.New(),
 		Go:       run,
 		Logger:   slog.New(slog.DiscardHandler),
-		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
+		OnError:  func(_ context.Context, err error) { b.onError(err) },
 	})
 	if err != nil {
 		t.Fatal(err)
