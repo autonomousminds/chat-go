@@ -167,7 +167,8 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	if err != nil {
 		return nil, err
 	}
-	if tooLong(args) {
+	text, _ := args["text"].(string)
+	if _, ok := args["blocks"]; tooLong(args) || !ok && utf16.Len(text) > maxUpdateText {
 		return nil, fmt.Errorf("slack: editing %s: %w", messageID, ErrTooLong)
 	}
 	return a.update(ctx, t, messageID, args)
@@ -176,6 +177,12 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 // update replaces a message's content with args.
 func (a *Adapter) update(ctx context.Context, t ThreadID, ts string, args Args) (*chat.SentMessage, error) {
 	args["channel"], args["ts"] = t.Channel, ts
+	if text, ok := args["text"].(string); ok {
+		if _, ok := args["blocks"]; ok {
+			// Only the notification, for which Slack would refuse the edit.
+			args["text"] = truncateMrkdwn(text, maxUpdateText)
+		}
+	}
 	var resp postResponse
 	if err := a.client.Call(ctx, "chat.update", args, &resp); err != nil {
 		return nil, err
@@ -536,6 +543,9 @@ const (
 	maxPlainText    = 40000
 )
 
+// maxUpdateText is the most characters of text in an edit. Slack refuses more.
+const maxUpdateText = 4000
+
 // tooLong reports whether args hold more text than Slack takes in one message.
 func tooLong(args Args) bool {
 	key, limit := messageText(args)
@@ -574,6 +584,8 @@ func messageText(args Args) (key string, limit int) {
 // counted in UTF-16 code units, at line breaks. A code block cut in two is
 // closed at the end of one piece and opened again, with its language tag,
 // at the start of the next; the lines inside it keep their indentation. A
+// list cut before a line that is indented too far to stand alone goes on in a
+// list item. A
 // table cut in two repeats its header. A single line too long for a piece is
 // cut at the limit.
 func splitMarkdown(md string, limit int) []string {
@@ -624,6 +636,9 @@ func (s *mdSplitter) add(line string) {
 	}
 	if s.n == 0 && s.fences.open == nil && strings.TrimSpace(line) == "" {
 		return // no piece starts with a blank line
+	}
+	if s.n == 0 && s.fences.open == nil && len(s.pieces) > 0 {
+		line = s.fences.startMessage(line)
 	}
 	for !s.fits(line, next.open) {
 		// Too long even for an empty piece: cut the line itself.

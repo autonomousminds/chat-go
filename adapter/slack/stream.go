@@ -188,6 +188,9 @@ type segment struct {
 	// reopenFence and tableHeader precede the segment's first text when the
 	// previous segment was cut inside a code fence or a table.
 	reopenFence *openFence
+	// before is the state of the reply before the segment's first text; nil
+	// once that is written, and in the first segment.
+	before *fenceTracker
 	// lineStart is the part of the segment's first line that the message
 	// before it ends with, or "".
 	lineStart   string
@@ -221,6 +224,9 @@ func (s *nativeStream) run(ctx context.Context, chunks iter.Seq2[chat.StreamChun
 	var blocks []Block
 	if end, ok := s.opts.EndWith.([]Block); ok {
 		blocks = append(blocks, end...)
+	}
+	if len(blocks) == 0 && !s.rendered && len(s.fallbackMsgs) == 0 && strings.TrimSpace(s.renderer.Text()) == "" {
+		return &chat.SentMessage{ThreadID: s.threadID}, nil // nothing to show
 	}
 	if s.opts.FeedbackButtons {
 		blocks = append(blocks, feedbackButtons())
@@ -717,8 +723,10 @@ func (s *nativeStream) nextSegment(from int) {
 	}
 	sent := s.resolved[:from]
 	s.seg = segment{from: from, flushNext: true, lineStart: sent[strings.LastIndexByte(sent, '\n')+1:]}
-	if f := openFenceIn(sent); f != nil {
-		s.seg.reopenFence = f
+	before := trackFences(sent)
+	s.seg.before = &before
+	if before.open != nil {
+		s.seg.reopenFence = before.open
 	} else if h := tableContinuation(sent); utf16.Len(h) <= segmentTextMax/repeatedPart {
 		s.seg.tableHeader = h
 	}
@@ -726,13 +734,19 @@ func (s *nativeStream) nextSegment(from int) {
 
 // withSegmentPrefix puts before text what a rotation queued for the
 // segment's first text: a reopened code fence, and a table's header when
-// text continues the table.
+// text continues the table. Text from inside a list starts a list item.
 //
 // If the code block ends with or before the first line, reopening it would
 // leave an empty one, so then the fence is neither reopened nor closed.
 func (s *nativeStream) withSegmentPrefix(text string) string {
-	fence, header := s.seg.reopenFence, s.seg.tableHeader
-	s.seg.reopenFence, s.seg.tableHeader = nil, ""
+	fence, header, before := s.seg.reopenFence, s.seg.tableHeader, s.seg.before
+	s.seg.reopenFence, s.seg.tableHeader, s.seg.before = nil, "", nil
+	prose := func(text string) string {
+		if before == nil || s.seg.lineStart != "" {
+			return text
+		}
+		return before.startMessage(text)
+	}
 	first, rest, complete := strings.Cut(text, "\n")
 	var code string
 	var inside bool
@@ -744,9 +758,9 @@ func (s *nativeStream) withSegmentPrefix(text string) string {
 	}
 	switch {
 	case fence != nil && !inside:
-		return strings.TrimLeft(text, "\n")
+		return prose(strings.TrimLeft(text, "\n"))
 	case fence != nil && complete && fence.closedBy(code):
-		return strings.TrimLeft(rest, "\n")
+		return before.startMessage(strings.TrimLeft(rest, "\n"))
 	case fence != nil && s.seg.lineStart != "":
 		// The rest of a line needs what stands before the lines of the block.
 		return fence.opening() + "\n" + fence.indent + text
@@ -755,7 +769,7 @@ func (s *nativeStream) withSegmentPrefix(text string) string {
 	case tableRowPattern.MatchString(strings.TrimSpace(first)):
 		return header + text
 	}
-	return text
+	return prose(text)
 }
 
 // rotationDue reports whether the segment must be rotated before delta is
@@ -1219,10 +1233,31 @@ func (t *fenceTracker) after(line string) fenceTracker {
 		}, containers),
 	}
 	if n := len(next.items); n > 0 {
-		next.open.column = next.items[n-1]
+		next.open.items, next.open.column = next.items, next.items[n-1]
 	}
 	next.open.maxIndent = max(3, len(lists)-next.open.column)
 	return next
+}
+
+// startMessage returns text, which comes after a line break outside code, as
+// the start of a message. Without the list around it, a line indented by four
+// columns or more would be code, so then it starts a list item of its own.
+func (t *fenceTracker) startMessage(text string) string {
+	first, _, _ := strings.Cut(text, "\n")
+	line := expandTabs(first)
+	indent := indentation(line)
+	if t.quotes > 0 || indent <= maxBlockIndent || indent == len(line) {
+		return text
+	}
+	for _, column := range slices.Backward(t.items) {
+		if column <= indent {
+			if indent-column > maxBlockIndent {
+				break // code after all
+			}
+			return itemIndent(indent, t.items) + line[indent:] + text[len(first):]
+		}
+	}
+	return text
 }
 
 // openFence is a fenced code block that has not been closed.
@@ -1232,8 +1267,9 @@ type openFence struct {
 	// indent is what stands before the lines of the block, with list markers
 	// as blanks, such as "> " or "   ".
 	indent string
-	quotes int // the block quotes around it, with which it ends
-	column int // where the text of the list item around it starts, or 0
+	quotes int   // the block quotes around it, with which it ends
+	items  []int // the columns of the list items around it, as in fenceTracker
+	column int   // the last of items, or 0
 	// maxIndent is how far from column a closing fence may be: further right
 	// it is code.
 	maxIndent int
@@ -1304,7 +1340,6 @@ func (f *openFence) opening() string { return f.reopenedIndent() + f.marker + f.
 // Without its list, a fence indented by four columns or more would be a line
 // of code, so then it starts a list item of its own.
 func (f *openFence) reopenedIndent() string {
-	const maxIndent = 3 // of a fence, and blanks after a list marker less one
 	i := strings.LastIndexByte(f.indent, '>') + 1
 	quote, blanks := f.indent[:i], f.indent[i:]
 	if quote != "" {
@@ -1313,21 +1348,44 @@ func (f *openFence) reopenedIndent() string {
 		}
 		quote, blanks = quote+" ", blanks[1:]
 	}
-	if len(blanks) <= maxIndent {
-		return quote + blanks
+	return quote + itemIndent(len(blanks), f.items)
+}
+
+// maxBlockIndent is how many blanks may stand before a block, such as a fence
+// or a list marker. With more, the line is code.
+const maxBlockIndent = 3
+
+// itemIndent returns what indents a line by the given number of columns at the
+// start of a message: blanks, or where so many blanks would make the line code,
+// markers for the list items around it. items are the columns at which their
+// text starts. Outer items are left out as long as the first marker can stand
+// at its column.
+func itemIndent(columns int, items []int) string {
+	if columns <= maxBlockIndent {
+		return strings.Repeat(" ", columns)
 	}
-	before := min(len(blanks)-len("- "), maxIndent)
-	after := min(len(blanks)-before-len("-"), maxIndent+1)
-	return quote + strings.Repeat(" ", before) + "-" + strings.Repeat(" ", after)
+	var out strings.Builder
+	for i, column := range items {
+		if column > columns || i+1 < len(items) && out.Len() == 0 && items[i+1] <= min(columns, maxBlockIndent+len("- ")) {
+			continue
+		}
+		width := column - out.Len()
+		before := max(0, min(width-len("- "), maxBlockIndent))
+		out.WriteString(strings.Repeat(" ", before) + "-" + strings.Repeat(" ", width-before-len("-")))
+	}
+	return out.String() + strings.Repeat(" ", columns-out.Len())
 }
 
 // openFenceIn returns the code fence left open at the end of text, or nil.
-func openFenceIn(text string) *openFence {
+func openFenceIn(text string) *openFence { return trackFences(text).open }
+
+// trackFences returns the state at the end of text.
+func trackFences(text string) fenceTracker {
 	var t fenceTracker
 	for line := range strings.Lines(text) {
 		t.feed(strings.TrimSuffix(line, "\n"))
 	}
-	return t.open
+	return t
 }
 
 // mapProse returns md with f applied to each run of lines outside fenced code

@@ -1,9 +1,11 @@
 package slack
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -96,7 +98,7 @@ func (r *blockRenderer) child(child card.Child) ([]Block, error) {
 		}
 		return []Block{section(link)}, nil
 	case card.Table:
-		return []Block{r.table(c)}, nil
+		return r.table(c), nil
 	case card.Chart:
 		return []Block{r.chart(c)}, nil
 	case card.TextInput:
@@ -126,10 +128,18 @@ func (r *blockRenderer) text(t card.Text) []Block {
 	return []Block{section(truncateMrkdwn(markdownBoldToMrkdwn(text), sectionTextMax))}
 }
 
-// actions renders interactive elements as actions blocks, as many as Slack's
-// limit on elements needs.
+// actions renders interactive elements as actions blocks, as many as it takes:
+// Slack limits the elements in a block, and refuses two with one action ID.
 func (r *blockRenderer) actions(a card.Actions) ([]Block, error) {
-	elements := make([]any, 0, len(a))
+	var blocks []Block
+	var elements []any
+	used := map[any]bool{} // the action IDs in elements
+	flush := func() {
+		if len(elements) > 0 {
+			blocks = append(blocks, Block{"type": "actions", "elements": elements})
+		}
+		elements, used = nil, map[any]bool{}
+	}
 	for _, action := range a {
 		var el Block
 		var err error
@@ -141,6 +151,10 @@ func (r *blockRenderer) actions(a card.Actions) ([]Block, error) {
 			el, err = r.button(c)
 		case card.LinkButton:
 			el, err = r.linkButton(c)
+			// Two buttons may lead to the same address.
+			for i := 2; c.ID == "" && err == nil && used[el["action_id"]]; i++ {
+				el["action_id"] = linkButtonID(c.URL) + "-" + strconv.Itoa(i)
+			}
 		case card.Select:
 			el, err = r.staticSelect(c)
 		case card.RadioSelect:
@@ -155,12 +169,13 @@ func (r *blockRenderer) actions(a card.Actions) ([]Block, error) {
 		if err != nil {
 			return nil, err
 		}
-		elements = append(elements, el)
+		id := el["action_id"]
+		if len(elements) == actionElementsMax || used[id] {
+			flush()
+		}
+		elements, used[id] = append(elements, el), true
 	}
-	var blocks []Block
-	for part := range slices.Chunk(elements, actionElementsMax) {
-		blocks = append(blocks, Block{"type": "actions", "elements": part})
-	}
+	flush()
 	return blocks, nil
 }
 
@@ -185,7 +200,7 @@ func (r *blockRenderer) button(b card.Button) (Block, error) {
 func (r *blockRenderer) linkButton(b card.LinkButton) (Block, error) {
 	id := b.ID
 	if id == "" {
-		id = "link-" + truncateBytes(b.URL, 200)
+		id = linkButtonID(b.URL)
 	}
 	el := Block{
 		"type":      "button",
@@ -201,6 +216,9 @@ func (r *blockRenderer) linkButton(b card.LinkButton) (Block, error) {
 	}
 	return el, nil
 }
+
+// linkButtonID is the action ID of a link button that was given none.
+func linkButtonID(url string) string { return "link-" + truncateBytes(url, 200) }
 
 func (r *blockRenderer) staticSelect(s card.Select) (Block, error) {
 	if len(s.Options) > menuOptionsMax {
@@ -299,43 +317,46 @@ func (r *blockRenderer) fields(f card.Fields) []Block {
 
 // table renders a data_table block (paginated and sortable), a table block
 // for a header-only table, or text in a code block for a table beyond
-// Slack's limits or after the message's first table.
-func (r *blockRenderer) table(t card.Table) Block {
-	chars := 0
+// Slack's limits or after the message's first table. A table without cells
+// renders as nothing.
+func (r *blockRenderer) table(t card.Table) []Block {
+	chars, columns := 0, len(t.Headers)
 	for _, h := range t.Headers {
 		chars += textLen(h)
 	}
 	for _, row := range t.Rows {
+		columns = max(columns, len(row))
 		for _, cell := range row {
 			chars += textLen(cell)
 		}
 	}
-	if r.usedTable || len(t.Rows) > tableRowsMax || len(t.Headers) > tableColumnsMax || chars > tableCharsMax {
-		return asciiBlock(r.convertEmoji(markdown.GridASCII(t.Headers, t.Rows)))
+	if columns == 0 {
+		return nil
+	}
+	if r.usedTable || len(t.Rows) > tableRowsMax || columns > tableColumnsMax || chars > tableCharsMax {
+		return []Block{asciiBlock(r.convertEmoji(markdown.GridASCII(t.Headers, t.Rows)))}
 	}
 	r.usedTable = true
-	cell := func(s string) Block {
-		s = r.convertEmoji(s)
-		if s == "" {
-			s = " "
+	// Slack wants as many cells in every row, and text in each of them.
+	cells := func(texts []string) []Block {
+		row := make([]Block, columns)
+		for i := range row {
+			text := ""
+			if i < len(texts) {
+				text = r.convertEmoji(texts[i])
+			}
+			row[i] = Block{"type": "raw_text", "text": cmp.Or(text, " ")}
 		}
-		return Block{"type": "raw_text", "text": s}
+		return row
 	}
-	header := make([]Block, len(t.Headers))
-	for i, h := range t.Headers {
-		header[i] = cell(h)
-	}
+	header := cells(t.Headers)
 	if len(t.Rows) == 0 {
 		// A data table needs a header row and at least one data row.
-		return Block{"type": "table", "rows": [][]Block{header}}
+		return []Block{{"type": "table", "rows": [][]Block{header}}}
 	}
 	rows := [][]Block{header}
 	for _, row := range t.Rows {
-		cells := make([]Block, len(row))
-		for i, c := range row {
-			cells[i] = cell(c)
-		}
-		rows = append(rows, cells)
+		rows = append(rows, cells(row))
 	}
 	caption := t.Caption
 	if caption == "" {
@@ -345,7 +366,7 @@ func (r *blockRenderer) table(t card.Table) Block {
 	if t.PageSize != 0 {
 		b["page_size"] = max(1, min(tablePageSizeMax, t.PageSize))
 	}
-	return b
+	return []Block{b}
 }
 
 // chart renders a data_visualization block, or the chart's data as text in
@@ -606,10 +627,10 @@ const (
 	radioOptionsMax     = 10
 	checkboxOptionsMax  = 10
 	menuOptionsMax      = 100
-	visibleToMax        = 10 // undocumented; blocks.validate enforces it
-	tableRowsMax        = 100
+	visibleToMax        = 10  // undocumented; blocks.validate enforces it
+	tableRowsMax        = 200 // below the header
 	tableColumnsMax     = 20
-	tableCharsMax       = 10_000
+	tableCharsMax       = 20_000
 	tablePageSizeMax    = 100
 	chartTitleMax       = 50
 	chartLabelMax       = 20

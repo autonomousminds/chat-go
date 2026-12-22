@@ -114,22 +114,6 @@ func contextEntities(raw json.RawMessage) []AppContextEntity {
 	return entities
 }
 
-// sessionThread returns the thread of a top-level DM under agent view. It
-// is the message's own thread, unless the app subscribed to the whole
-// conversation (see OpenDM): then the message goes there, so that a
-// conversation the bot started keeps receiving the user's messages.
-func (a *Adapter) sessionThread(ctx context.Context, host chat.Host, ev *event, threadID string) (string, error) {
-	conversation := ThreadID{Channel: ev.Channel}.String()
-	subscribed, err := host.State().IsSubscribed(ctx, conversation)
-	if err != nil {
-		return "", err
-	}
-	if subscribed {
-		return conversation, nil
-	}
-	return threadID, nil
-}
-
 // titleSession names the agent session a user's top-level DM starts, with
 // Config.SessionTitle or the message's first line.
 func (a *Adapter) titleSession(ctx context.Context, ev *event, m *chat.Message) error {

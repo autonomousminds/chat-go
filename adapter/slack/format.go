@@ -3,6 +3,8 @@ package slack
 import (
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/emphasis"
@@ -155,10 +157,7 @@ var (
 
 // convertTokens rewrites Slack's <…> tokens as Markdown.
 func convertTokens(s string) string {
-	s = labeledUserPattern.ReplaceAllString(s, "@$2")
-	s = userPattern.ReplaceAllString(s, "@$1")
-	s = labeledChannelPattern.ReplaceAllString(s, "#$2 ($1)")
-	s = channelPattern.ReplaceAllString(s, "#$1")
+	s = nameTokens(s, escapeMarkup)
 	// <label|https://…>, which some clients send, is a link written
 	// backwards.
 	s = swappedLinkPattern.ReplaceAllStringFunc(s, func(m string) string {
@@ -168,8 +167,18 @@ func convertTokens(s string) string {
 		}
 		return "<" + g[2] + "|" + g[1] + ">"
 	})
-	s = labeledLinkPattern.ReplaceAllString(s, "[$2]($1)")
-	s = bareLinkPattern.ReplaceAllString(s, "$1")
+	s = labeledLinkPattern.ReplaceAllStringFunc(s, func(m string) string {
+		g := labeledLinkPattern.FindStringSubmatch(m)
+		url, label := g[1], g[2]
+		if !balanced(url, '(', ')') {
+			url = escapeChars(url, `\()`)
+		}
+		if !balanced(label, '[', ']') {
+			label = escapeChars(label, `[]`)
+		}
+		return "[" + label + "](" + url + ")"
+	})
+	s = convertBareLinks(s)
 	// Slack links email addresses and phone numbers with the same token
 	// shape; CommonMark would read <mailto:…|…> as a broken autolink.
 	s = labeledContactPattern.ReplaceAllStringFunc(s, func(m string) string {
@@ -183,8 +192,66 @@ func convertTokens(s string) string {
 	return s
 }
 
+// nameTokens replaces the tokens for users and channels in s with their names,
+// which go through escape.
+func nameTokens(s string, escape func(string) string) string {
+	s = labeledUserPattern.ReplaceAllStringFunc(s, func(m string) string {
+		return "@" + escape(labeledUserPattern.FindStringSubmatch(m)[2])
+	})
+	s = userPattern.ReplaceAllString(s, "@$1")
+	s = labeledChannelPattern.ReplaceAllStringFunc(s, func(m string) string {
+		g := labeledChannelPattern.FindStringSubmatch(m)
+		return "#" + escape(g[2]) + " (" + g[1] + ")"
+	})
+	return channelPattern.ReplaceAllString(s, "#$1")
+}
+
+// convertBareLinks rewrites links without a label. Markdown links a plain
+// address too, but only after a blank, and with it the text up to the next
+// one, so elsewhere the address goes in angle brackets.
+func convertBareLinks(s string) string {
+	var b strings.Builder
+	start := 0
+	for _, m := range bareLinkPattern.FindAllStringSubmatchIndex(s, -1) {
+		url := s[m[2]:m[3]]
+		before, _ := utf8.DecodeLastRuneInString(s[:m[0]])
+		after, _ := utf8.DecodeRuneInString(s[m[1]:])
+		alone := (m[0] == 0 || unicode.IsSpace(before)) && (m[1] == len(s) || unicode.IsSpace(after)) &&
+			!strings.ContainsAny(url[len(url)-1:], "?!.,:;*_~'\")")
+		b.WriteString(s[start:m[0]])
+		if alone || strings.ContainsAny(url, "| \t") || strings.Contains(url, "&lt;") || strings.Contains(url, "&gt;") {
+			b.WriteString(url)
+		} else {
+			b.WriteString("<" + url + ">")
+		}
+		start = m[1]
+	}
+	return b.String() + s[start:]
+}
+
+// balanced reports whether each closing bracket in s has an opening one before
+// it, and the other way round, as Markdown requires inside a link.
+func balanced(s string, opening, closing rune) bool {
+	depth := 0
+	for _, r := range s {
+		switch r {
+		case opening:
+			depth++
+		case closing:
+			depth--
+		}
+		if depth < 0 {
+			return false
+		}
+	}
+	return depth == 0
+}
+
+// escapeMarkup escapes the characters that style text in Markdown.
+func escapeMarkup(s string) string { return escapeChars(s, `\[]*_~`+"`") }
+
 func markdownLink(url, label string) string {
-	return "[" + escapeChars(label, `\[]*_~`+"`") + "](" + escapeChars(url, `\()`) + ")"
+	return "[" + escapeMarkup(label) + "](" + escapeChars(url, `\()`) + ")"
 }
 
 func escapeChars(s, chars string) string {
@@ -199,7 +266,7 @@ func escapeChars(s, chars string) string {
 }
 
 func convertText(s string) string {
-	return convertTokens(unlinkCode(convertSpecialMentions(applyEmphasis(s))))
+	return convertTokens(convertInlineCode(convertSpecialMentions(applyEmphasis(s))))
 }
 
 // applyEmphasis doubles the markers of Slack *bold* and ~strike~ so that
@@ -270,10 +337,12 @@ func convertSpecialMentions(s string) string {
 		}
 		token := s[i:end]
 		token = specialMentionPattern.ReplaceAllString(token, "@$1")
-		token = labeledGroupPattern.ReplaceAllString(token, "@$2")
+		if m := labeledGroupPattern.FindStringSubmatch(token); m != nil {
+			token = "@" + escapeMarkup(m[2])
+		}
 		token = groupPattern.ReplaceAllString(token, "@$1")
 		if m := datePattern.FindStringSubmatch(token); m != nil {
-			token = escapeLeadingBlockMarker(escapeChars(m[1], `\[]*_~`+"`"))
+			token = escapeLeadingBlockMarker(escapeMarkup(m[1]))
 		}
 		b.WriteString(s[start:i])
 		b.WriteString(token)
@@ -283,8 +352,8 @@ func convertSpecialMentions(s string) string {
 	return b.String()
 }
 
-// unlinkCode applies unlink to the inline code in s.
-func unlinkCode(s string) string {
+// convertInlineCode applies codeText to the inline code in s.
+func convertInlineCode(s string) string {
 	var b strings.Builder
 	start := 0
 	for i := 0; i < len(s); {
@@ -298,7 +367,7 @@ func unlinkCode(s string) string {
 		case s[i] == '`':
 			if end = inlineCodeEnd(s, i); end >= 0 {
 				b.WriteString(s[start:i])
-				b.WriteString(unlink(s[i:end]))
+				b.WriteString(codeText(s[i:end]))
 				start = end
 			}
 		}
@@ -308,9 +377,11 @@ func unlinkCode(s string) string {
 	return b.String()
 }
 
-// unlink replaces the links in code with the text Slack shows for them. Slack
-// links addresses in code too, but code has no links in Markdown.
-func unlink(code string) string {
+// codeText replaces the links and mentions in code with the text Slack shows
+// for them. Slack links addresses in code too, but code has no links in
+// Markdown.
+func codeText(code string) string {
+	code = nameTokens(code, func(name string) string { return name })
 	return codeLinkPattern.ReplaceAllStringFunc(code, func(token string) string {
 		m := codeLinkPattern.FindStringSubmatch(token)
 		if m[3] != "" {
@@ -382,7 +453,7 @@ func convertWithCodeFences(s string) string {
 		if !strings.HasPrefix(content, "\n") {
 			b.WriteByte('\n')
 		}
-		b.WriteString(convertTokens(unlink(content)))
+		b.WriteString(codeText(content))
 		if !strings.HasSuffix(content, "\n") {
 			b.WriteByte('\n')
 		}

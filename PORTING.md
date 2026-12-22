@@ -179,7 +179,19 @@ Slack differs from the TypeScript adapter in these ways:
 - A code block in a list or a quote is closed and opened again when a reply is
   cut inside it. Where it is indented by four columns or more, the next message
   opens it in a list item.
+- A list cut before a line that is indented by four columns or more goes on in
+  list items, as the line would be code by itself.
 - A disabled button is left out, as Slack would let it be pressed.
+- Buttons that share an action ID go in separate rows, table rows are filled up
+  to the same length, and a table may have 200 rows and 20,000 characters, as
+  Slack's documentation says.
+- Table cells, names and dates are text, so a column named `#`, a cell `- 5` or
+  a user `_sam_` reads as it does in Slack.
+- An edit with more than 4,000 characters of plain text is `ErrTooLong`, and a
+  card's notification text is cut to that length in an edit.
+- An edit or deletion of a direct message has the thread of the message, also
+  once it has replies or when the app subscribed to the conversation.
+- A streamed reply without any text leaves no message.
 - Attachments by URL, and files in edits and in ephemeral messages, are
   `ErrNotSupported` instead of being left out.
 

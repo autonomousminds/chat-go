@@ -209,21 +209,24 @@ func (a *Adapter) messageEvent(ctx context.Context, host chat.Host, ev *event) {
 	case ignoredSubtypes[ev.Subtype], ev.Channel == "", ev.TS == "":
 		return
 	}
-	threadID := a.threadIDFor(ev)
 	host.Go(ctx, func(ctx context.Context) error {
-		newSession := a.cfg.AgentView && ev.ChannelType == "im" && ev.ThreadTS == ""
-		if newSession {
-			var err error
-			if threadID, err = a.sessionThread(ctx, host, ev, threadID); err != nil {
-				return err
-			}
+		threadID, err := a.threadOf(ctx, host, ev)
+		if err != nil {
+			return err
 		}
 		m, err := a.parseMessage(ctx, host, ev, threadID)
 		if err != nil {
 			return err
 		}
-		host.ProcessMessage(ctx, a, threadID, m)
-		if newSession {
+		switch delivery, err := a.aliasMention(ctx, host, ev, threadID); {
+		case err != nil:
+			return err
+		case delivery == deliverAgain:
+			return host.HandleMessage(ctx, a, threadID, m)
+		case delivery == deliverOnce:
+			host.ProcessMessage(ctx, a, threadID, m)
+		}
+		if a.cfg.AgentView && ev.ChannelType == "im" && ev.ThreadTS == "" {
 			return a.titleSession(ctx, ev, m)
 		}
 		return nil
@@ -239,8 +242,11 @@ func (a *Adapter) messageChanged(ctx context.Context, host chat.Host, ev *event)
 	inner.ChannelType = cmp.Or(inner.ChannelType, ev.ChannelType)
 	inner.TeamID = cmp.Or(inner.TeamID, ev.TeamID)
 	inner.raw = ev.raw
-	threadID := a.threadIDFor(inner)
 	host.Go(ctx, func(ctx context.Context) error {
+		threadID, err := a.threadOf(ctx, host, inner)
+		if err != nil {
+			return err
+		}
 		m, err := a.parseMessage(ctx, host, inner, threadID)
 		if err != nil {
 			return err
@@ -271,16 +277,22 @@ func (a *Adapter) messageDeleted(ctx context.Context, host chat.Host, ev *event)
 		ref.ThreadTS = p.ThreadTS
 		ref.ChannelType = cmp.Or(p.ChannelType, ev.ChannelType)
 	}
-	threadID := a.threadIDFor(ref)
-	e := chat.MessageDeletedEvent{
-		Adapter: a, ThreadID: threadID, ChannelID: "slack:" + ev.Channel,
-		MessageID: deleted, DeletedAt: parseTS(cmp.Or(ev.EventTS, ev.TS)), Raw: ev.raw,
-	}
-	if p := ev.PreviousMessage; p != nil {
-		p.Channel = cmp.Or(p.Channel, ev.Channel)
-		e.PreviousMessage = a.messageFromEvent(ctx, p, threadID, nil, func(s string) string { return s })
-	}
-	host.ProcessMessageDeleted(ctx, e)
+	host.Go(ctx, func(ctx context.Context) error {
+		threadID, err := a.threadOf(ctx, host, ref)
+		if err != nil {
+			return err
+		}
+		e := chat.MessageDeletedEvent{
+			Adapter: a, ThreadID: threadID, ChannelID: "slack:" + ev.Channel,
+			MessageID: deleted, DeletedAt: parseTS(cmp.Or(ev.EventTS, ev.TS)), Raw: ev.raw,
+		}
+		if p := ev.PreviousMessage; p != nil {
+			p.Channel = cmp.Or(p.Channel, ev.Channel)
+			e.PreviousMessage = a.messageFromEvent(ctx, p, threadID, nil, func(s string) string { return s })
+		}
+		host.ProcessMessageDeleted(ctx, e)
+		return nil
+	})
 }
 
 func (a *Adapter) reactionEvent(ctx context.Context, host chat.Host, ev *event) error {
@@ -347,17 +359,76 @@ func (a *Adapter) assistantEvent(ctx context.Context, host chat.Host, ev *event)
 	})
 }
 
-// threadIDFor maps a message, edit or delete onto its thread; all three
-// must agree. A top-level DM message belongs to the conversation, so that a
+// threadOf maps a message, edit or delete onto its thread; all three must
+// agree. A top-level DM message belongs to the conversation, so that a
 // subscription on the DM (see OpenDM) catches it; a reply belongs to its
-// thread. In channels, and in DMs under Config.AgentView, every message is
-// its own thread until replied to.
-func (a *Adapter) threadIDFor(ev *event) string {
-	ts := cmp.Or(ev.ThreadTS, ev.TS)
-	if ev.ChannelType == "im" && !a.cfg.AgentView {
-		ts = ev.ThreadTS
+// thread. In channels every message is its own thread until replied to, and so
+// it is in DMs under Config.AgentView, unless the app subscribed to the whole
+// conversation: then the message goes there, so that a conversation the bot
+// started keeps receiving the user's messages.
+func (a *Adapter) threadOf(ctx context.Context, host chat.Host, ev *event) (string, error) {
+	thread := ThreadID{Channel: ev.Channel, ThreadTS: cmp.Or(ev.ThreadTS, ev.TS)}
+	// Once a message has replies, edits of it name it as their thread.
+	if ev.ChannelType != "im" || thread.ThreadTS != ev.TS {
+		return thread.String(), nil
 	}
-	return ThreadID{Channel: ev.Channel, ThreadTS: ts}.String()
+	conversation := ThreadID{Channel: ev.Channel}.String()
+	if a.cfg.AgentView {
+		subscribed, err := host.State().IsSubscribed(ctx, conversation)
+		if err != nil {
+			return "", err
+		}
+		if !subscribed {
+			return thread.String(), nil
+		}
+	}
+	return conversation, nil
+}
+
+// aliasDelivery is what aliasMention found.
+type aliasDelivery int
+
+const (
+	deliverOnce  aliasDelivery = iota // like any message
+	deliverAgain                      // even if the message was delivered before
+	deliverNever                      // the message was delivered as a mention
+)
+
+// aliasMention decides how to deliver a message that may mention the bot by an
+// ID the adapter does not know, as Enterprise Grid organisations have. Slack
+// sends a mention as a message event and as an app_mention, in either order,
+// and only the second tells that such an ID is the bot's. So it must not be
+// dropped as a repeat of the first.
+func (a *Adapter) aliasMention(ctx context.Context, host chat.Host, ev *event, threadID string) (aliasDelivery, error) {
+	botUserID, _ := a.botIdentity(ctx)
+	if botUserID == "" {
+		return deliverOnce, nil
+	}
+	asMessage, asMention := *ev, *ev
+	asMessage.Type, asMention.Type = "message", "app_mention"
+	if mentioned, _ := mentionsBot(&asMessage, botUserID); mentioned {
+		return deliverOnce, nil
+	}
+	if mentioned, _ := mentionsBot(&asMention, botUserID); !mentioned {
+		return deliverOnce, nil
+	}
+	key := "slack:alias-mention:" + cacheScope(ctx) + ev.Channel + ":" + ev.TS
+	if ev.Type != "app_mention" {
+		seen, err := host.State().Get(ctx, key)
+		if err != nil || seen == nil {
+			return deliverOnce, err
+		}
+		return deliverNever, nil
+	}
+	// In a subscribed thread either event reaches the same handlers.
+	if subscribed, err := host.State().IsSubscribed(ctx, threadID); err != nil || subscribed {
+		return deliverOnce, err
+	}
+	first, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), eventDedupeTTL)
+	if err != nil || first {
+		return deliverAgain, err
+	}
+	return deliverNever, nil
 }
 
 // parseMessage builds a chat message from a message event, looking up the
