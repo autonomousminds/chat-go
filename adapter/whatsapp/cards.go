@@ -299,10 +299,16 @@ func bodyText(c *card.Card) string {
 	return strings.Join(parts, "\n")
 }
 
+// envelope starts an interactive message. A title over the header's limit is
+// cut there and whole in the body.
 func envelope(c *card.Card, kind, body string, conv func(string) string) *Interactive {
+	title := conv(c.Title)
+	if utf16.Len(title) > maxHeaderText {
+		body = joinNonEmpty("\n", title, body)
+	}
 	in := &Interactive{Type: kind, Body: InteractiveText{Text: cmp.Or(body, emptyBodies[kind])}}
-	if c.Title != "" {
-		in.Header = &InteractiveHeader{Type: "text", Text: utf16.Truncate(conv(c.Title), maxHeaderText)}
+	if title != "" {
+		in.Header = &InteractiveHeader{Type: "text", Text: utf16.Truncate(title, maxHeaderText)}
 	}
 	return in
 }

@@ -101,7 +101,7 @@ func TestRenderCardFitsLimits(t *testing.T) {
 		wantHead, wantBody string
 	}{
 		{60, 1024, strings.Repeat("h", 60), strings.Repeat("b", 1024)},
-		{61, 1025, strings.Repeat("h", 59) + "…", strings.Repeat("b", 1023) + "…"},
+		{61, 1025, strings.Repeat("h", 59) + "…", strings.Repeat("h", 61) + "\n" + strings.Repeat("b", 961) + "…"},
 	}
 	for _, tt := range tests {
 		in, _ := RenderCard(&card.Card{Title: strings.Repeat("h", tt.header), Children: []card.Child{

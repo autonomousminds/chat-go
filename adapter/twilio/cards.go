@@ -123,9 +123,13 @@ func RenderRichCard(c *card.Card) *Content {
 		for _, l := range links {
 			acts = append(acts, contentAction{Title: utf16.Truncate(l.Label, maxButtonTitle), Type: "URL", URL: l.URL})
 		}
+		body := bodyText(c)
+		if utf16.Len(c.Title) > maxCardTitle {
+			body = strings.TrimSuffix(c.Title+"\n"+body, "\n") // the title is cut
+		}
 		rc := cardContent{
 			Title:   utf16.Truncate(cmp.Or(c.Title, "Menu"), maxCardTitle),
-			Body:    cmp.Or(bodyText(c), c.Subtitle, " "),
+			Body:    cmp.Or(body, " "),
 			Actions: acts[:min(len(acts), maxQuickReplies)],
 		}
 		if c.ImageURL != "" {
