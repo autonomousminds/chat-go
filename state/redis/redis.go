@@ -16,7 +16,8 @@
 // twice, the store keeps notes of its last calls, which the TypeScript SDK
 // does not know:
 //
-//	{prefix}:{note}:{{key}}:{store}   token of the last call that changed key
+//	{prefix}:{note}:{{key}}:{store}   token of the store's last call on key
+//	{prefix}:{note}:{{key}}:{call}    there is one for each call made lately
 //	{prefix}:enqueued:{{key}}:{hash}  there is one for each entry queued lately
 //
 // The braces are part of the name. They put a note in the hash slot of its
@@ -171,7 +172,7 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 
 // AppendToList implements chat.StateStore.
 func (s *Store) AppendToList(ctx context.Context, key string, value json.RawMessage, maxLength int, ttl time.Duration) error {
-	return appendScript.Run(ctx, s.client, s.withNote(s.listKey(key), "appended", s.id), rand.Text(), []byte(value), maxLength, expiry(ttl).Milliseconds()).Err()
+	return appendScript.Run(ctx, s.client, s.withNote(s.listKey(key), "appended", rand.Text()), []byte(value), maxLength, expiry(ttl).Milliseconds()).Err()
 }
 
 // List implements chat.StateStore.
@@ -207,7 +208,7 @@ func (s *Store) RestoreQueue(ctx context.Context, id string, entries []chat.Queu
 		return nil
 	}
 	ttl := time.Minute
-	args := []any{rand.Text(), nil} // the ttl
+	args := []any{nil} // the ttl
 	for _, e := range slices.Backward(entries) {
 		data, err := json.Marshal(e)
 		if err != nil {
@@ -216,8 +217,8 @@ func (s *Store) RestoreQueue(ctx context.Context, id string, entries []chat.Queu
 		ttl = max(ttl, time.Until(e.ExpiresAt))
 		args = append(args, data)
 	}
-	args[1] = ttl.Milliseconds()
-	return restoreScript.Run(ctx, s.client, s.withNote(s.key("queue", id), "restored", s.id), args...).Err()
+	args[0] = ttl.Milliseconds()
+	return restoreScript.Run(ctx, s.client, s.withNote(s.key("queue", id), "restored", rand.Text()), args...).Err()
 }
 
 // Dequeue implements chat.StateStore. When it fails, an entry that Redis took
@@ -385,18 +386,15 @@ end
 return 1`)
 
 	appendScript = redis.NewScript(`
-if KEYS[2] then
-  if redis.call("get", KEYS[2]) == ARGV[1] then
-    return 1
-  end
-  redis.call("set", KEYS[2], ARGV[1], "PX", 60000)
+if KEYS[2] and not redis.call("set", KEYS[2], 1, "NX", "PX", 60000) then
+  return 1
 end
-redis.call("rpush", KEYS[1], ARGV[2])
+redis.call("rpush", KEYS[1], ARGV[1])
+if tonumber(ARGV[2]) > 0 then
+  redis.call("ltrim", KEYS[1], -tonumber(ARGV[2]), -1)
+end
 if tonumber(ARGV[3]) > 0 then
-  redis.call("ltrim", KEYS[1], -tonumber(ARGV[3]), -1)
-end
-if tonumber(ARGV[4]) > 0 then
-  redis.call("pexpire", KEYS[1], tonumber(ARGV[4]))
+  redis.call("pexpire", KEYS[1], tonumber(ARGV[3]))
 else
   redis.call("persist", KEYS[1])
 end
@@ -446,14 +444,11 @@ return depth`)
 
 	// restoreScript has no counterpart in the TypeScript SDK.
 	restoreScript = redis.NewScript(`
-if KEYS[2] then
-  if redis.call("get", KEYS[2]) == ARGV[1] then
-    return 1
-  end
-  redis.call("set", KEYS[2], ARGV[1], "PX", 60000)
+if KEYS[2] and not redis.call("set", KEYS[2], 1, "NX", "PX", 60000) then
+  return 1
 end
-local ttl = math.max(redis.call("pttl", KEYS[1]), tonumber(ARGV[2]))
-for i = 3, #ARGV do
+local ttl = math.max(redis.call("pttl", KEYS[1]), tonumber(ARGV[1]))
+for i = 2, #ARGV do
   redis.call("lpush", KEYS[1], ARGV[i])
 end
 return redis.call("pexpire", KEYS[1], ttl)`)

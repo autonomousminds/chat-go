@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/autonomousminds/chat-go/internal/linktext"
@@ -137,38 +138,60 @@ func (r renderer) unlinked(label, url string) string {
 
 // children renders the children of n one after another. A zero-width space
 // keeps the marks of two apart, which would otherwise read as other marks: in
-// "*a***b**" the italic text would not end after "a". A bare URL that would go
-// on in what follows, as in "https://x.com\*", is written as <url>.
+// "*a***b**" the italic text would not end after "a".
 func (r renderer) children(n markdown.Node) string {
 	var parts []string
-	last := byte(0) // of the formatted text or code before, or 0
-	url := ""       // the bare URL before, or ""
+	last := byte(0)                 // of the formatted text or code before, or 0
+	urls := map[int]markdown.Node{} // the links and images that are bare URLs, by part
 	for _, c := range markdown.Children(n) {
 		s := r.node(c)
 		if s == "" {
 			continue
 		}
-		if url != "" && urlLength(url+s) > len(url) {
-			parts[len(parts)-1] = "<" + url + ">"
-		}
-		url = ""
+		formatted := false
 		switch c := c.(type) {
 		case *markdown.Strong, *markdown.Emphasis, *markdown.Delete, *markdown.InlineCode:
+			formatted = true
 			if s[0] == last {
 				parts = append(parts, "\u200b")
 			}
-			last = s[len(s)-1]
 		case *markdown.Link:
-			last = 0
 			if s == c.URL && !r.inLink {
-				url = s
+				urls[len(parts)] = c
 			}
-		default:
-			last = 0
+		case *markdown.Image:
+			if s == c.URL && !r.inLink {
+				urls[len(parts)] = c
+			}
+		}
+		last = 0
+		if formatted {
+			last = s[len(s)-1]
 		}
 		parts = append(parts, s)
 	}
+	endURLs(parts, urls)
 	return strings.Join(parts, "")
+}
+
+// endURLs ends the bare URLs among parts that would go on in what follows, as
+// in "https://x.com\*": a link is written as <url>, and an image gets a space
+// after it, since <url> would not show it.
+func endURLs(parts []string, urls map[int]markdown.Node) {
+	next := "" // what follows, up to white space
+	for i, s := range slices.Backward(parts) {
+		if n, ok := urls[i]; ok && urlLength(s+next) > len(s) {
+			if _, isImage := n.(*markdown.Image); isImage {
+				parts[i] = s + " "
+			} else {
+				parts[i] = "<" + s + ">"
+			}
+		}
+		next = parts[i] + next
+		if end := strings.IndexFunc(next, unicode.IsSpace); end >= 0 {
+			next = next[:end]
+		}
+	}
 }
 
 // list renders a list. A list item of Discord's ends at a line that is not
@@ -177,7 +200,7 @@ func (r renderer) children(n markdown.Node) string {
 // line, after which nothing is in the item.
 func (r renderer) list(l *markdown.List) string {
 	indents := map[markdown.Node]string{}
-	indentFirstBlocks(l, "", indents)
+	r.indentFirstBlocks(l, "", indents)
 	return markdown.RenderList(l, func(n markdown.Node) string {
 		return strings.ReplaceAll(r.node(n), "\n", "\n"+indents[n])
 	}, markdown.ListStyle{})
@@ -185,7 +208,7 @@ func (r renderer) list(l *markdown.List) string {
 
 // indentFirstBlocks records in indents where the text of each item of l and of
 // the lists in it starts, for the item's first block. l is indented by indent.
-func indentFirstBlocks(l *markdown.List, indent string, indents map[markdown.Node]string) {
+func (r renderer) indentFirstBlocks(l *markdown.List, indent string, indents map[markdown.Node]string) {
 	for i, item := range l.Children {
 		width := len("- ")
 		if l.Ordered {
@@ -193,11 +216,11 @@ func indentFirstBlocks(l *markdown.List, indent string, indents map[markdown.Nod
 		}
 		column := indent + strings.Repeat(" ", width)
 		li, _ := item.(*markdown.ListItem)
-		blocks := slices.DeleteFunc(slices.Clone(markdown.Children(item)), isEmpty)
+		blocks := slices.DeleteFunc(slices.Clone(markdown.Children(item)), r.isEmpty)
 		for j, child := range blocks {
 			_, isParagraph := child.(*markdown.Paragraph)
 			if nested, ok := child.(*markdown.List); ok {
-				indentFirstBlocks(nested, column, indents)
+				r.indentFirstBlocks(nested, column, indents)
 			} else if j == 0 && (isParagraph || li == nil || li.Checked == nil) { // else it follows its box
 				indents[child] = column
 			}
@@ -205,11 +228,16 @@ func indentFirstBlocks(l *markdown.List, indent string, indents map[markdown.Nod
 	}
 }
 
-// isEmpty reports whether n is a block such as the heading "#", which shows
-// nothing.
-func isEmpty(n markdown.Node) bool {
-	p, ok := n.(markdown.Parent)
-	return ok && len(p.Nodes()) == 0
+// isEmpty reports whether n is a block that shows nothing, such as the heading
+// "#" or a paragraph with only an image that Discord can't load.
+func (r renderer) isEmpty(n markdown.Node) bool {
+	switch n := n.(type) {
+	case *markdown.Paragraph, *markdown.Heading:
+		return strings.TrimSpace(r.node(n)) == ""
+	case markdown.Parent:
+		return len(n.Nodes()) == 0
+	}
+	return false
 }
 
 // wrap renders n's children between marks, once: inside is the field of r
