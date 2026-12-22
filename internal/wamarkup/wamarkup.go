@@ -5,7 +5,7 @@
 //
 //	*bold*  _italic_  ~strikethrough~  ```monospace```
 //
-// It has no headings, rules or tables, and no escape syntax: text stays
+// It has no headings, rules, tables or links, and no escape syntax: text stays
 // literal unless it would turn into formatting.
 package wamarkup
 
@@ -65,7 +65,8 @@ func PlainText(text string) string {
 }
 
 // Render renders a Markdown tree as WhatsApp markup. Headings
-// become bold lines, rules a line of "━━━" and tables monospace blocks.
+// become bold lines, rules a line of "━━━" and tables monospace blocks. Links
+// and images, which WhatsApp has no markup for, are written "label (url)".
 func Render(root *markdown.Root) string {
 	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{
 		Bullet:   '-',
@@ -134,9 +135,16 @@ var handlers = map[string]func(*markdown.Writer, markdown.Node) string{
 	"emphasis": wrap("_"),
 	"delete":   wrap("~"),
 	"break":    func(*markdown.Writer, markdown.Node) string { return "\n" },
-	// Text reaches the default writers only inside a link label.
-	"text": func(_ *markdown.Writer, n markdown.Node) string {
-		return escapeText(n.(*markdown.Text).Value, "[", "]")
+	"link": func(w *markdown.Writer, n markdown.Node) string {
+		url, label := n.(*markdown.Link).URL, markdown.PlainText(n)
+		if text := markdown.LinkText(label, url); text == url || text == label {
+			return text // a bare address, or one that cannot be opened
+		}
+		return markdown.LinkText(inline(w, markdown.Children(n), " ", " "), url)
+	},
+	"image": func(_ *markdown.Writer, n markdown.Node) string {
+		img := n.(*markdown.Image)
+		return markdown.LinkText(img.Alt, img.URL)
 	},
 }
 

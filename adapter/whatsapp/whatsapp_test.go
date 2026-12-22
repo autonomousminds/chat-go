@@ -17,6 +17,7 @@ import (
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -220,6 +221,11 @@ func TestCardSendsReplyButtonsAndPressRoutesBack(t *testing.T) {
 		"interactive": map[string]any{"type": "button_reply", "button_reply": map[string]any{"id": id, "title": "Approve"}},
 	}
 	b.mustServe(webhook(press))
+	first := got
+	b.mustServe(webhook(press)) // Meta sending it again
+	if got != first {
+		t.Error("a press sent twice ran the handler twice")
+	}
 	if got == nil {
 		t.Fatal("action handler did not run")
 	}
@@ -529,7 +535,7 @@ func TestStatusesReachOnStatus(t *testing.T) {
 func TestAPIErrors(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.fail = `{"error":{"message":"Too many messages","type":"OAuthException","code":"130429","fbtrace_id":"T1"}}`
-	_, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.Text("x"))
+	_, err := b.adapter.PostMessage(oneshot.Context(t.Context()), "whatsapp:1234567890:15551234567", chat.Text("x"))
 	var apiErr *APIError
 	if !errors.Is(err, chat.ErrRateLimited) || !errors.As(err, &apiErr) || apiErr.Code != 130429 || apiErr.TraceID != "T1" {
 		t.Errorf("error = %v", err)

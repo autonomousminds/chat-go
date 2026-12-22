@@ -42,6 +42,9 @@ func TestRenderKeepsLiteralTextAndFormatting(t *testing.T) {
 		{"# Main heading", "*Main heading*"},
 		{"## **Choose React if:**", "*Choose React if:*"},
 		{"# The Honest Answer: **It Depends!** 🤷‍♂️", "*The Honest Answer: It Depends! 🤷‍♂️*"},
+		{"See [the **docs**](https://x.dev/a_b_c).", "See the *docs* (https://x.dev/a_b_c)."},
+		{"https://x.dev/a_b_ and [x](#top)", "https://x.dev/a_b_ and x"},
+		{"![Chart](https://x.dev/c.png)", "Chart (https://x.dev/c.png)"},
 		{"above\n\n---\n\nbelow", "above\n\n━━━\n\nbelow"},
 	}
 	for _, tt := range tests {

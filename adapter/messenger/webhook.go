@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -96,7 +97,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) {
 		}
 		host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID.String(), MessageID: messageID,
-			ActionID: actionID, Value: value, User: user, Raw: e,
+			ActionID: actionID, Value: value, User: user, Raw: e, DeliveryID: deliveryID(e, messageID, actionID, value),
 		})
 	case e.Reaction != nil:
 		raw := e.Reaction.Emoji
@@ -104,16 +105,23 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) {
 			raw = e.Reaction.Reaction
 		}
 		host.ProcessReaction(ctx, chat.ReactionEvent{
-			Adapter:   a,
-			ThreadID:  threadID.String(),
-			MessageID: e.Reaction.MID,
-			Emoji:     a.emoji.FromUnicode(raw),
-			RawEmoji:  raw,
-			Added:     e.Reaction.Action == "react",
-			User:      user,
-			Raw:       e,
+			Adapter:    a,
+			ThreadID:   threadID.String(),
+			MessageID:  e.Reaction.MID,
+			Emoji:      a.emoji.FromUnicode(raw),
+			RawEmoji:   raw,
+			Added:      e.Reaction.Action == "react",
+			User:       user,
+			Raw:        e,
+			DeliveryID: deliveryID(e, e.Reaction.MID, e.Reaction.Action, raw),
 		})
 	}
+}
+
+// deliveryID identifies an event in Meta's redeliveries of it. Events have no
+// ID of their own, but keep their time and content.
+func deliveryID(e *Event, parts ...string) string {
+	return strings.Join(append(parts, e.Sender.ID, strconv.FormatInt(e.Timestamp, 10)), ":")
 }
 
 // parseMessage converts a message from a person to a chat.Message. Every

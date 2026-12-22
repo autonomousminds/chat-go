@@ -1,6 +1,7 @@
 package twilio
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
@@ -189,8 +192,10 @@ func TestButtonTapsBecomeActions(t *testing.T) {
 	var messages int
 	b.chat.OnDirectMessage(func(context.Context, *chat.Thread, *chat.Message) error { messages++; return nil })
 
+	n := 0
 	tap := func(payload, text, body string) {
-		form := smsForm("SM3", body)
+		n++
+		form := smsForm("SM"+strconv.Itoa(n), body)
 		form.Set("SmsStatus", "received")
 		form.Set("ButtonPayload", payload)
 		form.Set("ButtonText", text)
@@ -200,6 +205,8 @@ func TestButtonTapsBecomeActions(t *testing.T) {
 	tap(`chat:{"a":"retry"}`, "Retry", "")                     // ours, no value: the button text
 	tap("LEGACY", "Yes", "")                                   // foreign, no body: an action
 	tap("LEGACY", "Yes", "Yes")                                // foreign with a body: a message
+	n = 0
+	tap(`chat:{"a":"approve","v":"v2"}`, "Approve", "Approve") // Twilio sending the first again
 	if len(got) != 3 || messages != 1 {
 		t.Fatalf("%d actions and %d messages: %+v", len(got), messages, got)
 	}
@@ -642,10 +649,20 @@ func TestWebhookURLBehindProxies(t *testing.T) {
 	}
 }
 
+func TestRateLimitedSendIsRepeated(t *testing.T) {
+	t.Parallel()
+	b := newTestBot(t, Config{})
+	b.api.failSend, b.api.failSendStatus = 1, http.StatusTooManyRequests
+	sent, err := b.adapter.PostMessage(t.Context(), "twilio:%2B15550000001:%2B15550000002", chat.Text("x"))
+	if err != nil || sent.ID != "SM_sent" || len(b.api.sends()) != 2 {
+		t.Errorf("sent %+v in %d tries, error %v", sent, len(b.api.sends()), err)
+	}
+}
+
 func TestAPIErrors(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.failStatus = http.StatusTooManyRequests
-	_, err := b.adapter.PostMessage(t.Context(), "twilio:%2B15550000001:%2B15550000002", chat.Text("x"))
+	_, err := b.adapter.PostMessage(oneshot.Context(t.Context()), "twilio:%2B15550000001:%2B15550000002", chat.Text("x"))
 	var apiErr *APIError
 	if !errors.Is(err, chat.ErrRateLimited) || !errors.As(err, &apiErr) || apiErr.Code != 20429 {
 		t.Errorf("error = %v", err)
@@ -720,11 +737,12 @@ func smsForm(sid, body string) url.Values {
 
 // fakeTwilio is the Twilio REST, Messaging and Content APIs.
 type fakeTwilio struct {
-	srv         *httptest.Server
-	failStatus  int
-	failContent bool
-	failSend    int // the number of the send that fails, from 1
-	failCode    int // its error code
+	srv            *httptest.Server
+	failStatus     int
+	failContent    bool
+	failSend       int // the number of the send that fails, from 1
+	failCode       int // its error code
+	failSendStatus int // its HTTP status, 400 when zero
 
 	mu    sync.Mutex
 	calls []apiCall
@@ -793,7 +811,7 @@ func newFakeTwilio(t *testing.T) *fakeTwilio {
 		case r.URL.Path == "/2010-04-01/Accounts/AC123/Messages.json":
 			f.next++
 			if f.next == f.failSend {
-				http.Error(w, fmt.Sprintf(`{"code":%d,"message":"refused"}`, f.failCode), http.StatusBadRequest)
+				http.Error(w, fmt.Sprintf(`{"code":%d,"message":"refused"}`, f.failCode), cmp.Or(f.failSendStatus, http.StatusBadRequest))
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"sid": "SM_sent", "direction": "outbound-api", "from": call.Form.Get("From"), "to": call.Form.Get("To")})

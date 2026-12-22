@@ -8,6 +8,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/cardmap"
+	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/streambuf"
 	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -132,7 +133,10 @@ func (a *Adapter) messages(m chat.PostableMessage) ([]map[string]any, error) {
 func (a *Adapter) send(ctx context.Context, t ThreadID, message map[string]any) (*chat.SentMessage, error) {
 	var res SendResponse
 	body := map[string]any{"recipient": map[string]string{"id": t.PSID}, "message": message, "messaging_type": "RESPONSE"}
-	if err := a.graph.PostJSON(ctx, "send message", "/me/messages", body, &res); err != nil {
+	err := retry.Do(ctx, func(ctx context.Context) error {
+		return a.graph.PostJSON(ctx, "send message", "/me/messages", body, &res)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return &chat.SentMessage{ID: res.MessageID, ThreadID: t.String(), Raw: &res}, nil

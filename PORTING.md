@@ -115,6 +115,8 @@ WhatsApp differs from the TypeScript adapter in these ways:
   of every row are used, not only the first row's. A body over 1,024
   characters is sent as text before the buttons instead of being cut.
 - A code block that is split over two messages is closed and opened again.
+- Links are written "label (url)", since WhatsApp shows `[label](url)` as it
+  is.
 - A webhook's contact card is only taken for a message's sender when their
   IDs match or there is one of each.
 - Audio WhatsApp cannot play, such as WAV, is sent as a document.
@@ -380,6 +382,8 @@ Go additions beyond the TypeScript SDK:
 - On WhatsApp, Twilio, Messenger and Instagram, when one of several messages
   fails, the last one sent is returned with the error. When a stream fails,
   the text that had arrived is sent and returned with the stream's error.
+  A send refused for a rate limit is repeated, and a button press or
+  reaction whose webhook is delivered again reaches handlers once.
 - `UserInfo.TimeZone`, filled by Slack.
 - `Host.HandleMessage` and `Host.HandleAction` run handlers in the
   caller's goroutine and return their error, for platforms whose reply is

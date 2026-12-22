@@ -127,14 +127,15 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 	case in.Type == "reaction" && in.Reaction != nil:
 		added := in.Reaction.Emoji != ""
 		host.ProcessReaction(ctx, chat.ReactionEvent{
-			Adapter:   a,
-			ThreadID:  threadID,
-			MessageID: in.Reaction.MessageID,
-			Emoji:     a.emoji.FromUnicode(in.Reaction.Emoji),
-			RawEmoji:  in.Reaction.Emoji,
-			Added:     added,
-			User:      author,
-			Raw:       in,
+			Adapter:    a,
+			ThreadID:   threadID,
+			MessageID:  in.Reaction.MessageID,
+			Emoji:      a.emoji.FromUnicode(in.Reaction.Emoji),
+			RawEmoji:   in.Reaction.Emoji,
+			Added:      added,
+			User:       author,
+			Raw:        in,
+			DeliveryID: in.ID + ":" + in.Reaction.Emoji,
 		})
 		return
 	case in.Type == "interactive" && in.Interactive != nil:
@@ -154,14 +155,14 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 		a.rememberPress(ctx, host, in)
 		host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: repliedTo(in),
-			ActionID: actionID, Value: value, User: author, Raw: in,
+			ActionID: actionID, Value: value, User: author, Raw: in, DeliveryID: in.ID,
 		})
 		return
 	case in.Type == "button" && in.Button != nil:
 		a.rememberPress(ctx, host, in)
 		host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: repliedTo(in),
-			ActionID: in.Button.Payload, Value: in.Button.Text, User: author, Raw: in,
+			ActionID: in.Button.Payload, Value: in.Button.Text, User: author, Raw: in, DeliveryID: in.ID,
 		})
 		return
 	}

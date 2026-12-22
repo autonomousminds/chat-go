@@ -190,13 +190,14 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 			value = p.Get("ButtonText")
 		}
 		host.ProcessAction(ctx, chat.ActionEvent{
-			Adapter:   a,
-			ThreadID:  threadID,
-			MessageID: cmp.Or(sid, "action:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
-			ActionID:  actionID,
-			Value:     value,
-			User:      author,
-			Raw:       p,
+			Adapter:    a,
+			ThreadID:   threadID,
+			MessageID:  cmp.Or(sid, "action:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
+			ActionID:   actionID,
+			Value:      value,
+			User:       author,
+			Raw:        p,
+			DeliveryID: sid,
 		})
 		return
 	}

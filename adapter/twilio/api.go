@@ -14,6 +14,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // maxResponseSize caps how much of an API response is read.
@@ -83,11 +84,14 @@ func (m *Message) sent() time.Time {
 	return time.Time{}
 }
 
-// sendMessage creates a Message resource from form fields.
+// sendMessage creates a Message resource from form fields, waiting out rate
+// limits.
 func (a *Adapter) sendMessage(ctx context.Context, form url.Values) (*Message, error) {
 	var m Message
-	err := a.do(ctx, "send message", http.MethodPost, a.accountURL("/Messages.json"),
-		strings.NewReader(form.Encode()), "application/x-www-form-urlencoded", &m)
+	err := retry.Do(ctx, func(ctx context.Context) error {
+		return a.do(ctx, "send message", http.MethodPost, a.accountURL("/Messages.json"),
+			strings.NewReader(form.Encode()), "application/x-www-form-urlencoded", &m)
+	})
 	if err != nil {
 		return nil, err
 	}

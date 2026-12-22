@@ -19,6 +19,7 @@ import (
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -126,7 +127,9 @@ func TestQuickRepliesAndPostbacksBecomeActions(t *testing.T) {
 	quick["message"].(map[string]any)["quick_reply"] = map[string]any{"payload": `chat:{"a":"approve","v":"v2"}`}
 	postback := map[string]any{"sender": map[string]any{"id": "USER1"}, "recipient": map[string]any{"id": "ACCT"}, "timestamp": 1766300000000,
 		"postback": map[string]any{"title": "Start", "payload": "GET_STARTED"}}
-	b.mustServe(igWebhook(quick, postback))
+	for range 2 { // Meta may send a webhook again
+		b.mustServe(igWebhook(quick, postback))
+	}
 	if messages != 0 {
 		t.Errorf("a quick reply was also a message")
 	}
@@ -393,7 +396,7 @@ func TestRateLimit(t *testing.T) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = io.WriteString(w, `{"error":{"message":"Too many calls","code":4}}`)
 	}
-	_, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text("x"))
+	_, err := b.adapter.PostMessage(oneshot.Context(t.Context()), "instagram:ACCT:USER1", chat.Text("x"))
 	var rl *chat.RateLimitError
 	if !errors.As(err, &rl) || rl.RetryAfter != 7*time.Second {
 		t.Errorf("error %v", err)

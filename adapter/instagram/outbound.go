@@ -18,6 +18,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/cardmap"
 	"github.com/autonomousminds/chat-go/internal/graph"
+	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/streambuf"
 	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -153,7 +154,10 @@ func (a *Adapter) send(ctx context.Context, t ThreadID, message map[string]any, 
 		body["messaging_type"], body["tag"] = "MESSAGE_TAG", "HUMAN_AGENT"
 	}
 	var res SendResponse
-	if err := a.call(ctx, "send message", "/"+t.AccountID+"/messages", body, &res); err != nil {
+	err := retry.Do(ctx, func(ctx context.Context) error {
+		return a.call(ctx, "send message", "/"+t.AccountID+"/messages", body, &res)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return &chat.SentMessage{ID: res.MessageID, ThreadID: t.String(), Raw: &res}, nil

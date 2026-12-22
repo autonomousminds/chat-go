@@ -17,6 +17,7 @@ import (
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -132,7 +133,9 @@ func TestPostbacksBecomeActions(t *testing.T) {
 		}
 		return map[string]any{"sender": map[string]any{"id": "USER1"}, "recipient": map[string]any{"id": "PAGE1"}, "timestamp": 1766300000000, "postback": pb}
 	}
-	b.mustServe(pageWebhook(postback("mid.p1", `chat:{"a":"approve","v":"v2"}`), postback("", "GET_STARTED")))
+	for range 2 { // Meta may send a webhook again
+		b.mustServe(pageWebhook(postback("mid.p1", `chat:{"a":"approve","v":"v2"}`), postback("", "GET_STARTED")))
+	}
 	if len(got) != 2 {
 		t.Fatalf("%d actions", len(got))
 	}
@@ -381,7 +384,7 @@ func TestRateLimit(t *testing.T) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = io.WriteString(w, `{"error":{"message":"Calls to this api have exceeded the rate limit.","code":613}}`)
 	}
-	_, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.Text("x"))
+	_, err := b.adapter.PostMessage(oneshot.Context(t.Context()), "messenger:USER1", chat.Text("x"))
 	var rl *chat.RateLimitError
 	if !errors.As(err, &rl) || rl.RetryAfter != 7*time.Second {
 		t.Errorf("error %v", err)

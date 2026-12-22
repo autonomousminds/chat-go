@@ -17,6 +17,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/streambuf"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/internal/wamarkup"
@@ -345,7 +346,10 @@ func (a *Adapter) sendMessage(ctx context.Context, thread ThreadID, to recipient
 		} `json:"messages"`
 	}
 	op := "send " + kind + " message"
-	if err := a.post(ctx, op, "/"+thread.PhoneNumberID+"/messages", body, &res); err != nil {
+	err := retry.Do(ctx, func(ctx context.Context) error {
+		return a.post(ctx, op, "/"+thread.PhoneNumberID+"/messages", body, &res)
+	})
+	if err != nil {
 		return nil, err
 	}
 	if len(res.Messages) == 0 || res.Messages[0].ID == "" {
