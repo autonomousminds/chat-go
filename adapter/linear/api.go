@@ -69,12 +69,12 @@ func (a *Adapter) graphQL(ctx context.Context, cred credential, query string, va
 	req.Header.Set("Authorization", cred.header())
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return &unansweredError{err}
+		return &unansweredError{fmt.Errorf("linear: %w", err)}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
 	if err != nil {
-		return &unansweredError{fmt.Errorf("reading response: %w", err)}
+		return &unansweredError{fmt.Errorf("linear: reading response: %w", err)}
 	}
 	var result struct {
 		Data   json.RawMessage `json:"data"`
@@ -98,13 +98,16 @@ func (a *Adapter) graphQL(ctx context.Context, cred credential, query string, va
 		if resp.StatusCode == http.StatusOK {
 			api.Message = "invalid response: " + jsonErr.Error()
 		}
+		if resp.StatusCode == http.StatusOK || resp.StatusCode >= 500 {
+			return &unansweredError{api}
+		}
 		return rateLimited(resp, api)
 	}
 	if out == nil {
 		return nil
 	}
 	if err := json.Unmarshal(result.Data, out); err != nil {
-		return fmt.Errorf("linear: decoding response: %w", err)
+		return &unansweredError{fmt.Errorf("linear: decoding response: %w", err)}
 	}
 	return nil
 }

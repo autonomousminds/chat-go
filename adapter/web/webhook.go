@@ -165,7 +165,7 @@ func (a *Adapter) serveTurn(w http.ResponseWriter, r *http.Request, u User, thre
 		a.host.Logger().DebugContext(r.Context(), "web: turn aborted", "thread", threadID, "error", err)
 		err = nil
 	case err == nil:
-	case r.Context().Err() != nil && errors.Is(err, context.Canceled):
+	case errors.Is(err, errClientLeft), r.Context().Err() != nil && errors.Is(err, context.Canceled):
 		// The client has gone, and the handlers stopped with it.
 		a.host.Logger().DebugContext(r.Context(), "web: request ended before the reply", "thread", threadID, "error", err)
 	default:
@@ -304,13 +304,17 @@ func (t *turn) close() {
 	t.closed = true
 }
 
-// emit writes events; t.mu must be held.
+// emit writes events, and returns an error when the client may not have got
+// them; t.mu must be held.
 func (t *turn) emit(events ...event) error {
 	if t.closed {
 		return ErrNoRequest
 	}
 	for _, e := range events {
 		t.sendLocked(t.protocol.encode(e)...)
+	}
+	if t.gone {
+		return errClientLeft
 	}
 	return nil
 }

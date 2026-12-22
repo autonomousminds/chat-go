@@ -1037,6 +1037,25 @@ func TestFailedStream(t *testing.T) {
 	}
 }
 
+func TestAbortedStreamReturnsWhatWasPosted(t *testing.T) {
+	b := newTestBot(t, Config{})
+	th, err := b.chat.Thread("notion:" + pageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sent, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+		if yield(chat.TextChunk("one"), nil) {
+			cancel()
+			yield(chat.TextChunk(" two"), nil)
+		}
+	}, chat.StreamOptions{})
+	if err == nil || sent == nil || sent.Text != "one" {
+		t.Errorf("sent %+v, error %v", sent, err)
+	}
+}
+
 func TestPartlyPostedMessage(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.failPost = 2

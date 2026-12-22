@@ -1098,6 +1098,38 @@ func TestDisconnect(t *testing.T) {
 	}
 }
 
+func TestTextTheClientDidNotGetIsNotRecorded(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var sent *chat.PostedMessage
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		var err error
+		sent, err = th.Stream(ctx, chunks(chat.TextChunk("first"), chat.TextChunk(" second")), chat.StreamOptions{})
+		return err
+	})
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(mustJSON(b.body("conv", "go"))))
+	r.Header.Set("Content-Type", "application/json")
+	b.adapter.ServeHTTP(leavingWriter{httptest.NewRecorder(), " second"}, r)
+	if sent == nil || sent.Text != "first" {
+		t.Errorf("sent %+v", sent)
+	}
+}
+
+// leavingWriter is the response to a client that leaves when until is
+// written.
+type leavingWriter struct {
+	*httptest.ResponseRecorder
+	until string
+}
+
+func (w leavingWriter) Write(p []byte) (int, error) { return w.WriteString(string(p)) }
+
+func (w leavingWriter) WriteString(s string) (int, error) {
+	if strings.Contains(s, w.until) {
+		return 0, errors.New("broken pipe")
+	}
+	return w.ResponseRecorder.WriteString(s)
+}
+
 func TestErrorAfterClientLeft(t *testing.T) {
 	for _, tt := range []struct {
 		err   error

@@ -29,7 +29,12 @@ func Post(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChun
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeout)
 			defer cancel()
 			// Finish closes what the text left open.
-			sent, postErr := post(ctx, threadID, chat.Markdown(text.Finish()))
+			shown := text.Finish()
+			sent, postErr := post(ctx, threadID, chat.Markdown(shown))
+			if sent != nil && postErr == nil {
+				// The Chat may have taken a chunk more from the stream.
+				sent.Delivered = shown
+			}
 			return sent, errors.Join(err, postErr)
 		}
 		text.Push(chunk.Markdown)

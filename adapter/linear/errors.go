@@ -44,11 +44,11 @@ func (e *APIError) Error() string {
 	return b.String()
 }
 
-// unansweredError means a request got no response, so Linear may or may not
-// have acted on it.
+// unansweredError means that Linear's own answer to a request is missing or
+// unreadable, so Linear may or may not have acted on it.
 type unansweredError struct{ err error }
 
-func (e *unansweredError) Error() string { return "linear: " + e.err.Error() }
+func (e *unansweredError) Error() string { return e.err.Error() }
 
 func (e *unansweredError) Unwrap() error { return e.err }
 

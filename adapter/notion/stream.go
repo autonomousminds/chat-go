@@ -119,6 +119,10 @@ func (s *stream) abandon(ctx context.Context, cause error) (*chat.SentMessage, e
 		return nil, errors.Join(cause, s.a.request(ctx, http.MethodDelete, "/comments/"+s.sent.ID, nil, nil))
 	}
 	sent, err := s.finish(ctx)
+	if err == nil {
+		// The Chat may have taken a chunk more from the stream.
+		sent.Delivered = s.renderer.Finish()
+	}
 	return sent, errors.Join(cause, err)
 }
 
