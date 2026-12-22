@@ -378,6 +378,50 @@ func TestUpdateSurvivesAFailureOfTheStateStore(t *testing.T) {
 	}
 }
 
+// An item that comes while the album before it is being recorded, which takes
+// long, is delivered too. One that the state store refuses at first does not
+// come after the others.
+func TestAlbumItemsStayTogether(t *testing.T) {
+	photo := func(id int64) *Update {
+		return &Update{UpdateID: id, Message: &Message{
+			MessageID: id, MediaGroupID: "g1", Chat: Chat{ID: -100, Type: "supergroup"}, From: &User{ID: 1}, Photo: []PhotoSize{{File: File{FileID: "p"}}},
+		}}
+	}
+	tests := []struct {
+		name     string
+		fail     int           // the call to the state store that fails
+		takes    time.Duration // to record a message
+		interval time.Duration // between the two items
+		want     []int
+	}{
+		{name: "together", want: []int{2}},
+		{name: "refused at first", fail: 7, want: []int{2}},
+		{name: "while the first is recorded", takes: 9 * time.Second, interval: 7 * time.Second, want: []int{1, 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := failstore.New(tt.fail)
+				h := &recordingHost{store: store, takes: tt.takes}
+				a := New(Config{})
+				for id := range int64(2) {
+					if err := a.dispatch(t.Context(), h, photo(id+1)); err != nil {
+						t.Errorf("item %d: %v", id+1, err)
+					}
+					time.Sleep(tt.interval)
+				}
+				h.tasks.Wait()
+				if tt.fail != 0 && !strings.HasPrefix(store.Failed(), "Set ") {
+					t.Errorf("%q failed, want the second Set", store.Failed())
+				}
+				if !slices.Equal(h.files, tt.want) {
+					t.Errorf("messages with %v files, want %v", h.files, tt.want)
+				}
+			})
+		})
+	}
+}
+
 // Telegram delivers updates in order, so one that it will never let the adapter
 // handle must not hold up those after it.
 func TestBusinessMessageOfAnUnknownConnectionIsSkipped(t *testing.T) {
@@ -790,6 +834,31 @@ func (b *testBot) mustPost(body []byte) {
 	if w := b.post(body, secret); w.Code != http.StatusOK {
 		b.t.Fatalf("status %d: %s", w.Code, w.Body.String())
 	}
+}
+
+// recordingHost notes how many files the messages delivered to it have.
+type recordingHost struct {
+	chat.Host
+	store chat.StateStore
+	takes time.Duration
+	tasks sync.WaitGroup
+
+	mu    sync.Mutex
+	files []int
+}
+
+func (h *recordingHost) State() chat.StateStore { return h.store }
+
+func (h *recordingHost) Go(ctx context.Context, task func(context.Context) error) {
+	h.tasks.Go(func() { _ = task(context.WithoutCancel(ctx)) })
+}
+
+func (h *recordingHost) ProcessMessage(_ context.Context, _ chat.Adapter, _ string, m *chat.Message) error {
+	time.Sleep(h.takes)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.files = append(h.files, len(m.Attachments))
+	return nil
 }
 
 // hangingHost has a state store that never answers a write.

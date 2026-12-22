@@ -302,6 +302,7 @@ func TestCardTextStaysInItsMarkup(t *testing.T) {
 		{card.Text{Content: "`` `a` [a](https://z.com) `` [b](https://z.com) ``` [c](https://z.com) ```"}, "`` `a` [a](https://z.com) `` <https://z.com|b> ``` [c](https://z.com) ```"},
 		{card.Text{Content: `up 5% [[1]](https://x.com/a) [Q1 [draft]](https://x.com/b "The plan") [ ] \[c\](https://x.com/c)`}, `up 5% <https://x.com/a|[1]> <https://x.com/b|Q1 [draft]> [ ] \[c\](https://x.com/c)`},
 		{card.Text{Content: `\[Q1 [draft]](https://x.com) \\[a](https://x.com) \![b](https://x.com)`}, `\[Q1 [draft]](https://x.com) \\<https://x.com|a> \!<https://x.com|b>`},
+		{card.Text{Content: "[![Build **ok**](https://x.com/a.png)](https://x.com/b) [see [docs](https://x.com/c)](https://x.com/d)"}, "<https://x.com/b|Build *ok*> <https://x.com/d|see docs>"},
 		{card.Text{Content: "see [docs](https://x.com)", Style: card.Bold}, "*see <https://x.com|docs>*"},
 		{card.Link{Label: "Q1 > Q2 <new>", URL: "https://x.com/a|b"}, "<https://x.com/a%7Cb|Q1 &gt; Q2 &lt;new&gt;>"},
 		{card.Link{URL: "https://x.com"}, "<https://x.com>"},

@@ -100,6 +100,29 @@ func TestCallsWhoseAnswerIsLost(t *testing.T) {
 	}
 }
 
+// The answer to one call is lost, and before the client makes it again the store
+// makes another on the same key. Neither is done twice.
+func TestAppendAgainAfterAnother(t *testing.T) {
+	ctx := t.Context()
+	store, cut := cuttable(t, 0)
+	// The first makes Redis know the script.
+	if err := store.AppendToList(ctx, "warm-up", json.RawMessage("0"), 0, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	cut.onCut = func() {
+		if err := store.AppendToList(ctx, "thread", json.RawMessage("2"), 0, time.Minute); err != nil {
+			t.Error(err)
+		}
+	}
+	cut.Store(1)
+	if err := store.AppendToList(ctx, "thread", json.RawMessage("1"), 0, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := store.List(ctx, "thread"); err != nil || fmt.Sprintf("%s", list) != "[1 2]" {
+		t.Errorf("List = %s, %v; want [1 2]", list, err)
+	}
+}
+
 // Redis takes a message out of the queue, but the connection breaks before it
 // arrives and the client gives up. The message is not lost.
 func TestDequeueReturnsWhatAFailedOneTook(t *testing.T) {

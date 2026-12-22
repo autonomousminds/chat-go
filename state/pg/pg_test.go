@@ -1,6 +1,7 @@
 package pg_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -207,6 +208,61 @@ func TestDequeueWhenCancelled(t *testing.T) {
 			t.Errorf("cancelled at answer %d: Dequeue = %v, %v with %d messages left", step, e, err, left)
 		}
 	}
+}
+
+// The connection breaks when the message has arrived but PostgreSQL has not been
+// asked to commit, so the message stays in the queue. The caller must not get it
+// too, or it is handled twice.
+func TestDequeueWhenNotCommitted(t *testing.T) {
+	open(t) // creates the tables
+	cfg, err := pgx.ParseConfig(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cut atomic.Bool
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		return &rowConn{Conn: conn, cut: &cut}, err
+	}
+	db := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { db.Close() })
+	store := newStore(t, db)
+	now := time.Now()
+	if _, err := store.Enqueue(t.Context(), "q", chat.QueueEntry{Message: &chat.Message{ID: "1"}, EnqueuedAt: now, ExpiresAt: now.Add(time.Minute)}, 10); err != nil {
+		t.Fatal(err)
+	}
+	cut.Store(true)
+	e, err := store.Dequeue(t.Context(), "q")
+	if cut.Load() {
+		t.Fatal("the connection did not break")
+	}
+	if e != nil || err == nil {
+		t.Errorf("Dequeue = %v, %v; want an error", e, err)
+	}
+	if n, err := store.QueueDepth(t.Context(), "q"); err != nil || n != 1 {
+		t.Errorf("QueueDepth = %d, %v; want 1", n, err)
+	}
+}
+
+// rowConn is a connection that breaks, once cut is set, after the row that a
+// DELETE returns and before the rest of the answer.
+type rowConn struct {
+	net.Conn
+	cut    *atomic.Bool
+	broken bool
+}
+
+func (c *rowConn) Read(b []byte) (int, error) {
+	if c.broken {
+		c.Close()
+		return 0, io.EOF
+	}
+	n, err := c.Conn.Read(b)
+	if end := bytes.Index(b[:n], []byte("C\x00\x00\x00\rDELETE 1")); end > 0 && c.cut.CompareAndSwap(true, false) {
+		c.broken = true
+		return end, nil
+	}
+	return n, err
 }
 
 // cutConn is a connection that counts cut down with each answer, and loses the

@@ -21,9 +21,14 @@ const (
 	// mediaGroupSettle, then delivers them as one message.
 	mediaGroupSettle   = time.Second
 	mediaGroupTTL      = 30 * time.Second
-	mediaGroupLockTTL  = 5 * time.Second
 	mediaGroupLockWait = 50 * time.Millisecond
+	mediaGroupRetry    = 200 * time.Millisecond
 	maxMediaGroup      = 10
+
+	// mediaGroupLockTTL is longer than the Chat may take to record a message.
+	// Were the lock to lapse meanwhile, an item added then would be deleted
+	// with those delivered.
+	mediaGroupLockTTL = 20 * time.Second
 
 	// dispatchTimeout is how long an update waits for the state store. The
 	// poller waits with it, and has no deadline of its own.
@@ -317,7 +322,7 @@ type mediaGroupEntry struct {
 // item. An error means that the item was not added.
 func (a *Adapter) collectMediaGroup(ctx context.Context, host chat.Host, m *Message, threadID string) error {
 	key := "telegram:incoming-media-group:" + threadID + ":" + m.MediaGroupID
-	err := a.withMediaGroup(ctx, host, key, func(entries []mediaGroupEntry) error {
+	add := func(entries []mediaGroupEntry) error {
 		entries = slices.DeleteFunc(entries, func(e mediaGroupEntry) bool { return e.Message.MessageID == m.MessageID })
 		entries = append(entries, mediaGroupEntry{Message: m, ReceivedAt: a.now().UnixMilli()})
 		data, err := json.Marshal(entries[max(0, len(entries)-maxMediaGroup):])
@@ -325,7 +330,16 @@ func (a *Adapter) collectMediaGroup(ctx context.Context, host chat.Host, m *Mess
 			return err
 		}
 		return host.State().Set(ctx, key, data, mediaGroupTTL)
-	})
+	}
+	err := a.withMediaGroup(ctx, host, key, add)
+	// Try again before Telegram does: by then the album may have settled, and
+	// this item would be a message of its own.
+	for range 2 {
+		if err == nil || a.sleep(ctx, mediaGroupRetry) != nil {
+			break
+		}
+		err = a.withMediaGroup(ctx, host, key, add)
+	}
 	if err != nil {
 		return fmt.Errorf("telegram: adding message %d to its album: %w", m.MessageID, err)
 	}
