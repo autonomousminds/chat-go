@@ -480,7 +480,7 @@ func TestTheConfiguredRefreshTokenReplacesARefusedOne(t *testing.T) {
 	b.api.deadRefresh = "revoked"
 	seed := sha256.Sum256([]byte("configured"))
 	saved := mustJSON(map[string]any{"accessToken": "stale", "expiresAt": 0, "refreshToken": "revoked", "seed": hex.EncodeToString(seed[:])})
-	if err := b.chat.State().Set(t.Context(), "twitch:oauth:client:999", json.RawMessage(saved), 0); err != nil {
+	if err := b.adapter.host.State().Set(t.Context(), "twitch:oauth:client:999", json.RawMessage(saved), 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), "twitch:whisper:5678", chat.Text("hi")); err != nil {
