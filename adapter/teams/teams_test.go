@@ -597,8 +597,8 @@ func TestStreamSaysWhatWasDelivered(t *testing.T) {
 		finalFail bool
 		want      string
 	}{
-		{"producer fails", false, "Half an answer"},
-		{"final message fails", true, "Half an "},
+		{"producer fails", false, "Half an 👋 answer"},
+		{"final message fails", true, "Half an 👋 "},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			b := newTestBot(t, Config{})
@@ -611,7 +611,7 @@ func TestStreamSaysWhatWasDelivered(t *testing.T) {
 				return false
 			}
 			chunks := func(yield func(chat.StreamChunk, error) bool) {
-				for c, err := range textEvery(clock, 100*time.Millisecond, "Half an ", "answer") {
+				for c, err := range textEvery(clock, 100*time.Millisecond, "Half an {{emoji:wave}} ", "answer") {
 					yield(c, err)
 				}
 				yield(chat.StreamChunk{}, errors.New("model overloaded"))

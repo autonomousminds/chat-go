@@ -59,10 +59,11 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	defer cancel()
 	sent, err := s.finish(ctx, threadID, opts)
 	if sent != nil {
-		sent.Delivered = s.text.String()
+		delivered := s.text.String()
 		if err != nil {
-			sent.Delivered = s.sent // the last update is what the user sees
+			delivered = s.sent // the last update is what the user sees
 		}
+		sent.Delivered = unicodeEmoji(delivered, a.emoji)
 	}
 	return sent, errors.Join(streamErr, err)
 }
