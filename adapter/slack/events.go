@@ -44,7 +44,9 @@ type event struct {
 	ReplyCount  int    `json:"reply_count"`
 	LatestReply string `json:"latest_reply"`
 
-	// message_changed and message_deleted
+	// message_changed and message_deleted. Hidden marks an update Slack
+	// does not show as an edit.
+	Hidden          bool   `json:"hidden"`
 	Message         *event `json:"message"`
 	PreviousMessage *event `json:"previous_message"`
 	DeletedTS       string `json:"deleted_ts"`
@@ -71,15 +73,49 @@ type event struct {
 		} `json:"context"`
 	} `json:"assistant_thread"`
 
-	// app_home_opened
-	Tab string `json:"tab"`
+	// app_home_opened and app_context_changed
+	Tab     string          `json:"tab"`
+	Context json.RawMessage `json:"context"` // see contextEntities
+
+	// member_joined_channel
+	Inviter string `json:"inviter"`
 
 	// agent_session_stopped and agent_session_title_changed
 	StreamingMessageTS []string `json:"streaming_message_ts"`
 	Title              string   `json:"title"`
 	PreviousTitle      string   `json:"previous_title"`
 
-	raw json.RawMessage
+	raw json.RawMessage // the event as Slack sent it
+}
+
+// UnmarshalJSON implements json.Unmarshaler. It keeps the event's JSON, which
+// becomes the Raw of what the event turns into.
+func (ev *event) UnmarshalJSON(data []byte) error {
+	type fields event
+	if err := json.Unmarshal(data, (*fields)(ev)); err != nil {
+		return err
+	}
+	ev.raw = slices.Clone(data)
+	return nil
+}
+
+// isEdit reports whether a message_changed event is someone editing the
+// message. Slack also sends one when it unfurls a link, detects the
+// language, or updates the thread a message starts; then neither the text nor
+// the time of the last edit differs.
+func (ev *event) isEdit() bool {
+	before, after := ev.PreviousMessage, ev.Message
+	if before == nil {
+		return !ev.Hidden
+	}
+	return after.Text != before.Text || after.editedTS() != before.editedTS()
+}
+
+func (ev *event) editedTS() string {
+	if ev.Edited == nil {
+		return ""
+	}
+	return ev.Edited.TS
 }
 
 type file struct {
@@ -93,7 +129,7 @@ type file struct {
 }
 
 // dispatchEvent hands an event to the Chat. Work that needs the Web API
-// runs in the background.
+// runs in the background. handlesEvent lists the types it knows.
 func (a *Adapter) dispatchEvent(ctx context.Context, host chat.Host, ev *event) {
 	switch ev.Type {
 	case "message", "app_mention":
@@ -112,8 +148,36 @@ func (a *Adapter) dispatchEvent(ctx context.Context, host chat.Host, ev *event) 
 			})
 		}
 	case "app_home_opened":
-		host.ProcessEvent(ctx, &chat.AppHomeOpenedEvent{Adapter: a, ChannelID: ev.Channel, UserID: ev.User, Tab: ev.Tab})
+		if ev.Tab == "home" || a.cfg.AgentView {
+			host.ProcessEvent(ctx, &chat.AppHomeOpenedEvent{
+				Adapter: a, ChannelID: ev.Channel, UserID: ev.User, Tab: ev.Tab, Entities: contextEntities(ev.Context),
+			})
+		}
+	case "app_context_changed":
+		host.ProcessEvent(ctx, &chat.AppContextChangedEvent{
+			Adapter: a, ChannelID: ev.Channel, UserID: ev.User, Entities: contextEntities(ev.Context), Raw: ev.raw,
+		})
+	case "member_joined_channel":
+		host.ProcessEvent(ctx, &chat.MemberJoinedChannelEvent{
+			Adapter: a, ChannelID: "slack:" + ev.Channel, UserID: ev.User, InviterID: ev.Inviter,
+		})
 	}
+}
+
+// handlesEvent reports whether dispatchEvent does anything with events of
+// type typ. The others are not decoded, as Slack gives some of them other
+// kinds of value under the same names.
+func handlesEvent(typ string) bool {
+	switch typ {
+	case "message", "app_mention",
+		"reaction_added", "reaction_removed",
+		"assistant_thread_started", "assistant_thread_context_changed",
+		"agent_session_stopped", "agent_session_title_changed",
+		"app_home_opened", "app_context_changed",
+		"member_joined_channel":
+		return true
+	}
+	return false
 }
 
 // ignoredSubtypes are message subtypes that carry no content: joins,
@@ -161,7 +225,7 @@ func (a *Adapter) messageEvent(ctx context.Context, host chat.Host, ev *event) {
 
 func (a *Adapter) messageChanged(ctx context.Context, host chat.Host, ev *event) {
 	inner := ev.Message
-	if inner == nil || ev.Channel == "" || inner.Subtype == "tombstone" {
+	if inner == nil || ev.Channel == "" || inner.Subtype == "tombstone" || !ev.isEdit() {
 		return
 	}
 	inner.Channel = firstNonEmpty(inner.Channel, ev.Channel)
@@ -177,7 +241,10 @@ func (a *Adapter) messageChanged(ctx context.Context, host chat.Host, ev *event)
 		var previous *chat.Message
 		if p := ev.PreviousMessage; p != nil {
 			p.Channel = firstNonEmpty(p.Channel, ev.Channel)
-			previous = a.messageFromEvent(ctx, p, threadID, nil)
+			p.TeamID = firstNonEmpty(p.TeamID, ev.TeamID)
+			if previous, err = a.parseMessage(ctx, host, p, threadID); err != nil {
+				return err
+			}
 		}
 		host.ProcessMessageUpdated(ctx, a, threadID, m, previous)
 		return nil
@@ -376,18 +443,34 @@ func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID stri
 // that could be decided. Slack fires app_mention even for the bot's ID
 // inside code, so the decision reads the text: a mention outside code
 // counts, one inside code does not.
+//
+// An app_mention that does not name the ID the adapter knows is about
+// another ID of the bot's, as an Enterprise Grid organisation has, so there
+// any mention counts.
 func mentionsBot(ev *event, botUserID string) (mentioned, checked bool) {
-	text := mention.MaskCode(ev.Text, " ")
-	if botUserID == "" {
-		if ev.Type != "app_mention" {
-			return false, false
-		}
-		return anyUserMention.MatchString(text), true
+	shown := mentionedUsers(mention.MaskCode(ev.Text, " "))
+	isBot := func(id string) bool { return strings.EqualFold(id, botUserID) }
+	switch {
+	case botUserID == "" && ev.Type != "app_mention":
+		return false, false
+	case botUserID != "" && slices.ContainsFunc(shown, isBot):
+		return true, true
+	case ev.Type == "app_mention" && !slices.ContainsFunc(mentionedUsers(ev.Text), isBot):
+		return len(shown) > 0, true
 	}
-	return strings.Contains(text, "<@"+botUserID+">") || strings.Contains(text, "<@"+botUserID+"|"), true
+	return false, true
 }
 
-var anyUserMention = regexp.MustCompile(`<@[UW][A-Z0-9]+(?:\|[^>]*)?>`)
+// mentionedUsers returns the user IDs mentioned in mrkdwn text.
+func mentionedUsers(text string) []string {
+	var ids []string
+	for _, m := range userMention.FindAllStringSubmatch(text, -1) {
+		ids = append(ids, m[1])
+	}
+	return ids
+}
+
+var userMention = regexp.MustCompile(`<@!?([A-Za-z0-9_]+)(?:\|[^<>]*)?>`)
 
 // attachment describes a file shared in a message. Fetch downloads it with
 // the token of the workspace the message came from.
@@ -413,22 +496,55 @@ func (a *Adapter) attachment(ctx context.Context, f file, teamID string) chat.At
 	}
 	if w, ok := workspaceFrom(ctx); ok && w.enterpriseID != "" {
 		meta["enterpriseId"] = w.enterpriseID
+		if w.enterprise {
+			meta["isEnterpriseInstall"] = "true"
+		}
 	}
 	att.FetchMetadata = nilIfEmpty(meta)
 	if f.URLPrivate != "" {
 		token, hasToken := TokenFrom(ctx)
-		att.Fetch = func(fetchCtx context.Context) (io.ReadCloser, error) {
+		att.Fetch = a.fetcher(f.URLPrivate, func(ctx context.Context) (context.Context, error) {
 			if hasToken {
-				fetchCtx = WithToken(fetchCtx, token)
+				ctx = WithToken(ctx, token)
 			}
-			data, err := a.client.fetchFile(fetchCtx, f.URLPrivate)
-			if err != nil {
-				return nil, err
-			}
-			return io.NopCloser(bytes.NewReader(data)), nil
-		}
+			return ctx, nil
+		})
 	}
 	return att
+}
+
+// RehydrateAttachment implements chat.AttachmentRehydrater: it restores
+// Fetch from the file's URL and workspace.
+func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
+	meta := att.FetchMetadata
+	fileURL := firstNonEmpty(meta["url"], att.URL)
+	if fileURL == "" {
+		return att
+	}
+	enterprise := meta["isEnterpriseInstall"] == "true"
+	att.Fetch = a.fetcher(fileURL, func(ctx context.Context) (context.Context, error) {
+		if meta["teamId"] == "" && !enterprise {
+			return ctx, nil
+		}
+		return a.forInstallation(ctx, meta["teamId"], meta["enterpriseId"], enterprise)
+	})
+	return att
+}
+
+// fetcher returns an Attachment.Fetch that downloads fileURL with the token
+// of the context authorize returns.
+func (a *Adapter) fetcher(fileURL string, authorize func(context.Context) (context.Context, error)) func(context.Context) (io.ReadCloser, error) {
+	return func(ctx context.Context) (io.ReadCloser, error) {
+		ctx, err := authorize(ctx)
+		if err != nil {
+			return nil, err
+		}
+		data, err := a.client.fetchFile(ctx, fileURL)
+		if err != nil {
+			return nil, err
+		}
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
 }
 
 var linkPattern = regexp.MustCompile(`<(https?://[^|>]+)(?:\|[^>]*)?>`)

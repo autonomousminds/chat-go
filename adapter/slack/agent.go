@@ -2,6 +2,8 @@ package slack
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"unicode/utf8"
 
@@ -58,17 +60,58 @@ func (a *Adapter) sessionStopped(ctx context.Context, host chat.Host, ev *event)
 		return nil
 	}
 	threadID := ThreadID{Channel: ev.Channel, ThreadTS: ev.ThreadTS}.String()
-	if err := host.AbortTurn(ctx, threadID); err != nil {
-		return err
-	}
-	if err := a.SetSessionStatus(ctx, threadID, chat.SessionActive, ""); err != nil {
-		return err
-	}
+	// The handlers hear of the stop whatever else fails.
+	err := errors.Join(
+		host.AbortTurn(ctx, threadID),
+		a.SetSessionStatus(ctx, threadID, chat.SessionActive, ""),
+	)
 	host.ProcessEvent(ctx, &chat.AgentSessionStoppedEvent{
 		Adapter: a, ThreadID: threadID, ChannelID: ev.Channel, ThreadTS: ev.ThreadTS,
 		UserID: ev.User, StreamingMessageTS: ev.StreamingMessageTS,
 	})
-	return nil
+	return err
+}
+
+// contextEntities reads a context object, which says what the user is
+// looking at, most relevant first. An entity this package does not know, or
+// that is malformed, has kind "unknown".
+func contextEntities(raw json.RawMessage) []chat.AppContextEntity {
+	var c struct {
+		Entities []struct {
+			Type         string          `json:"type"`
+			Value        json.RawMessage `json:"value"`
+			TeamID       string          `json:"team_id"`
+			EnterpriseID string          `json:"enterprise_id"`
+		} `json:"entities"`
+	}
+	if json.Unmarshal(raw, &c) != nil {
+		return nil
+	}
+	entities := make([]chat.AppContextEntity, len(c.Entities))
+	for i, in := range c.Entities {
+		e := chat.AppContextEntity{TeamID: in.TeamID, EnterpriseID: in.EnterpriseID}
+		var id string
+		isID := json.Unmarshal(in.Value, &id) == nil
+		var message struct {
+			TS      string `json:"message_ts"`
+			Channel string `json:"channel_id"`
+		}
+		switch {
+		case in.Type == "slack#/types/channel_id" && isID:
+			e.Kind, e.ChannelID = "channel", id
+		case in.Type == "slack#/types/canvas_id" && isID:
+			e.Kind, e.CanvasID = "canvas", id
+		case in.Type == "slack#/types/list_id" && isID:
+			e.Kind, e.ListID = "list", id
+		case in.Type == "slack#/types/message_context" &&
+			json.Unmarshal(in.Value, &message) == nil && message.TS != "" && message.Channel != "":
+			e.Kind, e.MessageTS, e.ChannelID = "message", message.TS, message.Channel
+		default:
+			e.Kind, e.Type, e.Value = "unknown", in.Type, in.Value
+		}
+		entities[i] = e
+	}
+	return entities
 }
 
 // sessionThread returns the thread of a top-level DM under agent view. It

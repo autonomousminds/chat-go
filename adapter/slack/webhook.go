@@ -54,6 +54,11 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid form", http.StatusBadRequest)
 			return
 		}
+		if form.Get("ssl_check") == "1" {
+			// Slack checking the certificate of a slash command's URL.
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if form.Has("command") && !form.Has("payload") {
 			a.serveSlashCommand(ctx, w, host, form)
 			return
@@ -74,6 +79,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	env.raw = body
 	retry, _ := strconv.Atoi(r.Header.Get("X-Slack-Retry-Num"))
 	if err := a.serveEvent(ctx, host, &env, retry); err != nil {
 		host.Logger().ErrorContext(ctx, "slack: handling event", "event", env.EventID, "error", err)
@@ -137,14 +143,34 @@ type eventEnvelope struct {
 		EnterpriseID        string `json:"enterprise_id"`
 		IsEnterpriseInstall bool   `json:"is_enterprise_install"`
 	} `json:"authorizations"`
+
+	raw json.RawMessage // the whole request
+}
+
+// installation returns the workspace the event is for, which in a shared
+// channel is not the one it happened in.
+func (env *eventEnvelope) installation() (teamID, enterpriseID string, enterprise bool) {
+	if len(env.Authorizations) == 0 {
+		return env.TeamID, env.EnterpriseID, env.IsEnterpriseInstall
+	}
+	auth := env.Authorizations[0]
+	return firstNonEmpty(auth.TeamID, env.TeamID), firstNonEmpty(auth.EnterpriseID, env.EnterpriseID), auth.IsEnterpriseInstall
 }
 
 // serveEvent finds the event's workspace, drops redeliveries of events
 // already dispatched, and dispatches the event.
 func (a *Adapter) serveEvent(ctx context.Context, host chat.Host, env *eventEnvelope, retry int) error {
-	dedupeKey := "slack:event-delivered:" + env.EventID
+	var kind struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(env.Event, &kind); err != nil {
+		return fmt.Errorf("slack: decoding event: %w", err)
+	}
+	if kind.Type != "app_uninstalled" && kind.Type != "user_change" && !handlesEvent(kind.Type) {
+		return nil
+	}
 	if retry > 0 && env.EventID != "" {
-		seen, err := host.State().Get(ctx, dedupeKey)
+		seen, err := host.State().Get(ctx, deliveredKey(env.EventID))
 		if err != nil {
 			return err
 		}
@@ -152,16 +178,14 @@ func (a *Adapter) serveEvent(ctx context.Context, host chat.Host, env *eventEnve
 			return nil
 		}
 	}
-	teamID, enterpriseID, enterprise := env.TeamID, env.EnterpriseID, env.IsEnterpriseInstall
-	if len(env.Authorizations) > 0 {
-		auth := env.Authorizations[0]
-		enterprise = auth.IsEnterpriseInstall
-		if auth.TeamID != "" {
-			teamID = auth.TeamID
+	teamID, enterpriseID, enterprise := env.installation()
+	if kind.Type == "app_uninstalled" {
+		// The installation may be gone already, so do not look for it.
+		if err := a.markDelivered(ctx, host, env); err != nil {
+			return err
 		}
-		if auth.EnterpriseID != "" {
-			enterpriseID = auth.EnterpriseID
-		}
+		a.uninstalled(ctx, host, env)
+		return nil
 	}
 	ctx, ok, err := a.resolveWorkspace(ctx, teamID, enterpriseID, enterprise)
 	if err != nil {
@@ -171,22 +195,33 @@ func (a *Adapter) serveEvent(ctx context.Context, host chat.Host, env *eventEnve
 		host.Logger().WarnContext(ctx, "slack: no installation for event", "team", teamID, "enterprise", enterpriseID)
 		return nil
 	}
+	if kind.Type == "user_change" {
+		return a.userChanged(ctx, host, env.Event)
+	}
 	var ev event
 	if err := json.Unmarshal(env.Event, &ev); err != nil {
 		return fmt.Errorf("slack: decoding event: %w", err)
 	}
-	ev.raw = env.Event
 	if ev.TeamID == "" && ev.Team == "" {
 		ev.TeamID = env.TeamID
 	}
-	if env.EventID != "" {
-		if err := host.State().Set(ctx, dedupeKey, json.RawMessage("true"), eventDedupeTTL); err != nil {
-			return err
-		}
+	if err := a.markDelivered(ctx, host, env); err != nil {
+		return err
 	}
 	a.dispatchEvent(ctx, host, &ev)
 	return nil
 }
+
+// markDelivered records that an event is about to be dispatched, so that
+// serveEvent drops its redeliveries.
+func (a *Adapter) markDelivered(ctx context.Context, host chat.Host, env *eventEnvelope) error {
+	if env.EventID == "" {
+		return nil
+	}
+	return host.State().Set(ctx, deliveredKey(env.EventID), json.RawMessage("true"), eventDedupeTTL)
+}
+
+func deliveredKey(eventID string) string { return "slack:event-delivered:" + eventID }
 
 // serveSlashCommand handles a slash command request.
 func (a *Adapter) serveSlashCommand(ctx context.Context, w http.ResponseWriter, host chat.Host, form url.Values) {

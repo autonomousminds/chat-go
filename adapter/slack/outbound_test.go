@@ -222,17 +222,6 @@ func TestForWorkspaceScopesCallsAndCaches(t *testing.T) {
 	}
 }
 
-// installations is an InstallationStore over a map of team IDs.
-type installations map[string]Installation
-
-func (m installations) Installation(_ context.Context, id string, _ bool) (*Installation, error) {
-	inst, ok := m[id]
-	if !ok {
-		return nil, nil
-	}
-	return &inst, nil
-}
-
 func TestNativeBlocksAreSentAsTheyAre(t *testing.T) {
 	b := newTestBot(t, Config{})
 	blocks := []Block{{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": "raw *blocks*"}}}
@@ -304,4 +293,109 @@ func TestFetchUserHasTimeZone(t *testing.T) {
 	if u.TimeZone != "Europe/Berlin" || u.FullName != "Alice A" {
 		t.Errorf("user = %+v", u)
 	}
+}
+
+func TestSplitMarkdownFencesAndTables(t *testing.T) {
+	row := "| 1 | 2 |\n"
+	tests := []struct {
+		name  string
+		md    string
+		start string // of every piece but the first
+		end   string // of every piece but the last
+	}{
+		{"four-backtick fence around a shorter one", "````md\n```\n" + strings.Repeat("x\n", 100) + "```\n````", "````md\n", "\n````"},
+		{"tilde fence", "~~~go\n" + strings.Repeat("x\n", 100) + "~~~", "~~~go\n", "\n~~~"},
+		{"code span on a line", "```x```\n" + strings.Repeat("word\n", 40), "word", "word"},
+		{"table", "| a | b |\n|---|---|\n" + strings.Repeat(row, 20), "| a | b |\n|---|---|\n| 1", "| 2 |"},
+		{"opening line longer than a piece", "```" + strings.Repeat("i", 150) + "\n" + strings.Repeat("x\n", 60) + "```", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pieces := splitMarkdown(tt.md, 100)
+			if len(pieces) < 2 || len(pieces) > 10 {
+				t.Fatalf("got %d pieces: %q", len(pieces), pieces)
+			}
+			for i, p := range pieces {
+				if utf16.Len(p) > 100 {
+					t.Errorf("piece %d has %d characters", i, utf16.Len(p))
+				}
+				if i > 0 && !strings.HasPrefix(p, tt.start) {
+					t.Errorf("piece %d starts %q, want %q", i, p, tt.start)
+				}
+				if i < len(pieces)-1 && !strings.HasSuffix(p, tt.end) {
+					t.Errorf("piece %d ends %q, want %q", i, p, tt.end)
+				}
+			}
+		})
+	}
+}
+
+func TestScheduleMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	now := time.Unix(1_700_000_000, 0)
+	b.adapter.now = func() time.Time { return now }
+	if _, err := b.adapter.ScheduleMessage(t.Context(), "slack:C1:", chat.Text("hi"), now.Add(900*time.Millisecond)); err == nil {
+		t.Error("scheduled a message for the current second")
+	}
+	if _, err := b.adapter.ScheduleMessage(t.Context(), "slack:C1:", chat.PostableMessage{Markdown: strings.Repeat("x", maxMarkdownText+1)}, now.Add(time.Hour)); !errors.Is(err, ErrTooLong) {
+		t.Errorf("a long message: err = %v, want ErrTooLong", err)
+	}
+	if _, err := b.adapter.ScheduleMessage(t.Context(), "slack:C1:", chat.Text("hi"), now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	calls := b.api.callsTo("chat.scheduleMessage")
+	if len(calls) != 1 || calls[0].Args.Get("unfurl_links") != "false" || calls[0].Args.Get("unfurl_media") != "false" {
+		t.Errorf("scheduleMessage calls = %v, want one that does not unfurl", calls)
+	}
+}
+
+func TestChannelMessageWithFilesOfUnknownTS(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.adapter.client.shareWaits = nil
+	b.api.respond("files.getUploadURLExternal", func(url.Values) any {
+		return map[string]any{"ok": true, "upload_url": b.api.srv.URL + "/upload/F1", "file_id": "F1"}
+	})
+	sent, err := b.adapter.PostChannelMessage(t.Context(), "slack:C1", chat.PostableMessage{Files: []chat.FileUpload{{Filename: "a", Data: []byte("a")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent.ID != "file-F1" || sent.ThreadID != "slack:C1:" {
+		t.Errorf("sent = %+v, want the channel as its thread", sent)
+	}
+}
+
+func TestBrokenEphemeralIDsAreErrors(t *testing.T) {
+	b := newTestBot(t, Config{})
+	for _, id := range []string{"ephemeral:1.1", "ephemeral:1.1:!", "ephemeral:1.1:e30="} {
+		if _, err := b.adapter.EditMessage(t.Context(), "slack:C1:1.0", id, chat.Text("x")); err == nil {
+			t.Errorf("EditMessage(%q) succeeded", id)
+		}
+		if err := b.adapter.DeleteMessage(t.Context(), "slack:C1:1.0", id); err == nil {
+			t.Errorf("DeleteMessage(%q) succeeded", id)
+		}
+	}
+	if n := len(b.api.callsTo("chat.update")) + len(b.api.callsTo("chat.delete")); n != 0 {
+		t.Errorf("%d calls to Slack with a broken ID", n)
+	}
+}
+
+func TestSuggestedPromptsForAConversation(t *testing.T) {
+	b := newTestBot(t, Config{AgentView: true})
+	if err := b.adapter.SetSuggestedPrompts(t.Context(), "slack:D1:", "", []SuggestedPrompt{{Title: "a", Message: "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	if args := b.api.callsTo("assistant.threads.setSuggestedPrompts")[0].Args; args.Has("thread_ts") {
+		t.Errorf("args = %v, want no thread_ts", args)
+	}
+}
+
+// installations is an InstallationStore over a map of team IDs.
+type installations map[string]Installation
+
+func (m installations) Installation(_ context.Context, id string, _ bool) (*Installation, error) {
+	inst, ok := m[id]
+	if !ok {
+		return nil, nil
+	}
+	return &inst, nil
 }

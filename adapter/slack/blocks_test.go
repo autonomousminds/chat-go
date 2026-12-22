@@ -2,6 +2,8 @@ package slack
 
 import (
 	"encoding/json"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -216,6 +218,69 @@ func TestCardToBlocksRejectsTooManyVisibleUsers(t *testing.T) {
 	el := blocks[0]["elements"].([]any)[0].(Block)
 	if got, _ := json.Marshal(el["visible_to_user_ids"]); string(got) != `["U1","U2"]` {
 		t.Errorf("visible_to_user_ids = %s", got)
+	}
+}
+
+func TestCardToBlocksSplitsWhatIsTooMuchForABlock(t *testing.T) {
+	fields := make(card.Fields, 23)
+	buttons := make(card.Actions, 26)
+	for i := range fields {
+		fields[i] = card.Field{Label: "L", Value: "v"}
+	}
+	for i := range buttons {
+		buttons[i] = card.Button{ID: "b" + strconv.Itoa(i), Label: "B"}
+	}
+	blocks, err := CardToBlocks(&card.Card{Children: []card.Child{fields, buttons}}, emoji())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sizes []int
+	for _, b := range blocks {
+		if f, ok := b["fields"].([]any); ok {
+			sizes = append(sizes, len(f))
+		}
+		if e, ok := b["elements"].([]any); ok {
+			sizes = append(sizes, len(e))
+		}
+	}
+	if want := []int{10, 10, 3, 25, 1}; !slices.Equal(sizes, want) {
+		t.Errorf("block sizes = %v, want %v", sizes, want)
+	}
+}
+
+func TestCardToBlocksLeavesOutEmptyBlocks(t *testing.T) {
+	c := card.Card{Children: []card.Child{card.Text{}, card.Text{Content: " \n", Style: card.Bold}, card.Actions{}, card.Fields{}, card.Text{Content: "x"}}}
+	if got, want := blocksJSON(t, &c), `[{"text":{"text":"x","type":"mrkdwn"},"type":"section"}]`; got != want {
+		t.Errorf("blocks = %s, want %s", got, want)
+	}
+}
+
+func TestBoldInsideBoldIsNotMarkedTwice(t *testing.T) {
+	c := card.Card{Children: []card.Child{card.Text{Content: "a **b**", Style: card.Bold}, card.Fields{{Label: "**L**", Value: "**v**"}}}}
+	want := `[{"text":{"text":"*a b*","type":"mrkdwn"},"type":"section"},{"fields":[{"text":"*L*\n*v*","type":"mrkdwn"}],"type":"section"}]`
+	if got := blocksJSON(t, &c); got != want {
+		t.Errorf("blocks = %s, want %s", got, want)
+	}
+}
+
+func TestOptions(t *testing.T) {
+	long := card.Option{Label: strings.Repeat("é", 80), Value: "v", Description: strings.Repeat("d", 80)}
+	for _, action := range []card.Action{
+		card.Select{ID: "a", Options: []card.Option{long}},
+		card.RadioSelect{ID: "a", Options: []card.Option{long}},
+		card.MultiSelect{ID: "a", Options: []card.Option{long}},
+		card.Checkboxes{ID: "a", Options: []card.Option{long}},
+	} {
+		got := blocksJSON(t, &card.Card{Children: []card.Child{card.Actions{action}}})
+		if !strings.Contains(got, `"`+strings.Repeat("é", 74)+`…"`) || !strings.Contains(got, `"`+strings.Repeat("d", 74)+`…"`) {
+			t.Errorf("%T: texts not cut to 75 characters: %s", action, got)
+		}
+	}
+	many := make([]card.Option, 101)
+	for _, action := range []card.Action{card.Select{ID: "a", Options: many}, card.MultiSelect{ID: "a", Options: many}} {
+		if _, err := CardToBlocks(&card.Card{Children: []card.Child{card.Actions{action}}}, emoji()); err == nil {
+			t.Errorf("%T: no error for 101 options", action)
+		}
 	}
 }
 

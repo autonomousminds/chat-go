@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -55,7 +56,7 @@ func (a *Adapter) lookupUser(ctx context.Context, host chat.Host, userID string)
 }
 
 func (a *Adapter) loadUser(ctx context.Context, host chat.Host, userID string) (*cachedUser, error) {
-	key := "slack:user:" + cacheScope(ctx) + userID
+	key := userKey(ctx, userID)
 	if raw, err := host.State().Get(ctx, key); err != nil {
 		return nil, err
 	} else if raw != nil {
@@ -112,6 +113,24 @@ func (a *Adapter) loadUser(ctx context.Context, host chat.Host, userID string) (
 		return nil, err
 	}
 	return u, nil
+}
+
+// userChanged forgets the cached profile of a user who changed it.
+func (a *Adapter) userChanged(ctx context.Context, host chat.Host, raw json.RawMessage) error {
+	var ev struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return fmt.Errorf("slack: decoding user_change: %w", err)
+	}
+	return host.State().Delete(ctx, userKey(ctx, ev.User.ID))
+}
+
+// userKey is the state key of a user's cached profile.
+func userKey(ctx context.Context, userID string) string {
+	return "slack:user:" + cacheScope(ctx) + userID
 }
 
 // nameUserMentions labels each bare user mention in mrkdwn text with the

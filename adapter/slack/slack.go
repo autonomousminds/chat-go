@@ -133,19 +133,20 @@ type Adapter struct {
 }
 
 var (
-	_ chat.Adapter         = (*Adapter)(nil)
-	_ chat.Streamer        = (*Adapter)(nil)
-	_ chat.DMOpener        = (*Adapter)(nil)
-	_ chat.DMChecker       = (*Adapter)(nil)
-	_ chat.EphemeralPoster = (*Adapter)(nil)
-	_ chat.Scheduler       = (*Adapter)(nil)
-	_ chat.ModalOpener     = (*Adapter)(nil)
-	_ chat.UserFetcher     = (*Adapter)(nil)
-	_ chat.MessageFetcher  = (*Adapter)(nil)
-	_ chat.ChannelPoster   = (*Adapter)(nil)
-	_ chat.ChannelFetcher  = (*Adapter)(nil)
-	_ chat.ThreadLister    = (*Adapter)(nil)
-	_ chat.Mentioner       = (*Adapter)(nil)
+	_ chat.Adapter              = (*Adapter)(nil)
+	_ chat.Streamer             = (*Adapter)(nil)
+	_ chat.DMOpener             = (*Adapter)(nil)
+	_ chat.DMChecker            = (*Adapter)(nil)
+	_ chat.EphemeralPoster      = (*Adapter)(nil)
+	_ chat.Scheduler            = (*Adapter)(nil)
+	_ chat.ModalOpener          = (*Adapter)(nil)
+	_ chat.UserFetcher          = (*Adapter)(nil)
+	_ chat.MessageFetcher       = (*Adapter)(nil)
+	_ chat.ChannelPoster        = (*Adapter)(nil)
+	_ chat.ChannelFetcher       = (*Adapter)(nil)
+	_ chat.ThreadLister         = (*Adapter)(nil)
+	_ chat.Mentioner            = (*Adapter)(nil)
+	_ chat.AttachmentRehydrater = (*Adapter)(nil)
 )
 
 // New returns a Slack adapter.
