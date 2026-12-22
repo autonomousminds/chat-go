@@ -334,10 +334,10 @@ func (c *Chat) requeue(ctx context.Context, lockKey string, messages []*Message)
 	now := time.Now()
 	// A message that is asking for the lock came in later, though perhaps
 	// before now. By this time the next holder tells which goes first.
-	came := now.Add(-min(5*time.Second, c.cfg.Concurrency.QueueEntryTTL/2))
+	came := now.Add(-5 * time.Second)
 	entries := make([]QueueEntry, len(messages))
 	for i, m := range messages {
-		entries[i] = QueueEntry{Message: m, EnqueuedAt: came, ExpiresAt: now.Add(c.cfg.Concurrency.QueueEntryTTL + c.cfg.Concurrency.Debounce)}
+		entries[i] = QueueEntry{Message: m, EnqueuedAt: came, ExpiresAt: now.Add(c.cfg.Concurrency.queueTTL())}
 	}
 	if s, ok := c.state.(QueueRestorer); ok {
 		if err := s.RestoreQueue(ctx, lockKey, entries); err != nil {
@@ -405,13 +405,7 @@ func (c *Chat) acquireLock(ctx context.Context, a Adapter, lockKey string) (*Loc
 
 // enqueue puts m, which came in at the time at, at the end of the queue.
 func (c *Chat) enqueue(ctx context.Context, a Adapter, s Strategy, lockKey string, m *Message, at time.Time, maxSize int) error {
-	ttl := c.cfg.Concurrency.QueueEntryTTL
-	if s != Queue {
-		// The wait itself must not make a message stale. dequeueAll takes
-		// this off again for a message that had no wait.
-		ttl += c.cfg.Concurrency.Debounce
-	}
-	depth, err := c.state.Enqueue(ctx, lockKey, QueueEntry{Message: m, EnqueuedAt: at, ExpiresAt: time.Now().Add(ttl)}, maxSize)
+	depth, err := c.state.Enqueue(ctx, lockKey, QueueEntry{Message: m, EnqueuedAt: at, ExpiresAt: time.Now().Add(c.cfg.Concurrency.queueTTL())}, maxSize)
 	if err != nil {
 		return err
 	}
@@ -566,8 +560,11 @@ func (c *Chat) dequeueEntries(ctx context.Context, a Adapter, lockKey string, wa
 
 // expired reports whether e has waited too long to be handled, and logs it.
 func (c *Chat) expired(ctx context.Context, e *QueueEntry, waited bool) bool {
-	now := time.Now()
-	if !now.After(e.ExpiresAt) && (waited || now.Sub(e.EnqueuedAt) <= c.cfg.Concurrency.QueueEntryTTL) {
+	at := e.ExpiresAt
+	if !waited {
+		at = at.Add(c.cfg.Concurrency.QueueEntryTTL - c.cfg.Concurrency.queueTTL())
+	}
+	if !time.Now().After(at) {
 		return false
 	}
 	c.log.InfoContext(ctx, "chat: queued message expired", "thread", e.Message.ThreadID, "message", e.Message.ID)

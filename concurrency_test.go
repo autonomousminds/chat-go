@@ -703,6 +703,42 @@ func TestMessagesPutBackGoBeforeOneThatWaitsForTheLock(t *testing.T) {
 	})
 }
 
+// Messages that Shutdown put back have their whole time to live again.
+func TestMessagesPutBackLiveAsLongAsOthers(t *testing.T) {
+	for wait, want := range map[time.Duration][]string{
+		89 * time.Second: {"T2: two three", "T2: new"},
+		91 * time.Second: {"T2: new"},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			state := memory.New()
+			a := chattest.New("test")
+			a.TraitsValue.LockScope = chat.LockChannel
+			cfg := chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: chat.Queue}}
+			old, _ := newBotWith(t, a, cfg)
+			old.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			queue(t, state, "test:C1", "test:C1:T1", "one")
+			queue(t, state, "test:C1", "test:C1:T2", "two")
+			time.Sleep(time.Second)
+			a.Receive(t.Context(), "test:C1:T2", "three")
+			synctest.Wait()
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			old.Shutdown(ctx)
+			time.Sleep(wait)
+			next, _ := newBotWith(t, a, cfg)
+			turns := recordTurns(next)
+			a.Receive(t.Context(), "test:C1:T2", "new")
+			shutdown(t, next)
+			if got := turns.all(); !slices.Equal(got, want) {
+				t.Errorf("turns after %v = %q, want %q", wait, got, want)
+			}
+		})
+	}
+}
+
 // The handler that Shutdown stops has a message waiting behind it. Handling
 // that with a cancelled context would lose it.
 func TestShutdownLeavesTheQueueToOthers(t *testing.T) {

@@ -358,6 +358,16 @@ func (cc Concurrency) validate() error {
 	return nil
 }
 
+// queueTTL is how long a message may stay in the queue. The wait of Debounce
+// and Burst must not make it stale; a message that had no wait has only
+// QueueEntryTTL.
+func (cc Concurrency) queueTTL() time.Duration {
+	if cc.Strategy == Queue {
+		return cc.QueueEntryTTL
+	}
+	return cc.QueueEntryTTL + cc.Debounce
+}
+
 func (cc Concurrency) withDefaults() Concurrency {
 	if cc.Strategy == "" {
 		cc.Strategy = Drop
