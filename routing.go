@@ -108,12 +108,14 @@ func (c *Chat) isNewMessage(ctx context.Context, a Adapter, threadID string, m *
 //
 // A write can fail after the store has made it, when the connection drops or
 // the store answers too late. The event would then count as handled on the
-// platform's next try, so recordOnce looks whether the key is its own.
+// platform's next try, so recordOnce looks whether the key is its own. It does
+// so for a duplicate too: the store's client may have tried again by itself,
+// and found the key it had just written.
 func (c *Chat) recordOnce(ctx context.Context, key string) (bool, error) {
 	own := mustJSON(rand.Text())
 	first, err := c.state.SetIfNotExists(ctx, key, own, c.cfg.DedupeTTL)
-	if err == nil {
-		return first, nil
+	if first && err == nil {
+		return true, nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), confirmTimeout)
 	defer cancel()

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -61,6 +62,7 @@ func (q *threadQueue) handle(ctx context.Context, m *Message, d *delivery) error
 	// failed attempt and the enqueue. Take the lock again so the queue
 	// never sits unlocked with nobody to drain it.
 	if lock, err = q.c.acquireLock(ctx, q.a, q.key); err != nil || lock == nil {
+		q.watch(ctx)
 		return err
 	}
 	return q.hold(ctx, lock, q.drain)
@@ -69,8 +71,10 @@ func (q *threadQueue) handle(ctx context.Context, m *Message, d *delivery) error
 // hold does w under the lock, which is q's, and releases it. A message that
 // is queued after w has found the queue empty, but before the lock is free,
 // has nobody to handle it, so hold looks again once the lock is free. It also
-// takes the lock again for messages that w left when it lost the lock.
+// takes the lock again for messages that w left when it lost the lock. When it
+// cannot tell that the queue is empty, it leaves a watch on it.
 func (q *threadQueue) hold(ctx context.Context, lock *Lock, w work) error {
+	defer q.c.watches.hold(q.key)()
 	for {
 		left, err := q.underLock(ctx, lock, w)
 		switch {
@@ -79,6 +83,7 @@ func (q *threadQueue) hold(ctx context.Context, lock *Lock, w work) error {
 				q.c.reportError(ctx, err)
 			}
 			if lock, err = q.relock(ctx, left); lock == nil {
+				q.watch(ctx)
 				return err
 			}
 			w = func(ctx context.Context, hb *heartbeat) ([]*Message, error) {
@@ -88,9 +93,18 @@ func (q *threadQueue) hold(ctx context.Context, lock *Lock, w work) error {
 				return q.drain(ctx, hb)
 			}
 		case err != nil:
+			q.watch(ctx)
 			return err
 		default:
-			if lock, err = q.lockAgain(ctx); err != nil || lock == nil {
+			depth, err := q.depth(ctx)
+			if err == nil && depth == 0 {
+				return nil
+			}
+			if err == nil {
+				lock, err = q.c.acquireLock(ctx, q.a, q.key)
+			}
+			if err != nil || lock == nil { // or a new holder handles them
+				q.watch(ctx)
 				return err
 			}
 			w = q.drain
@@ -98,14 +112,55 @@ func (q *threadQueue) hold(ctx context.Context, lock *Lock, w work) error {
 	}
 }
 
-// lockAgain takes the lock when there are messages in the queue. It returns no
-// lock when there are none, or when a new holder handles them.
-func (q *threadQueue) lockAgain(ctx context.Context) (*Lock, error) {
-	depth, err := q.depth(ctx)
-	if err != nil || depth == 0 {
-		return nil, err
+// watchPeriod is how often a queue is looked at while messages wait in it for
+// another holder of the lock.
+const watchPeriod = 5 * time.Second
+
+// watch looks after the messages in the queue once nobody here does. The
+// holder of the lock should handle them, but it may have crashed, or the state
+// store may be down, and the platform does not send them again. The watch ends
+// when the queue is empty, when it has handled the messages itself, or when
+// they have expired. Shutdown does not wait for it.
+func (q *threadQueue) watch(ctx context.Context) {
+	q.watchUntil(context.WithoutCancel(ctx), time.Now().Add(q.ttl()))
+}
+
+func (q *threadQueue) watchUntil(ctx context.Context, end time.Time) {
+	if !q.c.watches.add(q.key, end) {
+		return
 	}
-	return q.c.acquireLock(ctx, q.a, q.key)
+	time.AfterFunc(watchPeriod, func() {
+		// Taken off before looking: a message queued after that starts a
+		// watch of its own.
+		end := q.c.watches.remove(q.key)
+		if q.c.ctx.Err() != nil || time.Now().After(end) {
+			return
+		}
+		q.c.background(ctx, func(ctx context.Context) error { return q.look(ctx, end) })
+	})
+}
+
+// look handles the messages in the queue if nobody has the lock, and otherwise
+// goes on with the watch.
+func (q *threadQueue) look(ctx context.Context, end time.Time) error {
+	if q.c.watches.held(q.key) {
+		// Even if its lock has lapsed: it may have older messages to handle.
+		q.watchUntil(context.WithoutCancel(ctx), end)
+		return nil
+	}
+	depth, err := q.c.state.QueueDepth(ctx, q.key)
+	if err == nil && depth == 0 {
+		return nil
+	}
+	var lock *Lock
+	if err == nil {
+		lock, err = q.c.state.AcquireLock(ctx, q.key, lockTTL)
+	}
+	if err != nil || lock == nil {
+		q.watchUntil(context.WithoutCancel(ctx), end)
+		return err
+	}
+	return q.hold(ctx, lock, q.drain)
 }
 
 // underLock does w and releases the lock. Messages that Shutdown kept from
@@ -222,13 +277,12 @@ func (q *threadQueue) debounce(ctx context.Context, hb *heartbeat, own *ownEntry
 
 // dispatch runs a turn for each thread that has messages in batch: the
 // thread's newest message, with its others as Skipped. Under LockChannel a
-// queue holds the messages of several threads; if one thread's turn outlives
-// the lock, dispatch returns the others' messages. When ctx ends it returns
-// all that have not had their turn.
+// queue holds the messages of several threads. When the lock is lost or ctx
+// ends, dispatch returns the messages that have not had their turn.
 func (q *threadQueue) dispatch(ctx context.Context, hb *heartbeat, batch []*Message) (left []*Message) {
 	for len(batch) > 0 {
-		if ctx.Err() != nil {
-			// A handler would fail at once, and nobody would answer.
+		if ctx.Err() != nil || hb.lost() {
+			// Without ctx a handler would fail at once, and nobody would answer.
 			return batch
 		}
 		newest := slices.IndexFunc(batch, func(m *Message) bool {
@@ -240,9 +294,6 @@ func (q *threadQueue) dispatch(ctx context.Context, hb *heartbeat, batch []*Mess
 			q.c.reportError(ctx, err)
 		}
 		batch = slices.DeleteFunc(batch, func(o *Message) bool { return o.ThreadID == m.ThreadID })
-		if hb.lost() {
-			return batch
-		}
 	}
 	return nil
 }
@@ -465,6 +516,62 @@ func (q *threadQueue) ttl() time.Duration {
 		return cc.QueueEntryTTL
 	}
 	return cc.QueueEntryTTL + cc.Debounce
+}
+
+// watches are the queues that threadQueue.watch looks after, by key.
+type watches struct {
+	mu      sync.Mutex
+	ends    map[string]time.Time // when each watch ends
+	holders map[string]int       // the calls of threadQueue.hold that are running
+}
+
+// add makes the watch on key last until end at least, and reports whether it
+// is a new one.
+func (ws *watches) add(key string, end time.Time) bool {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	old, found := ws.ends[key]
+	if ws.ends == nil {
+		ws.ends = make(map[string]time.Time)
+	}
+	if end.After(old) {
+		ws.ends[key] = end
+	}
+	return !found
+}
+
+// remove takes off the watch on key and returns when it was to end.
+func (ws *watches) remove(key string) time.Time {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	end := ws.ends[key]
+	delete(ws.ends, key)
+	return end
+}
+
+// hold marks that a holder in this process handles the queue of key, until the
+// function it returns is called.
+func (ws *watches) hold(key string) (done func()) {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	if ws.holders == nil {
+		ws.holders = make(map[string]int)
+	}
+	ws.holders[key]++
+	return func() {
+		ws.mu.Lock()
+		defer ws.mu.Unlock()
+		if ws.holders[key]--; ws.holders[key] == 0 {
+			delete(ws.holders, key)
+		}
+	}
+}
+
+// held reports whether a holder in this process handles the queue of key.
+func (ws *watches) held(key string) bool {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	return ws.holders[key] > 0
 }
 
 // ownEntry is the entry of the lock holder's own message.

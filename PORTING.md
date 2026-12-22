@@ -124,6 +124,10 @@ The core differs from the TypeScript SDK in these ways:
   before the message counts as failed. If the store queued a message but its
   answer got lost, and another handler takes the message before the second try,
   it is handled twice.
+- Messages wait in the queue for whoever has the lock. Every 5 seconds the
+  process that queued them checks that somebody has it, so they are also
+  answered when the holder crashed or the store was down for a while, unless
+  they have expired by then.
 - A message whose history cannot be recorded is still handled; the failure goes
   to `Config.OnError`.
 - A `Shutdown` that is cut short waits two seconds more for the handlers it
