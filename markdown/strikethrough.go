@@ -45,7 +45,7 @@ func (strikeDelimiters) OnMatch(int) gast.Node { return east.NewStrikethrough() 
 
 // escapedAt reports whether the byte at i is escaped by an odd number of
 // backslashes.
-func escapedAt(src []byte, i int) bool {
+func escapedAt[S string | []byte](src S, i int) bool {
 	n := 0
 	for j := i - 1; j >= 0 && src[j] == '\\'; j-- {
 		n++
