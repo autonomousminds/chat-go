@@ -405,6 +405,53 @@ func queue(t *testing.T, state chat.StateStore, lockKey, threadID, text string) 
 	}
 }
 
+// Two bots on machines whose clocks differ handle the messages of one thread.
+// What the other's clock says must not change the order.
+func TestClocksThatDifferKeepTheOrder(t *testing.T) {
+	want := map[chat.Strategy][]string{
+		chat.Queue:    {"T1: left", "T1: one", "T1: two"},
+		chat.Debounce: {"T1: left one two"},
+		chat.Burst:    {"T1: left one two"},
+	}
+	for _, strategy := range queueing {
+		for _, ahead := range []time.Duration{-3 * time.Second, 0, 3 * time.Second} {
+			t.Run(fmt.Sprintf("%s, %v ahead", strategy, ahead), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					store := memory.New()
+					other := &otherClock{StateStore: store, ahead: ahead}
+					queue(t, other, "test:C1:T1", "test:C1:T1", "left")
+					time.Sleep(time.Second)
+					state := &slowLock{StateStore: store}
+					state.after = sync.OnceFunc(func() {
+						time.Sleep(time.Millisecond)
+						queue(t, other, "test:C1:T1", "test:C1:T1", "two")
+					})
+					a := chattest.New("test")
+					bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: strategy, Debounce: time.Second}})
+					turns := recordTurns(bot)
+					a.Receive(t.Context(), "test:C1:T1", "one")
+					time.Sleep(time.Minute)
+					shutdown(t, bot)
+					if got := turns.all(); !slices.Equal(got, want[strategy]) {
+						t.Errorf("turns = %q, want %q", got, want[strategy])
+					}
+				})
+			})
+		}
+	}
+}
+
+// otherClock is a state store as a machine whose clock is ahead writes to it.
+type otherClock struct {
+	chat.StateStore
+	ahead time.Duration
+}
+
+func (s *otherClock) Enqueue(ctx context.Context, id string, e chat.QueueEntry, maxSize int) (int, error) {
+	e.EnqueuedAt, e.ExpiresAt = e.EnqueuedAt.Add(s.ahead), e.ExpiresAt.Add(s.ahead)
+	return s.StateStore.Enqueue(ctx, id, e, maxSize)
+}
+
 // A message arrives between the moment the one before it gets the lock and the
 // moment that one looks at the queue. It is the newer of the two.
 func TestMessageQueuedBehindANewHolderStaysBehind(t *testing.T) {
@@ -471,10 +518,13 @@ func TestDebounceWaitsForALostLock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := chattest.New("test")
 		store := memory.New()
-		state := &hookedDepth{StateStore: store, before: sync.OnceFunc(func() {
-			a.Receive(t.Context(), "test:C1:T1", "two")
-			time.Sleep(time.Millisecond)
-		})}
+		var due atomic.Bool
+		state := &hookedDepth{StateStore: store, before: func() {
+			if due.CompareAndSwap(true, false) {
+				a.Receive(t.Context(), "test:C1:T1", "two")
+				time.Sleep(time.Millisecond)
+			}
+		}}
 		bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: chat.Debounce, Debounce: 20 * time.Second}})
 		start := time.Now()
 		var turns callLog
@@ -485,7 +535,9 @@ func TestDebounceWaitsForALostLock(t *testing.T) {
 			return turns.add(m.Text)
 		})
 		a.Receive(t.Context(), "test:C1:T1", "one")
-		time.Sleep(25 * time.Second)
+		time.Sleep(time.Second)
+		due.Store(true)
+		time.Sleep(24 * time.Second)
 		if err := store.ForceReleaseLock(t.Context(), "test:C1:T1"); err != nil {
 			t.Fatal(err)
 		}

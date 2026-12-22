@@ -108,7 +108,7 @@ The core differs from the TypeScript SDK in these ways:
   In TypeScript `fetchMessage` is gone then.
 - `queueEntryTtlMs` does not count the wait of `debounce` and `burst`.
 - A message queued just after another got the lock counts as the newer of the
-  two.
+  two, also when the processes that took them have clocks that differ.
 - When a handler outlives its lock, the messages of other threads that were
   taken from the same queue wait until the lock is free again.
 - Messages that a cut-short `Shutdown` had taken from the queue go back to its
