@@ -277,7 +277,7 @@ func (a *Adapter) dialogOpen(ctx context.Context, host chat.Host, act *Activity,
 		}
 		d = <-opened // OpenModal took the trigger, so it is sending the dialog
 	}
-	return continueResponse(firstNonEmpty(d.modal.Title, "Dialog"), ModalToAdaptiveCard(d.modal, d.contextID, a.emoji))
+	return modalResponse(d.modal, d.contextID, a.emoji)
 }
 
 const defaultDialogOpenTimeout = 5 * time.Second
@@ -287,13 +287,14 @@ const defaultDialogOpenTimeout = 5 * time.Second
 func (a *Adapter) dialogSubmit(ctx context.Context, host chat.Host, act *Activity, data map[string]any) (any, error) {
 	s := parseDialogSubmit(data)
 	res, err := host.ProcessModalSubmit(ctx, chat.ModalSubmitEvent{
-		Adapter:    a,
-		CallbackID: s.callbackID,
-		ViewID:     act.ID,
-		ContextID:  s.contextID,
-		Values:     s.values,
-		User:       a.author(act),
-		Raw:        act,
+		Adapter:     a,
+		CallbackID:  s.callbackID,
+		ViewID:      act.ID,
+		ContextID:   s.contextID,
+		Values:      s.values,
+		MultiValues: s.multiValues,
+		User:        a.author(act),
+		Raw:         act,
 	})
 	if err != nil {
 		return nil, err
@@ -383,7 +384,7 @@ func (a *Adapter) reactions(ctx context.Context, host chat.Host, act *Activity) 
 				Adapter:   a,
 				ThreadID:  threadID,
 				MessageID: messageID,
-				Emoji:     a.emoji.FromTeams(r.Type),
+				Emoji:     a.reactionEmoji(r.Type),
 				RawEmoji:  r.Type,
 				Added:     added,
 				User:      user,

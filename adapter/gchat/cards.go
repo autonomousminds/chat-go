@@ -128,11 +128,14 @@ type OpenLink struct {
 // multi-select menu. Its choices arrive in the event's form inputs under
 // Name.
 type SelectionInput struct {
-	Name           string          `json:"name"`
-	Label          string          `json:"label"`
-	Type           string          `json:"type"` // "DROPDOWN", "RADIO_BUTTON", "CHECK_BOX" or "MULTI_SELECT"
-	Items          []SelectionItem `json:"items"`
-	OnChangeAction Action          `json:"onChangeAction"`
+	Name  string          `json:"name"`
+	Label string          `json:"label"`
+	Type  string          `json:"type"` // "DROPDOWN", "RADIO_BUTTON", "CHECK_BOX" or "MULTI_SELECT"
+	Items []SelectionItem `json:"items"`
+	// MultiSelectMaxSelectedItems is the most choices a "MULTI_SELECT"
+	// allows. Google Chat allows three when it is zero.
+	MultiSelectMaxSelectedItems int    `json:"multiSelectMaxSelectedItems,omitempty"`
+	OnChangeAction              Action `json:"onChangeAction"`
 }
 
 // SelectionItem is one choice of a SelectionInput.
@@ -171,13 +174,20 @@ func RenderCard(c *card.Card, opts CardOptions) CardV2 {
 		r.emoji = chat.NewEmojiResolver(nil)
 	}
 	out := CardV2{CardID: opts.CardID}
-	if c.Title != "" || c.Subtitle != "" || c.ImageURL != "" {
-		out.Card.Header = &CardHeader{Title: r.text(c.Title), Subtitle: r.text(c.Subtitle)}
+	var pending []Widget
+	// Google Chat requires a header to have a title.
+	switch title, subtitle := r.text(c.Title), r.text(c.Subtitle); {
+	case title != "" || subtitle != "":
+		if title == "" {
+			title, subtitle = subtitle, ""
+		}
+		out.Card.Header = &CardHeader{Title: title, Subtitle: subtitle}
 		if c.ImageURL != "" {
 			out.Card.Header.ImageURL, out.Card.Header.ImageType = c.ImageURL, "SQUARE"
 		}
+	case c.ImageURL != "":
+		pending = r.widgets(card.Image{URL: c.ImageURL})
 	}
-	var pending []Widget
 	for _, child := range c.Children {
 		section, ok := child.(card.Section)
 		if !ok {
@@ -355,7 +365,12 @@ func (r cardRenderer) actions(actions card.Actions) []Widget {
 			out = append(out, r.selection(a.ID, a.Label, "CHECK_BOX", a.Options, a.InitialOptions...))
 		case card.MultiSelect:
 			flush()
-			out = append(out, r.selection(a.ID, a.Label, "MULTI_SELECT", a.Options, a.InitialOptions...))
+			menu := r.selection(a.ID, a.Label, "MULTI_SELECT", a.Options, a.InitialOptions...)
+			menu.SelectionInput.MultiSelectMaxSelectedItems = a.MaxSelectedItems
+			if a.MaxSelectedItems <= 0 {
+				menu.SelectionInput.MultiSelectMaxSelectedItems = len(a.Options)
+			}
+			out = append(out, menu)
 		}
 	}
 	flush()

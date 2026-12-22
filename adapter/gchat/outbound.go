@@ -76,7 +76,8 @@ func (a *Adapter) create(ctx context.Context, t ThreadID, threadID string, body 
 		return nil, err
 	}
 	if sent.Thread != nil && sent.Thread.Name != "" && sent.Thread.Name != t.Thread {
-		threadID = conversationID(t.Space, sent.Thread.Name, sent.Space.isDM(t.DM))
+		known, _ := a.spaces.isDM(t.Space)
+		threadID = conversationID(t.Space, sent.Thread.Name, sent.Space.isDM(t.DM || known))
 	}
 	return &chat.SentMessage{ID: sent.Name, ThreadID: threadID, Raw: &sent}, nil
 }

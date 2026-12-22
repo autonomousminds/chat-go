@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -292,6 +293,143 @@ func TestReactionIsDeliveredInItsThread(t *testing.T) {
 	}
 }
 
+func TestBatchedWorkspaceEvents(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var messages, reactions []string
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		messages = append(messages, m.ID)
+		return nil
+	})
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
+		reactions = append(reactions, fmt.Sprint(e.RawEmoji, " ", e.Added))
+		return nil
+	})
+	var batch []any
+	for _, id := range []string{"M2", "M3"} {
+		batch = append(batch, map[string]any{"message": message("spaces/S1/messages/"+id, "spaces/S1/threads/"+id, "@Chatbot hi", mention(0, 8))})
+	}
+	push := pushBody("google.workspace.chat.message.v1.batchCreated", map[string]any{"messages": batch})
+	b.mustServe(push)
+	b.mustServe(push) // Pub/Sub delivers at least once
+	if want := []string{"spaces/S1/messages/M2", "spaces/S1/messages/M3"}; !slices.Equal(messages, want) {
+		t.Errorf("messages %v, want %v", messages, want)
+	}
+
+	batch = nil
+	for i, emoji := range []string{"👍", "👀"} {
+		batch = append(batch, map[string]any{"reaction": map[string]any{
+			"name":  "spaces/S1/messages/M1/reactions/R" + strconv.Itoa(i),
+			"user":  map[string]any{"name": "users/alice", "type": "HUMAN"},
+			"emoji": map[string]any{"unicode": emoji},
+		}})
+	}
+	for _, kind := range []string{"batchCreated", "batchDeleted"} {
+		push := pushBody("google.workspace.chat.reaction.v1."+kind, map[string]any{"reactions": batch})
+		push["message"].(map[string]any)["messageId"] = kind
+		b.mustServe(push)
+		b.mustServe(push)
+	}
+	if want := []string{"👍 true", "👀 true", "👍 false", "👀 false"}; !slices.Equal(reactions, want) {
+		t.Errorf("reactions %v, want %v", reactions, want)
+	}
+}
+
+func TestPushedMessageWithOnlyItsNameIsFetched(t *testing.T) {
+	b := newTestBot(t, Config{})
+	status := http.StatusBadGateway
+	b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
+		if !strings.HasPrefix(c.Path, "/v1/spaces/S1/messages/") {
+			return false
+		}
+		if status != http.StatusOK {
+			http.Error(w, "{}", status)
+			return true
+		}
+		id := strings.TrimPrefix(c.Path, "/v1/")
+		_ = json.NewEncoder(w).Encode(message(id, "spaces/S1/threads/T1", "@Chatbot hi", mention(0, 8)))
+		return true
+	}
+	var got []string
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		got = append(got, m.ID+" "+m.Text)
+		return nil
+	})
+	push := func(id string) map[string]any {
+		return pushBody("google.workspace.chat.message.v1.batchCreated", map[string]any{"messages": []any{
+			map[string]any{"message": map[string]any{"name": "spaces/S1/messages/" + id}},
+		}})
+	}
+	token := b.oidcToken(claims{"aud": testPushAudience, "email": testPushAccount})
+	if w := b.serve(push("M1"), token); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status %d while Google is down, want a retry", w.Code)
+	}
+	status = http.StatusOK
+	b.mustServe(push("M1"))
+	if want := []string{"spaces/S1/messages/M1 @Bot hi"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+
+	// One the app may not read must not use up the webhook's copy.
+	status = http.StatusForbidden
+	b.mustServe(push("M2"))
+	b.mustServe(messageEvent("spaces/S1", "SPACE", message("spaces/S1/messages/M2", "spaces/S1/threads/T1", "@Chatbot two", mention(0, 8))))
+	if len(got) != 2 || got[1] != "spaces/S1/messages/M2 @Bot two" {
+		t.Errorf("got %q, want the webhook's copy", got)
+	}
+}
+
+func TestPushedDirectMessageHasTheDMsThreadID(t *testing.T) {
+	// A push names the message's space and doesn't say what it is.
+	b := newTestBot(t, Config{})
+	spaceCalls, down := 0, true
+	b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
+		if c.Path != "/v1/spaces/S1" {
+			return false
+		}
+		spaceCalls++
+		if down {
+			http.Error(w, "down", http.StatusBadGateway)
+			return true
+		}
+		_, _ = io.WriteString(w, `{"name":"spaces/S1","spaceType":"DIRECT_MESSAGE"}`)
+		return true
+	}
+	var got []string
+	b.chat.OnDirectMessage(func(_ context.Context, thread *chat.Thread, _ *chat.Message) error {
+		got = append(got, thread.ID())
+		return nil
+	})
+	push := func(id string) map[string]any {
+		msg := message("spaces/S1/messages/"+id, "spaces/S1/threads/"+id, "hi")
+		msg["space"] = map[string]any{"name": "spaces/S1"}
+		return pushBody("google.workspace.chat.message.v1.created", map[string]any{"message": msg})
+	}
+	token := b.oidcToken(claims{"aud": testPushAudience, "email": testPushAccount})
+	if w := b.serve(push("M1"), token); w.Code != http.StatusServiceUnavailable || len(got) != 0 {
+		t.Errorf("status %d and %v while the space is out of reach, want a retry", w.Code, got)
+	}
+	down = false
+	b.mustServe(push("M1"))
+	b.mustServe(push("M2"))
+	want := ThreadID{Space: "spaces/S1", DM: true}.String()
+	if !slices.Equal(got, []string{want, want}) {
+		t.Errorf("threads %v, want %s twice", got, want)
+	}
+	if spaceCalls != 2 {
+		t.Errorf("the space was asked for %d times, want once after the failure", spaceCalls)
+	}
+
+	// The same holds for a message that is looked up.
+	b.api.answer = func(w http.ResponseWriter, _ apiCall) bool {
+		_, _ = io.WriteString(w, `{"name":"spaces/S1/messages/M1","thread":{"name":"spaces/S1/threads/M1"},"space":{"name":"spaces/S1"}}`)
+		return true
+	}
+	m, err := b.adapter.FetchMessage(t.Context(), want, "spaces/S1/messages/M1")
+	if err != nil || m.ThreadID != want {
+		t.Errorf("fetched %+v, %v; want it in %s", m, err, want)
+	}
+}
+
 func TestOpenDM(t *testing.T) {
 	b := newTestBot(t, Config{ImpersonateUser: "admin@example.com"})
 	id, err := b.adapter.OpenDM(t.Context(), "users/known")
@@ -366,6 +504,20 @@ func TestEditReplacesTextWithCards(t *testing.T) {
 	call := b.api.callsTo(http.MethodPatch, "/v1/spaces/A/messages/M1")[0]
 	if text, ok := call.JSON["text"]; !ok || text != "" || call.Query.Get("updateMask") != "text,cardsV2" {
 		t.Errorf("edit %v with mask %q, want the text the message had cleared", call.JSON, call.Query.Get("updateMask"))
+	}
+}
+
+func TestCardWithoutATitleIsAccepted(t *testing.T) {
+	b := newTestBot(t, Config{})
+	for _, c := range []*card.Card{
+		{},
+		{Subtitle: "Only a subtitle"},
+		{ImageURL: "https://example.com/a.png"},
+		{Subtitle: "Both", ImageURL: "https://example.com/a.png"},
+	} {
+		if _, err := b.adapter.PostMessage(t.Context(), "gchat:spaces/S1", chat.PostableMessage{Card: c}); err != nil {
+			t.Errorf("card %+v: %v", c, err)
+		}
 	}
 }
 
@@ -1086,11 +1238,18 @@ func newFakeGoogle(t *testing.T) *fakeGoogle {
 				`{"name":"spaces/S1/messages/new","sender":{"name":"users/alice","type":"HUMAN"},"text":"second","createTime":"2026-12-21T10:01:00Z","thread":{"name":"spaces/S1/threads/T1"}},`+
 				`{"name":"spaces/S1/messages/old","sender":{"name":"users/bob","type":"HUMAN"},"text":"first","createTime":"2026-12-21T10:00:00Z","thread":{"name":"spaces/S1/threads/T1"}}],`+
 				`"nextPageToken":"next"}`)
+		case route == "GET /v1/spaces/S1":
+			_, _ = io.WriteString(w, `{"name":"spaces/S1","spaceType":"SPACE"}`)
 		case route == "GET /v1/users/alice":
 			notFound()
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
+			if problem := invalidMessage(call.JSON); problem != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"`+problem+`"}}`)
+				return
+			}
 			space := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/"), "/messages")
-			_ = json.NewEncoder(w).Encode(map[string]any{"name": space + "/messages/sent-1", "thread": call.JSON["thread"]})
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": space + "/messages/sent-1", "thread": call.JSON["thread"], "space": map[string]any{"name": space}})
 		case r.Method == http.MethodPatch:
 			_ = json.NewEncoder(w).Encode(map[string]any{"name": strings.TrimPrefix(r.URL.Path, "/v1/")})
 		default:
@@ -1099,6 +1258,32 @@ func newFakeGoogle(t *testing.T) *fakeGoogle {
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// invalidMessage says why Google Chat refuses to create a message, or "".
+//
+// See https://developers.google.com/workspace/chat/api/reference/rest/v1/cards
+func invalidMessage(m map[string]any) string {
+	cards, _ := m["cardsV2"].([]any)
+	if text, _ := m["text"].(string); text == "" && len(cards) == 0 {
+		return "message cannot be empty"
+	}
+	for _, c := range cards {
+		c, _ := c.(map[string]any)["card"].(map[string]any)
+		if header, ok := c["header"].(map[string]any); ok && (header["title"] == nil || header["title"] == "") {
+			return "header.title is required"
+		}
+		sections, _ := c["sections"].([]any)
+		if len(sections) == 0 {
+			return "sections is required"
+		}
+		for _, s := range sections {
+			if widgets, _ := s.(map[string]any)["widgets"].([]any); len(widgets) == 0 {
+				return "a section needs a widget"
+			}
+		}
+	}
+	return ""
 }
 
 func (f *fakeGoogle) callsTo(method, path string) []apiCall {

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	chat "github.com/autonomousminds/chat-go"
 )
@@ -68,7 +69,11 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 		}
 		return nil, err
 	}
-	return a.parseListed(ctx, &m, t.Space, false), nil
+	dm, err := a.inDM(ctx, m.Space, t.Space)
+	if err != nil {
+		return nil, err
+	}
+	return a.parseListed(ctx, &m, t.Space, dm), nil
 }
 
 // FetchThread implements chat.Adapter with the thread's space.
@@ -287,19 +292,68 @@ func (a *Adapter) listedInDM(ctx context.Context, space string, messages []Messa
 	if len(messages) == 0 {
 		return false, nil
 	}
-	if s := messages[0].Space; s.isDM(true) == s.isDM(false) {
-		return s.isDM(false), nil
+	return a.inDM(ctx, messages[0].Space, space)
+}
+
+// inDM reports whether the space called name is a direct message. described
+// is what a message or an event says of the space, which is often no more
+// than its name; Google Chat is then asked, once for each space.
+func (a *Adapter) inDM(ctx context.Context, described *Space, name string) (bool, error) {
+	if described.saysType() {
+		dm := described.isDM(false)
+		a.spaces.learn(name, dm)
+		return dm, nil
 	}
-	s, err := a.getSpace(ctx, space)
-	var apiErr *APIError
-	if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusForbidden || apiErr.StatusCode == http.StatusNotFound) {
+	if dm, ok := a.spaces.isDM(name); ok {
+		return dm, nil
+	}
+	if !spaceNamePattern.MatchString(name) {
+		return false, nil
+	}
+	s, err := a.getSpace(ctx, name)
+	if isUnreadable(err) {
 		return false, nil // the app is not in the space, so it is no DM with the app
 	}
 	if err != nil {
 		return false, err
 	}
-	return s.isDM(false), nil
+	dm := s.isDM(false)
+	a.spaces.learn(name, dm)
+	return dm, nil
 }
+
+// isUnreadable reports whether err says that something does not exist or is
+// not for the app to see.
+func isUnreadable(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusForbidden || apiErr.StatusCode == http.StatusNotFound)
+}
+
+// spaceKinds remembers which spaces are direct messages. A space never
+// becomes one or stops being one.
+type spaceKinds struct {
+	mu sync.Mutex
+	dm map[string]bool // by space name
+}
+
+func (k *spaceKinds) isDM(name string) (dm, known bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	dm, known = k.dm[name]
+	return dm, known
+}
+
+func (k *spaceKinds) learn(name string, dm bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.dm == nil || len(k.dm) >= maxSpaceKinds {
+		k.dm = make(map[string]bool)
+	}
+	k.dm[name] = dm
+}
+
+// maxSpaceKinds caps the spaces remembered.
+const maxSpaceKinds = 10_000
 
 // parseListed converts a message from the REST API, which lacks the
 // sender's display name: it comes from the user cache. List responses may
