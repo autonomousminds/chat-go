@@ -136,6 +136,8 @@ func renderChild(child card.Child, escapeURL func(string) string) []string {
 		return []string{"---"}
 	case card.Table:
 		return gfmTable(c)
+	case card.Chart:
+		return chartTable(c)
 	}
 	if text := card.ChildFallbackText(child); text != "" {
 		return []string{text}
@@ -145,14 +147,21 @@ func renderChild(child card.Child, escapeURL func(string) string) []string {
 
 // isBlock reports whether a child needs a blank line on either side: right
 // under text a rule would make that text a heading, and text right under a
-// table would be one more row of it. A chart is written as a table.
+// table or list would be one more row or part of the last item. A chart is
+// written as a table.
 func isBlock(child card.Child) bool {
-	switch child.(type) {
-	case card.Divider, card.Table, card.Chart:
+	switch c := child.(type) {
+	case card.Divider, card.Table, card.Chart, card.Section:
 		return true
+	case card.Text:
+		return blockText.MatchString(c.Content)
 	}
 	return false
 }
+
+// blockText matches Markdown that may be more than a line of text: several
+// lines, a list item or a quote.
+var blockText = regexp.MustCompile(`\n|^ {0,3}(?:>|(?:[-*+]|\d+[.)])\s)`)
 
 // actionLabel is how an action reads in a comment: a link for a link
 // button, the bold label of anything else.
@@ -193,6 +202,20 @@ func gfmTable(t card.Table) []string {
 	lines := []string{row(t.Headers), row(rule)}
 	for _, r := range t.Rows {
 		lines = append(lines, row(r))
+	}
+	return lines
+}
+
+// chartTable renders a chart as its title over a table of its data. The outer
+// pipes keep an empty first header, of a chart without an XLabel, a cell.
+func chartTable(c card.Chart) []string {
+	var lines []string
+	if c.Title != "" {
+		lines = append(lines, escape(c.Title), "")
+	}
+	data := strings.TrimPrefix(card.ChartFallbackText(c), c.Title+"\n")
+	for row := range strings.SplitSeq(data, "\n") {
+		lines = append(lines, "| "+row+" |")
 	}
 	return lines
 }

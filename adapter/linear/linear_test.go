@@ -274,6 +274,23 @@ func TestCommentLifecycle(t *testing.T) {
 	}
 }
 
+func TestStopSignal(t *testing.T) {
+	b := newTestBot(t, Config{Mode: ModeAgentSessions})
+	var causes []error
+	b.chat.OnMention(func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+		b.deliver(sessionPayload(map[string]any{"action": "prompted", "signal": "stop"}))
+		causes = append(causes, context.Cause(ctx))
+		return nil
+	})
+	b.deliver(sessionPayload(nil))
+	if len(causes) != 1 || !errors.Is(causes[0], chat.ErrTurnAborted) {
+		t.Errorf("handlers ended with %v, want one stopped turn", causes)
+	}
+	if got := b.api.calls("ChatAgentActivityCreate"); len(got) != 1 || !strings.Contains(string(mustJSON(t, got[0].vars)), `"type":"response"`) {
+		t.Errorf("activities %+v, want one response that confirms the stop", got)
+	}
+}
+
 func TestAgentSessionEvents(t *testing.T) {
 	b := newTestBot(t, Config{Mode: ModeAgentSessions})
 	got := b.onMessages()
@@ -1147,7 +1164,7 @@ func sessionPayload(o map[string]any) map[string]any {
 			"comment": comment, "creator": creator, "status": "active",
 		},
 		"agentActivity": map[string]any{
-			"id": "agent-activity-1", "sourceCommentId": get("sourceCommentId", "comment-source"),
+			"id": "agent-activity-1", "sourceCommentId": get("sourceCommentId", "comment-source"), "signal": o["signal"],
 			"createdAt": "2025-06-01T12:00:00.000Z", "updatedAt": "2025-06-01T12:00:00.000Z",
 			"content": map[string]any{"type": "prompt", "body": "Hello from app actor"},
 			"user":    map[string]any{"id": "user-456", "name": "Test User", "url": "https://linear.app/test/profiles/test-user"},

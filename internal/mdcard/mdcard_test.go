@@ -97,6 +97,41 @@ func TestRender(t *testing.T) {
 	}
 }
 
+// TestRenderKeepsBlocksApart reads cards back as Markdown: a list or table
+// must not take in the item after it, and a chart must be a table.
+func TestRenderKeepsBlocksApart(t *testing.T) {
+	table := card.Table{Headers: []string{"H"}, Rows: [][]string{{"r"}}}
+	series := []card.Series{{Name: "Sales", Data: []card.Point{{Label: "Jan", Value: 1}}}}
+	tests := []struct {
+		name  string
+		child card.Child
+		want  string
+	}{
+		{"list", card.Section{card.Text{Content: "Found:\n- a\n- b"}, card.Actions{card.Button{Label: "Go"}}}, "paragraph list paragraph"},
+		{"one bullet", card.Section{card.Text{Content: "- a"}, card.Text{Content: "after"}}, "list paragraph"},
+		{"quote", card.Section{card.Text{Content: "> a"}, card.Text{Content: "after"}}, "blockquote paragraph"},
+		{"table in text", card.Section{card.Text{Content: "| H |\n| --- |\n| r |"}, card.Text{Content: "after"}}, "table paragraph"},
+		{"numbered list after text", card.Section{card.Text{Content: "Steps"}, card.Text{Content: "2. b"}}, "paragraph list"},
+		{"nested section", card.Section{card.Section{table}, card.Text{Content: "after"}}, "table paragraph"},
+		{"chart without an axis label", card.Chart{Title: "Sales", Kind: card.Bar, Categories: []string{"Jan"}, Series: series}, "paragraph table"},
+		{"pie chart", card.Chart{Title: "Sales", Kind: card.Pie, Segments: []card.Point{{Label: "x", Value: 3}}}, "paragraph table"},
+	}
+	for _, tt := range tests {
+		got := Render(&card.Card{Children: []card.Child{tt.child}}, nil)
+		var kinds []string
+		for _, n := range markdown.Parse(got).Children {
+			kinds = append(kinds, kind(n))
+		}
+		if strings.Join(kinds, " ") != tt.want {
+			t.Errorf("%s: %q reads as %v, want %s", tt.name, got, kinds, tt.want)
+		}
+	}
+	got := Render(&card.Card{Children: []card.Child{card.Chart{Title: "a_b*", Kind: card.Bar, Categories: []string{"Jan"}, Series: series}}}, nil)
+	if want := "a\\_b\\*\n\n|     | Sales |\n| ----|------ |\n| Jan | 1 |"; got != want {
+		t.Errorf("chart %q, want %q", got, want)
+	}
+}
+
 func TestMentionsUser(t *testing.T) {
 	tests := []struct {
 		body string
@@ -145,4 +180,19 @@ func TestMentionsGitLabUser(t *testing.T) {
 	if MentionsGitLabUser(markdown.Parse("@ x"), "") {
 		t.Error("an empty name is mentioned")
 	}
+}
+
+// kind is the mdast type of a top-level node.
+func kind(n markdown.Node) string {
+	switch n.(type) {
+	case *markdown.Paragraph:
+		return "paragraph"
+	case *markdown.List:
+		return "list"
+	case *markdown.Blockquote:
+		return "blockquote"
+	case *markdown.Table:
+		return "table"
+	}
+	return "other"
 }

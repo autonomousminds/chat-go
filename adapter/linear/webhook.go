@@ -289,6 +289,10 @@ func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent
 			host.Logger().WarnContext(ctx, "linear: prompted agent session event has no activity", "session", s.ID)
 			return
 		}
+		if act.Signal == "stop" {
+			host.Go(ctx, func(ctx context.Context) error { return a.stopSession(ctx, host, issueID, s.ID) })
+			return
+		}
 		raw.Comment = CommentData{
 			ID: firstNonEmpty(act.SourceCommentID, act.ID), Body: act.Content.Body, IssueID: issueID,
 			User: webhookActor(act.User), CreatedAt: act.CreatedAt, UpdatedAt: act.CreatedAt, URL: s.URL,
@@ -301,6 +305,19 @@ func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent
 	}
 	m := a.message(ctx, raw)
 	host.ProcessMessage(ctx, a, m.ThreadID, m)
+}
+
+// stopSession cancels the reply running in an agent session and confirms
+// it, as Linear asks of agents.
+//
+// See https://linear.app/developers/agent-signals.
+func (a *Adapter) stopSession(ctx context.Context, host chat.Host, issueID, sessionID string) error {
+	threadID := ThreadID{IssueID: issueID, AgentSessionID: sessionID}.String()
+	if err := host.AbortTurn(ctx, threadID); err != nil {
+		return fmt.Errorf("linear: stopping agent session %s: %w", sessionID, err)
+	}
+	_, err := a.createActivity(ctx, sessionID, bodyContent("response", "Stopped."), false)
+	return err
 }
 
 // onReaction delivers a reaction to a comment. The webhook does not say

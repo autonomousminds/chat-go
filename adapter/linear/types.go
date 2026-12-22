@@ -269,10 +269,12 @@ type sessionEvent struct {
 		URL     string       `json:"url"`
 	} `json:"agentSession"`
 	AgentActivity *struct {
-		ID              string    `json:"id"`
-		SourceCommentID string    `json:"sourceCommentId"`
-		CreatedAt       time.Time `json:"createdAt"`
-		Content         struct {
+		ID              string `json:"id"`
+		SourceCommentID string `json:"sourceCommentId"`
+		// Signal is "stop" when the user asks the agent to stop.
+		Signal    string    `json:"signal"`
+		CreatedAt time.Time `json:"createdAt"`
+		Content   struct {
 			Body string `json:"body"`
 		} `json:"content"`
 		User webhookUser `json:"user"`

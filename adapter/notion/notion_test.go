@@ -693,6 +693,8 @@ func TestFlattenMarkdown(t *testing.T) {
 		"| a \\| b | c |\n|---|---|":      "a | b — c",
 		"a\n\n***\n\nb":                   "a\n\n\nb",
 		"# A\r\n| x | y |\r\n":            "**A**\nx — y",
+		// markdown.String keeps two lists apart with an empty comment.
+		"- a\n\n<!---->\n\n- b": "a\n\n\nb",
 	}
 	for in, want := range tests {
 		if got := flattenMarkdown(in); got != want {

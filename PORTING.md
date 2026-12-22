@@ -224,6 +224,8 @@ Linear, not yet ported or different on purpose:
   edited only when Linear reports `editedAt`.
 - Signed webhooks without a `webhookTimestamp` are refused, and every
   credential type retries learning the bot user on the next webhook.
+- The agent `stop` signal cancels the running turn and is confirmed with a
+  response; TypeScript delivers it as a prompt.
 - Issue thread IDs cannot contain a colon. `fetchSubject` and
   `fetchChannelInfo` are not ported; `FetchThread` has the issue.
 - Messages with files return `ErrNotSupported`. `Message.Text` is plain

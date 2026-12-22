@@ -192,6 +192,12 @@ func (a *Adapter) BotUserID() string {
 	return a.self.botUserID
 }
 
+// Traits implements chat.TraitsReporter: a user can stop the agent's reply
+// in an agent session.
+func (a *Adapter) Traits() chat.Traits {
+	return chat.Traits{TurnCancellation: a.mode == ModeAgentSessions}
+}
+
 // Initialize implements chat.Adapter. It checks the configuration, gets a
 // client credentials token, and learns the bot's user and organization.
 // Failing to learn them is only logged: it is retried when a webhook
