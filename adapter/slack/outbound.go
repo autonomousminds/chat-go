@@ -59,7 +59,9 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 		if md, ok := args["markdown_text"].(string); ok {
 			delivered = append(delivered, md)
 		} else if text, ok := args["text"].(string); ok {
-			delivered = append(delivered, MrkdwnToMarkdown(text))
+			// As typed, like the text of a message that arrives whole.
+			root, _ := mrkdwnFallback(text)
+			delivered = append(delivered, markdown.String(root))
 		}
 	}
 	return sent, nil

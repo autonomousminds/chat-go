@@ -13,6 +13,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -401,10 +402,10 @@ func TestLongPostThatFailsHalfwayReturnsWhatWasSent(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		m    chat.PostableMessage
-		want func(url.Values) string // the first message as Markdown
+		arg  string // holds the message's text
 	}{
-		{"Markdown", chat.Markdown(strings.Repeat("line\n", 3000)), func(v url.Values) string { return v.Get("markdown_text") }},
-		{"text", chat.Text(strings.Repeat("a *b*\n", 8000)), func(v url.Values) string { return MrkdwnToMarkdown(v.Get("text")) }},
+		{"Markdown", chat.Markdown(strings.Repeat("line\n", 3000)), "markdown_text"},
+		{"text", chat.Text(strings.Repeat("# a *b*\n", 8000)), "text"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			b := newTestBot(t, Config{})
@@ -419,8 +420,9 @@ func TestLongPostThatFailsHalfwayReturnsWhatWasSent(t *testing.T) {
 			if sent == nil || sent.ID != "1.1" || sent.ThreadID != "slack:C1:1.1" || sent.Delivered == nil {
 				t.Fatalf("sent = %+v, want the first message", sent)
 			}
-			if want := tt.want(b.api.callsTo("chat.postMessage")[0].Args); want == "" || *sent.Delivered != want {
-				t.Errorf("Delivered has %d bytes, want the first message's %d", len(*sent.Delivered), len(want))
+			want := strings.TrimSpace(b.api.callsTo("chat.postMessage")[0].Args.Get(tt.arg))
+			if got := strings.TrimSpace(markdown.FromMarkdownToPlainText(*sent.Delivered)); want == "" || got != want {
+				t.Errorf("Delivered %.60q (%d bytes), want the first message's %.60q (%d)", got, len(got), want, len(want))
 			}
 			if perr, ok := errors.AsType[*chat.PlatformError](err); !ok || perr.Code != "is_archived" {
 				t.Errorf("err = %v, want is_archived", err)
