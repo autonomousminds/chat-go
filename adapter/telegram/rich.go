@@ -363,6 +363,14 @@ func richCaption(c *RichCaption, text func(*RichText) string) string {
 	return s
 }
 
+// richMap renders the caption of a map, or the place it shows.
+func richMap(b RichBlock, text func(*RichText) string) string {
+	if s := richCaption(b.Caption, text); s != "" || b.Location == nil {
+		return s
+	}
+	return describeLocation(b.Location)
+}
+
 // richItem renders a list item. The Markdown form keeps empty blocks, has a
 // marker that Markdown knows, and indents what follows to stay in the item; the
 // plain one leaves empty blocks out.
@@ -443,7 +451,9 @@ func richBlock(b RichBlock) string {
 		return richButtons(b.Buttons, richText)
 	case "details":
 		return richText(b.Summary) + "\n\n" + allBlocks(b.Blocks, richBlock, "\n\n")
-	case "map", "animation", "audio", "document", "photo", "video", "voice_note":
+	case "map":
+		return richMap(b, richText)
+	case "animation", "audio", "document", "photo", "video", "voice_note":
 		return richCaption(b.Caption, richText)
 	}
 	return ""
@@ -496,7 +506,9 @@ func plainBlock(b RichBlock) string {
 		return richButtons(b.Buttons, plainText)
 	case "details":
 		return plainText(b.Summary) + "\n\n" + joinBlocksRaw(b.Blocks, plainBlock)
-	case "map", "animation", "audio", "document", "photo", "video", "voice_note":
+	case "map":
+		return richMap(b, plainText)
+	case "animation", "audio", "document", "photo", "video", "voice_note":
 		return richCaption(b.Caption, plainText)
 	}
 	return ""

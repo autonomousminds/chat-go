@@ -15,7 +15,9 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/mention"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/markdown"
 )
 
 // PostMessage implements chat.Adapter. Inside a slash command's handlers, a
@@ -355,7 +357,7 @@ func (a *Adapter) payload(m chat.PostableMessage) (*MessagePayload, []upload, er
 			return nil, nil, err
 		}
 	default:
-		p = &MessagePayload{Content: truncate(chat.ReplaceEmojiPlaceholders(renderText(b), a.emoji.Unicode))}
+		p = &MessagePayload{Content: truncate(a.renderText(b))}
 	}
 	files := make([]upload, len(m.Files))
 	for i, f := range m.Files {
@@ -379,15 +381,18 @@ func isCard(b chat.Body) bool {
 	}
 }
 
-// renderText renders a text body as Discord's Markdown.
-func renderText(b chat.Body) string {
+// renderText renders a text body as Discord's Markdown, with its emoji
+// placeholders replaced: in tables first, as they are drawn to the width of
+// their text.
+func (a *Adapter) renderText(b chat.Body) string {
+	unicode := func(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
 	switch b := b.(type) {
 	case chat.MarkdownBody:
-		return renderMarkdownSource(string(b))
+		return unicode(renderMarkdownSource(string(b), plaintext.ReplaceInTables(markdown.Parse(string(b)), unicode)))
 	case chat.ASTBody:
-		return RenderMarkdown(b.Root)
+		return unicode(RenderMarkdown(plaintext.ReplaceInTables(b.Root, unicode)))
 	case chat.TextBody:
-		return mention.ReplaceBare(string(b), func(_, name string) string { return "<@" + name + ">" })
+		return unicode(mention.ReplaceBare(string(b), func(_, name string) string { return "<@" + name + ">" }))
 	default:
 		return ""
 	}
