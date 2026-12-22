@@ -564,6 +564,22 @@ func TestLockRecoversForTheNextHandler(t *testing.T) {
 	})
 }
 
+// MaxLockLifetime is for handlers, not for the wait before them.
+func TestDebounceMayBeLongerThanMaxLockLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBot(t, a, chat.Concurrency{Strategy: chat.Debounce, Debounce: 5 * time.Minute, MaxLockLifetime: time.Minute, QueueEntryTTL: time.Hour})
+		handled := 0
+		bot.OnMessage(nil, func(context.Context, *chat.Thread, *chat.Message) error { handled++; return nil })
+		a.Receive(t.Context(), "test:C1:T1", "hi")
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		if err := bot.Shutdown(ctx); err != nil || handled != 1 {
+			t.Errorf("Shutdown = %v, %d messages handled", err, handled)
+		}
+	})
+}
+
 func TestHungHandlerLosesItsLock(t *testing.T) {
 	for _, strategy := range []chat.Strategy{chat.Queue, chat.Debounce} {
 		t.Run(string(strategy), func(t *testing.T) {
