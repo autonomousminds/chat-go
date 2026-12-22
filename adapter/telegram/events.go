@@ -46,6 +46,13 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) error
 		return nil
 	}
 
+	if u.EditedMessage != nil || u.EditedChannelPost != nil || u.EditedBusinessMessage != nil {
+		isNew, err := a.isNewEdit(ctx, host, u.UpdateID)
+		if err != nil || !isNew {
+			return err
+		}
+	}
+
 	var failed error
 	handled := false
 	if u.Message != nil && u.Message.MediaGroupID == "" {
@@ -68,6 +75,21 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, u *Update) error
 		host.Go(ctx, func(ctx context.Context) error { return a.businessMessage(ctx, host, business, isEdit) })
 	}
 	return failed
+}
+
+// isNewEdit records the update of an edit and reports whether it is the first
+// delivery. The Chat finds duplicates of all other events, but an edit has the
+// ID of the message it changes.
+func (a *Adapter) isNewEdit(ctx context.Context, host chat.Host, updateID int64) (bool, error) {
+	if updateID == 0 {
+		return true, nil
+	}
+	key := "telegram:edit:" + a.webhookScope() + ":" + strconv.FormatInt(updateID, 10)
+	first, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), updateTTL)
+	if err != nil {
+		return false, fmt.Errorf("telegram: deduplicating the edit of update %d: %w", updateID, err)
+	}
+	return first, nil
 }
 
 func firstMessage(msgs ...*Message) *Message {

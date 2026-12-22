@@ -483,6 +483,11 @@ func TestEditsReachTheUpdateHandler(t *testing.T) {
 	})
 	b.mustPost([]byte(`{"update_id":1,"message":` + groupMessage(10, "deploy east") + `}`))
 	b.mustPost([]byte(`{"update_id":2,"edited_message":` + groupMessage(10, "deploy west") + `}`))
+	// Telegram sends the edit again before the first delivery is recorded.
+	if err := b.adapter.host.State().Delete(t.Context(), "telegram:webhook-update:"+b.adapter.webhookScope()+":2"); err != nil {
+		t.Fatal(err)
+	}
+	b.mustPost([]byte(`{"update_id":2,"edited_message":` + groupMessage(10, "deploy west") + `}`))
 	customer := `"chat":{"id":800,"type":"private","first_name":"Carol"},"from":{"id":800,"is_bot":false,"first_name":"Carol"}`
 	b.mustPost([]byte(`{"update_id":3,"business_message":{"message_id":5,"date":1,"business_connection_id":"conn",` + customer + `,"text":"red"}}`))
 	b.mustPost([]byte(`{"update_id":4,"edited_business_message":{"message_id":5,"date":1,"edit_date":2,"business_connection_id":"conn",` + customer + `,"text":"blue"}}`))
