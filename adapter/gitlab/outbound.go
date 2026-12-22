@@ -182,12 +182,13 @@ func (a *Adapter) render(m chat.PostableMessage) (string, error) {
 }
 
 // escapeURL percent-encodes the characters that end a Markdown link
-// destination.
+// destination, and escapes "$": GitLab shows what is between a "$" in the text
+// before a link and one in its URL as a formula.
 func escapeURL(u string) string {
 	return urlEscaper.Replace(u)
 }
 
-var urlEscaper = strings.NewReplacer(" ", "%20", "\t", "%09", "\n", "%0A", "\r", "%0D", "(", "%28", ")", "%29", "<", "%3C", ">", "%3E", `\`, "%5C")
+var urlEscaper = strings.NewReplacer(" ", "%20", "\t", "%09", "\n", "%0A", "\r", "%0D", "(", "%28", ")", "%29", "<", "%3C", ">", "%3E", `\`, "%5C", "$", `\$`)
 
 // sent is the note GitLab returned for a message to threadID.
 func sent(n Note, t ThreadID, threadID string) *chat.SentMessage {

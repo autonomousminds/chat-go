@@ -451,6 +451,9 @@ GitHub, not yet ported or different on purpose:
   alignment, and cells beyond the header; as in TypeScript, Markdown and HTML
   in a cell stay live.
 - An address such as `https://example.com/@name` is not a mention of `name`.
+- Bold and muted card text keeps its lists, tables, headings and quotes, which
+  the marker around them would break, and code in a table cell keeps its
+  backslashes as written.
 
 GitLab, not yet ported or different on purpose:
 
