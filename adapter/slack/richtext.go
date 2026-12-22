@@ -146,11 +146,11 @@ func richTextElement(e Block) string {
 	case "rich_text_preformatted":
 		var code strings.Builder
 		for _, child := range children {
-			if c := child.(Block); c["type"] == "text" {
-				code.WriteString(Escape(str(c["text"])))
-			} else {
-				code.WriteString(elementText(c))
-			}
+			code.WriteString(elementText(child))
+		}
+		if strings.Contains(code.String(), codeFence) {
+			// The fence in the code would end the block.
+			return richTextInline(children)
 		}
 		return codeFence + "\n" + code.String() + "\n" + codeFence
 	case "rich_text_quote":
@@ -209,6 +209,8 @@ type run struct {
 	marks marks
 	// literal text has yet to be escaped; other text is a <…> token.
 	literal bool
+	// code is the token as it stands in code, if that differs.
+	code string
 	// first and last are the characters a marker next to the run touches.
 	first, last rune
 }
@@ -220,11 +222,16 @@ func elementRuns(e Block) []run {
 			m |= 1 << i
 		}
 	}
-	if e["type"] == "text" {
+	switch e["type"] {
+	case "text", "date", "color", "team":
+		text := Unescape(elementText(e))
+		if strings.Contains(text, "`") {
+			m &^= code // the backtick would end it
+		}
 		// A marker does not reach over a line break, so each line is a
 		// run.
 		var runs []run
-		for i, line := range strings.Split(str(e["text"]), "\n") {
+		for i, line := range strings.Split(text, "\n") {
 			if i > 0 {
 				runs = append(runs, run{text: "\n", first: '\n', last: '\n'})
 			}
@@ -237,9 +244,11 @@ func elementRuns(e Block) []run {
 		return runs
 	}
 	text, edge := elementText(e), 'a' // a mention or a link reads as a word
+	inCode := ""
 	switch e["type"] {
 	case "link":
-		if label := str(e["text"]); label != "" && m&code == 0 {
+		if label := str(e["text"]); label != "" {
+			inCode = text
 			text = "<" + str(e["url"]) + "|" + asciiPunct.ReplaceAllStringFunc(label, encodeByte) + ">"
 		}
 	case "broadcast":
@@ -250,7 +259,7 @@ func elementRuns(e Block) []run {
 	if text == "" {
 		return nil
 	}
-	return []run{{text: text, marks: m, first: edge, last: edge}}
+	return []run{{text: text, marks: m, code: inCode, first: edge, last: edge}}
 }
 
 // keepWritableMarks drops the marks that begin or end where mrkdwn cannot
@@ -325,6 +334,8 @@ func writeRuns(runs []run) string {
 		}
 		open = r.marks
 		switch {
+		case r.code != "" && r.marks&code != 0:
+			b.WriteString(r.code)
 		case !r.literal:
 			b.WriteString(text)
 		case r.marks&code != 0:

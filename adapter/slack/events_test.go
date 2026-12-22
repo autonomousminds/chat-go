@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -362,6 +364,116 @@ func TestReactionIsDeliveredOnce(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("handled %d times, want once", n)
+	}
+}
+
+func TestMentionByAnotherIDIsDeliveredOnce(t *testing.T) {
+	event := func(typ string) string {
+		return eventJSON("Ev-"+typ, `{"type":"`+typ+`","user":"U1","channel":"C1","ts":"1.1","text":"<@WBOT> hi"}`)
+	}
+	for _, order := range [][]string{{"message", "app_mention"}, {"app_mention", "message"}, {"app_mention", "app_mention"}} {
+		b := newTestBot(t, Config{})
+		mentions := 0
+		b.chat.OnMention(func(context.Context, *chat.Thread, *chat.Message) error {
+			mentions++
+			return nil
+		})
+		for _, typ := range order {
+			b.mustServe(b.signedJSON(event(typ)))
+		}
+		if mentions != 1 {
+			t.Errorf("%v: %d mentions, want 1", order, mentions)
+		}
+	}
+}
+
+// Once an app_mention has told whose ID it is, a message event with it is a
+// mention too, so that it does not go to the handlers for ordinary messages.
+func TestMentionByAKnownOtherIDHasOneTurn(t *testing.T) {
+	for _, order := range [][]string{{"message", "app_mention"}, {"app_mention", "message"}} {
+		b := newTestBot(t, Config{})
+		b.api.respond("users.info", func(args url.Values) any {
+			return map[string]any{"ok": true, "user": map[string]any{"name": "x", "is_bot": args.Get("user") == "WBOT"}}
+		})
+		var turns []string
+		b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+			turns = append(turns, "mention "+m.ID)
+			return nil
+		})
+		b.chat.OnMessage(regexp.MustCompile("status"), func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+			turns = append(turns, "message "+m.ID)
+			return nil
+		})
+		send := func(typ, ts, text string) {
+			b.mustServe(b.signedJSON(eventJSON("Ev-"+typ+ts, `{"type":"`+typ+`","user":"U1","channel":"C1","ts":"`+ts+`","text":"`+text+`"}`)))
+		}
+		send("app_mention", "1.1", "<@WBOT> hi")
+		for _, typ := range order {
+			send(typ, "2.1", "<@WBOT> status")
+		}
+		// Somebody else's ID beside the bot's is not taken for the bot's.
+		send("app_mention", "3.1", "<@WBOT> ask <@U2>")
+		send("message", "4.1", "<@U2> status")
+		if want := []string{"mention 1.1", "mention 2.1", "mention 3.1", "message 4.1"}; !slices.Equal(turns, want) {
+			t.Errorf("%v: turns %v, want %v", order, turns, want)
+		}
+	}
+}
+
+func TestEditsAndDeletionsKeepTheThreadOfTheMessage(t *testing.T) {
+	const message = `"type":"message","user":"U1","ts":"1.1"`
+	tests := []struct {
+		name       string
+		agentView  bool
+		subscribed bool
+		want       string
+	}{
+		{"direct message", false, false, "slack:D1:"},
+		{"agent session", true, false, "slack:D1:1.1"},
+		{"subscribed conversation", true, true, "slack:D1:"},
+	}
+	for _, tt := range tests {
+		// Slack names the message as its own thread once it has replies.
+		for _, thread := range []string{"", `,"thread_ts":"1.1"`} {
+			b := newTestBot(t, Config{AgentView: tt.agentView})
+			if tt.subscribed {
+				if err := b.adapter.host.State().Subscribe(t.Context(), "slack:D1:"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var edited, deleted string
+			b.chat.OnMessageUpdated(func(_ context.Context, th *chat.Thread, _, _ *chat.Message) error {
+				edited = th.ID()
+				return nil
+			})
+			b.chat.OnMessageDeleted(func(_ context.Context, e *chat.MessageDeletedEvent) error {
+				deleted = e.ThreadID
+				return nil
+			})
+			b.mustServe(b.signedJSON(eventJSON("Ev1", `{"type":"message","subtype":"message_changed","channel":"D1","channel_type":"im","ts":"2.1",
+				"message":{`+message+thread+`,"text":"b"},"previous_message":{`+message+thread+`,"text":"a"}}`)))
+			b.mustServe(b.signedJSON(eventJSON("Ev2", `{"type":"message","subtype":"message_deleted","channel":"D1","channel_type":"im","ts":"3.1",
+				"deleted_ts":"1.1","previous_message":{`+message+thread+`,"text":"b"}}`)))
+			if edited != tt.want || deleted != tt.want {
+				t.Errorf("%s%s: edited in %q, deleted in %q, want %q", tt.name, thread, edited, deleted, tt.want)
+			}
+		}
+	}
+}
+
+func TestNameWithAngleBracketsIsRead(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("users.info", func(url.Values) any {
+		return map[string]any{"ok": true, "user": map[string]any{"profile": map[string]any{"display_name": "Tom <3"}}}
+	})
+	var text string
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		text = m.Text
+		return nil
+	})
+	b.mustServe(b.signedJSON(mentionEvent("Ev1", "<@UBOT> ask <@U2>")))
+	if !strings.HasSuffix(text, "ask @Tom <3") {
+		t.Errorf("text = %q", text)
 	}
 }
 

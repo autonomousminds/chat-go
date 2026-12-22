@@ -300,7 +300,7 @@ func TestCardTextStaysInItsMarkup(t *testing.T) {
 		{card.Text{Content: "one\n\n two ", Style: card.Bold}, "*one*\n\n *two* "},
 		{card.Link{Label: "Q1 > Q2 <new>", URL: "https://x.com/a|b"}, "<https://x.com/a%7Cb|Q1 &gt; Q2 &lt;new&gt;>"},
 		{card.Link{URL: "https://x.com"}, "<https://x.com>"},
-		{card.Table{Headers: []string{"<b> &lt;"}, Rows: make([][]string, 101)}, "&lt;b&gt; &amp;lt;"},
+		{card.Table{Headers: []string{"<b> &lt;"}, Rows: make([][]string, 201)}, "&lt;b&gt; &amp;lt;"},
 	}
 	for _, tt := range tests {
 		blocks, err := CardToBlocks(&card.Card{Children: []card.Child{tt.child}}, emoji())
@@ -314,6 +314,81 @@ func TestCardTextStaysInItsMarkup(t *testing.T) {
 	fields := card.Card{Children: []card.Child{card.Fields{{Label: "", Value: "v"}, {Label: "Total ", Value: "3"}}}}
 	if got, want := blocksJSON(t, &fields), `[{"fields":[{"text":"\nv","type":"mrkdwn"},{"text":"*Total* \n3","type":"mrkdwn"}],"type":"section"}]`; got != want {
 		t.Errorf("fields = %s, want %s", got, want)
+	}
+}
+
+func TestTableRowsHaveTheSameLength(t *testing.T) {
+	c := card.Card{Children: []card.Child{card.Table{Headers: []string{"A", "B"}, Rows: [][]string{{"1"}, {"1", "2", "3"}}}}}
+	want := `[{"caption":"Table","rows":[` +
+		`[{"text":"A","type":"raw_text"},{"text":"B","type":"raw_text"},{"text":" ","type":"raw_text"}],` +
+		`[{"text":"1","type":"raw_text"},{"text":" ","type":"raw_text"},{"text":" ","type":"raw_text"}],` +
+		`[{"text":"1","type":"raw_text"},{"text":"2","type":"raw_text"},{"text":"3","type":"raw_text"}]],"type":"data_table"}]`
+	if got := blocksJSON(t, &c); got != want {
+		t.Errorf("blocks\n got %s\nwant %s", got, want)
+	}
+	if got := blocksJSON(t, &card.Card{Children: []card.Child{card.Table{}}}); got != "null" {
+		t.Errorf("an empty table = %s, want no block", got)
+	}
+}
+
+func TestLongTableIsShownWhole(t *testing.T) {
+	rows := make([][]string, 200)
+	for i := range rows {
+		rows[i] = []string{strings.Repeat("x", 90)}
+	}
+	blocks, err := CardToBlocks(&card.Card{Children: []card.Child{card.Table{Headers: []string{"A"}, Rows: rows}}}, emoji())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := blocks[0]["rows"].([][]Block); len(got) != 201 {
+		t.Errorf("%s block with %d rows, want a data_table with 201", blocks[0]["type"], len(got))
+	}
+}
+
+// The blanks that fill short rows count towards Slack's limit.
+func TestTableTooLongOnceFilledIsText(t *testing.T) {
+	headers := make([]string, 20)
+	for i := range headers {
+		headers[i] = "H"
+	}
+	rows := make([][]string, 150)
+	for i := range rows {
+		rows[i] = []string{strings.Repeat("x", 130)}
+	}
+	blocks, err := CardToBlocks(&card.Card{Children: []card.Child{card.Table{Headers: headers, Rows: rows}}}, emoji())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocks[0]["type"] != "section" {
+		t.Errorf("a %v block, want text", blocks[0]["type"])
+	}
+}
+
+func TestActionIDsAreUniqueInABlock(t *testing.T) {
+	long := "https://x.com/" + strings.Repeat("a", 300)
+	c := &card.Card{Children: []card.Child{card.Actions{
+		card.LinkButton{Label: "A", URL: "https://x.com"}, card.LinkButton{Label: "B", URL: "https://x.com"}, card.LinkButton{Label: "C", URL: "https://x.com"},
+		card.LinkButton{Label: "D", URL: long + "1"}, card.LinkButton{Label: "E", URL: long + "2"},
+		card.Button{ID: "vote", Label: "Yes", Value: "y"}, card.Button{ID: "vote", Label: "No", Value: "n"},
+	}}}
+	blocks, err := CardToBlocks(c, emoji())
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	for _, b := range blocks {
+		seen := map[any]bool{}
+		for _, el := range b["elements"].([]any) {
+			id := el.(Block)["action_id"]
+			if seen[id] {
+				t.Errorf("action ID %q is twice in a block", id)
+			}
+			seen[id] = true
+			total++
+		}
+	}
+	if len(blocks) != 2 || total != 7 {
+		t.Errorf("%d buttons in %d blocks, want 7 in 2", total, len(blocks))
 	}
 }
 

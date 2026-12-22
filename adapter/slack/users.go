@@ -146,7 +146,7 @@ func (a *Adapter) mentionNamer(ctx context.Context, host chat.Host) func(text st
 			name, ok := names[id]
 			if !ok {
 				if u := a.lookupUser(ctx, host, id); u != nil {
-					name = u.DisplayName
+					name = angleEscaper.Replace(u.DisplayName)
 				}
 				names[id] = name
 			}
@@ -157,6 +157,10 @@ func (a *Adapter) mentionNamer(ctx context.Context, host chat.Host) func(text st
 		})
 	}
 }
+
+// angleEscaper escapes what would end a token early. An & may already be part
+// of an escape.
+var angleEscaper = strings.NewReplacer("<", "&lt;", ">", "&gt;")
 
 // bareUserMention matches a user mention without a label, such as <@U123>.
 var bareUserMention = regexp.MustCompile(`<@[UW][A-Z0-9]+>`)

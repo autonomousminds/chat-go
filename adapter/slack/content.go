@@ -3,6 +3,7 @@ package slack
 import (
 	"cmp"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,11 +21,17 @@ type part struct {
 	table   *slackTable
 }
 
-// slackTable is the content of a table block, each cell as mrkdwn.
+// slackTable is the content of a table block.
 type slackTable struct {
-	rows [][]string
+	rows [][]tableCell
 	// headerless is set when no row is marked as the header.
 	headerless bool
+}
+
+// tableCell is what a cell of a table shows. Both fields are as in part:
+// literal is always there, and mrkdwn too for a cell with formatted text.
+type tableCell struct {
+	literal, mrkdwn string
 }
 
 // messageContent renders what a message shows: its blocks or its text, and
@@ -46,17 +53,10 @@ func messageContent(ev *event, name func(string) string) *markdown.Root {
 		parts = authorParts(ev, textParts(ev, ev.Text))
 		size = named(parts)
 	}
-	parse := ParseMrkdwn
-	if size > maxParseLength {
-		// The limit is for the whole message.
-		parse = func(text string) *markdown.Root {
-			root, _ := mrkdwnFallback(text)
-			return root
-		}
-	}
+	plain := size > maxParseLength // the limit is for the whole message
 	root := markdown.Doc()
 	for _, p := range parts {
-		root.Children = append(root.Children, p.nodes(parse)...)
+		root.Children = append(root.Children, p.nodes(plain)...)
 	}
 	return root
 }
@@ -241,11 +241,11 @@ func (p part) mapText(f func(string) string) part {
 	if p.table == nil {
 		return part{mrkdwn: f(p.mrkdwn), literal: f(p.literal)}
 	}
-	t := &slackTable{headerless: p.table.headerless, rows: make([][]string, len(p.table.rows))}
+	t := &slackTable{headerless: p.table.headerless, rows: make([][]tableCell, len(p.table.rows))}
 	for i, row := range p.table.rows {
-		t.rows[i] = make([]string, len(row))
+		t.rows[i] = make([]tableCell, len(row))
 		for j, cell := range row {
-			t.rows[i][j] = f(cell)
+			t.rows[i][j] = tableCell{literal: f(cell.literal), mrkdwn: f(cell.mrkdwn)}
 		}
 	}
 	return part{table: t}
@@ -257,25 +257,29 @@ func (p part) mrkdwnLen() int {
 	if p.table != nil {
 		for _, row := range p.table.rows {
 			for _, cell := range row {
-				n += len(cell)
+				n += len(cell.mrkdwn)
 			}
 		}
 	}
 	return n
 }
 
-// nodes renders p, with parse for its mrkdwn.
-func (p part) nodes(parse func(string) *markdown.Root) []markdown.Node {
+// nodes renders p. If plain is set, only links are read as markup.
+func (p part) nodes(plain bool) []markdown.Node {
 	switch {
 	case p.table != nil:
-		return []markdown.Node{p.table.node(parse)}
-	case strings.TrimSpace(p.mrkdwn) != "":
-		return parse(p.mrkdwn).Children
+		return []markdown.Node{p.table.node(plain)}
+	case strings.TrimSpace(p.mrkdwn) == "":
+	case plain:
+		root, _ := mrkdwnFallback(p.mrkdwn)
+		return root.Children
+	default:
+		return ParseMrkdwn(p.mrkdwn).Children
 	}
 	return literalParagraphs(p.literal)
 }
 
-func (t *slackTable) node(parse func(string) *markdown.Root) *markdown.Table {
+func (t *slackTable) node(plain bool) *markdown.Table {
 	table := &markdown.Table{}
 	if t.headerless {
 		// The first row of a Markdown table is its header.
@@ -283,21 +287,25 @@ func (t *slackTable) node(parse func(string) *markdown.Root) *markdown.Table {
 		for _, row := range t.rows {
 			width = max(width, len(row))
 		}
-		table.Children = append(table.Children, tableRow(make([]string, width), parse))
+		table.Children = append(table.Children, tableRow(make([]tableCell, width), plain))
 	}
 	for _, row := range t.rows {
-		table.Children = append(table.Children, tableRow(row, parse))
+		table.Children = append(table.Children, tableRow(row, plain))
 	}
 	return table
 }
 
-func tableRow(cells []string, parse func(string) *markdown.Root) *markdown.TableRow {
+func tableRow(cells []tableCell, plain bool) *markdown.TableRow {
 	row := &markdown.TableRow{}
-	for _, text := range cells {
+	for _, c := range cells {
 		cell := &markdown.TableCell{}
-		if text != "" {
+		if c.literal != "" {
+			content, _ := mrkdwnFallback(c.literal)
+			if c.mrkdwn != "" && !plain {
+				content = ParseMrkdwn(c.mrkdwn)
+			}
 			// A cell holds inline content only.
-			for i, n := range parse(text).Children {
+			for i, n := range content.Children {
 				if i > 0 {
 					cell.Children = append(cell.Children, markdown.T("\n"))
 				}
@@ -356,9 +364,14 @@ func parseTable(b Block) *slackTable {
 			// is bold.
 			t.headerless = b["type"] == "table" && !hasBold(row)
 		}
-		cells := make([]string, len(row))
-		for i, cell := range row {
-			cells[i] = elementText(cell)
+		cells := make([]tableCell, len(row))
+		for i, v := range row {
+			cells[i].literal = strings.TrimSpace(elementText(v))
+			cell, _ := v.(Block)
+			elements := list(cell["elements"])
+			if cell["type"] == "rich_text" && !slices.ContainsFunc(elements, isUnknownElement) {
+				cells[i].mrkdwn = richTextBlock(elements)
+			}
 		}
 		t.rows = append(t.rows, cells)
 	}
@@ -378,20 +391,19 @@ func hasBold(elements []any) bool {
 	return false
 }
 
-// elementText returns a table cell or a rich text element as mrkdwn.
+// elementText returns what a table cell or a rich text element says, without
+// its styles, as the literal text of a part.
 func elementText(v any) string {
 	e, _ := v.(Block)
 	text := str(e["text"])
 	switch e["type"] {
 	case nil:
 		return ""
-	case "raw_text":
-		return Escape(text)
 	case "link":
 		url := str(e["url"])
 		switch {
 		case url == "":
-			return text
+			return Escape(text)
 		case text == "":
 			return "<" + url + ">"
 		}
@@ -408,19 +420,19 @@ func elementText(v any) string {
 		return wrapped("<!subteam^", str(e["usergroup_id"]), ">")
 	case "date":
 		if fallback := str(e["fallback"]); fallback != "" {
-			return fallback
+			return Escape(fallback)
 		}
 		if ts, ok := e["timestamp"].(float64); ok {
 			return time.Unix(int64(ts), 0).UTC().Format(time.DateOnly)
 		}
 		return ""
 	case "color":
-		return str(e["value"])
+		return Escape(str(e["value"]))
 	case "team":
-		return str(e["team_id"])
+		return Escape(str(e["team_id"]))
 	}
 	if text := cmp.Or(text, str(e["label"]), str(e["url"]), str(e["file_id"]), scalar(e["value"])); text != "" {
-		return text
+		return Escape(text)
 	}
 	children := list(e["elements"])
 	texts := make([]string, len(children))

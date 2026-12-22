@@ -427,6 +427,19 @@ type testBot struct {
 	api     *fakeSlack
 }
 
+func TestStreamWithoutTextPostsNothing(t *testing.T) {
+	for _, text := range []string{"", " \n\n"} {
+		b := newTestBot(t, Config{})
+		sent, err := b.adapter.Stream(t.Context(), "slack:D1:1.1", words(text), chat.StreamOptions{FeedbackButtons: true})
+		if err != nil || sent == nil || sent.ID != "" || sent.ThreadID != "slack:D1:1.1" {
+			t.Errorf("%q: sent %+v, %v; want a message without an ID", text, sent, err)
+		}
+		if n := len(b.api.messages); n != 0 {
+			t.Errorf("%q: %d messages, want none", text, n)
+		}
+	}
+}
+
 func newTestBot(t *testing.T, cfg Config) *testBot {
 	t.Helper()
 	api := newFakeSlack(t)
@@ -597,6 +610,9 @@ func (f *fakeSlack) post(v url.Values) any {
 func (f *fakeSlack) update(v url.Values) any {
 	if code := contentError(v); code != "" {
 		return slackError(code)
+	}
+	if utf16.Len(v.Get("text")) > 4000 {
+		return slackError("msg_too_long")
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
