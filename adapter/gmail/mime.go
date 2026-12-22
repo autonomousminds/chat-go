@@ -633,7 +633,7 @@ func checkHeader(what, v string) error {
 
 // validEmail reports whether s is a bare email address.
 func validEmail(s string) bool {
-	if len(s) > 320 || !strings.Contains(s, "@") {
+	if len(s) > maxAddressLen || !strings.Contains(s, "@") {
 		return false
 	}
 	a, err := mail.ParseAddress(s)

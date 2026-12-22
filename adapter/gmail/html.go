@@ -156,6 +156,9 @@ func (r *htmlRenderer) token(z *html.Tokenizer, tt html.TokenType) {
 	case html.EndTagToken:
 		tag, _ := z.TagName()
 		if r.open[string(tag)] == 0 {
+			if a := atom.Lookup(tag); a == atom.Br {
+				r.void(a, "") // browsers read "</br>" as "<br>"
+			}
 			return
 		}
 		i := len(r.stack) - 1
@@ -277,7 +280,11 @@ func (r *htmlRenderer) end(e openElement) {
 		href := strings.TrimPrefix(e.href, "mailto:")
 		text := bytes.TrimRight(r.b, " ")
 		if href != "" && !strings.HasPrefix(href, "#") && !strings.HasPrefix(strings.ToLower(href), "javascript:") && !bytes.HasSuffix(text, []byte(href)) {
-			r.b = append(r.b[:len(text)], " ["+href+"]"...)
+			r.b = r.b[:len(text)]
+			if !r.atLineStart() {
+				r.b = append(r.b, ' ')
+			}
+			r.b = append(r.b, "["+href+"]"...)
 		}
 	case atom.Li:
 		r.indent(e)

@@ -30,19 +30,26 @@ const maxParseLength = 16 << 10
 // Parse reads the text of an incoming WhatsApp message as a Markdown
 // tree: *bold* becomes strong and ~strike~ becomes deleted text, and code
 // fences are moved onto their own lines so the first line of code is kept.
+// What WhatsApp shows as it is, such as "# 1", a line of dashes or a backslash,
+// stays text.
 func Parse(text string) *markdown.Root {
 	if len(text) > maxParseLength {
 		return markdown.Doc(markdown.P(markdown.T(text)))
 	}
-	return markdown.Parse(ToMarkdown(text))
+	if strings.Contains(text, backslash) {
+		return markdown.Parse(ToMarkdown(text)) // no stand-in to tell apart
+	}
+	root := markdown.Parse(ToMarkdown(strings.ReplaceAll(text, `\`, backslash)))
+	restoreBackslashes(root)
+	return root
 }
 
 // ToMarkdown converts WhatsApp markup to standard Markdown.
 func ToMarkdown(text string) string {
-	return codefence.Normalize(text, func(s string) string {
+	return codefence.EscapeRules(codefence.Normalize(text, func(s string) string {
 		s = replaceMarkers(s, '*', "**", `\*`)
 		return replaceMarkers(s, '~', "~~", `\~`)
-	})
+	}))
 }
 
 // PlainText returns the text of a WhatsApp message without the markers that
@@ -237,7 +244,14 @@ func without(nodes []markdown.Node, kind string) []markdown.Node {
 	return out
 }
 
-func codeBlock(text string) string { return fence + "\n" + text + "\n" + fence }
+// codeBlock writes a block of code. A fence inside it, as in Markdown about
+// Markdown, would end the block, so its backticks are kept apart.
+func codeBlock(text string) string {
+	for strings.Contains(text, fence) { // a run of five needs it twice
+		text = strings.ReplaceAll(text, fence, "``\u200b`")
+	}
+	return fence + "\n" + text + "\n" + fence
+}
 
 // inline writes inline nodes that sit between the text before and after.
 // Text is escaped knowing the characters next to it, so it is rendered
@@ -268,7 +282,38 @@ func inline(w *markdown.Writer, nodes []markdown.Node, before, after string) str
 		}
 		out[i] = escapeText(t.Value, lastRune(prev), firstRune(next))
 	}
+	escapeStrayMarkers(nodes, out)
 	return strings.Join(out, "")
+}
+
+// escapeStrayMarkers escapes the markers of the texts among nodes, written as
+// out, that WhatsApp would pair with those of a formatting node, as the first
+// star of "*VAT excluded. *Call us*".
+func escapeStrayMarkers(nodes []markdown.Node, out []string) {
+	if len(nodes) < 2 {
+		return
+	}
+	for _, marker := range []byte("*_~") {
+		var stray []int // indexes of texts
+		joined := strings.Join(out, "")
+		for offset, ofSpan := range markers(joined, marker) {
+			if !ofSpan {
+				continue
+			}
+			i := 0
+			for offset >= len(out[i]) {
+				offset -= len(out[i])
+				i++
+			}
+			escaped := offset > 0 && out[i][offset-1] == '\\'
+			if nodes[i].Kind() == "text" && !escaped && !slices.Contains(stray, i) {
+				stray = append(stray, i)
+			}
+		}
+		for _, i := range stray {
+			out[i] = escapeOutsideURLs(out[i], marker)
+		}
+	}
 }
 
 // dropInWordFormatting replaces each formatting node of nodes that touches a
@@ -404,6 +449,36 @@ func escapeBlockStarts(value, before string) string {
 		}
 		b.WriteString(line[:nl+1])
 		lineStart += nl + 1
+	}
+}
+
+// backslash stands for a backslash while text is read as Markdown, where a real
+// one could escape what follows it. It is a symbol too, so that formatting
+// beside it reads the same.
+const backslash = "\u29f9" // ⧹
+
+// restoreBackslashes puts the backslashes back into the nodes under root.
+func restoreBackslashes(root *markdown.Root) {
+	restore := func(fields ...*string) {
+		for _, f := range fields {
+			*f = strings.ReplaceAll(*f, backslash, `\`)
+		}
+	}
+	for n := range markdown.All(root) {
+		switch n := n.(type) {
+		case *markdown.Text:
+			restore(&n.Value)
+		case *markdown.InlineCode:
+			restore(&n.Value)
+		case *markdown.Code:
+			restore(&n.Value, &n.Lang, &n.Meta)
+		case *markdown.HTML:
+			restore(&n.Value)
+		case *markdown.Link:
+			restore(&n.URL, &n.Title)
+		case *markdown.Image:
+			restore(&n.URL, &n.Title, &n.Alt)
+		}
 	}
 }
 

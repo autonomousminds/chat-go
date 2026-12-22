@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -487,6 +488,9 @@ func nodeToHTML(n markdown.Node) string {
 	case *markdown.Blockquote:
 		return blocksToHTML(n.Children)
 	case *markdown.List:
+		if n.Ordered && n.Start != 1 {
+			return numberedLines(n) // <ol> always starts at 1
+		}
 		if n.Ordered {
 			return "<ol>" + children() + "</ol>"
 		}
@@ -503,6 +507,13 @@ func nodeToHTML(n markdown.Node) string {
 // line of their own; any two other blocks need a line break between them.
 func itemToHTML(item *markdown.ListItem) string {
 	var b strings.Builder
+	if item.Checked != nil {
+		box := "☐ "
+		if *item.Checked {
+			box = "☑ "
+		}
+		b.WriteString(box)
+	}
 	afterText := false
 	for _, child := range item.Children {
 		isText := true
@@ -517,6 +528,22 @@ func itemToHTML(item *markdown.ListItem) string {
 		afterText = isText
 	}
 	return b.String()
+}
+
+// numberedLines renders an ordered list as a line of text for each item, with
+// its number.
+func numberedLines(l *markdown.List) string {
+	lines := make([]string, len(l.Children))
+	for i, child := range l.Children {
+		var content string
+		if item, ok := child.(*markdown.ListItem); ok {
+			content = itemToHTML(item)
+		} else {
+			content = nodeToHTML(child)
+		}
+		lines[i] = strconv.Itoa(l.Start+i) + ". " + content
+	}
+	return strings.Join(lines, "<br>")
 }
 
 // htmlCode is a monospaced block, in which line breaks and runs of spaces

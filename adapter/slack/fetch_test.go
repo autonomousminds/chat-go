@@ -100,6 +100,23 @@ func TestChannelMessagesHaveTheThreadOfTheirWebhooks(t *testing.T) {
 	}
 }
 
+func TestReplySentToADMToo(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("conversations.history", func(url.Values) any {
+		return map[string]any{"ok": true, "messages": []any{
+			map[string]any{"type": "message", "subtype": "thread_broadcast", "user": "U1", "text": "hi", "ts": "12", "thread_ts": "11"},
+			map[string]any{"type": "message", "user": "U1", "text": "hi", "ts": "11", "thread_ts": "11"},
+		}}
+	})
+	page, err := b.adapter.FetchChannelMessages(t.Context(), "slack:D1", chat.FetchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, reply := page.Messages[0].ThreadID, page.Messages[1].ThreadID; first != "slack:D1:" || reply != "slack:D1:11" {
+		t.Errorf("threads %q and %q, want slack:D1: and slack:D1:11", first, reply)
+	}
+}
+
 func TestListThreadsPagesThroughAllThreads(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.respond("conversations.history", history(20, 1))

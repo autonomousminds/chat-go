@@ -209,6 +209,30 @@ func TestTypedTextIsKept(t *testing.T) {
 	}
 }
 
+// Slack sends <#C1|> for a channel it does not name.
+func TestMentionsWithoutANameAreRead(t *testing.T) {
+	const elements = `[{"type":"text","text":"see "},{"type":"channel","channel_id":"C1"},{"type":"text","text":" "},{"type":"usergroup","usergroup_id":"S1"}]`
+	for _, ev := range []string{
+		`{"text":"see <#C1|> <!subteam^S1|>"}`,
+		`{"text":"see <#C1|> <!subteam^S1|>","blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":` + elements + `}]}]}`,
+	} {
+		root := messageContent(parseEvent(t, ev), func(s string) string { return s })
+		if got, want := markdown.PlainText(root), "see #C1 @S1"; got != want {
+			t.Errorf("%s reads %q, want %q", ev, got, want)
+		}
+	}
+}
+
+func TestEmptyItemMakesNoHeading(t *testing.T) {
+	ev := parseEvent(t, `{"blocks":[{"type":"rich_text","elements":[
+		{"type":"rich_text_list","style":"bullet","indent":0,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"one"}]}]},
+		{"type":"rich_text_list","style":"bullet","indent":1,"elements":[{"type":"rich_text_section","elements":[]},{"type":"rich_text_section","elements":[{"type":"text","text":"two"}]}]}]}]}`)
+	root := messageContent(ev, func(s string) string { return s })
+	if got := markdown.String(root); strings.Contains(got, "#") {
+		t.Errorf("got %q, which has a heading", got)
+	}
+}
+
 func TestLongListIsReadable(t *testing.T) {
 	line := strings.Repeat("a.b-c ", 1500)
 	event, _ := json.Marshal(map[string]any{"text": "• " + line, "blocks": []any{map[string]any{"type": "rich_text", "elements": []any{

@@ -43,7 +43,7 @@ func richTextBody(ev *event) (string, bool) {
 }
 
 var (
-	labelledToken   = regexp.MustCompile(`<([@#][A-Z0-9_]+|!subteam\^[A-Z0-9_]+)\|[^<>]*>`)
+	labelledToken   = regexp.MustCompile(`<([@#][A-Z0-9_]+|!subteam\^[A-Z0-9_]+)\|[^<>]+>`)
 	unlabelledToken = regexp.MustCompile(`<(?:[@#][A-Z0-9_]+|!subteam\^[A-Z0-9_]+)>`)
 )
 
@@ -96,8 +96,9 @@ func richTextBlock(elements []any) string {
 		}
 		if i > 0 {
 			want := 1
-			if isList(e) != isList(previous) || previous.(Block)["type"] == "rich_text_quote" {
-				want = 2
+			first, _, _ := strings.Cut(text, "\n")
+			if isList(e) != isList(previous) || previous.(Block)["type"] == "rich_text_quote" || strings.TrimSpace(first) == "-" {
+				want = 2 // a "-" alone would make a heading of the line before it
 			}
 			b.WriteString(strings.Repeat("\n", max(0, want-newlines)))
 		}

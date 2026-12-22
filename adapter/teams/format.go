@@ -72,7 +72,13 @@ func nodeToTeams(n markdown.Node) string {
 		for i, child := range n.Children {
 			switch c := child.(type) {
 			case *markdown.Text:
-				b.WriteString(literalText(c.Value, i == 0))
+				s := literalText(c.Value, i == 0)
+				if i+1 < len(n.Children) && strings.HasSuffix(s, "!") && !strings.HasSuffix(s, `\!`) {
+					if _, ok := n.Children[i+1].(*markdown.Link); ok {
+						s = s[:len(s)-1] + `\!` // or the link would be an image
+					}
+				}
+				b.WriteString(s)
 			case *markdown.Emphasis:
 				s := nodeToTeams(c)
 				if insideWord(n.Children, i) {

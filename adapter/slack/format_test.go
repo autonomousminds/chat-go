@@ -87,6 +87,12 @@ func TestRenderMrkdwnKeepsTextOutOfMarkup(t *testing.T) {
 		{"```html\n<https://x.com|y>\n```", "```\n&lt;https://x.com|y&gt;\n```"},
 		{"[a > @b](https://x.com/a|b)", "<https://x.com/a%7Cb|a &gt; @b>"},
 		{"![graph](https://x.com/g.png)", "<https://x.com/g.png|graph>"},
+		{"use List<String> if a<b && c>d", "use List&lt;String&gt; if a&lt;b &amp;&amp; c&gt;d"},
+		{"See <#C1|_ops_> & a > b", "See <#C1|_ops_> &amp; a &gt; b"},
+		{"open <#C1|x _y_\n\nb > c", "open <#C1|x _y_\n\nb &gt; c"},
+		{"`<#C1|_a_>` <x> _y_ > z", "`&lt;#C1|_a_&gt;` &lt;x&gt; _y_ &gt; z"},
+		{"<b>hi</b>", "&lt;b&gt;hi&lt;/b&gt;"},
+		{"<!here> <@U1> see <#C1> & <https://x.com/a?b&c>", "<!here> <@U1> see <#C1> &amp; <https://x.com/a?b&c|https://x.com/a?b&c>"},
 		{"![](https://x.com/g.png)", "<https://x.com/g.png>"},
 	}
 	for _, tt := range tests {
@@ -159,6 +165,7 @@ func TestMrkdwnFallback(t *testing.T) {
 		{"<mailto:a@example.com> <tel:123|call>", "a@example.com call", "<a@example.com> [call](tel:123)"},
 		{"<https://example.com/a b|docs>", "[docs](https://example.com/a b)", ""},
 		{"<https://>", "https://", ""},
+		{"<#C1|> <@U1|> <!subteam^S1|>", "#C1 @U1 @S1", ""},
 		{"<other> <U1|>", "<other> <U1|>", ""},
 	}
 	for _, tt := range tests {

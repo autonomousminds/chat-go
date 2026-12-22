@@ -490,6 +490,11 @@ func TestMediaTypes(t *testing.T) {
 		{"a.wav", "audio/wav", "x", "audio/wav", "document"},
 		{"image", "", "\x89PNG\r\n\x1a\n", "image/png", "image"},
 		{"note", "", "hello", "text/plain", "document"},
+		{"a.pdf", "application/octet-stream", "%PDF", "application/pdf", "document"},
+		{"photo.png", "binary/octet-stream", "\x89PNG", "image/png", "image"},
+		{"a", "image/jpg", "x", "image/jpeg", "image"},
+		{"a", "audio/x-m4a", "x", "audio/mp4", "audio"},
+		{"a", "audio/mp3", "x", "audio/mpeg", "audio"},
 	}
 	for _, f := range files {
 		mimeType := inferMIMEType(f.name, f.mimeType, []byte(f.data))
@@ -499,6 +504,7 @@ func TestMediaTypes(t *testing.T) {
 	}
 	for want, att := range map[string]chat.Attachment{
 		"image":    {URL: "https://example.com/a.webp?sig=1"},
+		"audio":    {Name: "a.mp3", MIMEType: "application/octet-stream"},
 		"video":    {Name: "a.mp4", URL: "https://example.com/1"},
 		"document": {Type: chat.AttachmentFile, Name: "a.png"},
 	} {
@@ -553,10 +559,13 @@ func TestFetchedMediaIsSentAsWhatItsBytesShow(t *testing.T) {
 		{chat.AttachmentAudio, mp4, "audio", "audio/mp4"},
 		{chat.AttachmentAudio, "\xff\xfb\x90\x64\x00", "audio", "audio/mpeg"},
 		{chat.AttachmentAudio, "OggS\x00", "audio", "audio/ogg"},
+		{"", "\x89PNG\r\n\x1a\n", "image", "image/png"},
+		{"", "%PDF-1.7", "document", "application/pdf"},
+		{chat.AttachmentFile, "\x89PNG\r\n\x1a\n", "document", "image/png"},
 	}
 	for _, tt := range tests {
 		b := newTestBot(t, Config{})
-		m := chat.PostableMessage{Attachments: []chat.Attachment{{Type: tt.kind, Fetch: func(context.Context) (io.ReadCloser, error) {
+		m := chat.PostableMessage{Attachments: []chat.Attachment{{Type: tt.kind, MIMEType: "application/octet-stream", Fetch: func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(strings.NewReader(tt.data)), nil
 		}}}}
 		if _, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", m); err != nil {

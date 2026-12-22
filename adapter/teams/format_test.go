@@ -160,6 +160,7 @@ func TestRenderMarkdown(t *testing.T) {
 		{`[a\]b](https://example.com)`, `[a\]b](https://example.com)`},
 		{"un*believ*able", "un*believ*able"},
 		{"one  \ntwo", "one  \ntwo"},
+		{"Done!https://x.y", `Done\![https://x.y](https://x.y)`},
 		{"| Path |\n|---|\n| `C:\\dir` |", "| Path |\n| --- |\n| `C:\\dir` |"},
 	}
 	for _, tt := range tests {

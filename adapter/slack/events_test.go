@@ -84,6 +84,17 @@ func TestEventsTheAdapterDoesNotHandleAreAcknowledged(t *testing.T) {
 	}
 }
 
+func TestNoticesAreNotMessages(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		t.Errorf("a handler got %q", m.Text)
+		return nil
+	})
+	for _, subtype := range []string{"pinned_item", "unpinned_item", "reminder_add", "channel_convert_to_private", "channel_convert_to_public", "channel_posting_permissions"} {
+		b.mustServe(b.signedJSON(eventJSON("Ev-"+subtype, `{"type":"message","subtype":"`+subtype+`","channel":"D1","channel_type":"im","user":"U1","text":"<@U1> `+subtype+`","ts":"1700000000.000100"}`)))
+	}
+}
+
 func TestUserChangeRefreshesTheProfile(t *testing.T) {
 	b := newTestBot(t, Config{})
 	if _, err := b.adapter.FetchUser(t.Context(), "U1"); err != nil {

@@ -70,6 +70,10 @@ func TestRenderCard(t *testing.T) {
 			card.Button{ID: "approve", Label: "Approve"}, card.LinkButton{Label: "Docs", URL: "https://example.com/docs"},
 		}}}, CardOptions{},
 			`{"type":"button","body":{"text":"Pick one\nDocs: https://example.com/docs"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"approve\"}","title":"Approve"}}]}}`},
+		{"literal stars in the body", &card.Card{Subtitle: "*new*", Children: []card.Child{
+			card.Fields{{Label: "Files", Value: "*all*"}}, card.Actions{card.Button{ID: "1", Label: "One"}, card.LinkButton{Label: "_All_", URL: "https://x.dev"}},
+		}}, CardOptions{},
+			`{"type":"button","body":{"text":"\\*new\\*\nFiles: \\*all\\*\n\\_All\\_: https://x.dev"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"1\"}","title":"One"}}]}}`},
 		{"buttons in a section", &card.Card{Children: []card.Child{card.Section{card.Text{Content: "Hi"}, yesNo}}}, CardOptions{},
 			`{"type":"button","body":{"text":"Hi"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"btn_yes\"}","title":"Yes"}},{"type":"reply","reply":{"id":"chat:{\"a\":\"btn_no\",\"v\":\"n\"}","title":"No"}}]}}`},
 		{"buttons of every row", &card.Card{ImageURL: "https://x.dev/a.png", Children: []card.Child{

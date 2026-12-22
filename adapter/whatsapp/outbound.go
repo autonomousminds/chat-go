@@ -424,7 +424,7 @@ func (m media) captionable() bool { return m.kind != "audio" }
 //
 // See https://developers.facebook.com/documentation/business-messaging/whatsapp/business-phone-numbers/media
 func MediaType(mimeType string) string {
-	t, _, _ := strings.Cut(strings.ToLower(mimeType), ";")
+	t, _, _ := strings.Cut(strings.ToLower(canonicalMIMEType(mimeType)), ";")
 	switch strings.TrimSpace(t) {
 	case "image/jpeg", "image/png", "image/webp":
 		return "image"
@@ -483,7 +483,14 @@ func (a *Adapter) resolveMedia(ctx context.Context, phoneNumberID string, m chat
 			if err != nil {
 				return nil, err
 			}
-			kind, mimeType := fetchedMediaType(kind, inferMIMEType(name, att.MIMEType, data))
+			mimeType := inferMIMEType(name, att.MIMEType, data)
+			if att.Type == "" {
+				kind = MediaType(mimeType) // the bytes may show more than the name
+				if err := checkSize(kind, int64(len(data))); err != nil {
+					return nil, err
+				}
+			}
+			kind, mimeType = fetchedMediaType(kind, mimeType)
 			name = withExtension(name, mimeType)
 			id, err := a.uploadMedia(ctx, phoneNumberID, name, mimeType, data)
 			if err != nil {
@@ -587,8 +594,8 @@ func hasExtension(name string) bool {
 // for, such as a GIF, is a document whatever its Type, as it is when it has a
 // MIME type.
 func attachmentMediaType(att chat.Attachment) string {
-	if att.MIMEType != "" {
-		return MediaType(att.MIMEType)
+	if t := canonicalMIMEType(att.MIMEType); t != "" {
+		return MediaType(t)
 	}
 	byExtension, known := extensionTypes[strings.ToLower(path.Ext(attachmentName(att)))]
 	if known && MediaType(byExtension) == "document" {
@@ -607,11 +614,27 @@ func attachmentMediaType(att chat.Attachment) string {
 	return "document"
 }
 
-// inferMIMEType returns mimeType, or else the type of the file's extension,
+// canonicalMIMEType returns mimeType under the name WhatsApp knows it by, or ""
+// when it says nothing, as that of a file from a store that kept no type.
+func canonicalMIMEType(mimeType string) string {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "application/octet-stream", "binary/octet-stream":
+		return ""
+	case "image/jpg", "image/pjpeg":
+		return "image/jpeg"
+	case "audio/mp3":
+		return "audio/mpeg"
+	case "audio/m4a", "audio/x-m4a":
+		return "audio/mp4"
+	}
+	return mimeType
+}
+
+// inferMIMEType returns the canonical mimeType, or else the type of the file's extension,
 // or else what its first bytes show.
 func inferMIMEType(filename, mimeType string, data []byte) string {
-	if mimeType != "" {
-		return mimeType
+	if t := canonicalMIMEType(mimeType); t != "" {
+		return t
 	}
 	if t, ok := extensionTypes[strings.ToLower(path.Ext(filename))]; ok {
 		return t

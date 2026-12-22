@@ -181,14 +181,43 @@ func richTextMarkdown(spans []RichText) string {
 					break
 				}
 				s.PlainText = before
-				b.WriteString(styledMarkdown(mergeSpans(append(line, s)), 0, 0, 0) + "\n")
+				b.WriteString(lineMarkdown(append(line, s)) + "\n")
 				line, s.PlainText = nil, after
 			}
 		}
 		line = append(line, s)
 	}
-	b.WriteString(styledMarkdown(mergeSpans(line), 0, 0, 0))
+	b.WriteString(lineMarkdown(line))
 	return b.String()
+}
+
+// lineMarkdown writes the spans of one line, which it may change.
+//
+// Neighbouring code becomes one span with the styles that all of it has,
+// since the backticks between two code spans would run together. An "!"
+// before a link is escaped: "![a](b)" is an image.
+func lineMarkdown(line []RichText) string {
+	line = mergeSpans(line)
+	for i := 1; i < len(line); i++ {
+		last, s := &line[i-1], &line[i]
+		if !last.isText() || !s.isText() {
+			continue
+		}
+		a, b := &last.Annotations, &s.Annotations
+		switch {
+		case a.Code && b.Code && s.url() == last.url():
+			b.Bold, b.Italic, b.Strikethrough = a.Bold && b.Bold, a.Italic && b.Italic, a.Strikethrough && b.Strikethrough
+			for j := i - 1; j >= 0 && line[j].isText() && line[j].Annotations.Code && line[j].url() == s.url(); j-- {
+				line[j].Annotations = *b
+			}
+		case s.url() != "" && last.url() == "" && !a.Code && strings.HasSuffix(last.PlainText, "!"):
+			before := strings.TrimSuffix(last.PlainText, "!")
+			if withoutHardBreak(before) == before { // else it is escaped already
+				last.PlainText = before + `\!`
+			}
+		}
+	}
+	return styledMarkdown(mergeSpans(line), 0, 0, 0)
 }
 
 // emphasisStyles are the styles that Markdown writes with markers around the
@@ -249,7 +278,11 @@ func styledMarkdown(spans []RichText, style int, before, after rune) string {
 		if m == "*" && !isLetter(prev) && !isLetter(inside) {
 			m = "_" // a "*" could join the markers of bold text beside it
 		}
-		b.WriteString(m + styledMarkdown(core, style+1, prev, inside) + m)
+		text := styledMarkdown(core, style+1, prev, inside)
+		if isLetter(prev) && strings.HasPrefix(text, "~") || isLetter(inside) && strings.HasSuffix(text, "~") {
+			m = "" // "a**~~b~~**" is not bold, and would show the markers
+		}
+		b.WriteString(m + text + m)
 		b.WriteString(styledMarkdown(trail, style+1, '*', next))
 	}
 	return b.String()
@@ -400,13 +433,17 @@ func (s *RichText) url() string {
 	return s.Href
 }
 
-// codeSpan writes text as inline code, between two backticks when it holds
-// one itself.
+// codeSpan writes text as inline code, between more backticks than it holds
+// in a row itself.
 func codeSpan(text string) string {
-	if strings.Contains(text, "`") {
-		return "`` " + text + " ``"
+	fence := "`"
+	for strings.Contains(text, fence) {
+		fence += "`"
 	}
-	return "`" + text + "`"
+	if len(fence) > 1 {
+		text = " " + text + " "
+	}
+	return fence + text + fence
 }
 
 // isPunctuation reports whether Markdown takes r for punctuation.

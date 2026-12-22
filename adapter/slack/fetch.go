@@ -172,7 +172,8 @@ func (a *Adapter) FetchChannelMessages(ctx context.Context, channelID string, op
 		return nil, err
 	}
 	return a.history(ctx, channel, opts, func(m *event) string {
-		if strings.HasPrefix(channel, "D") && !a.cfg.AgentView {
+		// A reply that was also sent to the conversation stays in its thread.
+		if strings.HasPrefix(channel, "D") && !a.cfg.AgentView && cmp.Or(m.ThreadTS, m.TS) == m.TS {
 			return ThreadID{Channel: channel}.String()
 		}
 		return ThreadID{Channel: channel, ThreadTS: cmp.Or(m.ThreadTS, m.TS)}.String()

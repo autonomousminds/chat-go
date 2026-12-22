@@ -343,44 +343,68 @@ func decodeWords(s string) string {
 	return lineBreaks.ReplaceAllString(s, " ")
 }
 
+// maxAddressLen is the longest email address, in bytes.
+const maxAddressLen = 320
+
 // joinWords joins neighbouring encoded words of one charset, since some
-// mailers cut a text between the bytes of a character.
+// mailers cut a text between the bytes of a character. It also mends words
+// that package mime refuses, such as base64 without its padding. What looks
+// like a word in an email address is part of the address.
 func joinWords(s string) string {
-	return wordRun.ReplaceAllStringFunc(s, func(run string) string {
-		var out []string
-		var charset string // of data, the words not in out yet
-		var data []byte
-		flush := func() {
-			if data != nil {
-				out = append(out, "=?"+charset+"?B?"+base64.StdEncoding.EncodeToString(data)+"?=")
-			}
-			data = nil
+	var b strings.Builder
+	from := 0
+	for _, loc := range wordRun.FindAllStringIndex(s, -1) {
+		b.WriteString(s[from:loc[0]])
+		run := s[loc[0]:loc[1]]
+		rest := s[loc[1]:min(len(s), loc[1]+maxAddressLen)]
+		if i := strings.IndexAny(rest, " \t\r\n<>(),;:\""); i >= 0 {
+			rest = rest[:i]
 		}
-		for _, parts := range encodedWord.FindAllStringSubmatch(run, -1) { // word, charset, encoding, text
-			text, ok := []byte(nil), false
-			if strings.EqualFold(parts[2], "Q") {
-				text, ok = decodeEscapes(strings.ReplaceAll(parts[3], "_", " "), '='), true
-			} else if d, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(parts[3], "=")); err == nil {
-				text, ok = d, true
-			}
-			if !ok || !strings.EqualFold(parts[1], charset) {
-				flush()
-			}
-			if !ok {
-				out = append(out, parts[0])
-				continue
-			}
-			charset, data = parts[1], append(data, text...)
+		if strings.Contains(rest, "@") || strings.HasSuffix(b.String(), "@") {
+			b.WriteString(run)
+		} else {
+			b.WriteString(joinRun(run))
 		}
-		flush()
-		return strings.Join(out, " ")
-	})
+		from = loc[1]
+	}
+	return b.String() + s[from:]
+}
+
+// joinRun is joinWords for encoded words with only white space between them.
+func joinRun(run string) string {
+	var out []string
+	var charset string // of data, the words not in out yet
+	var data []byte
+	flush := func() {
+		if data != nil {
+			out = append(out, "=?"+charset+"?B?"+base64.StdEncoding.EncodeToString(data)+"?=")
+		}
+		data = nil
+	}
+	for _, parts := range encodedWord.FindAllStringSubmatch(run, -1) { // word, charset, encoding, text
+		text, ok := []byte(nil), false
+		if strings.EqualFold(parts[2], "Q") {
+			text, ok = decodeEscapes(strings.ReplaceAll(parts[3], "_", " "), '='), true
+		} else if d, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(parts[3], "=")); err == nil {
+			text, ok = d, true
+		}
+		if !ok || !strings.EqualFold(parts[1], charset) {
+			flush()
+		}
+		if !ok {
+			out = append(out, parts[0])
+			continue
+		}
+		charset, data = parts[1], append(data, text...)
+	}
+	flush()
+	return strings.Join(out, " ")
 }
 
 var (
 	encodedWord = regexp.MustCompile(`=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=`)
-	// wordRun matches encoded words with only white space between them.
-	wordRun     = regexp.MustCompile(encodedWord.String() + `(?:\s+` + encodedWord.String() + `)+`)
+	// wordRun matches encoded words with only white space between them, or one.
+	wordRun     = regexp.MustCompile(encodedWord.String() + `(?:\s+` + encodedWord.String() + `)*`)
 	lineBreaks  = regexp.MustCompile(`[\r\n\x00]+`)
 	wordDecoder = mime.WordDecoder{CharsetReader: func(charset string, r io.Reader) (io.Reader, error) {
 		data, err := io.ReadAll(r)

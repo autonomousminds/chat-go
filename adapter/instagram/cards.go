@@ -163,7 +163,7 @@ func overflowText(c *card.Card, tmpl *Template) string {
 	texts = append(texts, imageLines(c.Children)...)
 	for _, a := range allActions(c.Children) {
 		if l, ok := a.(card.LinkButton); ok && !slices.Contains(shown, l.URL) {
-			texts = append(texts, markdown.LinkText(l.Label, l.URL))
+			texts = append(texts, markdown.LinkText(plain(l.Label), l.URL))
 		}
 	}
 	return meta.Overflow(texts, shown)

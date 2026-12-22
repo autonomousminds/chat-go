@@ -97,6 +97,8 @@ func TestCardTextIsHTML(t *testing.T) {
 		{"lines", card.Text{Content: "one\ntwo\n\nthree"}, "one<br>two<br><br>three"},
 		{"quote", card.Text{Content: "> a\n>\n> b"}, "a<br><br>b"},
 		{"list", card.Text{Content: "- a\n- b"}, "<ul><li>a</li><li>b</li></ul>"},
+		{"task list", card.Text{Content: "- [ ] a\n- [x] b"}, "<ul><li>☐ a</li><li>☑ b</li></ul>"},
+		{"list from 2", card.Text{Content: "2. a\n3. b"}, "2. a<br>3. b"},
 		{"link", card.Text{Content: `[A&B](https://example.com/?a=1&b="2")`}, `<a href="https://example.com/?a=1&amp;b=%222%22">A&amp;B</a>`},
 		{"bold", card.Text{Content: "Ship it", Style: card.Bold}, "<b>Ship it</b>"},
 		{"link element", card.Link{Label: "Docs", URL: "https://example.com"}, `<a href="https://example.com">Docs</a>`},
@@ -183,5 +185,21 @@ func TestMultiSelectIsNotLimitedToThree(t *testing.T) {
 		if got := c.Card.Sections[0].Widgets[0].SelectionInput.MultiSelectMaxSelectedItems; got != want {
 			t.Errorf("limit %d is sent as %d, want %d", limit, got, want)
 		}
+	}
+}
+
+// Each level must be rendered once, or the work doubles with every level.
+func TestDeeplyNestedNumberedListIsRenderedOnce(t *testing.T) {
+	list := &markdown.List{Ordered: true, Start: 2}
+	root := markdown.Doc(list)
+	for range 60 {
+		inner := &markdown.List{Ordered: true, Start: 2}
+		item := &markdown.ListItem{}
+		item.Children = []markdown.Node{inner}
+		list.Children = []markdown.Node{item}
+		list = inner
+	}
+	if got, want := cardHTML(root), strings.Repeat("2. ", 60); got != want {
+		t.Errorf("got %q", got)
 	}
 }

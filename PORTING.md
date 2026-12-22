@@ -190,6 +190,12 @@ Slack differs from the TypeScript adapter in these ways:
   opens it in a list item.
 - A list cut before a line that is indented by four columns or more goes on in
   list items, as the line would be code by itself.
+- The text before a new task card or plan is sent first, even if its line is not
+  complete, so that it stays above the card.
+- Pins, reminders and changes of who can see or post in a channel are notices,
+  not messages, and reach no handler.
+- Markdown sent with files or as an edit of an ephemeral message has its `&`,
+  `<` and `>` escaped, except in Slack's own tokens such as `<@U1>`.
 - A disabled button is left out, as Slack would let it be pressed.
 - Buttons that share an action ID go in separate rows, table rows are filled up
   to the same length, and a table may have 200 rows and 20,000 characters, as
@@ -222,7 +228,12 @@ WhatsApp differs from the TypeScript adapter in these ways:
 - An image, video or sound in a format WhatsApp has no such message for, such
   as a GIF, is sent as a document, also when only its name or bytes tell.
   Meta does not list such documents as supported, so it may refuse them. A
-  WebP is sent as an image, which Meta now takes.
+  WebP is sent as an image, which Meta now takes. A MIME type that says
+  nothing, `application/octet-stream`, counts as none.
+- Incoming text that is markup only to Markdown, such as "# 1", a line of
+  dashes or a backslash, stays text in `Message.Formatted`.
+- A fence inside a code block has a zero-width space between its backticks,
+  since it would end the block.
 - A code block that is split over two messages is closed and opened again.
 - Links are written "label (url)", since WhatsApp shows `[label](url)` as it
   is.
