@@ -314,6 +314,7 @@ func TestParseKeepsWhatWhatsAppShowsAsItIs(t *testing.T) {
 		"> ```\n> ~~~ party\n> ```": "~~~ party",
 		"\n\n    ~~~ x\n":           "~~~ x",
 		"~~~ party\nsee ⁓":          "~~~ party\nsee ⁓",
+		"~~~~draft~":                "~~~~draft~",
 		"~~~a~~~ *b* ~c~":           "~~~a~~~ b c",
 		"- a\n  ~~~~":               "a\n~~~~",
 		"- a\n\n      C:\\.b":       "a\nC:\\.b",
@@ -342,9 +343,10 @@ func TestParseLinksAnAddressWithoutTheTildesAfterIt(t *testing.T) {
 }
 
 func TestToMarkdownKeepsALineOfTildes(t *testing.T) {
-	const in = "~~~ party\nsee you"
-	if got := markdown.FromMarkdownToPlainText(ToMarkdown(in)); got != in {
-		t.Errorf("ToMarkdown(%q) reads %q", in, got)
+	for _, in := range []string{"~~~ party\nsee you", "~~~~draft~"} {
+		if got := markdown.FromMarkdownToPlainText(ToMarkdown(in)); got != in {
+			t.Errorf("ToMarkdown(%q) reads %q", in, got)
+		}
 	}
 }
 

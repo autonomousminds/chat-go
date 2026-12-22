@@ -42,7 +42,7 @@ func Parse(text string) *markdown.Root {
 		return markdown.Parse(ToMarkdown(text)) // no stand-in to tell apart
 	}
 	text = strings.ReplaceAll(text, `\`, backslash)
-	text = tildeFence.ReplaceAllString(text, "${1}"+tilde+tilde+tilde)
+	text = replaceTildeFences(text, tilde)
 	root := markdown.Parse(ToMarkdown(text))
 	restoreStandIns(root)
 	return root
@@ -53,7 +53,7 @@ func ToMarkdown(text string) string {
 	return codefence.EscapeRules(codefence.Normalize(text, func(s string) string {
 		s = replaceMarkers(s, '*', "**", `\*`)
 		s = replaceMarkers(s, '~', "~~", `\~`)
-		return tildeFence.ReplaceAllString(s, `${1}\~\~\~`)
+		return replaceTildeFences(s, `\~`)
 	}))
 }
 
@@ -587,8 +587,15 @@ const (
 )
 
 // tildeFence matches the start of a line, after the blanks and the markers of
-// quotes and list items, where three tildes open a code block in Markdown.
-var tildeFence = regexp.MustCompile(`(?m)^((?:[ \t>]|[-+*][ \t]|\d{1,9}[.)][ \t])*)~~~`)
+// quotes and list items, where three or more tildes open a code block in Markdown.
+var tildeFence = regexp.MustCompile(`(?m)^((?:[ \t>]|[-+*][ \t]|\d{1,9}[.)][ \t])*)~{3,}`)
+
+// replaceTildeFences replaces each tilde of the runs that tildeFence matches.
+func replaceTildeFences(s, replacement string) string {
+	return tildeFence.ReplaceAllStringFunc(s, func(lead string) string {
+		return strings.ReplaceAll(lead, "~", replacement)
+	})
+}
 
 // restoreStandIns puts the backslashes and tildes back into the nodes under
 // root.
