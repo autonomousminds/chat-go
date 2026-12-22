@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -273,8 +274,9 @@ func (c *Chat) OpenDM(ctx context.Context, adapter, userID string) (*Thread, err
 	return c.newThread(c.ctx, a, threadID, nil), nil
 }
 
-// AbortTurn cancels the context of the handler running in a thread,
-// including one running in another process that shares the state store.
+// AbortTurn cancels the contexts of the handlers running in a thread,
+// including those in other processes that share the state store. Messages
+// that wait in the thread's queue are still handled.
 func (c *Chat) AbortTurn(ctx context.Context, threadID string) error {
 	if _, err := c.adapterFor(threadID); err != nil {
 		return err
@@ -286,8 +288,12 @@ func (c *Chat) AbortTurn(ctx context.Context, threadID string) error {
 	}
 	c.turnsMu.Unlock()
 	active, err := c.state.Get(ctx, activeTurnKey(key))
-	if err != nil || active == nil {
+	if err != nil {
 		return err
+	}
+	if active == nil {
+		// The newest turn has ended, but an older one may still run.
+		active = mustJSON(rand.Text())
 	}
 	return c.state.Set(ctx, abortTurnKey(key), active, activeTurnTTL)
 }

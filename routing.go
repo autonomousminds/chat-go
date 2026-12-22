@@ -343,11 +343,12 @@ func (c *Chat) runTurn(ctx context.Context, a Adapter, threadID string, m *Messa
 
 	cancellable := c.traits(a).TurnCancellation
 	if cancellable {
-		if err := c.state.Set(ctx, activeTurnKey(threadID), mustJSON(t.id), activeTurnTTL); err != nil {
-			c.log.WarnContext(ctx, "chat: could not publish the active turn", "thread", threadID, "error", err)
+		if err := c.publishTurn(ctx, t); err != nil {
+			c.log.WarnContext(ctx, "chat: other processes cannot abort this turn", "thread", threadID, "error", err)
+		} else {
+			go c.watchAbort(ctx, t)
 		}
-		go c.watchAbort(ctx, t)
-		defer c.clearTurnMarkers(t)
+		defer c.unpublishTurn(t)
 	}
 
 	hasMention := c.flagMention(a, m)

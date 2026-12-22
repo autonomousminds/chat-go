@@ -16,6 +16,8 @@ type turn struct {
 	threadID string
 	ctx      context.Context
 	cancel   context.CancelCauseFunc
+	// aborted is the thread's abort marker from before the turn started.
+	aborted string
 }
 
 func (c *Chat) startTurn(ctx context.Context, threadID string) *turn {
@@ -40,11 +42,20 @@ func (c *Chat) endTurn(t *turn) {
 	}
 }
 
+// publishTurn makes t known to AbortTurn in other processes.
+func (c *Chat) publishTurn(ctx context.Context, t *turn) error {
+	marker, err := c.state.Get(ctx, abortTurnKey(t.threadID))
+	if err != nil {
+		return err
+	}
+	t.aborted = string(marker)
+	return c.state.Set(ctx, activeTurnKey(t.threadID), mustJSON(t.id), activeTurnTTL)
+}
+
 // watchAbort polls the state store for an abort of t from another process.
 func (c *Chat) watchAbort(ctx context.Context, t *turn) {
 	tick := time.NewTicker(abortPollPeriod)
 	defer tick.Stop()
-	want := mustJSON(t.id)
 	for {
 		select {
 		case <-ctx.Done():
@@ -58,24 +69,25 @@ func (c *Chat) watchAbort(ctx context.Context, t *turn) {
 			}
 			continue
 		}
-		if string(v) == string(want) {
+		// The marker names the newest turn, but it stops the older ones too.
+		if v != nil && string(v) != t.aborted {
 			t.cancel(ErrTurnAborted)
 			return
 		}
 	}
 }
 
-func (c *Chat) clearTurnMarkers(t *turn) {
+// unpublishTurn undoes publishTurn. It leaves the abort marker to expire,
+// because older turns in other processes may not have seen it yet.
+func (c *Chat) unpublishTurn(t *turn) {
 	ctx := context.WithoutCancel(t.ctx)
-	want := string(mustJSON(t.id))
-	for _, key := range []string{activeTurnKey(t.threadID), abortTurnKey(t.threadID)} {
-		v, err := c.state.Get(ctx, key)
-		if err == nil && string(v) == want {
-			err = c.state.Delete(ctx, key)
-		}
-		if err != nil {
-			c.log.WarnContext(ctx, "chat: could not clear turn state", "key", key, "error", err)
-		}
+	key := activeTurnKey(t.threadID)
+	v, err := c.state.Get(ctx, key)
+	if err == nil && string(v) == string(mustJSON(t.id)) {
+		err = c.state.Delete(ctx, key)
+	}
+	if err != nil {
+		c.log.WarnContext(ctx, "chat: could not clear turn state", "key", key, "error", err)
 	}
 }
 
