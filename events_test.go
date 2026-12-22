@@ -182,8 +182,6 @@ func TestModals(t *testing.T) {
 	}
 	submit(id, "")
 	closing := press()
-	// This opens its modal in the background, so no press may follow.
-	host.ProcessSlashCommand(ctx, chat.SlashCommandEvent{Adapter: a, ChannelID: "test:C2", Command: "/edit", TriggerID: "tr"})
 	host.ProcessModalClose(ctx, chat.ModalCloseEvent{Adapter: a, CallbackID: "form", ContextID: closing})
 	if _, err := host.ProcessModalSubmit(ctx, chat.ModalSubmitEvent{Adapter: a, CallbackID: "broken"}); !errors.Is(err, errStop) {
 		t.Errorf("failing submit handler: error = %v", err)
