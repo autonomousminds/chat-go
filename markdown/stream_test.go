@@ -106,6 +106,30 @@ func FuzzStreamRenderer(f *testing.F) {
 	})
 }
 
+// reply is a message as a model writes one.
+const reply = "## Summary\n\nThe **build** passed in `2m 31s`, see [the log](https://example.com/log).\n\n" +
+	"- first *point*\n- second point\n  1. nested\n\n| Name | Count |\n| --- | --- |\n| a | 1 |\n\n```go\nfmt.Println(\"hi\")\n```\n"
+
+func BenchmarkParse(b *testing.B) {
+	for name, text := range map[string]string{"short": "Hello **there**, how are you?", "reply": reply, "long": strings.Repeat(reply, 50)} {
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(int64(len(text)))
+			b.ReportAllocs()
+			for b.Loop() {
+				Parse(text)
+			}
+		})
+	}
+}
+
+func BenchmarkString(b *testing.B) {
+	tree := Parse(reply)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = String(tree)
+	}
+}
+
 // Pieces of markup in any order find what neither whole documents nor random
 // bytes do.
 func TestStreamRendererOnMarkupInAnyOrder(t *testing.T) {

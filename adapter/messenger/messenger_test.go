@@ -333,7 +333,7 @@ func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "message 2 of 2") || sent == nil {
 		t.Fatalf("sent %+v, error %v", sent, err)
 	}
-	if got, want := markdown.FromMarkdownToPlainText(sent.Delivered), text[:MessageLimit-10]; got != want {
+	if got, want := markdown.FromMarkdownToPlainText(*sent.Delivered), text[:MessageLimit-10]; got != want {
 		t.Errorf("Delivered = %q, want %q", got, want)
 	}
 }

@@ -339,7 +339,7 @@ func TestSplitFailureReturnsTheLastPartSent(t *testing.T) {
 	if err == nil || sent == nil || sent.ID != "-100:1" {
 		t.Errorf("got %+v, %v; want the first part and an error", sent, err)
 	}
-	if n := len(sent.Delivered); n == 0 || n > MessageLimit || strings.Trim(sent.Delivered, "word ") != "" {
+	if n := len(*sent.Delivered); n == 0 || n > MessageLimit || strings.Trim(*sent.Delivered, "word ") != "" {
 		t.Errorf("delivered %d bytes, want those of the first part", n)
 	}
 }

@@ -51,13 +51,17 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 				err = fmt.Errorf("slack: posting message %d of %d: %w", i+1, len(pieces), err)
 			}
 			if sent != nil {
-				sent.Delivered = strings.Join(delivered, "\n")
+				sent.Delivered = new(strings.Join(delivered, "\n"))
 			}
 			return sent, err
 		}
 		sent = next
 		if md, ok := args["markdown_text"].(string); ok {
 			delivered = append(delivered, md)
+		} else if text, ok := args["text"].(string); ok {
+			// As typed, like the text of a message that arrives whole.
+			root, _ := mrkdwnFallback(text)
+			delivered = append(delivered, markdown.String(root))
 		}
 	}
 	return sent, nil

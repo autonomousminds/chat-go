@@ -95,7 +95,7 @@ type Config struct {
 	// mode. Each top-level direct message starts its own conversation, an
 	// agent session whose state Slack shows: processing while the bot
 	// works, active when it waits for the user. The user can stop a reply,
-	// which cancels the handler's context (see chat.AgentSessionStoppedEvent),
+	// which cancels the handler's context (see AgentSessionStoppedEvent),
 	// and rename the session.
 	AgentView bool
 

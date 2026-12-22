@@ -70,22 +70,29 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 		}
 		return err
 	}
+	// failed ends a post of which only the given messages of text arrived.
+	failed := func(err error, sent ...map[string]any) (*chat.SentMessage, error) {
+		if last != nil {
+			last.Delivered = new(plaintext.ToMarkdown(texts(sent)...))
+		}
+		return last, err
+	}
 	for _, f := range m.Files {
 		media, err := a.uploadFile(ctx, f.Filename, f.MIMEType, f.Data)
 		if err != nil {
-			return last, err
+			return failed(err)
 		}
 		if err := send(media.message()); err != nil {
-			return last, err
+			return failed(err)
 		}
 	}
 	for _, att := range m.Attachments {
 		media, err := a.resolveAttachment(ctx, att)
 		if err != nil {
-			return last, err
+			return failed(err)
 		}
 		if err := send(media.message()); err != nil {
-			return last, err
+			return failed(err)
 		}
 	}
 
@@ -98,10 +105,7 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 			if len(messages) > 1 {
 				err = fmt.Errorf("instagram: message %d of %d: %w", i+1, len(messages), err)
 			}
-			if i > 0 {
-				last.Delivered = plaintext.ToMarkdown(texts(messages[:i])...)
-			}
-			return last, err
+			return failed(err, messages[:i]...)
 		}
 	}
 	return last, nil
