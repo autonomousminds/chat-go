@@ -621,73 +621,85 @@ type delimiterScan struct {
 // pass. Markers inside code or inside the (url) of a link are literal text
 // and are skipped.
 func scanDelimiters(text string) delimiterScan {
-	s := delimiterScan{markers: map[string][]int{}}
-	inFence, inInline, inURL := false, false, false
-	backslashes := 0
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if c == '\\' {
-			backslashes++
-			continue
-		}
-		escaped := backslashes%2 == 1
-		backslashes = 0
-		if escaped {
-			continue
-		}
-		if inURL {
+	s := delimiterScanner{delimiterScan: delimiterScan{markers: map[string][]int{}}, text: text}
+	for i := 0; i < len(text); {
+		switch c := text[i]; {
+		case c == '\\':
+			i += 2 // it escapes the character that follows
+		case s.inURL:
 			// A link's ] only counts once its URL closes, so a cut mid-URL
 			// leaves the [ unmatched.
 			if c == ')' {
-				inURL = false
+				s.inURL = false
 				s.closeBrackets++
 			}
-			continue
-		}
-		if c == '`' {
-			if !inInline && strings.HasPrefix(text[i:], "```") {
-				s.markers["`"] = append(s.markers["`"], i)
-				inFence = !inFence
-				i += 2
-				continue
-			}
-			if inFence {
-				continue
-			}
-			s.markers["`"] = append(s.markers["`"], i)
-			// A cut that ends in two opening backticks is a cut fence, not an
-			// empty code span.
-			if !inInline && i+2 == len(text) && text[i+1] == '`' {
-				i++
-			}
-			inInline = !inInline
-			continue
-		}
-		if inFence || inInline {
-			continue
-		}
-		switch c {
-		case '[':
-			s.openBrackets = append(s.openBrackets, i)
-		case ']':
-			if i+1 < len(text) && text[i+1] == '(' {
-				inURL = true
-				i++
-			} else if i < len(text)-1 {
-				// Telegram accepts a bare [label]; only a ] that ends the text
-				// may have lost its (url) to the cut.
-				s.closeBrackets++
-			}
-		case '_':
-			if i+1 < len(text) && text[i+1] == '_' {
-				s.markers["__"] = append(s.markers["__"], i)
-				i++
-			} else {
-				s.markers["_"] = append(s.markers["_"], i)
-			}
-		case '*', '~':
-			s.markers[string(c)] = append(s.markers[string(c)], i)
+			i++
+		case c == '`':
+			i += s.backtick(i)
+		case s.inFence || s.inInline:
+			i++
+		default:
+			i += s.delimiter(i)
 		}
 	}
-	return s
+	return s.delimiterScan
+}
+
+// delimiterScanner is the state of scanDelimiters.
+type delimiterScanner struct {
+	delimiterScan
+	text                     string
+	inFence, inInline, inURL bool
+}
+
+// backtick handles the backtick at i, which starts or ends code, and returns
+// how many bytes it takes up.
+func (s *delimiterScanner) backtick(i int) int {
+	if !s.inInline && strings.HasPrefix(s.text[i:], "```") {
+		s.mark("`", i)
+		s.inFence = !s.inFence
+		return 3
+	}
+	if s.inFence {
+		return 1
+	}
+	s.mark("`", i)
+	s.inInline = !s.inInline
+	if s.inInline && s.text[i:] == "``" {
+		return 2 // a cut fence, not an empty code span
+	}
+	return 1
+}
+
+// delimiter handles the character at i, outside code and URLs, and returns
+// how many bytes it takes up.
+func (s *delimiterScanner) delimiter(i int) int {
+	last := i == len(s.text)-1
+	switch c := s.text[i]; c {
+	case '[':
+		s.openBrackets = append(s.openBrackets, i)
+	case ']':
+		if !last && s.text[i+1] == '(' {
+			s.inURL = true
+			return 2
+		}
+		if !last {
+			// Telegram accepts a bare [label]; only a ] that ends the text
+			// may have lost its (url) to the cut.
+			s.closeBrackets++
+		}
+	case '_':
+		if !last && s.text[i+1] == '_' {
+			s.mark("__", i)
+			return 2
+		}
+		s.mark("_", i)
+	case '*', '~':
+		s.mark(string(c), i)
+	}
+	return 1
+}
+
+func (s *delimiterScanner) mark(delimiter string, i int) {
+	s.markers[delimiter] = append(s.markers[delimiter], i)
 }

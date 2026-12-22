@@ -64,46 +64,17 @@ func (a *Adapter) editInterval(threadID string, opts chat.StreamOptions) time.Du
 // is returned. When chunks end in an error or ctx is cancelled, the text that
 // did arrive is still written. When there is none, the placeholder is deleted.
 func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
-	interval := a.editInterval(threadID, opts)
+	e := &editedStream{a: a, threadID: threadID, interval: a.editInterval(threadID, opts)}
 	placeholder := streamPlaceholder
 	if opts.Placeholder != nil {
 		placeholder = *opts.Placeholder
 	}
-
-	var (
-		r            markdown.StreamRenderer
-		accumulated  strings.Builder
-		posted       *chat.SentMessage
-		lastContent  string
-		lastAt       time.Time
-		blockedUntil time.Time
-		rateErr      error
-	)
 	if placeholder != "" {
-		var err error
-		if posted, err = a.PostMessage(ctx, threadID, chat.Text(placeholder)); err != nil {
+		if err := e.post(ctx, chat.Text(placeholder), placeholder); err != nil {
 			return nil, err
 		}
-		lastContent, lastAt = placeholder, a.now()
 	}
-	apply := func(ctx context.Context, content string) error {
-		sent, err := a.EditMessage(ctx, posted.ThreadID, posted.ID, chat.Markdown(content))
-		if err != nil {
-			var rl *chat.RateLimitError
-			if errors.As(err, &rl) {
-				blockedUntil = laterOf(blockedUntil, a.now().Add(max(rl.RetryAfter, time.Second)))
-				rateErr = err
-			}
-			return err
-		}
-		posted, lastContent, lastAt = sent, content, a.now()
-		blockedUntil, rateErr = time.Time{}, nil
-		return nil
-	}
-	changed := func(content string) bool {
-		return posted != nil && strings.TrimSpace(content) != "" && content != lastContent
-	}
-
+	var text strings.Builder
 	var streamErr error
 	for chunk, err := range chunks {
 		if err != nil {
@@ -113,52 +84,107 @@ func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.S
 		if chunk.Markdown == "" {
 			continue
 		}
-		accumulated.WriteString(chunk.Markdown)
-		r.Push(chunk.Markdown)
-		if posted == nil {
-			if initial := r.Render(); showsText(initial) {
-				if posted, err = a.PostMessage(ctx, threadID, chat.Markdown(initial)); err != nil {
-					return nil, err
-				}
-				lastContent, lastAt = initial, a.now()
-			}
-			continue
-		}
-		now := a.now()
-		if !now.Before(blockedUntil) && now.Sub(lastAt) >= interval {
-			if content := r.Render(); changed(content) {
-				_ = apply(oneshot.Context(ctx), content) // skipped: the next edit carries this text
-			}
+		text.WriteString(chunk.Markdown)
+		e.text.Push(chunk.Markdown)
+		if err := e.update(ctx); err != nil {
+			return nil, err
 		}
 	}
+	return e.finish(context.WithoutCancel(ctx), text.String(), streamErr)
+}
 
-	ctx = context.WithoutCancel(ctx)
-	final := r.Finish()
-	if posted == nil {
-		if strings.TrimSpace(accumulated.String()) == "" {
-			return nil, cmp.Or(streamErr, ErrEmptyMessage)
+// editedStream is a streamed reply that is edited as text arrives.
+type editedStream struct {
+	a        *Adapter
+	threadID string
+	interval time.Duration // the least time between edits
+	text     markdown.StreamRenderer
+
+	posted  *chat.SentMessage // nil until there is something to show
+	content string            // what the message shows
+	at      time.Time         // when it was last written
+
+	// A rate limit, rateErr, holds edits back until blockedUntil.
+	blockedUntil time.Time
+	rateErr      error
+}
+
+// update shows the text that has arrived, unless it is too early for the next
+// edit.
+func (e *editedStream) update(ctx context.Context) error {
+	if e.posted == nil {
+		if initial := e.text.Render(); showsText(initial) {
+			return e.post(ctx, chat.Markdown(initial), initial)
 		}
-		sent, err := a.PostMessage(ctx, threadID, chat.Markdown(accumulated.String()))
+		return nil
+	}
+	now := e.a.now()
+	if now.Before(e.blockedUntil) || now.Sub(e.at) < e.interval {
+		return nil
+	}
+	if content := e.text.Render(); e.changes(content) {
+		_ = e.edit(oneshot.Context(ctx), content) // skipped: the next edit carries this text
+	}
+	return nil
+}
+
+// finish leaves the whole reply in the thread. source is the Markdown that
+// arrived, and streamErr what ended the stream early, if anything.
+func (e *editedStream) finish(ctx context.Context, source string, streamErr error) (*chat.SentMessage, error) {
+	final := e.text.Finish()
+	switch {
+	case e.posted == nil && strings.TrimSpace(source) == "":
+		return nil, cmp.Or(streamErr, ErrEmptyMessage)
+	case e.posted == nil:
+		sent, err := e.a.PostMessage(ctx, e.threadID, chat.Markdown(source))
 		return sent, errors.Join(streamErr, err)
+	case strings.TrimSpace(final) == "":
+		return nil, errors.Join(cmp.Or(streamErr, ErrEmptyMessage), e.a.DeleteMessage(ctx, e.posted.ThreadID, e.posted.ID))
+	case !e.changes(final):
+		return e.posted, streamErr
 	}
-	if strings.TrimSpace(final) == "" {
-		return nil, errors.Join(cmp.Or(streamErr, ErrEmptyMessage), a.DeleteMessage(ctx, posted.ThreadID, posted.ID))
+	err := e.lastEdit(ctx, final)
+	return e.posted, errors.Join(streamErr, err)
+}
+
+// lastEdit edits the message once its interval and any rate limit are over.
+func (e *editedStream) lastEdit(ctx context.Context, content string) error {
+	blocked := e.blockedUntil.Sub(e.a.now())
+	if blocked > finalEditMaxWait && e.rateErr != nil {
+		return e.rateErr
 	}
-	if !changed(final) {
-		return posted, streamErr
+	if err := e.a.sleep(ctx, max(blocked, e.interval-e.a.now().Sub(e.at))); err != nil {
+		return err
 	}
-	lastEdit := func() error {
-		blocked := blockedUntil.Sub(a.now())
-		if blocked > finalEditMaxWait && rateErr != nil {
-			return rateErr
-		}
-		if err := a.sleep(ctx, max(blocked, interval-a.now().Sub(lastAt))); err != nil {
-			return err
-		}
-		return apply(ctx, final)
+	return e.edit(ctx, content)
+}
+
+func (e *editedStream) post(ctx context.Context, m chat.PostableMessage, content string) error {
+	sent, err := e.a.PostMessage(ctx, e.threadID, m)
+	if err != nil {
+		return err
 	}
-	err := lastEdit()
-	return posted, errors.Join(streamErr, err)
+	e.posted, e.content, e.at = sent, content, e.a.now()
+	return nil
+}
+
+func (e *editedStream) edit(ctx context.Context, content string) error {
+	sent, err := e.a.EditMessage(ctx, e.posted.ThreadID, e.posted.ID, chat.Markdown(content))
+	if rl, ok := errors.AsType[*chat.RateLimitError](err); ok {
+		e.blockedUntil = laterOf(e.blockedUntil, e.a.now().Add(max(rl.RetryAfter, time.Second)))
+		e.rateErr = err
+	}
+	if err != nil {
+		return err
+	}
+	e.posted, e.content, e.at = sent, content, e.a.now()
+	e.blockedUntil, e.rateErr = time.Time{}, nil
+	return nil
+}
+
+// changes reports whether content shows something else than the message does.
+func (e *editedStream) changes(content string) bool {
+	return strings.TrimSpace(content) != "" && content != e.content
 }
 
 // showsText reports whether md, the start of a reply, shows any text yet:

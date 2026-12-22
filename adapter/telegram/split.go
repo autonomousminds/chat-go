@@ -194,95 +194,122 @@ func splitNode(n markdown.Node, wrap wrapFunc, fits func(*markdown.Root) bool) (
 // own: the ancestor then sends those siblings alone rather than split a
 // child that didn't need it.
 func splitChildren(node markdown.Parent, wrap wrapFunc, fits func(*markdown.Root) bool) ([]markdown.Node, bool) {
-	children := node.Nodes()
 	build, header := pieceBuilder(node, wrap, fits)
-	var pieces []markdown.Node
-	fitsAs := func(items []markdown.Node, firstIndex int) bool {
-		return fits(wrap(build(items, firstIndex), len(pieces) == 0))
-	}
-	// loneHeader reports whether a batch is only the repeated table header.
-	loneHeader := func(batch []markdown.Node, start int) bool {
-		return header != nil && len(batch) == 1 && start == 0
-	}
-
-	// batch holds the children packed into the piece being built, starting
-	// at batchStart. Its first item may be the last piece of a split child.
-	var batch []markdown.Node
-	batchStart, index := 0, 0
-	for index < len(children) {
-		start := index
-		if len(batch) > 0 {
-			start = batchStart
-		}
-		taken := largestFitting(len(children)-index, func(n int) bool {
-			return fitsAs(slices.Concat(batch, children[index:index+n]), start)
-		})
-		batch = slices.Concat(batch, children[index:index+taken])
-		batchStart = start
-		index += taken
-		if index >= len(children) {
+	s := &childSplitter{children: node.Nodes(), build: build, header: header, wrap: wrap, fits: fits}
+	for index := 0; index < len(s.children); {
+		index += s.pack(index)
+		if index == len(s.children) {
 			break
 		}
-
-		child := children[index]
-		if fits(wrap(build([]markdown.Node{child}, index), false)) {
+		if fits(wrap(build(s.children[index:index+1], index), false)) {
 			// Only the ancestors' packed siblings keep the child out of this
 			// part.
-			if len(batch) == 0 || loneHeader(batch, start) {
+			if len(s.batch) == 0 || s.loneHeader() {
 				return nil, false
 			}
-			pieces = append(pieces, build(batch, batchStart))
-			batch = nil
+			s.flush()
 			continue
 		}
-
-		childIndex := index
-		splitChild := func(leading []markdown.Node, leadingStart int) ([]markdown.Node, bool) {
-			first := len(pieces) == 0
-			return splitNode(child, func(piece markdown.Node, childFirst bool) *markdown.Root {
-				if childFirst {
-					return wrap(build(slices.Concat(leading, []markdown.Node{piece}), leadingStart), first)
-				}
-				return wrap(build([]markdown.Node{piece}, childIndex), false)
-			}, fits)
-		}
-
-		childPieces, ok := splitChild(batch, start)
-		if len(batch) > 0 && !(ok && fitsAs(slices.Concat(batch, childPieces[:1]), batchStart)) {
-			// Nothing of the child fits beside the batch, so the batch goes
-			// alone. A lone table header is dropped instead, since build
-			// repeats it before every later piece.
-			if !loneHeader(batch, batchStart) {
-				pieces = append(pieces, build(batch, batchStart))
-			}
-			batch = nil
-			childPieces, ok = splitChild(nil, childIndex)
-		}
-		if !ok {
+		if !s.split(index) {
 			return nil, false
-		}
-
-		head, rest := childPieces[0], childPieces[1:]
-		headStart := childIndex
-		if len(batch) > 0 {
-			headStart = batchStart
-		}
-		if len(rest) > 0 {
-			last := rest[len(rest)-1]
-			pieces = append(pieces, build(slices.Concat(batch, []markdown.Node{head}), headStart))
-			for _, p := range rest[:len(rest)-1] {
-				pieces = append(pieces, build([]markdown.Node{p}, childIndex))
-			}
-			batch, batchStart = []markdown.Node{last}, childIndex
-		} else {
-			batch, batchStart = slices.Concat(batch, []markdown.Node{head}), headStart
 		}
 		index++
 	}
-	if len(batch) > 0 {
-		pieces = append(pieces, build(batch, batchStart))
+	if len(s.batch) > 0 {
+		s.flush()
 	}
-	return pieces, true
+	return s.pieces, true
+}
+
+// childSplitter is the state of splitChildren.
+type childSplitter struct {
+	children []markdown.Node
+	build    buildFunc
+	header   markdown.Node // the table header that build repeats, if any
+	wrap     wrapFunc
+	fits     func(*markdown.Root) bool
+
+	pieces []markdown.Node
+	// batch holds the children packed into the piece being built, starting
+	// at batchStart. Its first item may be the last piece of a split child.
+	batch      []markdown.Node
+	batchStart int
+}
+
+// pack adds as many children from index on to the batch as fit, and returns
+// how many.
+func (s *childSplitter) pack(index int) int {
+	if len(s.batch) == 0 {
+		s.batchStart = index
+	}
+	n := largestFitting(len(s.children)-index, func(n int) bool {
+		return s.fitsWith(s.children[index : index+n])
+	})
+	s.batch = slices.Concat(s.batch, s.children[index:index+n])
+	return n
+}
+
+// split splits the child at index, which is too large for any part. Its first
+// piece joins the batch when it fits there, and its last becomes the next
+// batch.
+func (s *childSplitter) split(index int) bool {
+	pieces, ok := s.splitBehindBatch(index)
+	if len(s.batch) > 0 && !(ok && s.fitsWith(pieces[:1])) {
+		// Nothing of the child fits beside the batch, so the batch goes
+		// alone. A lone table header is dropped instead, since build
+		// repeats it before every later piece.
+		if s.loneHeader() {
+			s.batch = nil
+		} else {
+			s.flush()
+		}
+		pieces, ok = s.splitBehindBatch(index)
+	}
+	if !ok {
+		return false
+	}
+	if len(s.batch) == 0 {
+		s.batchStart = index
+	}
+	for i, p := range pieces {
+		if i > 0 {
+			s.flush()
+			s.batchStart = index
+		}
+		s.batch = slices.Concat(s.batch, []markdown.Node{p})
+	}
+	return true
+}
+
+// splitBehindBatch splits the child at index into pieces, the first of them
+// sized together with the batch.
+func (s *childSplitter) splitBehindBatch(index int) ([]markdown.Node, bool) {
+	start := index
+	if len(s.batch) > 0 {
+		start = s.batchStart
+	}
+	return splitNode(s.children[index], func(piece markdown.Node, first bool) *markdown.Root {
+		if first {
+			return s.wrap(s.build(slices.Concat(s.batch, []markdown.Node{piece}), start), len(s.pieces) == 0)
+		}
+		return s.wrap(s.build([]markdown.Node{piece}, index), false)
+	}, s.fits)
+}
+
+// flush makes the batch a piece.
+func (s *childSplitter) flush() {
+	s.pieces = append(s.pieces, s.build(s.batch, s.batchStart))
+	s.batch = nil
+}
+
+// fitsWith reports whether the batch fits in a part with items added.
+func (s *childSplitter) fitsWith(items []markdown.Node) bool {
+	return s.fits(s.wrap(s.build(slices.Concat(s.batch, items), s.batchStart), len(s.pieces) == 0))
+}
+
+// loneHeader reports whether the batch is only the repeated table header.
+func (s *childSplitter) loneHeader() bool {
+	return s.header != nil && len(s.batch) == 1 && s.batchStart == 0
 }
 
 // pieceBuilder returns how to copy node with the children starting at an

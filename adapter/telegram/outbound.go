@@ -558,26 +558,16 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	if rich != nil {
 		content = &sentContent{text: rich.text, formatted: rich.formatted}
 	}
-	if unchanged || string(result) == "true" {
-		// Telegram did not return the message.
-		composite := messageID(thread.ChatID, id)
-		existing := a.cache.get(thread.String(), composite)
-		if existing == nil {
-			return &chat.SentMessage{ID: composite, ThreadID: thread.String()}, nil
-		}
-		if unchanged {
-			return &chat.SentMessage{ID: existing.ID, ThreadID: existing.ThreadID, Raw: existing.Raw}, nil
-		}
-		if content == nil {
+	if unchanged || string(result) == "true" { // Telegram did not return the message
+		switch {
+		case unchanged:
+			content = nil
+		case content == nil && mode == modePlain:
+			content = &sentContent{text: b.plain, formatted: markdown.Doc(markdown.P(markdown.T(b.plain)))}
+		case content == nil:
 			content = &sentContent{text: b.plain, formatted: parseIncoming(b.plain)}
-			if mode == modePlain {
-				content.formatted = markdown.Doc(markdown.P(markdown.T(b.plain)))
-			}
 		}
-		existing.Text, existing.Formatted = content.text, content.formatted
-		existing.Metadata.Edited, existing.Metadata.EditedAt = true, a.now()
-		a.cache.put(existing)
-		return &chat.SentMessage{ID: existing.ID, ThreadID: existing.ThreadID, Raw: existing.Raw}, nil
+		return a.editCached(thread, id, content), nil
 	}
 	var raw Message
 	if err := json.Unmarshal(result, &raw); err != nil {
@@ -586,6 +576,22 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	parsed := a.parseMessage(&raw, threadOf(&raw, &thread).String(), content)
 	a.cache.put(parsed)
 	return &chat.SentMessage{ID: parsed.ID, ThreadID: parsed.ThreadID, Raw: &raw}, nil
+}
+
+// editCached gives the cached copy of an edited message its new content, or
+// leaves it as it is when content is nil, and returns the message.
+func (a *Adapter) editCached(thread ThreadID, id int64, content *sentContent) *chat.SentMessage {
+	composite := messageID(thread.ChatID, id)
+	m := a.cache.get(thread.String(), composite)
+	if m == nil {
+		return &chat.SentMessage{ID: composite, ThreadID: thread.String()}
+	}
+	if content != nil {
+		m.Text, m.Formatted = content.text, content.formatted
+		m.Metadata.Edited, m.Metadata.EditedAt = true, a.now()
+		a.cache.put(m)
+	}
+	return &chat.SentMessage{ID: m.ID, ThreadID: m.ThreadID, Raw: m.Raw}
 }
 
 // DeleteMessage implements chat.MessageDeleter. In a business chat it needs the
