@@ -161,7 +161,7 @@ func (a *Adapter) sendAll(ctx context.Context, t ThreadID, forms []url.Values) (
 				err = fmt.Errorf("twilio: message %d of %d: %w", i+1, len(forms), err)
 			}
 			if last != nil {
-				last.Delivered = deliveredMarkdown(t, forms[:i])
+				last.Delivered = new(deliveredMarkdown(t, forms[:i]))
 			}
 			return last, err
 		}

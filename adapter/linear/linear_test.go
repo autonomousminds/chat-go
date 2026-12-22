@@ -1052,7 +1052,7 @@ func TestStreamDoesNotRepeatAnUnansweredActivity(t *testing.T) {
 				}
 				delivered := ""
 				if sent != nil {
-					delivered = sent.Delivered
+					delivered = *sent.Delivered
 				}
 				if delivered != tt.delivered {
 					t.Errorf("delivered %q, want %q", delivered, tt.delivered)

@@ -259,7 +259,7 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 	}
 	if err := s.edit(ctx, m); err != nil {
 		sent := *s.msg
-		sent.Delivered = s.shown
+		sent.Delivered = new(s.shown)
 		return &sent, m, errors.Join(streamErr, err)
 	}
 	return s.msg, m, streamErr

@@ -303,13 +303,13 @@ func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
 	if !errors.As(err, &apiErr) || !strings.Contains(err.Error(), "message 2 of 2") {
 		t.Errorf("error = %v", err)
 	}
-	if sent == nil || sent.ID != "SM_sent" || sent.Delivered != strings.TrimSpace(strings.Repeat("word ", 320)) {
+	if sent == nil || sent.ID != "SM_sent" || sent.Delivered == nil || *sent.Delivered != strings.TrimSpace(strings.Repeat("word ", 320)) {
 		t.Errorf("sent = %+v, want the first message", sent)
 	}
 	b.api.next, b.api.failSend = 0, 2
 	sent, err = b.adapter.PostMessage(t.Context(), "twilio:whatsapp%3A%2B1:whatsapp%3A%2B2",
 		chat.PostableMessage{Text: "# *bold* 2*3", Attachments: []chat.Attachment{{URL: "https://x.dev/a.pdf"}}})
-	if err == nil || sent == nil || markdown.FromMarkdownToPlainText(sent.Delivered) != "# bold 2*3" {
+	if err == nil || sent == nil || markdown.FromMarkdownToPlainText(*sent.Delivered) != "# bold 2*3" {
 		t.Errorf("WhatsApp: sent %+v, error %v", sent, err)
 	}
 }

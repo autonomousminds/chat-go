@@ -81,7 +81,7 @@ func (t *Thread) Skipped() []*Message { return t.skipped }
 // later part fails, Post returns the last message that was sent together
 // with the error; otherwise the message is nil when there is an error. The
 // returned message has the part that was sent as its content if the adapter
-// says which that is, and otherwise all of m.
+// says which that is, even if that is nothing, and otherwise all of m.
 func (t *Thread) Post(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
 	return traced(ctx, t.chat, "chat.thread.post", t.adapter, func(ctx context.Context) (*PostedMessage, error) {
 		return t.post(ctx, m)
@@ -483,7 +483,7 @@ func (t *Thread) sent(ctx context.Context, sent *SentMessage, m PostableMessage,
 	switch {
 	case sent == nil:
 		return nil, err
-	case err != nil && sent.Delivered == "":
+	case err != nil && (sent.Delivered == nil || *sent.Delivered == ""):
 		return &PostedMessage{Message: *t.sentMessage(sent, m, replyTo), thread: t}, err
 	}
 	return t.posted(ctx, sent, m, replyTo), err
@@ -509,8 +509,8 @@ func (t *Thread) sentMessage(sent *SentMessage, m PostableMessage, replyTo *Mess
 	if threadID == "" {
 		threadID = t.id
 	}
-	if sent.Delivered != "" {
-		m = PostableMessage{Markdown: sent.Delivered}
+	if sent.Delivered != nil {
+		m = PostableMessage{Markdown: *sent.Delivered}
 	}
 	text, formatted := m.content()
 	name := t.adapter.UserName()

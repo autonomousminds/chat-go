@@ -51,7 +51,7 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 				err = fmt.Errorf("slack: posting message %d of %d: %w", i+1, len(pieces), err)
 			}
 			if sent != nil {
-				sent.Delivered = strings.Join(delivered, "\n")
+				sent.Delivered = new(strings.Join(delivered, "\n"))
 			}
 			return sent, err
 		}

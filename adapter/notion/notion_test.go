@@ -1061,7 +1061,7 @@ func TestPartlyPostedMessage(t *testing.T) {
 	b.api.failPost = 2
 	first, second := strings.Repeat("a", 1500), strings.Repeat("b", 1500)
 	sent, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.Markdown(first+"\n\n"+second))
-	if err == nil || sent == nil || sent.ID != "posted-1" || sent.Delivered != first {
+	if err == nil || sent == nil || sent.ID != "posted-1" || sent.Delivered == nil || *sent.Delivered != first {
 		t.Errorf("sent %+v, error %v", sent, err)
 	}
 }

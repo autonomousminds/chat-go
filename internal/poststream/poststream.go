@@ -33,7 +33,7 @@ func Post(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChun
 			sent, postErr := post(ctx, threadID, chat.Markdown(shown))
 			if sent != nil && postErr == nil {
 				// The Chat may have taken a chunk more from the stream.
-				sent.Delivered = shown
+				sent.Delivered = new(shown)
 			}
 			return sent, errors.Join(err, postErr)
 		}

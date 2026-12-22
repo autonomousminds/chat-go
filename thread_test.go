@@ -66,12 +66,16 @@ func TestPartialSendReturnsTheMessageAndTheError(t *testing.T) {
 	if ms, err := chat.ThreadHistory(ctx, state, th.ID(), 0); err != nil || len(ms) != 1 {
 		t.Errorf("history has %d messages, %v; want the stream's only", len(ms), err)
 	}
-	a.delivered = "the **first** half"
+	a.delivered = new("the **first** half")
 	if sent, err := th.Post(ctx, chat.Text("both halves")); !errors.Is(err, errPlatform) || sent.Text != "the first half" {
 		t.Errorf("Post = %v, %v; want the part the adapter says it sent", sent, err)
 	}
 	if ms, err := chat.ThreadHistory(ctx, state, th.ID(), 1); err != nil || ms[0].Text != "the first half" {
 		t.Errorf("history ends with %v, %v; want the part that was sent", ms, err)
+	}
+	a.delivered = new("")
+	if sent, err := th.Post(ctx, chat.Text("only the file arrived")); !errors.Is(err, errPlatform) || sent == nil || sent.Text != "" {
+		t.Errorf("Post = %v, %v; want a message without text", sent, err)
 	}
 	a.nothingSent = true
 	for name, send := range map[string]func() (*chat.PostedMessage, error){
@@ -693,10 +697,10 @@ type fullAdapter struct {
 	modals        []openedModal
 	streamed      []chat.StreamChunk
 	editCalls     int
-	noStreaming   bool   // Stream leaves streams to the Chat
-	sendErr       error  // from everything that sends
-	delivered     string // with sendErr, what was sent
-	nothingSent   bool   // sendErr came before anything was sent
+	noStreaming   bool    // Stream leaves streams to the Chat
+	sendErr       error   // from everything that sends
+	delivered     *string // with sendErr, what was sent
+	nothingSent   bool    // sendErr came before anything was sent
 	editErr       error
 	fetchErr      error
 	receiver      string // where a test's callbacks go

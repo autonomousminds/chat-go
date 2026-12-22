@@ -143,8 +143,9 @@ type SentMessage struct {
 	Raw any
 	// Delivered is the Markdown that reached the thread, when an adapter
 	// returns the message together with an error because only part of it was
-	// sent. It is "" when the adapter cannot tell.
-	Delivered string
+	// sent. It points to "" when none of the text did, such as when only an
+	// attachment was sent, and is nil when the adapter cannot tell.
+	Delivered *string
 }
 
 // FetchDirection orders a page of messages.

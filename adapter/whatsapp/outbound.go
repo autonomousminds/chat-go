@@ -258,7 +258,7 @@ func (a *Adapter) sendWithMedia(ctx context.Context, thread ThreadID, to recipie
 		next, err := a.sendMessage(ctx, thread, to, replyTo, md.kind, body, nil)
 		if err != nil {
 			if sent != nil {
-				sent.Delivered = wamarkup.Literal(text)
+				sent.Delivered = new(wamarkup.Literal(text))
 			}
 			return sent, fmt.Errorf("whatsapp: file %d of %d: %w", i+1, len(media), err)
 		}
@@ -288,7 +288,7 @@ func (a *Adapter) sendInteractive(ctx context.Context, thread ThreadID, to recip
 	short.Body.Text = emptyBodies[in.Type]
 	sent, err := a.sendMessage(ctx, thread, to, "", "interactive", &short, nil)
 	if err != nil {
-		text.Delivered = wamarkup.Literal(in.Body.Text)
+		text.Delivered = new(wamarkup.Literal(in.Body.Text))
 		return text, err
 	}
 	return sent, nil
@@ -313,7 +313,7 @@ func (a *Adapter) sendText(ctx context.Context, thread ThreadID, to recipient, r
 				err = fmt.Errorf("whatsapp: message %d of %d: %w", i+1, len(chunks), err)
 			}
 			if sent != nil {
-				sent.Delivered = wamarkup.Literal(chunks[:i]...)
+				sent.Delivered = new(wamarkup.Literal(chunks[:i]...))
 			}
 			return sent, err
 		}

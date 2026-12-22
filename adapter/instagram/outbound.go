@@ -98,8 +98,8 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 			if len(messages) > 1 {
 				err = fmt.Errorf("instagram: message %d of %d: %w", i+1, len(messages), err)
 			}
-			if i > 0 {
-				last.Delivered = plaintext.ToMarkdown(texts(messages[:i])...)
+			if last != nil {
+				last.Delivered = new(plaintext.ToMarkdown(texts(messages[:i])...))
 			}
 			return last, err
 		}

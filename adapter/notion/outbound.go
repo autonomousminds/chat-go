@@ -129,10 +129,10 @@ func (a *Adapter) post(ctx context.Context, t ThreadID, chunks, uploads []string
 			a.warn(ctx, "notion: recording the page of a new discussion", "discussion", c.DiscussionID, "error", err)
 		}
 	}
-	delivered := ""
+	var delivered *string
 	if postErr != nil {
 		c = posted[len(posted)-1]
-		delivered = strings.Join(chunks[:len(posted)], "\n\n")
+		delivered = new(strings.Join(chunks[:len(posted)], "\n\n"))
 	}
 	thread := ThreadID{PageID: t.PageID, DiscussionID: c.DiscussionID}.String()
 	return &chat.SentMessage{ID: c.ID, ThreadID: thread, Raw: &RawMessage{Comment: c, PageID: t.PageID}, Delivered: delivered}, postErr

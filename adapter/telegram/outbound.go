@@ -76,7 +76,7 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 		if err != nil {
 			if s.delivered > 0 {
 				err = fmt.Errorf("telegram: only %d messages of a split post were sent: %w", s.delivered, err)
-				sent.Delivered = strings.Join(s.sent, "\n\n")
+				sent.Delivered = new(strings.Join(s.sent, "\n\n"))
 			}
 			return sent, err
 		}

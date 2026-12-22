@@ -52,8 +52,8 @@ func TestPost(t *testing.T) {
 			if posted != tt.want || (sent != nil) != (tt.want != "" && tt.postErr == nil) {
 				t.Errorf("posted %q, returned %+v", posted, sent)
 			}
-			if sent != nil && tt.fail != nil && sent.Delivered != tt.want {
-				t.Errorf("delivered %q", sent.Delivered)
+			if sent != nil && tt.fail != nil && (sent.Delivered == nil || *sent.Delivered != tt.want) {
+				t.Errorf("delivered %v, want %q", sent.Delivered, tt.want)
 			}
 			for _, want := range []error{tt.fail, tt.postErr} {
 				if want != nil && !errors.Is(err, want) {
