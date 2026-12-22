@@ -48,6 +48,15 @@ func TestRenderMarkdownSource(t *testing.T) {
 		{`a \***b**`, `a \***b**`},
 		{`C:\\**b**`, `C:\\**b**`},
 		{"- [x] done\n- [ ] todo", "- [x] done\n- [ ] todo"},
+		// A link that Markdown was told is none, and one that Discord would
+		// end early.
+		{`\[docs\](https://x.dev)`, `\[docs](https://x.dev)`},
+		{`\[**docs**\](https://x.dev)`, `\[**docs**](https://x.dev)`},
+		{`\[a \[b\] c\](https://x.dev)`, `\[a [b] c](https://x.dev)`},
+		{"see [1] (or [2])", "see [1] (or [2])"},
+		{"[docs](<https://x.dev/a b>)", "[docs](https://x.dev/a%20b)"},
+		{`[docs](https://x.dev/a\)b)`, "[docs](https://x.dev/a%29b)"},
+		{"![a](<https://x.dev/a b.png>)", "[a](https://x.dev/a%20b.png)"},
 	}
 	for _, tt := range tests {
 		if got := renderMarkdownSource(tt.in); got != tt.want {
@@ -60,6 +69,25 @@ func TestRenderMarkdownTableIsAFence(t *testing.T) {
 	got := RenderMarkdown(markdown.Parse("| Name | Age |\n|---|---|\n| Alice | 30 |"))
 	if !strings.HasPrefix(got, "```\n") || !strings.Contains(got, "Alice") {
 		t.Errorf("table rendered as %q", got)
+	}
+}
+
+func TestCodeInAMessageIsKept(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"```js\nif (a || b || c) f('<@123>')\n```", "```js\nif (a || b || c) f('<@123>')\n```"},
+		{"`a || b || c` by <@123>", "`a || b || c` by @123"},
+		{"||see `a || b` and `c`||", "[spoiler: see `a || b` and `c`]"},
+		{"``a ` ||b||`` ||c||", "``a ` ||b||`` [spoiler: c]"},
+		{"\\`||a||\\`", "\\`[spoiler: a]\\`"},
+		{"`||a||", "`[spoiler: a]"},
+		{"it`s\n\n||a|| and `b`", "it`s\n\n[spoiler: a] and `b`"},
+		{"```\na\n\n||b||\n```", "```\na\n\n||b||\n```"},
+		{"a\x00||b||", "a[spoiler: b]"},
+	}
+	for _, tt := range tests {
+		if got := ToMarkdown(tt.in); got != tt.want {
+			t.Errorf("ToMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }
 

@@ -131,3 +131,17 @@ func TestTruncateLongWords(t *testing.T) {
 		}
 	}
 }
+
+func TestDestination(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"https://x.dev/a_(b)", "https://x.dev/a_(b)"},
+		{"https://x.dev/a)(b", "https://x.dev/a%29%28b"},
+		{"https://x.dev/a(b", "https://x.dev/a%28b"},
+		{"https://x.dev/a b\n", "https://x.dev/a%20b%0A"},
+	}
+	for _, tt := range tests {
+		if got := Destination(tt.in); got != tt.want {
+			t.Errorf("Destination(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}

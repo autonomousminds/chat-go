@@ -2,8 +2,10 @@ package discord
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/autonomousminds/chat-go/internal/linktext"
 	"github.com/autonomousminds/chat-go/internal/mention"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -29,13 +31,59 @@ func ParseMessage(text string) *markdown.Root {
 
 // ToMarkdown converts Discord's extensions to plain Markdown: <@id> and
 // <@!id> become @id, <#id> becomes #id, <@&id> becomes @&id, custom emoji
-// become :name:, and ||spoilers|| become [spoiler: text].
+// become :name:, and ||spoilers|| become [spoiler: text]. Code is kept as it
+// is.
 func ToMarkdown(text string) string {
+	text, code := cutCode(text)
 	text = userMention.ReplaceAllString(text, "@$1")
 	text = channelMention.ReplaceAllString(text, "#$1")
 	text = roleMention.ReplaceAllString(text, "@&$1")
 	text = customEmoji.ReplaceAllString(text, ":$1:")
-	return spoiler.ReplaceAllString(text, "[spoiler: $1]")
+	text = spoiler.ReplaceAllString(text, "[spoiler: $1]")
+	var b strings.Builder
+	for i, s := range strings.Split(text, codeMark) {
+		if i > 0 {
+			b.WriteString(code[i-1])
+		}
+		b.WriteString(s)
+	}
+	return b.String()
+}
+
+// codeMark stands for code that cutCode took out of a text.
+const codeMark = "\x00"
+
+// cutCode returns text with a codeMark for each code span and block, and
+// those, in order. As on Discord, code runs from one run of backticks to the
+// next of the same length, and a backslash keeps one from starting it. A span
+// ends within its paragraph, as Markdown reads it.
+func cutCode(text string) (string, []string) {
+	text = strings.ReplaceAll(text, codeMark, "")
+	runs := backticks.FindAllStringIndex(text, -1)
+	var b strings.Builder
+	var code []string
+	last := 0
+	for i := 0; i < len(runs); i++ {
+		start, size := runs[i][0], runs[i][1]-runs[i][0]
+		before := text[:start]
+		if (len(before)-len(strings.TrimRight(before, `\`)))%2 == 1 {
+			continue
+		}
+		closing := slices.IndexFunc(runs[i+1:], func(r []int) bool { return r[1]-r[0] == size })
+		if closing < 0 {
+			continue
+		}
+		if size < 3 && blankLine.MatchString(text[start:runs[i+1+closing][0]]) {
+			continue
+		}
+		i += 1 + closing
+		b.WriteString(text[last:start])
+		b.WriteString(codeMark)
+		code = append(code, text[start:runs[i][1]])
+		last = runs[i][1]
+	}
+	b.WriteString(text[last:])
+	return b.String(), code
 }
 
 // RenderMarkdown renders a Markdown tree as Discord Markdown. Bare @name
@@ -89,7 +137,7 @@ func (r renderer) node(n markdown.Node) string {
 		if n.Alt == "" {
 			return n.URL
 		}
-		return "[" + n.Alt + "](" + n.URL + ")"
+		return "[" + n.Alt + "](" + linktext.Destination(n.URL) + ")"
 	case *markdown.Link:
 		text := markdown.RenderChildren(n, r.node)
 		label := markdown.PlainText(&markdown.Paragraph{Container: n.Container}) // without escapes
@@ -107,7 +155,7 @@ func (r renderer) node(n markdown.Node) string {
 			// An address or number Markdown turned into a link.
 			return text
 		}
-		return "[" + text + "](" + n.URL + ")"
+		return "[" + text + "](" + linktext.Destination(n.URL) + ")"
 	case *markdown.Blockquote:
 		// Discord quotes only lines that start with "> ", so blank quoted
 		// lines keep the space.
@@ -135,11 +183,12 @@ func (r *renderer) wrap(marks string, n markdown.Node, inside *bool) string {
 }
 
 // escapeMarks escapes the characters of plain text that Discord would read
-// as emphasis, strikethrough, code, a heading, a quote or a list: Markdown
-// already read those that mark something. Discord's own syntax, such as
-// <@id>, ||spoilers|| and "-# " for small text, is kept.
+// as emphasis, strikethrough, code, a heading, a quote, a list or a link:
+// Markdown already read those that mark something. A link's address may be a
+// node of its own after the text. Discord's own syntax, such as <@id>,
+// ||spoilers|| and "-# " for small text, is kept.
 func escapeMarks(text string) string {
-	if !strings.ContainsAny(text, "*_~`\\#>-") {
+	if !strings.ContainsAny(text, "*_~`\\#>-[") {
 		return text
 	}
 	at := func(i int) byte { // the byte at i, or 0 outside text, where marks may follow
@@ -164,6 +213,8 @@ func escapeMarks(text string) string {
 			escape = escape || before != ' ' || after != ' ' // "2 * 3" marks nothing
 		case '`':
 			escape = true
+		case '[':
+			escape = opensLink(text[i:])
 		case '~':
 			escape = before == '~' || after == '~' || before == 0 || after == 0
 		case '_':
@@ -177,6 +228,25 @@ func escapeMarks(text string) string {
 		b.WriteByte(c)
 	}
 	return b.String()
+}
+
+// opensLink reports whether Discord could read text, which starts with "[",
+// as a link. When text ends before the bracket is closed, formatted text and
+// the rest of a link may follow.
+func opensLink(text string) bool {
+	depth := 0
+	for i := range len(text) {
+		switch text[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+		}
+		if depth == 0 {
+			return linkAddress.MatchString(text[i+1:])
+		}
+	}
+	return true
 }
 
 // isWord reports whether c is a letter, a digit or part of a character
@@ -200,9 +270,12 @@ var (
 	userMention          = regexp.MustCompile(`<@!?(\w+)>`)
 	channelMention       = regexp.MustCompile(`<#(\w+)>`)
 	roleMention          = regexp.MustCompile(`<@&(\w+)>`)
+	backticks            = regexp.MustCompile("`+")
+	blankLine            = regexp.MustCompile(`\n[ \t]*\n`)
 	customEmoji          = regexp.MustCompile(`<a?:(\w+):\d+>`)
 	customEmojiID        = regexp.MustCompile(`^<a?:(\w+:\d+)>$`)
 	blockMarker          = regexp.MustCompile(`^(?:#{1,3}|>|>>>|[-*])[ \t]`)
+	linkAddress          = regexp.MustCompile(`^\((?:$|<?https?://)`)
 	discordToken         = regexp.MustCompile(`^<(?:[@#:/]|a:|t:|https?:)[^<>\n]*>`)
 	spoiler              = regexp.MustCompile(`\|\|([^|]+)\|\|`)
 	suppressedAutolink   = regexp.MustCompile(`(?i)(?:^|[^(])<(https?://[^<>\s]+)>`)

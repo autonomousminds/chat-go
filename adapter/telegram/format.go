@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/autonomousminds/chat-go/internal/linktext"
 	iutf16 "github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -195,7 +196,8 @@ func codeEntity(e MessageEntity, runes []rune, from, to int) entitySpan {
 
 // entityURL returns url as a link destination.
 func entityURL(url string) string {
-	if strings.Count(url, "(") != strings.Count(url, ")") {
+	url = strings.ReplaceAll(url, `\`, "%5C")
+	if !linktext.Balanced(url) {
 		url = strings.NewReplacer("(", `\(`, ")", `\)`).Replace(url)
 	}
 	return url

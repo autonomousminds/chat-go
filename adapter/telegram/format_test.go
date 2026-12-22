@@ -101,6 +101,8 @@ func TestApplyEntities(t *testing.T) {
 		{"`", []MessageEntity{{Type: "code", Offset: 0, Length: 1}}, "`` ` ``"},
 		{"```\nx\n```", []MessageEntity{{Type: "pre", Offset: 0, Length: 9}}, "````\n```\nx\n```\n````"},
 		{"a", []MessageEntity{{Type: "text_link", Offset: 0, Length: 1, URL: "https://d.io/x)y"}}, `[a](https://d.io/x\)y)`},
+		{"a", []MessageEntity{{Type: "text_link", Offset: 0, Length: 1, URL: "https://d.io/x)(y"}}, `[a](https://d.io/x\)\(y)`},
+		{"a", []MessageEntity{{Type: "text_link", Offset: 0, Length: 1, URL: `https://d.io/x\_y`}}, "[a](https://d.io/x%5C_y)"},
 		// Entities nest: the outer one still covers all of its text.
 		{"hello big world", []MessageEntity{{Type: "bold", Offset: 0, Length: 15}, {Type: "italic", Offset: 6, Length: 3}}, "**hello *big* world**"},
 		{"a b c d", []MessageEntity{{Type: "italic", Offset: 0, Length: 5}, {Type: "bold", Offset: 2, Length: 1}, {Type: "code", Offset: 6, Length: 1}}, "*a **b** c* `d`"},

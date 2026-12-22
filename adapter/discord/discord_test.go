@@ -176,6 +176,27 @@ func TestForwardedMentionStartsAThread(t *testing.T) {
 	}
 }
 
+func TestTheMessageAReplyAnswersStaysInItsChannel(t *testing.T) {
+	a := New(Config{ApplicationID: testAppID})
+	reply := func(id, channel string) *Message {
+		return &Message{ID: "700", Type: messageTypeReply, ReferencedMessage: &Message{ID: id, ChannelID: channel}}
+	}
+	tests := []struct {
+		name string
+		msg  *Message
+		want string
+	}{
+		{"the reply started the thread", reply("600", "222"), "discord:111:222"},
+		{"both are in the thread", reply("601", "333"), "discord:111:222:333"},
+		{"the thread started on the message", reply("333", "222"), "discord:111:222:333"},
+	}
+	for _, tt := range tests {
+		if got := a.parseMessage(tt.msg, "discord:111:222:333").ReplyTo.ThreadID; got != tt.want {
+			t.Errorf("%s: ReplyTo is in %s, want %s", tt.name, got, tt.want)
+		}
+	}
+}
+
 func TestMessageInAThreadStaysThere(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var got *chat.Message

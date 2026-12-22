@@ -367,6 +367,9 @@ Discord, not yet ported or different on purpose:
   invisible description, as Discord refuses an empty embed.
 - Characters escaped in Markdown stay escaped, code that holds backticks stays
   code, images become links, and bold in bold stays bold.
+- Code in an incoming message is kept as written: `a || b || c` in it is no
+  spoiler, and `<@id>` no mention.
+- A reply sets `ReplyTo` to the message Discord sends with it.
 - The bot's own forwarded messages start no thread, thread titles are cut to
   100 characters, and a thread's last reply is dated by its last message.
 - Files in a Components v2 card are renamed to letters, digits, dots, dashes
@@ -654,7 +657,14 @@ Telegram, not yet ported or different on purpose:
   `ErrEmptyMessage`.
 - Formatting in incoming messages is written so that Markdown reads it: line by
   line, with code blocks on lines of their own and without punctuation between
-  the marks and a word.
+  the marks and a word. Nested formats in rich messages are written in one
+  fixed order, and marks that would run into others are left out.
+- `ReplyTo` is not set for a message that only answers the notice that its
+  topic was created, as every message in a topic does.
+- Reactions are sent without a trailing variation selector, as Telegram writes
+  them.
+- With `LongMessagesSplit`, a stream whose first text needs several messages is
+  sent when it ends, not edited into the last of them.
 - A disabled button is left out: Telegram has none, and TypeScript sends one
   that can be pressed.
 - Tables in cards are code blocks, and a button without a label shows its ID or

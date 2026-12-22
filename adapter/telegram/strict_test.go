@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -130,6 +131,26 @@ func TestEditingAMessageWithAFileEditsItsCaption(t *testing.T) {
 		if edits := b.api.callsTo("editMessageCaption"); len(edits) != 1 || edits[0].JSON["caption"] != "*Done*" {
 			t.Errorf("caption edits %v", edits)
 		}
+	}
+}
+
+func TestACaptionCutShortEndsBeforeAURL(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.adapter.richOff.Store(true)
+	m := chat.Text("Working")
+	m.Files = []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}
+	sent, err := b.adapter.PostMessage(t.Context(), "telegram:-100", m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.api.failOnce("editMessageCaption", http.StatusBadRequest, "Bad Request: can't parse entities")
+	long := strings.Repeat("a", CaptionLimit-20) + " https://example.com/a/long/address/that/is/cut"
+	if _, err := b.adapter.EditMessage(t.Context(), sent.ThreadID, sent.ID, chat.Markdown(long)); err != nil {
+		t.Fatal(err)
+	}
+	edits := b.api.callsTo("editMessageCaption")
+	if got, want := edits[len(edits)-1].JSON["caption"], strings.Repeat("a", CaptionLimit-20)+"..."; got != want {
+		t.Errorf("caption ends %q", got.(string)[CaptionLimit-25:])
 	}
 }
 

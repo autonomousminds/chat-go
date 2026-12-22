@@ -113,16 +113,19 @@ type editedStream struct {
 // edit.
 func (e *editedStream) update(ctx context.Context) error {
 	if e.posted == nil {
-		if initial := e.text.Render(); showsText(initial) {
-			return e.post(ctx, chat.Markdown(initial), initial)
+		initial := e.text.Render()
+		if !showsText(initial) || e.a.splits(initial) {
+			// A reply that is several messages already is posted by finish:
+			// an edit would write all of it into the last one.
+			return nil
 		}
-		return nil
+		return e.post(ctx, chat.Markdown(initial), initial)
 	}
 	now := e.a.now()
 	if now.Before(e.blockedUntil) || now.Sub(e.at) < e.interval {
 		return nil
 	}
-	if content := e.text.Render(); e.changes(content) {
+	if content := e.text.Render(); showsText(content) && e.changes(content) {
 		_ = e.edit(oneshot.Context(ctx), content) // skipped: the next edit carries this text
 	}
 	return nil
@@ -180,6 +183,12 @@ func (e *editedStream) edit(ctx context.Context, content string) error {
 	e.posted, e.content, e.at = sent, content, e.a.now()
 	e.blockedUntil, e.rateErr = time.Time{}, nil
 	return nil
+}
+
+// splits reports whether PostMessage may send md as several messages: it does
+// when md is too long for a regular one and Telegram refuses a rich one.
+func (a *Adapter) splits(md string) bool {
+	return a.cfg.LongMessages == LongMessagesSplit && a.splitLong(chat.Markdown(md), false) != nil
 }
 
 // changes reports whether content shows something else than the message does.

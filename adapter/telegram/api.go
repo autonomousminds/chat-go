@@ -70,7 +70,7 @@ func (a *Adapter) callForm(ctx context.Context, method string, fields map[string
 	}
 	for _, f := range files {
 		h := textproto.MIMEHeader{}
-		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, f.field, f.name))
+		h.Set("Content-Disposition", multipart.FileContentDisposition(f.field, f.name))
 		h.Set("Content-Type", cmp.Or(f.mimeType, "application/octet-stream"))
 		part, err := w.CreatePart(h)
 		if err != nil {
