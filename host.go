@@ -136,7 +136,7 @@ func (h host) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID str
 	if m.Author.IsMe {
 		return
 	}
-	h.background(ctx, h.inOrder(eventKey("change", a, threadID, m.ID, ""), h.traceEvent("chat.processMessageUpdated", "message_updated", a, func(ctx context.Context) error {
+	h.background(ctx, h.inOrder(eventKey("change", a, threadID, m.ID, ""), eventTimeout, h.traceEvent("chat.processMessageUpdated", "message_updated", a, func(ctx context.Context) error {
 		h.identify(ctx, a, m)
 		t := h.newThread(ctx, a, threadID, m)
 		for _, handle := range snapshot(h.Chat, &h.handlers.updated) {
@@ -150,7 +150,7 @@ func (h host) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID str
 
 // ProcessMessageDeleted implements Host.
 func (h host) ProcessMessageDeleted(ctx context.Context, e MessageDeletedEvent) {
-	h.background(ctx, h.inOrder(eventKey("change", e.Adapter, e.ThreadID, e.MessageID, ""), h.traceEvent("chat.processMessageDeleted", "message_deleted", e.Adapter, func(ctx context.Context) error {
+	h.background(ctx, h.inOrder(eventKey("change", e.Adapter, e.ThreadID, e.MessageID, ""), eventTimeout, h.traceEvent("chat.processMessageDeleted", "message_deleted", e.Adapter, func(ctx context.Context) error {
 		for _, handle := range snapshot(h.Chat, &h.handlers.deleted) {
 			if err := handle(ctx, &e); err != nil {
 				return err
@@ -370,7 +370,7 @@ func (c *Chat) optionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGro
 
 // ProcessEvent implements Host.
 func (h host) ProcessEvent(ctx context.Context, e Event) {
-	h.background(ctx, h.startInOrder(eventKey("event", e.EventAdapter(), "", "", ""), h.traceEvent("chat.processEvent", "event", e.EventAdapter(), func(ctx context.Context) error {
+	h.background(ctx, h.inOrder(eventKey("event", e.EventAdapter(), "", "", ""), headStart, h.traceEvent("chat.processEvent", "event", e.EventAdapter(), func(ctx context.Context) error {
 		for _, handle := range snapshot(h.Chat, &h.handlers.events) {
 			if _, err := handle(ctx, e); err != nil {
 				return err

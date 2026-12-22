@@ -119,7 +119,7 @@ The core differs from the TypeScript SDK in these ways:
 - Reactions, button presses and slash commands of one user, and edits and the
   deletion of one message, are handled in the order they came in: each waits
   for the handlers of the one before it, for at most a second. Other events
-  start in order.
+  start in order, 10 milliseconds apart when their handlers take longer.
 - A call to the state store that a message depends on is made up to three times
   before the message counts as failed.
 - A message whose history cannot be recorded is still handled; the failure goes

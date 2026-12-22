@@ -49,12 +49,13 @@ func TestEventsInARowKeepTheirOrder(t *testing.T) {
 					a := chattest.New("test")
 					bot, _ := newBot(t, a, chat.Concurrency{})
 					log := &callLog{}
-					// Work that takes a while, less each time. The handlers of
-					// an Event wait for the start of those before them only.
+					// Work that takes a while, less each time.
+					unit := 100 * time.Millisecond
+					if name == "event" {
+						unit = time.Millisecond // these wait for a moment only
+					}
 					add := func(value string) error {
-						if name != "event" {
-							time.Sleep(time.Duration('4'-value[0]) * 100 * time.Millisecond)
-						}
+						time.Sleep(time.Duration('4'-value[0]) * unit)
 						log.add(value)
 						return nil
 					}

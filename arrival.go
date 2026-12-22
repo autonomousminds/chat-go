@@ -24,7 +24,7 @@ func (c *Chat) acceptInOrder(ctx context.Context, span spanOf, a Adapter, kind, 
 		func(ctx context.Context) (bool, error) {
 			isNew, err := c.isNewEvent(ctx, a, kind, deliveryID)
 			if isNew && err == nil {
-				handle = c.inOrder(key, handle)
+				handle = c.inOrder(key, eventTimeout, handle)
 			}
 			return isNew, err
 		},
@@ -34,24 +34,13 @@ func (c *Chat) acceptInOrder(ctx context.Context, span spanOf, a Adapter, kind, 
 
 // inOrder gives an event its place among those with the same key, such as the
 // edits of one message, and returns a handle that waits until the one before
-// has been handled. It waits no longer than eventTimeout, so that a handler
-// that takes long does not hold the next event up.
-func (c *Chat) inOrder(key string, handle func(ctx context.Context) error) func(ctx context.Context) error {
+// has been handled. It waits no longer than limit, so that a handler that takes
+// long does not hold the next event up.
+func (c *Chat) inOrder(key string, limit time.Duration, handle func(ctx context.Context) error) func(ctx context.Context) error {
 	place := c.arrivals.join(key)
 	return func(ctx context.Context) error {
 		defer place.settle()
-		place.wait(ctx, eventTimeout)
-		return handle(ctx)
-	}
-}
-
-// startInOrder is inOrder for events that have no key of their own: each
-// waits only until the handlers of the one before have started.
-func (c *Chat) startInOrder(key string, handle func(ctx context.Context) error) func(ctx context.Context) error {
-	place := c.arrivals.join(key)
-	return func(ctx context.Context) error {
-		place.wait(ctx, eventTimeout)
-		place.settle()
+		place.wait(ctx, limit)
 		return handle(ctx)
 	}
 }
@@ -142,6 +131,9 @@ const (
 	// eventTimeout is how long an event waits for the handlers of the one
 	// before it. A press that opens a modal must do so within three seconds.
 	eventTimeout = time.Second
+	// headStart is eventTimeout for the events of a platform that do not say
+	// what they are about. All of them share a key, so it must be short.
+	headStart = 10 * time.Millisecond
 	// startTimeout is for when the one before does not even start, because
 	// Config.Go did not run it.
 	startTimeout = 30 * time.Second
