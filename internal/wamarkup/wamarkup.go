@@ -451,28 +451,35 @@ func escapeBlockStarts(value, before string) string {
 
 // escapeBackslashes doubles the backslashes of text that Markdown would drop:
 // those before punctuation, at the end of a line and next to each other. In
-// code, also that of indented lines after a blank one, it drops none.
+// code it drops none, also not in indented lines after a blank one, which are
+// code unless they continue a list item.
 func escapeBackslashes(text string) string {
-	double := func(s string) string {
-		return droppedBackslashes.ReplaceAllStringFunc(s, func(s string) string {
-			run := s[:strings.LastIndexByte(s, '\\')+1]
-			return run + s
-		})
-	}
-	same := func(s string) string { return s }
-	var b strings.Builder
-	code := true // whether an indented line would be code
-	for line := range strings.Lines(text) {
-		indented := strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t")
-		blank := strings.TrimSpace(line) == ""
-		if code = blank || code && indented; code {
+	code, inList := true, false // whether an indented line would be code, or in a list
+	prose := func(s string) string {
+		var b strings.Builder
+		for line := range strings.Lines(s) {
+			indented := strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t")
+			blank := strings.TrimSpace(line) == ""
+			inList = listItem.MatchString(line) || inList && (blank || indented)
+			code = blank || code && indented && !inList
+			if !code {
+				line = droppedBackslashes.ReplaceAllStringFunc(line, doubleBackslashes)
+			}
 			b.WriteString(line)
-		} else {
-			b.WriteString(codefence.MapText(line, double, same))
 		}
+		return b.String()
 	}
-	return b.String()
+	return codefence.MapText(text, prose, func(s string) string { return s })
 }
+
+// doubleBackslashes doubles the backslashes that s, a match of
+// droppedBackslashes, starts with.
+func doubleBackslashes(s string) string {
+	return s[:strings.LastIndexByte(s, '\\')+1] + s
+}
+
+// listItem matches a line that starts a list item.
+var listItem = regexp.MustCompile(`^ {0,3}(?:[-*+]|[0-9]{1,9}[.)])[ \t]`)
 
 var droppedBackslashes = regexp.MustCompile(`\\{2,}|\\(?:[[:punct:]\n]|$)`)
 

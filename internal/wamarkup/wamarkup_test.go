@@ -270,13 +270,16 @@ func TestParse(t *testing.T) {
 
 func TestParseKeepsWhatWhatsAppShowsAsItIs(t *testing.T) {
 	for in, want := range map[string]string{
-		"Order 5\n---\nnext":       "Order 5\n---\nnext",
-		"# 5 pizzas":               "# 5 pizzas",
-		`\\srv\_new_\x`:            `\\srv\new\x`,
-		"`C:\\_a_` in C:\\Users\\": `C:\_a_ in C:\Users\`,
-		"*a*\\":                    `a\`,
-		"see\n\n    C:\\.cache\\":  "see\n\nC:\\.cache\\",
-		"see\n    C:\\.cache":      "see\nC:\\.cache",
+		"Order 5\n---\nnext":         "Order 5\n---\nnext",
+		"# 5 pizzas":                 "# 5 pizzas",
+		`\\srv\_new_\x`:              `\\srv\new\x`,
+		"`C:\\_a_` in C:\\Users\\":   `C:\_a_ in C:\Users\`,
+		"*a*\\":                      `a\`,
+		"see\n\n    C:\\.cache\\":    "see\n\nC:\\.cache\\",
+		"see\n    C:\\.cache":        "see\nC:\\.cache",
+		"> ```\n> C:\\.cache\n> ```": `C:\.cache`,
+		"- a\n\n    C:\\.cache":      "a\nC:\\.cache",
+		"- a\n\nb\n\n    C:\\.cache": "a\n\nb\n\nC:\\.cache",
 	} {
 		if got := markdown.PlainText(Parse(in)); got != want {
 			t.Errorf("Parse(%q) reads %q, want %q", in, got, want)
