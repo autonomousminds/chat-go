@@ -173,14 +173,22 @@ var codeEscaper = strings.NewReplacer(`\`, `\\`, "*", `\*`, "~", `\~`, "`", "\\`
 // the backslashes of its equations, as in "$\\{a\\}$", for escapes, so marks
 // stand in for them and for the other dollar signs until it is rendered.
 func (a *Adapter) renderSource(md string) string {
-	if strings.ContainsAny(md, "\uE000\uE001") {
+	if markCharacter.MatchString(md) {
 		return a.RenderMarkdown(markdown.Parse(md)) // its own would be taken for marks
 	}
 	var sources, rendered []string
-	md = replaceDollars(md, func(source string, equation bool) string {
-		sources = append(sources, source)
-		rendered = append(rendered, dollarText(source, equation))
+	mark := func(source, text string) string {
+		sources, rendered = append(sources, source), append(rendered, text)
 		return "\uE000" + strconv.Itoa(len(sources)-1) + "\uE001"
+	}
+	// The same source has the same mark, so that a reference link still has
+	// the label of its definition.
+	marks := map[string]string{}
+	md = replaceDollars(strings.ReplaceAll(md, "\r\n", "\n"), func(source string, equation bool) string {
+		if marks[source] == "" {
+			marks[source] = mark(source, dollarText(source, equation))
+		}
+		return marks[source]
 	})
 	index := func(mark string) int {
 		i, _ := strconv.Atoi(strings.Trim(mark, "\uE000\uE001")) // md has no marks but these
@@ -193,8 +201,12 @@ func (a *Adapter) renderSource(md string) string {
 	for n := range markdown.All(root) { // what is not text is as written
 		switch n := n.(type) {
 		case *markdown.TableCell: // where "\|" is a "|", also in an equation
-			for _, mark := range dollarMark.FindAllString(markdown.PlainText(n), -1) {
-				rendered[index(mark)] = strings.ReplaceAll(rendered[index(mark)], `\|`, "|")
+			for n := range markdown.All(n) {
+				if text, ok := n.(*markdown.Text); ok {
+					text.Value = dollarMark.ReplaceAllStringFunc(text.Value, func(m string) string {
+						return mark(sources[index(m)], strings.ReplaceAll(rendered[index(m)], `\|`, "|"))
+					})
+				}
 			}
 		case *markdown.Code:
 			n.Value = unmark(n.Value, sources)
@@ -211,7 +223,12 @@ func (a *Adapter) renderSource(md string) string {
 	return unmark(a.RenderMarkdown(root), rendered)
 }
 
-var dollarMark = regexp.MustCompile("\uE000[0-9]+\uE001")
+var (
+	dollarMark = regexp.MustCompile("\uE000[0-9]+\uE001")
+	// markCharacter matches a character of a mark, also as a character
+	// reference, which Markdown decodes.
+	markCharacter = regexp.MustCompile("[\uE000\uE001]|&#(?:[xX]0*[eE]00[01]|0*5734[45]);")
+)
 
 // escapeDollars escapes the dollar signs of inline Markdown that do not
 // enclose an equation, so that "$5 to $10" stays two prices.
@@ -267,7 +284,7 @@ func inlineEquation(source string) string {
 // dollars matches an equation or a lone dollar sign, and what a dollar sign
 // needs no escape in: another escape, inline code and URLs.
 var dollars = regexp.MustCompile(literal + `|\]\([^)\s]*\)|https?://[^\s)]+` +
-	`|\$\$[\t ]*\n(?:[^$\n]*[^$\s][^$\n]*\n)+[\t ]*\$\$` +
+	`|\$\$[\t ]*\n(?:[\t ]*(?:\\.|[^\s$\\])(?:\\.|[^$\\\n])*\\?\n)+[\t ]*\$\$` +
 	`|\$\$(?:\\.|[^$\\\n])+\$\$|\$(?:\\.|[^\s$\\])(?:(?:\\.|[^$\\\n])*(?:\\.|[^\s$\\({]))?\$|\$`)
 
 var paragraphBreak = regexp.MustCompile(`\n{2,}`)

@@ -788,6 +788,11 @@ func TestEquations(t *testing.T) {
 		"```\n$$\nx\n$$\n```":                              "\\$\\$\nx\n\\$\\$",
 		"from \\$5 to 6$":                                  "from \\$5 to 6\\$",
 		"| a | b |\n|---|---|\n| $\\|x\\|$ | $\\{y\\}$ |":  "a — b\n\n$|x|$ — $\\{y\\}$",
+		"&#xE000;0&#57345; $x$":                            "\ue0000\ue001 $x$",
+		"[Budget][$5 plan]\n\n[$5 plan]: https://e.com":    "[Budget](https://e.com)",
+		"$$\r\nx^2\r\n$$":                                  "$x^2$",
+		"$$\na \\\\\n\\text{\\$5}\n$$":                     "$a \\\\ \\text{\\$5}$",
+		"$\\|x\\|$\n\n| a |\n|---|\n| $\\|x\\|$ |":         "$\\|x\\|$\n\na\n\n$|x|$",
 		"\ue0000\ue001 $x$":                                "\ue0000\ue001 $x$",
 	} {
 		if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.Markdown(in)); err != nil {
