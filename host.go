@@ -6,24 +6,100 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/autonomousminds/chat-go/card"
 )
 
-// The methods in this file implement the rest of Host: they turn the events
-// adapters decode into handler calls.
+// A Host is what an adapter sees of the Chat it belongs to. It receives the
+// events the adapter decodes from its webhooks. New passes one to
+// Adapter.Initialize; tests can supply their own.
+//
+// The Process methods return quickly: handlers run in the background, so the
+// adapter can acknowledge the webhook within the platform's deadline.
+type Host interface {
+	// ProcessMessage delivers a new message. The Chat owns m from then on:
+	// the adapter must not read or change it.
+	ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message)
+	// ProcessMessageUpdated delivers an edited message. previous is nil when
+	// the platform does not send the old version.
+	ProcessMessageUpdated(ctx context.Context, a Adapter, threadID string, m, previous *Message)
+	// ProcessMessageDeleted delivers a deletion.
+	ProcessMessageDeleted(ctx context.Context, e MessageDeletedEvent)
+	// ProcessReaction delivers a reaction added or removed.
+	ProcessReaction(ctx context.Context, e ReactionEvent)
+	// ProcessAction delivers a button press or select change.
+	ProcessAction(ctx context.Context, e ActionEvent)
+	// AbortTurn cancels the handler running in a thread, as Chat.AbortTurn
+	// does, for platforms where the user can stop a reply.
+	AbortTurn(ctx context.Context, threadID string) error
+	// HandleMessage and HandleAction are ProcessMessage and ProcessAction
+	// for platforms whose reply is the response to the request that
+	// delivered the message, such as a browser chat. They run the handlers
+	// before returning, under ctx with its values and cancellation, and
+	// return the handlers' error. HandleMessage does not deduplicate.
+	HandleMessage(ctx context.Context, a Adapter, threadID string, m *Message) error
+	HandleAction(ctx context.Context, e ActionEvent) error
+	// ProcessSlashCommand delivers a slash command.
+	ProcessSlashCommand(ctx context.Context, e SlashCommandEvent)
+	// ProcessModalSubmit delivers a modal submission and waits for the
+	// handlers' response, which the adapter returns to the platform.
+	ProcessModalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalResponse, error)
+	// ProcessModalClose delivers a dismissed modal.
+	ProcessModalClose(ctx context.Context, e ModalCloseEvent)
+	// ProcessOptionsLoad asks the handlers for the options of an external
+	// select and waits for them.
+	ProcessOptionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGroup, error)
+	// ProcessEvent delivers any other platform event, such as an assistant
+	// thread starting or the app being installed.
+	ProcessEvent(ctx context.Context, e Event)
+
+	// Go runs task in the background, tied to the Chat's lifetime: Shutdown
+	// waits for it, and its error goes to Config.OnError. ctx's values carry
+	// over but its cancellation does not, so the task outlives the webhook
+	// request that started it.
+	Go(ctx context.Context, task func(ctx context.Context) error)
+
+	// State is the Chat's state store, for adapters that keep their own
+	// records such as installation tokens.
+	State() StateStore
+	// Logger is the Chat's logger.
+	Logger() *slog.Logger
+}
+
+// host is the Host of a Chat. It is a type of its own so that its methods,
+// which are for adapters, are not part of Chat.
+type host struct{ *Chat }
+
+// ProcessMessage implements Host. It deduplicates the message, applies the
+// concurrency strategy and runs the matching handlers in the background.
+func (h host) ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message) {
+	h.background(ctx, func(ctx context.Context) error {
+		return h.processMessage(ctx, a, threadID, m, true)
+	})
+}
+
+// HandleMessage implements Host. Unlike ProcessMessage it runs the handlers
+// in the caller's goroutine, under ctx, and returns their error. It does
+// not deduplicate: a request-response platform never redelivers, so a
+// message sent again is the user asking again.
+func (h host) HandleMessage(ctx context.Context, a Adapter, threadID string, m *Message) error {
+	return h.foreground(ctx, func(ctx context.Context) error {
+		return h.processMessage(ctx, a, threadID, m, false)
+	})
+}
 
 // ProcessMessageUpdated implements Host.
-func (c *Chat) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID string, m, previous *Message) {
+func (h host) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID string, m, previous *Message) {
 	if m.Author.IsMe {
 		return
 	}
-	c.background(ctx, c.traceEvent("chat.processMessageUpdated", "message_updated", a, func(ctx context.Context) error {
-		c.identify(ctx, a, m)
-		t := c.newThread(ctx, a, threadID, m)
-		for _, h := range snapshot(c, &c.handlers.updated) {
-			if err := h(ctx, t, m, previous); err != nil {
+	h.background(ctx, h.traceEvent("chat.processMessageUpdated", "message_updated", a, func(ctx context.Context) error {
+		h.identify(ctx, a, m)
+		t := h.newThread(ctx, a, threadID, m)
+		for _, handle := range snapshot(h.Chat, &h.handlers.updated) {
+			if err := handle(ctx, t, m, previous); err != nil {
 				return err
 			}
 		}
@@ -32,10 +108,10 @@ func (c *Chat) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID st
 }
 
 // ProcessMessageDeleted implements Host.
-func (c *Chat) ProcessMessageDeleted(ctx context.Context, e MessageDeletedEvent) {
-	c.background(ctx, c.traceEvent("chat.processMessageDeleted", "message_deleted", e.Adapter, func(ctx context.Context) error {
-		for _, h := range snapshot(c, &c.handlers.deleted) {
-			if err := h(ctx, &e); err != nil {
+func (h host) ProcessMessageDeleted(ctx context.Context, e MessageDeletedEvent) {
+	h.background(ctx, h.traceEvent("chat.processMessageDeleted", "message_deleted", e.Adapter, func(ctx context.Context) error {
+		for _, handle := range snapshot(h.Chat, &h.handlers.deleted) {
+			if err := handle(ctx, &e); err != nil {
 				return err
 			}
 		}
@@ -44,20 +120,20 @@ func (c *Chat) ProcessMessageDeleted(ctx context.Context, e MessageDeletedEvent)
 }
 
 // ProcessReaction implements Host.
-func (c *Chat) ProcessReaction(ctx context.Context, e ReactionEvent) {
+func (h host) ProcessReaction(ctx context.Context, e ReactionEvent) {
 	if e.User.IsMe {
 		return
 	}
-	c.background(ctx, c.traceEvent("chat.processReaction", "reaction", e.Adapter, func(ctx context.Context) error {
-		if seen, err := c.eventSeen(ctx, e.Adapter, "reaction", e.DeliveryID); err != nil || seen {
+	h.background(ctx, h.traceEvent("chat.processReaction", "reaction", e.Adapter, func(ctx context.Context) error {
+		if seen, err := h.eventSeen(ctx, e.Adapter, "reaction", e.DeliveryID); err != nil || seen {
 			return err
 		}
-		e.Thread = c.newThread(ctx, e.Adapter, e.ThreadID, e.Message)
-		hs := matching(c, &c.handlers.reaction, func(key string) bool {
+		e.Thread = h.newThread(ctx, e.Adapter, e.ThreadID, e.Message)
+		hs := matching(h.Chat, &h.handlers.reaction, func(key string) bool {
 			return Emoji(key) == e.Emoji || key == e.RawEmoji
 		})
-		for _, h := range hs {
-			if err := h(ctx, &e); err != nil {
+		for _, handle := range hs {
+			if err := handle(ctx, &e); err != nil {
 				return err
 			}
 		}
@@ -66,26 +142,26 @@ func (c *Chat) ProcessReaction(ctx context.Context, e ReactionEvent) {
 }
 
 // ProcessAction implements Host.
-func (c *Chat) ProcessAction(ctx context.Context, e ActionEvent) {
+func (h host) ProcessAction(ctx context.Context, e ActionEvent) {
 	if e.User.IsMe {
 		return
 	}
-	c.background(ctx, c.traceEvent("chat.processAction", "action", e.Adapter, func(ctx context.Context) error {
-		if seen, err := c.eventSeen(ctx, e.Adapter, "action", e.DeliveryID); err != nil || seen {
+	h.background(ctx, h.traceEvent("chat.processAction", "action", e.Adapter, func(ctx context.Context) error {
+		if seen, err := h.eventSeen(ctx, e.Adapter, "action", e.DeliveryID); err != nil || seen {
 			return err
 		}
-		return c.processAction(ctx, e)
+		return h.processAction(ctx, e)
 	}))
 }
 
 // HandleAction implements Host. Like HandleMessage, it runs the handlers
 // in the caller's goroutine, under ctx, and returns their error.
-func (c *Chat) HandleAction(ctx context.Context, e ActionEvent) error {
+func (h host) HandleAction(ctx context.Context, e ActionEvent) error {
 	if e.User.IsMe {
 		return nil
 	}
-	return c.foreground(ctx, c.traceEvent("chat.processAction", "action", e.Adapter, func(ctx context.Context) error {
-		return c.processAction(ctx, e)
+	return h.foreground(ctx, h.traceEvent("chat.processAction", "action", e.Adapter, func(ctx context.Context) error {
+		return h.processAction(ctx, e)
 	}))
 }
 
@@ -109,8 +185,8 @@ func (c *Chat) processAction(ctx context.Context, e ActionEvent) error {
 	e.openModal = func(modal *card.Modal) (string, error) {
 		return c.openModal(ctx, e.Adapter, e.TriggerID, modal, e.Thread, e.MessageID, nil)
 	}
-	for _, h := range matching(c, &c.handlers.action, equals(e.ActionID)) {
-		if err := h(ctx, &e); err != nil {
+	for _, handle := range matching(c, &c.handlers.action, equals(e.ActionID)) {
+		if err := handle(ctx, &e); err != nil {
 			return err
 		}
 	}
@@ -127,27 +203,27 @@ func (e *ActionEvent) OpenModal(m *card.Modal) (viewID string, err error) {
 }
 
 // ProcessSlashCommand implements Host.
-func (c *Chat) ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) {
+func (h host) ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) {
 	if e.User.IsMe {
 		return
 	}
-	c.background(ctx, c.traceEvent("chat.processSlashCommand", "slash_command", e.Adapter, func(ctx context.Context) error {
-		if seen, err := c.eventSeen(ctx, e.Adapter, "command", e.DeliveryID); err != nil || seen {
+	h.background(ctx, h.traceEvent("chat.processSlashCommand", "slash_command", e.Adapter, func(ctx context.Context) error {
+		if seen, err := h.eventSeen(ctx, e.Adapter, "command", e.DeliveryID); err != nil || seen {
 			return err
 		}
-		e.Channel = c.newChannel(e.Adapter, e.ChannelID)
+		e.Channel = h.newChannel(e.Adapter, e.ChannelID)
 		e.openModal = func(modal *card.Modal) (string, error) {
-			return c.openModal(ctx, e.Adapter, e.TriggerID, modal, nil, "", e.Channel)
+			return h.openModal(ctx, e.Adapter, e.TriggerID, modal, nil, "", e.Channel)
 		}
 		command := e.Command
 		if !strings.HasPrefix(command, "/") {
 			command = "/" + command
 		}
-		hs := matching(c, &c.handlers.slash, func(key string) bool {
+		hs := matching(h.Chat, &h.handlers.slash, func(key string) bool {
 			return key == command || "/"+key == command
 		})
-		for _, h := range hs {
-			if err := h(ctx, &e); err != nil {
+		for _, handle := range hs {
+			if err := handle(ctx, &e); err != nil {
 				return err
 			}
 		}
@@ -165,11 +241,11 @@ func (e *SlashCommandEvent) OpenModal(m *card.Modal) (viewID string, err error) 
 
 // ProcessModalSubmit implements Host. It runs the handlers synchronously,
 // since the platform waits for their response.
-func (c *Chat) ProcessModalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalResponse, error) {
+func (h host) ProcessModalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalResponse, error) {
 	var resp ModalResponse
-	err := c.foreground(ctx, c.traceEvent("chat.processModalSubmit", "modal_submit", e.Adapter, func(ctx context.Context) error {
+	err := h.foreground(ctx, h.traceEvent("chat.processModalSubmit", "modal_submit", e.Adapter, func(ctx context.Context) error {
 		var err error
-		resp, err = c.modalSubmit(ctx, e)
+		resp, err = h.modalSubmit(ctx, e)
 		return err
 	}))
 	return resp, err
@@ -181,8 +257,8 @@ func (c *Chat) modalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalRespon
 		return ModalResponse{}, err
 	}
 	var resp ModalResponse
-	for _, h := range matching(c, &c.handlers.modalSubmit, equals(e.CallbackID)) {
-		r, err := h(ctx, &e)
+	for _, handle := range matching(c, &c.handlers.modalSubmit, equals(e.CallbackID)) {
+		r, err := handle(ctx, &e)
 		if err != nil {
 			return ModalResponse{}, err
 		}
@@ -214,17 +290,17 @@ func (c *Chat) modalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalRespon
 }
 
 // ProcessModalClose implements Host.
-func (c *Chat) ProcessModalClose(ctx context.Context, e ModalCloseEvent) {
-	c.background(ctx, c.traceEvent("chat.processModalClose", "modal_close", e.Adapter, func(ctx context.Context) error {
-		stored, err := c.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel)
+func (h host) ProcessModalClose(ctx context.Context, e ModalCloseEvent) {
+	h.background(ctx, h.traceEvent("chat.processModalClose", "modal_close", e.Adapter, func(ctx context.Context) error {
+		stored, err := h.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel)
 		if err != nil {
 			return err
 		}
 		if !stored.Pushed {
-			defer c.deleteModalContext(ctx, e.Adapter, e.ContextID)
+			defer h.deleteModalContext(ctx, e.Adapter, e.ContextID)
 		}
-		for _, h := range matching(c, &c.handlers.modalClose, equals(e.CallbackID)) {
-			if err := h(ctx, &e); err != nil {
+		for _, handle := range matching(h.Chat, &h.handlers.modalClose, equals(e.CallbackID)) {
+			if err := handle(ctx, &e); err != nil {
 				return err
 			}
 		}
@@ -234,19 +310,19 @@ func (c *Chat) ProcessModalClose(ctx context.Context, e ModalCloseEvent) {
 
 // ProcessOptionsLoad implements Host. The first handler that returns options
 // wins; those for every select are asked last.
-func (c *Chat) ProcessOptionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGroup, error) {
+func (h host) ProcessOptionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGroup, error) {
 	var groups []OptionGroup
-	err := c.foreground(ctx, c.traceEvent("chat.processOptionsLoad", "options_load", e.Adapter, func(ctx context.Context) error {
+	err := h.foreground(ctx, h.traceEvent("chat.processOptionsLoad", "options_load", e.Adapter, func(ctx context.Context) error {
 		var err error
-		groups, err = c.optionsLoad(ctx, e)
+		groups, err = h.optionsLoad(ctx, e)
 		return err
 	}))
 	return groups, err
 }
 
 func (c *Chat) optionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGroup, error) {
-	for _, h := range specificFirst(c, &c.handlers.options, e.ActionID) {
-		groups, err := h(ctx, &e)
+	for _, handle := range specificFirst(c, &c.handlers.options, e.ActionID) {
+		groups, err := handle(ctx, &e)
 		if err != nil {
 			return nil, err
 		}
@@ -258,16 +334,27 @@ func (c *Chat) optionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGro
 }
 
 // ProcessEvent implements Host.
-func (c *Chat) ProcessEvent(ctx context.Context, e Event) {
-	c.background(ctx, c.traceEvent("chat.processEvent", "event", e.EventAdapter(), func(ctx context.Context) error {
-		for _, h := range snapshot(c, &c.handlers.events) {
-			if _, err := h(ctx, e); err != nil {
+func (h host) ProcessEvent(ctx context.Context, e Event) {
+	h.background(ctx, h.traceEvent("chat.processEvent", "event", e.EventAdapter(), func(ctx context.Context) error {
+		for _, handle := range snapshot(h.Chat, &h.handlers.events) {
+			if _, err := handle(ctx, e); err != nil {
 				return err
 			}
 		}
 		return nil
 	}))
 }
+
+// Go implements Host. It runs task like the Chat's own background work.
+func (h host) Go(ctx context.Context, task func(ctx context.Context) error) {
+	h.background(ctx, task)
+}
+
+// State implements Host.
+func (h host) State() StateStore { return h.state }
+
+// Logger implements Host.
+func (h host) Logger() *slog.Logger { return h.log }
 
 // openModal stores where a modal was opened from, so that its submission can
 // find the thread, message or channel again, and opens it.

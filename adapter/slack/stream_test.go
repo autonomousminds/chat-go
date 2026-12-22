@@ -232,8 +232,11 @@ func TestStreamThatFailsToEndKeepsItsText(t *testing.T) {
 			if got := len(posts) == 1 && strings.HasSuffix(posts[0].Args.Get("markdown_text"), theEnd); got == tt.streamed {
 				t.Errorf("posted %v", posts)
 			}
-			if tt.lost != (sent.Delivered != "") || strings.Contains(sent.Delivered, theEnd) || !strings.HasPrefix(text, sent.Delivered) {
-				t.Errorf("Delivered = %q", sent.Delivered)
+			if tt.lost != (sent.Delivered != nil) {
+				t.Errorf("Delivered = %v", sent.Delivered)
+			}
+			if d := sent.Delivered; d != nil && (strings.Contains(*d, theEnd) || !strings.HasPrefix(text, *d)) {
+				t.Errorf("Delivered = %q", *d)
 			}
 			if !tt.lost && !tt.streamed && sent.ID != "1700000000.000501" {
 				t.Errorf("ID = %s, want the last message's", sent.ID)
@@ -325,8 +328,8 @@ func TestFailedStreamReportsWhatWasPosted(t *testing.T) {
 	if posts != 2 || sent.ID != "1700000000.000500" {
 		t.Fatalf("%d posts, ID %s; want 2 and the first post's", posts, sent.ID)
 	}
-	if !strings.HasPrefix(sent.Delivered, "First. ") || !strings.Contains(sent.Delivered, "Second. ") {
-		t.Errorf("Delivered = %.40q (%d bytes), want the stream's text and the first post's", sent.Delivered, len(sent.Delivered))
+	if !strings.HasPrefix(*sent.Delivered, "First. ") || !strings.Contains(*sent.Delivered, "Second. ") {
+		t.Errorf("Delivered = %.40q (%d bytes), want the stream's text and the first post's", *sent.Delivered, len(*sent.Delivered))
 	}
 }
 

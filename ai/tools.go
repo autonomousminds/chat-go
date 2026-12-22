@@ -161,259 +161,293 @@ func (b toolBuilder) tools() []Tool {
 		tool(FetchMessages, false,
 			"Fetch recent messages from a thread, ordered chronologically (oldest first within the page). Use to read the conversation before responding.",
 			[]string{"threadId"}, threadID+", "+page,
-			func(ctx context.Context, in pageInput) (any, error) {
-				th, err := b.thread(in.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				p, err := th.FetchMessages(ctx, in.options())
-				if err != nil {
-					return nil, err
-				}
-				return messagePage(p), nil
-			}),
+			b.fetchMessages),
 		tool(FetchChannelMessages, false,
 			"Fetch top-level messages in a channel (not thread replies). Returns messages in chronological order within the page.",
 			[]string{"channelId"}, channelID+", "+page,
-			func(ctx context.Context, in pageInput) (any, error) {
-				ch, err := b.channel(in.ChannelID)
-				if err != nil {
-					return nil, err
-				}
-				p, err := ch.FetchMessages(ctx, in.options())
-				if err != nil {
-					return nil, err
-				}
-				return messagePage(p), nil
-			}),
+			b.fetchChannelMessages),
 		tool(FetchThread, false,
 			"Fetch metadata about a thread (channel id, channel name, visibility, DM status, etc).",
 			[]string{"threadId"}, threadID,
-			func(ctx context.Context, in pageInput) (any, error) {
-				th, err := b.thread(in.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				info, err := th.Adapter().FetchThread(ctx, th.ID())
-				if err != nil {
-					return nil, err
-				}
-				return threadInfo{ID: info.ID, ChannelID: info.ChannelID, ChannelName: info.ChannelName, Visibility: info.Visibility, IsDM: info.IsDM}, nil
-			}),
+			b.fetchThread),
 		tool(ListThreads, false,
 			"List recent threads in a channel. Returns lightweight summaries with the root message of each thread.",
 			[]string{"channelId"}, channelID+", "+`"limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}, "cursor": {"type": "string"}`,
-			func(ctx context.Context, in pageInput) (any, error) {
-				ch, err := b.channel(in.ChannelID)
-				if err != nil {
-					return nil, err
-				}
-				p, err := ch.ListThreads(ctx, in.Cursor, in.limit())
-				if err != nil {
-					return nil, err
-				}
-				out := threadList{Threads: []threadSummary{}, NextCursor: p.NextCursor}
-				for _, t := range p.Threads {
-					s := threadSummary{ID: t.ID, ReplyCount: t.ReplyCount}
-					if t.RootMessage != nil {
-						s.RootMessage = project(t.RootMessage)
-					}
-					if !t.LastReplyAt.IsZero() {
-						s.LastReplyAt = t.LastReplyAt.UTC().Format(time.RFC3339Nano)
-					}
-					out.Threads = append(out.Threads, s)
-				}
-				return out, nil
-			}),
+			b.listThreads),
 		tool(GetThreadParticipants, false,
 			"Return the unique non-bot participants in a thread. Useful for deciding whether to subscribe (1:1) or stay quiet (group).",
 			[]string{"threadId"}, threadID,
-			func(ctx context.Context, in pageInput) (any, error) {
-				th, err := b.thread(in.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				people, err := th.Participants(ctx)
-				if err != nil {
-					return nil, err
-				}
-				out := participants{Participants: []author{}}
-				for _, a := range people {
-					out.Participants = append(out.Participants, projectAuthor(a))
-				}
-				return out, nil
-			}),
+			b.getThreadParticipants),
 		tool(GetChannelInfo, false,
 			"Fetch metadata for a channel: name, member count, DM status, visibility, etc. Use to identify a channel before posting.",
 			[]string{"channelId"}, channelID,
-			func(ctx context.Context, in pageInput) (any, error) {
-				ch, err := b.channel(in.ChannelID)
-				if err != nil {
-					return nil, err
-				}
-				info, err := ch.Info(ctx)
-				if err != nil {
-					return nil, err
-				}
-				return channelInfo{ID: info.ID, Name: info.Name, IsDM: info.IsDM, MemberCount: info.MemberCount, Visibility: info.Visibility}, nil
-			}),
+			b.getChannelInfo),
 		tool(GetUser, true,
 			"Look up profile information about a user by their platform-specific id (e.g. 'U123456' for Slack, '29:...' for Teams, 'users/123' for Google Chat). Returns null if the user is unknown.",
 			[]string{"userId"}, userID,
-			func(ctx context.Context, in userInput) (any, error) {
-				a, err := b.userAdapter(in.Adapter)
-				if err != nil {
-					return nil, err
-				}
-				f, ok := a.(chat.UserFetcher)
-				if !ok {
-					return nil, chat.NotSupported(a.Name(), "user lookup")
-				}
-				u, err := f.FetchUser(ctx, in.UserID)
-				if err != nil || u == nil {
-					return nil, err
-				}
-				return userInfo{UserID: u.UserID, UserName: u.UserName, FullName: u.FullName, Email: u.Email, IsBot: u.IsBot, AvatarURL: u.AvatarURL}, nil
-			}),
+			b.getUser),
 		tool(StartTyping, false,
 			"Show a typing indicator in a thread. Use this when starting a long-running operation so users know the bot is working.",
 			[]string{"threadId"}, threadID+", "+`"status": {"type": "string", "description": "Optional human-readable status (some platforms display this, others ignore it)"}`,
-			func(ctx context.Context, in typingInput) (any, error) {
-				th, err := b.thread(in.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				if err := th.StartTyping(ctx, in.Status); err != nil {
-					return nil, err
-				}
-				return map[string]any{"typing": true, "threadId": in.ThreadID}, nil
-			}),
+			b.startTyping),
 		tool(PostMessage, true,
 			"Post a message inside an existing thread. Use this to reply within a conversation the bot already has context for. The threadId is the full id (e.g. 'slack:C123:1234567890.123456').",
 			[]string{"threadId", "message"}, `"threadId": {"type": "string", "description": "Full thread id including adapter prefix"}`+", "+bodySchema,
-			func(ctx context.Context, in postInput) (any, error) {
-				th, err := b.thread(in.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				sent, err := th.Post(ctx, in.Message.postable())
-				if err != nil {
-					return nil, err
-				}
-				return sentMessage{MessageID: sent.ID, ThreadID: sent.ThreadID}, nil
-			}),
+			b.postMessage),
 		tool(PostChannelMessage, true,
 			"Post a top-level message to a channel (not threaded under an existing message). The channelId is the full id (e.g. 'slack:C123ABC').",
 			[]string{"channelId", "message"}, channelID+", "+bodySchema,
-			func(ctx context.Context, in postInput) (any, error) {
-				ch, err := b.channel(in.ChannelID)
-				if err != nil {
-					return nil, err
-				}
-				sent, err := ch.Post(ctx, in.Message.postable())
-				if err != nil {
-					return nil, err
-				}
-				return sentMessage{MessageID: sent.ID, ThreadID: sent.ThreadID}, nil
-			}),
+			b.postChannelMessage),
 		tool(SendDirectMessage, true,
 			"Open (or reuse) a 1:1 direct-message conversation with a user and post a message in it. The userId format is platform-specific (e.g. 'U123456' for Slack, 'users/123' for Google Chat).",
 			[]string{"userId", "message"}, userID+", "+bodySchema,
-			func(ctx context.Context, in postInput) (any, error) {
-				a, err := b.userAdapter(in.Adapter)
-				if err != nil {
-					return nil, err
-				}
-				dm, err := b.chat.OpenDM(ctx, a.Name(), in.UserID)
-				if err != nil {
-					return nil, err
-				}
-				sent, err := dm.Post(ctx, in.Message.postable())
-				if err != nil {
-					return nil, err
-				}
-				return sentMessage{MessageID: sent.ID, ThreadID: sent.ThreadID}, nil
-			}),
+			b.sendDirectMessage),
 		tool(EditMessage, true,
 			"Edit a previously posted message in a thread. Replaces the existing message body. Only messages the bot itself authored can be edited on most platforms.",
 			[]string{"threadId", "messageId", "message"}, threadID+", "+messageID("edit")+", "+bodySchema,
-			func(ctx context.Context, in postInput) (any, error) {
-				th, err := b.thread(in.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				sent, err := th.Adapter().EditMessage(ctx, th.ID(), in.MessageID, in.Message.postable())
-				if err != nil {
-					return nil, err
-				}
-				return sentMessage{MessageID: sent.ID, ThreadID: sent.ThreadID}, nil
-			}),
+			b.editMessage),
 		tool(DeleteMessage, true,
 			"Delete a message from a thread. Only messages the bot itself authored can be deleted on most platforms.",
 			[]string{"threadId", "messageId"}, threadID+", "+messageID("delete"),
-			func(ctx context.Context, in postInput) (any, error) {
-				th, err := b.thread(in.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				if err := th.Adapter().DeleteMessage(ctx, th.ID(), in.MessageID); err != nil {
-					return nil, err
-				}
-				return map[string]any{"deleted": true, "messageId": in.MessageID, "threadId": in.ThreadID}, nil
-			}),
+			b.deleteMessage),
 		tool(AddReaction, true,
 			"Add an emoji reaction to a specific message. Use a well-known emoji name (e.g. 'thumbs_up', 'heart', 'check') or a platform-native shorthand.",
 			[]string{"threadId", "messageId", "emoji"}, threadID+", "+`"messageId": {"type": "string", "description": "Platform-specific message id to react to"}`+", "+emoji,
-			func(ctx context.Context, in reactionInput) (any, error) {
-				th, err := b.thread(in.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				if err := th.Adapter().AddReaction(ctx, th.ID(), in.MessageID, chat.Emoji(in.Emoji)); err != nil {
-					return nil, err
-				}
-				return map[string]any{"added": true, "emoji": in.Emoji, "messageId": in.MessageID, "threadId": in.ThreadID}, nil
-			}),
+			b.addReaction),
 		tool(RemoveReaction, true,
 			"Remove an emoji reaction the bot previously added to a message.",
 			[]string{"threadId", "messageId", "emoji"}, threadID+", "+`"messageId": {"type": "string", "description": "Platform-specific message id to remove the reaction from"}`+", "+emoji,
-			func(ctx context.Context, in reactionInput) (any, error) {
-				th, err := b.thread(in.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				if err := th.Adapter().RemoveReaction(ctx, th.ID(), in.MessageID, chat.Emoji(in.Emoji)); err != nil {
-					return nil, err
-				}
-				return map[string]any{"removed": true, "emoji": in.Emoji, "messageId": in.MessageID, "threadId": in.ThreadID}, nil
-			}),
+			b.removeReaction),
 		tool(SubscribeThread, true,
 			"Subscribe to all future messages in a thread. After subscribing, the bot will receive every message in this thread (not just @mentions).",
 			[]string{"threadId"}, `"threadId": {"type": "string", "description": "Full thread id to subscribe to"}`,
-			func(ctx context.Context, in pageInput) (any, error) {
-				th, err := b.thread(in.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				if err := th.Subscribe(ctx); err != nil {
-					return nil, err
-				}
-				return map[string]any{"subscribed": true, "threadId": in.ThreadID}, nil
-			}),
+			b.subscribeThread),
 		tool(UnsubscribeThread, true,
 			"Unsubscribe from a thread. The bot will stop receiving non-mention messages in this thread.",
 			[]string{"threadId"}, `"threadId": {"type": "string", "description": "Full thread id to unsubscribe from"}`,
-			func(ctx context.Context, in pageInput) (any, error) {
-				th, err := b.thread(in.ThreadID)
-				if err != nil {
-					return nil, err
-				}
-				if err := th.Unsubscribe(ctx); err != nil {
-					return nil, err
-				}
-				return map[string]any{"subscribed": false, "threadId": in.ThreadID}, nil
-			}),
+			b.unsubscribeThread),
 	}
+}
+
+func (b toolBuilder) fetchMessages(ctx context.Context, in pageInput) (any, error) {
+	th, err := b.thread(in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	p, err := th.FetchMessages(ctx, in.options())
+	if err != nil {
+		return nil, err
+	}
+	return messagePage(p), nil
+}
+
+func (b toolBuilder) fetchChannelMessages(ctx context.Context, in pageInput) (any, error) {
+	ch, err := b.channel(in.ChannelID)
+	if err != nil {
+		return nil, err
+	}
+	p, err := ch.FetchMessages(ctx, in.options())
+	if err != nil {
+		return nil, err
+	}
+	return messagePage(p), nil
+}
+
+func (b toolBuilder) fetchThread(ctx context.Context, in pageInput) (any, error) {
+	th, err := b.thread(in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	info, err := th.Adapter().FetchThread(ctx, th.ID())
+	if err != nil {
+		return nil, err
+	}
+	return threadInfo{ID: info.ID, ChannelID: info.ChannelID, ChannelName: info.ChannelName, Visibility: info.Visibility, IsDM: info.IsDM}, nil
+}
+
+func (b toolBuilder) listThreads(ctx context.Context, in pageInput) (any, error) {
+	ch, err := b.channel(in.ChannelID)
+	if err != nil {
+		return nil, err
+	}
+	p, err := ch.ListThreads(ctx, in.Cursor, in.limit())
+	if err != nil {
+		return nil, err
+	}
+	out := threadList{Threads: []threadSummary{}, NextCursor: p.NextCursor}
+	for _, t := range p.Threads {
+		s := threadSummary{ID: t.ID, ReplyCount: t.ReplyCount}
+		if t.RootMessage != nil {
+			s.RootMessage = project(t.RootMessage)
+		}
+		if !t.LastReplyAt.IsZero() {
+			s.LastReplyAt = t.LastReplyAt.UTC().Format(time.RFC3339Nano)
+		}
+		out.Threads = append(out.Threads, s)
+	}
+	return out, nil
+}
+
+func (b toolBuilder) getThreadParticipants(ctx context.Context, in pageInput) (any, error) {
+	th, err := b.thread(in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	people, err := th.Participants(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := participants{Participants: []author{}}
+	for _, a := range people {
+		out.Participants = append(out.Participants, projectAuthor(a))
+	}
+	return out, nil
+}
+
+func (b toolBuilder) getChannelInfo(ctx context.Context, in pageInput) (any, error) {
+	ch, err := b.channel(in.ChannelID)
+	if err != nil {
+		return nil, err
+	}
+	info, err := ch.Info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return channelInfo{ID: info.ID, Name: info.Name, IsDM: info.IsDM, MemberCount: info.MemberCount, Visibility: info.Visibility}, nil
+}
+
+func (b toolBuilder) getUser(ctx context.Context, in userInput) (any, error) {
+	a, err := b.userAdapter(in.Adapter)
+	if err != nil {
+		return nil, err
+	}
+	f, ok := a.(chat.UserFetcher)
+	if !ok {
+		return nil, chat.NotSupported(a.Name(), "user lookup")
+	}
+	u, err := f.FetchUser(ctx, in.UserID)
+	if err != nil || u == nil {
+		return nil, err
+	}
+	return userInfo{UserID: u.UserID, UserName: u.UserName, FullName: u.FullName, Email: u.Email, IsBot: u.IsBot, AvatarURL: u.AvatarURL}, nil
+}
+
+func (b toolBuilder) startTyping(ctx context.Context, in typingInput) (any, error) {
+	th, err := b.thread(in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	if err := th.StartTyping(ctx, in.Status); err != nil {
+		return nil, err
+	}
+	return map[string]any{"typing": true, "threadId": in.ThreadID}, nil
+}
+
+func (b toolBuilder) postMessage(ctx context.Context, in postInput) (any, error) {
+	th, err := b.thread(in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	sent, err := th.Post(ctx, in.Message.postable())
+	if err != nil {
+		return nil, err
+	}
+	return sentMessage{MessageID: sent.ID, ThreadID: sent.ThreadID}, nil
+}
+
+func (b toolBuilder) postChannelMessage(ctx context.Context, in postInput) (any, error) {
+	ch, err := b.channel(in.ChannelID)
+	if err != nil {
+		return nil, err
+	}
+	sent, err := ch.Post(ctx, in.Message.postable())
+	if err != nil {
+		return nil, err
+	}
+	return sentMessage{MessageID: sent.ID, ThreadID: sent.ThreadID}, nil
+}
+
+func (b toolBuilder) sendDirectMessage(ctx context.Context, in postInput) (any, error) {
+	a, err := b.userAdapter(in.Adapter)
+	if err != nil {
+		return nil, err
+	}
+	dm, err := b.chat.OpenDM(ctx, a.Name(), in.UserID)
+	if err != nil {
+		return nil, err
+	}
+	sent, err := dm.Post(ctx, in.Message.postable())
+	if err != nil {
+		return nil, err
+	}
+	return sentMessage{MessageID: sent.ID, ThreadID: sent.ThreadID}, nil
+}
+
+func (b toolBuilder) editMessage(ctx context.Context, in postInput) (any, error) {
+	th, err := b.thread(in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	sent, err := th.Adapter().EditMessage(ctx, th.ID(), in.MessageID, in.Message.postable())
+	if err != nil {
+		return nil, err
+	}
+	return sentMessage{MessageID: sent.ID, ThreadID: sent.ThreadID}, nil
+}
+
+func (b toolBuilder) deleteMessage(ctx context.Context, in postInput) (any, error) {
+	th, err := b.thread(in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	if err := th.Adapter().DeleteMessage(ctx, th.ID(), in.MessageID); err != nil {
+		return nil, err
+	}
+	return map[string]any{"deleted": true, "messageId": in.MessageID, "threadId": in.ThreadID}, nil
+}
+
+func (b toolBuilder) addReaction(ctx context.Context, in reactionInput) (any, error) {
+	th, err := b.thread(in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	if err := th.Adapter().AddReaction(ctx, th.ID(), in.MessageID, chat.Emoji(in.Emoji)); err != nil {
+		return nil, err
+	}
+	return map[string]any{"added": true, "emoji": in.Emoji, "messageId": in.MessageID, "threadId": in.ThreadID}, nil
+}
+
+func (b toolBuilder) removeReaction(ctx context.Context, in reactionInput) (any, error) {
+	th, err := b.thread(in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	if err := th.Adapter().RemoveReaction(ctx, th.ID(), in.MessageID, chat.Emoji(in.Emoji)); err != nil {
+		return nil, err
+	}
+	return map[string]any{"removed": true, "emoji": in.Emoji, "messageId": in.MessageID, "threadId": in.ThreadID}, nil
+}
+
+func (b toolBuilder) subscribeThread(ctx context.Context, in pageInput) (any, error) {
+	th, err := b.thread(in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	if err := th.Subscribe(ctx); err != nil {
+		return nil, err
+	}
+	return map[string]any{"subscribed": true, "threadId": in.ThreadID}, nil
+}
+
+func (b toolBuilder) unsubscribeThread(ctx context.Context, in pageInput) (any, error) {
+	th, err := b.thread(in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	if err := th.Unsubscribe(ctx); err != nil {
+		return nil, err
+	}
+	return map[string]any{"subscribed": false, "threadId": in.ThreadID}, nil
 }
 
 // tool builds a Tool with the given properties and required arguments, whose

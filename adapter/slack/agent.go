@@ -54,7 +54,7 @@ func (a *Adapter) SetSessionStatus(ctx context.Context, threadID string, status 
 
 // sessionStopped handles a user pressing Stop: it cancels the handler
 // working in the thread, sets the session back to active and delivers a
-// chat.AgentSessionStoppedEvent.
+// AgentSessionStoppedEvent.
 func (a *Adapter) sessionStopped(ctx context.Context, host chat.Host, ev *event) error {
 	if ev.ThreadTS == "" {
 		return nil
@@ -65,7 +65,7 @@ func (a *Adapter) sessionStopped(ctx context.Context, host chat.Host, ev *event)
 		host.AbortTurn(ctx, threadID),
 		a.SetSessionStatus(ctx, threadID, chat.SessionActive, ""),
 	)
-	host.ProcessEvent(ctx, &chat.AgentSessionStoppedEvent{
+	host.ProcessEvent(ctx, &AgentSessionStoppedEvent{
 		Adapter: a, ThreadID: threadID, ChannelID: ev.Channel, ThreadTS: ev.ThreadTS,
 		UserID: ev.User, StreamingMessageTS: ev.StreamingMessageTS,
 	})
@@ -75,7 +75,7 @@ func (a *Adapter) sessionStopped(ctx context.Context, host chat.Host, ev *event)
 // contextEntities reads a context object, which says what the user is
 // looking at, most relevant first. An entity this package does not know, or
 // that is malformed, has kind "unknown".
-func contextEntities(raw json.RawMessage) []chat.AppContextEntity {
+func contextEntities(raw json.RawMessage) []AppContextEntity {
 	var c struct {
 		Entities []struct {
 			Type         string          `json:"type"`
@@ -87,9 +87,9 @@ func contextEntities(raw json.RawMessage) []chat.AppContextEntity {
 	if json.Unmarshal(raw, &c) != nil {
 		return nil
 	}
-	entities := make([]chat.AppContextEntity, len(c.Entities))
+	entities := make([]AppContextEntity, len(c.Entities))
 	for i, in := range c.Entities {
-		e := chat.AppContextEntity{TeamID: in.TeamID, EnterpriseID: in.EnterpriseID}
+		e := AppContextEntity{TeamID: in.TeamID, EnterpriseID: in.EnterpriseID}
 		var id string
 		isID := json.Unmarshal(in.Value, &id) == nil
 		var message struct {

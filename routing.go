@@ -10,24 +10,6 @@ import (
 	"time"
 )
 
-// ProcessMessage implements Host. It deduplicates the message, applies the
-// concurrency strategy and runs the matching handlers in the background.
-func (c *Chat) ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message) {
-	c.background(ctx, func(ctx context.Context) error {
-		return c.processMessage(ctx, a, threadID, m, true)
-	})
-}
-
-// HandleMessage implements Host. Unlike ProcessMessage it runs the handlers
-// in the caller's goroutine, under ctx, and returns their error. It does
-// not deduplicate: a request-response platform never redelivers, so a
-// message sent again is the user asking again.
-func (c *Chat) HandleMessage(ctx context.Context, a Adapter, threadID string, m *Message) error {
-	return c.foreground(ctx, func(ctx context.Context) error {
-		return c.processMessage(ctx, a, threadID, m, false)
-	})
-}
-
 func (c *Chat) processMessage(ctx context.Context, a Adapter, threadID string, m *Message, dedupe bool) error {
 	var d delivery
 	attrs := append(platformAttrs(a), slog.String(AttrEvent, "message"), slog.String(AttrConcurrency, string(c.strategy(a))))

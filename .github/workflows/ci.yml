@@ -26,8 +26,8 @@ jobs:
       REDIS_URL: redis://localhost:6379
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
       - name: gofmt
@@ -38,10 +38,50 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           # The scan reports the bugs of the Go release it runs on.
           go-version: stable
       - run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run
-      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  # Shows how a pull request changes the benchmarks, in the run's summary.
+  benchmarks:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Compare with the base branch
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          bench() { go test -run '^$' -bench . -benchtime 100ms -count 6 . ./adapter ./markdown ./state/memory; }
+          bench > "$RUNNER_TEMP/new.txt"
+          git switch --detach --quiet "$BASE"
+          bench > "$RUNNER_TEMP/old.txt" || true # the base may lack a package
+          {
+            echo '```'
+            go run golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce "$RUNNER_TEMP/old.txt" "$RUNNER_TEMP/new.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Reports incompatible changes since the last release, once there is one.
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Compare with the last release
+        run: |
+          last=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null) || { echo "no release yet"; exit 0; }
+          go run golang.org/x/exp/cmd/gorelease@v0.0.0-20261221221335-b60be12c2001 -base="$last" | tee -a "$GITHUB_STEP_SUMMARY"
