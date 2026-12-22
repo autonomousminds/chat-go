@@ -230,7 +230,7 @@ func TestDisabledButtonsCannotBePressed(t *testing.T) {
 	}
 	b := newTestBot(t, Config{})
 	c.Children = []card.Child{card.Actions{card.Button{ID: "off", Label: "Off", Disabled: true}}}
-	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{Card: c}); err != nil {
+	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.CardMessage(c)); err != nil {
 		t.Errorf("a card with only a disabled button: %v", err)
 	}
 }
