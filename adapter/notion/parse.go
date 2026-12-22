@@ -415,8 +415,9 @@ func isPunctuation(r rune) bool { return unicode.IsPunct(r) || unicode.IsSymbol(
 // isLetter reports whether r is neither missing, space nor punctuation.
 func isLetter(r rune) bool { return r != 0 && !unicode.IsSpace(r) && !isPunctuation(r) }
 
-// labelEscaper escapes the characters that could end the label of a link.
-var labelEscaper = strings.NewReplacer(`\`, `\\`, "[", `\[`, "]", `\]`)
+// labelEscaper escapes the characters that could end the label of a link,
+// and the backticks in which those escapes would show.
+var labelEscaper = strings.NewReplacer("`", "\\`", `\`, `\\`, "[", `\[`, "]", `\]`)
 
 // link writes a Markdown link, with the URL between angle brackets when it
 // could end the link early.
