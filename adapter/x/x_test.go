@@ -407,6 +407,11 @@ func TestChannelPostsEditsAndDeletes(t *testing.T) {
 	if got := b.api.callsTo("POST /2/tweets")[1].body(); got != `{"edit_options":{"previous_post_id":"601"},"text":"fixed"}` {
 		t.Errorf("edit %s", got)
 	}
+	withFile := chat.Text("x")
+	withFile.Files = []chat.FileUpload{{Filename: "a.png", Data: []byte("png")}}
+	if _, err := b.adapter.EditMessage(t.Context(), "x:post:500", "601", withFile); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("edit with a file: %v", err)
+	}
 	if _, err := b.adapter.EditMessage(t.Context(), "x:dm:111", "1", chat.Text("x")); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("DM edit: %v", err)
 	}
@@ -1106,6 +1111,11 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		if strings.HasPrefix(route, "POST /2/dm_conversations/with/") && strings.HasSuffix(route, "/messages") {
 			route = "POST DM"
 		}
+		if why := refusal(route, call); why != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			reply(mustJSON(map[string]any{"title": "Invalid Request", "detail": why, "type": "https://api.twitter.com/2/problems/invalid-request"}))
+			return
+		}
 		switch route {
 		case "POST /2/oauth2/token":
 			if f.refuseRefresh || f.deadRefresh != "" && call.Form["refresh_token"] == f.deadRefresh {
@@ -1162,6 +1172,36 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// refusal returns why X would refuse a call, or "".
+//
+// See https://docs.x.com/x-api
+func refusal(route string, call apiCall) string {
+	text, _ := call.Body["text"].(string)
+	media, _ := call.Body["media"].(map[string]any)
+	ids, _ := media["media_ids"].([]any)
+	attachments, _ := call.Body["attachments"].([]any)
+	size, _ := call.Body["total_bytes"].(float64)
+	switch route {
+	case "POST /2/tweets":
+		if strings.TrimSpace(text) == "" && len(ids) == 0 || len(ids) > 4 {
+			return "a post needs text or 1 to 4 media"
+		}
+	case "POST DM":
+		if strings.TrimSpace(text) == "" && len(attachments) == 0 {
+			return "a DM needs text or an attachment"
+		}
+	case "POST /2/media/upload/initialize":
+		if size < 1 || call.Body["media_type"] == nil {
+			return "total_bytes and media_type are required"
+		}
+	case "GET /2/dm_conversations/with/111/dm_events":
+		if n, err := strconv.Atoi(call.Query.Get("max_results")); err != nil || n < 1 || n > 100 {
+			return "max_results must be 1 to 100"
+		}
+	}
+	return ""
 }
 
 func (f *fakeAPI) callsTo(route string) []apiCall {

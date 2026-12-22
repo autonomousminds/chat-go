@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -205,6 +207,15 @@ func TestForwardedReaction(t *testing.T) {
 	b.mustForward("GATEWAY_MESSAGE_REACTION_ADD", map[string]any{
 		"user_id": "500", "channel_id": "333", "message_id": "701", "guild_id": "111",
 		"member": map[string]any{"user": map[string]any{"id": "500", "username": "alice"}},
+		"emoji":  map[string]any{"name": "party", "id": "42", "animated": true},
+		"thread": map[string]any{"id": "333", "parent_id": "222"},
+	})
+	if got == nil || got.RawEmoji != "<a:party:42>" {
+		t.Errorf("animated emoji %+v", got)
+	}
+	b.mustForward("GATEWAY_MESSAGE_REACTION_ADD", map[string]any{
+		"user_id": "500", "channel_id": "333", "message_id": "701", "guild_id": "111",
+		"member": map[string]any{"user": map[string]any{"id": "500", "username": "alice"}},
 		"emoji":  map[string]any{"name": "👍"},
 		"thread": map[string]any{"id": "333", "parent_id": "222"},
 	})
@@ -367,6 +378,39 @@ func TestFilesInAComponentsV2Card(t *testing.T) {
 	}
 	if posts[0].Form["files[1]"] != "a,b" {
 		t.Errorf("files %v", posts[0].Form)
+	}
+}
+
+func TestFileNamesInAComponentsV2Card(t *testing.T) {
+	b := newTestBot(t, Config{ContentFormat: ContentComponentsV2})
+	m := chat.CardMessage(&card.Card{Title: "Report"})
+	m.Files = []chat.FileUpload{{Filename: "Q3 übersicht.csv", Data: []byte("a")}, {Data: []byte("b")}, {Filename: "a.txt", Data: []byte("c")}, {Filename: "a.txt", Data: []byte("d")}}
+	if _, err := b.adapter.PostMessage(t.Context(), "discord:111:222", m); err != nil {
+		t.Fatal(err)
+	}
+	payload := b.api.callsTo(http.MethodPost, "/channels/222/messages")[0].Form["payload_json"]
+	for _, want := range []string{"attachment://Q3__bersicht.csv", "attachment://file-2", "attachment://a.txt", "attachment://4-a.txt"} {
+		if !strings.Contains(payload, want) {
+			t.Errorf("payload lacks %s: %s", want, payload)
+		}
+	}
+}
+
+func TestOwnForwardedMessageStartsNoThread(t *testing.T) {
+	b := newTestBot(t, Config{RespondToGlobalMentions: true})
+	msg := gatewayMessage("700", "222", "@everyone lunch")
+	msg["mention_everyone"] = true
+	msg["author"] = map[string]any{"id": testAppID, "username": "Bot", "bot": true}
+	b.mustForward("GATEWAY_MESSAGE_CREATE", msg)
+	if started := b.api.callsTo(http.MethodPost, "/channels/222/messages/700/threads"); len(started) != 0 {
+		t.Errorf("the bot's own message started a thread: %+v", started)
+	}
+}
+
+func TestLongThreadTitleIsCut(t *testing.T) {
+	b := newTestBot(t, Config{})
+	if err := b.adapter.SetThreadTitle(t.Context(), "discord:111:222:333", strings.Repeat("ü", 101)); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -550,6 +594,7 @@ func newFakeDiscord(t *testing.T) *fakeDiscord {
 					fh, _ := files[0].Open()
 					data, _ := io.ReadAll(fh)
 					call.Form[k] = string(data)
+					call.Form["filename "+files[0].Filename] = k
 				}
 			}
 		} else {
@@ -560,6 +605,11 @@ func newFakeDiscord(t *testing.T) *fakeDiscord {
 		f.calls = append(f.calls, call)
 		f.mu.Unlock()
 		path := r.URL.Path
+		if why := refusal(call); why != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Invalid Form Body: " + why, "code": 50035})
+			return
+		}
 		switch {
 		case r.Method == http.MethodGet && path == "/channels/333":
 			_, _ = io.WriteString(w, `{"id":"333","type":11,"parent_id":"222","guild_id":"111","name":"deploys"}`)
@@ -593,6 +643,109 @@ func newFakeDiscord(t *testing.T) *fakeDiscord {
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// refusal returns why Discord would refuse the message in a call, or "".
+//
+// See https://docs.discord.com/developers/resources/message and
+// https://docs.discord.com/developers/components/reference
+func refusal(call apiCall) string {
+	if name, ok := call.JSON["name"].(string); ok && (name == "" || utf16.Len(name) > 100) {
+		return "name must be 1 to 100 characters"
+	}
+	if call.Method != http.MethodPost && call.Method != http.MethodPatch || !strings.Contains(call.Path, "/messages") && !strings.HasPrefix(call.Path, "/webhooks/") || strings.HasSuffix(call.Path, "/threads") {
+		return ""
+	}
+	body := call.Body
+	if call.Form != nil {
+		body = []byte(call.Form["payload_json"])
+	}
+	var p MessagePayload
+	if err := json.Unmarshal(body, &p); err != nil {
+		return err.Error()
+	}
+	files := false
+	for name := range call.Form {
+		files = files || strings.HasPrefix(name, "files[")
+	}
+	v2 := p.Flags&flagIsComponentsV2 != 0
+	switch {
+	case strings.TrimSpace(p.Content) == "" && len(p.Embeds) == 0 && len(p.Components) == 0 && !files:
+		return "cannot send an empty message"
+	case utf16.Len(p.Content) > 2000:
+		return "content over 2000 characters"
+	case v2 && (p.Content != "" || len(p.Embeds) > 0):
+		return "content and embeds cannot be used with components v2"
+	case !v2 && len(p.Components) > 5:
+		return "more than 5 action rows"
+	}
+	total := 0
+	for _, e := range p.Embeds {
+		texts := []struct {
+			s     string
+			limit int
+		}{{e.Title, 256}, {e.Description, 4096}}
+		if len(e.Fields) > 25 {
+			return "more than 25 fields"
+		}
+		for _, f := range e.Fields {
+			if strings.TrimSpace(f.Name) == "" || strings.TrimSpace(f.Value) == "" {
+				return "a field's name and value are required"
+			}
+			texts = append(texts, []struct {
+				s     string
+				limit int
+			}{{f.Name, 256}, {f.Value, 1024}}...)
+		}
+		for _, t := range texts {
+			total += utf16.Len(t.s)
+			if utf16.Len(t.s) > t.limit {
+				return fmt.Sprintf("embed text over %d characters", t.limit)
+			}
+		}
+	}
+	if total > 6000 {
+		return "embeds over 6000 characters"
+	}
+	return componentRefusal(p.Components, call.Form)
+}
+
+func componentRefusal(components []Component, form map[string]string) string {
+	for _, c := range components {
+		media := []*Media{c.File}
+		for i := range c.Items {
+			media = append(media, &c.Items[i].Media)
+		}
+		for _, m := range media {
+			if m == nil {
+				continue
+			}
+			if name, ok := strings.CutPrefix(m.URL, "attachment://"); ok && form["filename "+name] == "" {
+				return "no file named " + name
+			}
+		}
+		switch {
+		case c.Type == ComponentTextDisplay && c.Content == "":
+			return "content is required"
+		case c.Type == ComponentButton && (c.Label == "" || utf16.Len(c.Label) > 80):
+			return "a button's label must be 1 to 80 characters"
+		case c.Type == ComponentActionRow && (len(c.Components) == 0 || len(c.Components) > 5):
+			return "an action row holds 1 to 5 components"
+		case utf16.Len(c.Placeholder) > 150:
+			return "placeholder over 150 characters"
+		case utf16.Len(c.CustomID) > 100:
+			return "custom_id over 100 characters"
+		}
+		for _, o := range c.Options {
+			if o.Label == "" || o.Value == "" || max(utf16.Len(o.Label), utf16.Len(o.Value), utf16.Len(o.Description)) > 100 {
+				return "an option's label and value must be 1 to 100 characters"
+			}
+		}
+		if why := componentRefusal(c.Components, form); why != "" {
+			return why
+		}
+	}
+	return ""
 }
 
 func (f *fakeDiscord) callsTo(method, path string) []apiCall {

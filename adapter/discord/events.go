@@ -41,7 +41,8 @@ func (a *Adapter) handleMessage(ctx context.Context, host chat.Host, m *Message)
 	guild := firstNonEmpty(m.GuildID, dmGuild)
 	parent, thread := a.conversation(ctx, host, guild, m.ChannelID, m.Thread, m.ChannelType)
 	mentioned := a.isMentioned(m, parent)
-	if thread == "" && mentioned && guild != dmGuild {
+	own := m.Author.ID == a.cfg.ApplicationID // the Chat ignores these
+	if thread == "" && mentioned && guild != dmGuild && !own {
 		created, err := a.startThread(ctx, m.ChannelID, m.ID)
 		if err != nil {
 			// The reply goes to the channel instead.
@@ -85,6 +86,9 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, r *Reactio
 	emoji := a.emoji.FromUnicode(name)
 	if r.Emoji.ID != "" {
 		raw = "<:" + name + ":" + r.Emoji.ID + ">"
+		if r.Emoji.Animated {
+			raw = "<a:" + name + ":" + r.Emoji.ID + ">"
+		}
 		// A custom emoji may be configured as AddReaction takes it.
 		custom := name + ":" + r.Emoji.ID
 		if e := a.emoji.FromUnicode(custom); e != chat.Emoji(custom) {

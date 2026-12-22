@@ -253,6 +253,15 @@ Discord, not yet ported or different on purpose:
   once that has expired, posts go to the channel.
 - The Gateway stops identifying when no session starts are left, and waits
   for the next window.
+- Card titles, labels, field values and image descriptions longer than Discord
+  allows are cut, and empty ones filled in or left out; a card that still
+  holds too much returns `ErrCardTooLarge` before it is sent.
+- Characters escaped in Markdown stay escaped, code that holds backticks stays
+  code, images become links, and bold in bold stays bold.
+- The bot's own forwarded messages start no thread, thread titles are cut to
+  100 characters, and a thread's last reply is dated by its last message.
+- Files in a Components v2 card are renamed to letters, digits, dots, dashes
+  and underscores, the names an `attachment://` URL can hold.
 
 GitHub, not yet ported or different on purpose:
 
@@ -406,9 +415,12 @@ X, not yet ported or different on purpose:
 - An edited post replaces the one before it in history and in the reply
   chain. A delete that X refuses returns `ErrNotDeleted`.
 - One unreadable event does not hold up the others in its delivery.
-- A token refresh outlives the call that started it, so a cancelled call
-  cannot lose the rotated refresh token. When X or Twitch refuses the saved
-  refresh token, the configured one is tried.
+- Files in an edit return `ErrNotSupported` instead of being dropped.
+- A token refresh is shared by the calls that wait for it and outlives them:
+  each stops waiting when its own context ends, and a cancelled call cannot
+  lose the rotated refresh token. When X or Twitch refuses the saved
+  refresh token, the configured one is tried. A rotated token that could not
+  be saved is refreshed with its own refresh token, not the spent saved one.
 
 Twitch, not yet ported or different on purpose:
 
@@ -483,6 +495,13 @@ Telegram, not yet ported or different on purpose:
 - A stream that fails keeps the text that arrived, and the last edit waits
   out a rate limit of up to two minutes, not five seconds.
 - An edit that changes nothing succeeds.
+- An edit of a message sent with a file edits its caption; files in an edit
+  return `ErrNotSupported`.
+- MarkdownV2 nests what Telegram can nest: bold in bold stays bold, a quote in
+  a quote or list item is written as text, code in a quote is inline code, and
+  nested lists are indented.
+- A press on a button whose message Telegram no longer sends goes to the
+  message's topic when the adapter remembers it.
 - Messages of a business account are kept apart from the bot's own chat with
   the same user.
 

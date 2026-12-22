@@ -26,6 +26,16 @@ func TestRenderMarkdownSource(t *testing.T) {
 		{"run `ping @here`", "run `ping @here`"},
 		{"> quoted\n>\n> more", "> quoted\n> \n> more"},
 		{"```go\nx := 1\n```", "```go\nx := 1\n```"},
+		{"``a ` b``", "``a ` b``"},
+		{"````\n```\nx\n```\n````", "```\n``\u200b`\nx\n``\u200b`\n```"},
+		{"![Chart](https://x.com/a.png)", "[Chart](https://x.com/a.png)"},
+		{"![](https://x.com/a.png)", "https://x.com/a.png"},
+		{"[](https://x.com)", "https://x.com"},
+		{"**a **b** c**", "**a b c**"},
+		{`\*not italic\* and \_\_init\_\_`, `\*not italic\* and \_\_init\_\_`},
+		{`a snake_case name, 2 * 3 and \~\~x\~\~`, `a snake_case name, 2 * 3 and \~\~x\~\~`},
+		{"<:my_:42> ||a secret|| <t:1700000000:R>", "<:my_:42> ||a secret|| <t:1700000000:R>"},
+		{`C:\\*.txt`, `C:\\\*.txt`},
 	}
 	for _, tt := range tests {
 		if got := renderMarkdownSource(tt.in); got != tt.want {

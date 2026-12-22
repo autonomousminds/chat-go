@@ -172,7 +172,7 @@ var entityLabelEscaper = strings.NewReplacer(`\`, `\\`, `[`, `\[`, `]`, `\]`, `(
 //
 // See https://core.telegram.org/bots/api#markdownv2-style
 func RenderMarkdown(root *markdown.Root) string {
-	return strings.TrimSpace(renderV2(root))
+	return strings.TrimSpace(v2Renderer{}.node(root))
 }
 
 // EscapeMarkdownV2 escapes the characters MarkdownV2 reserves in normal
@@ -200,74 +200,155 @@ func escapeLinkURL(s string) string {
 	return strings.NewReplacer(")", `\)`, `\`, `\\`).Replace(s)
 }
 
-func renderV2(n markdown.Node) string {
-	children := func(sep string) string {
-		kids := markdown.Children(n)
-		parts := make([]string, len(kids))
-		for i, c := range kids {
-			parts[i] = renderV2(c)
-		}
-		return strings.Join(parts, sep)
-	}
+// v2Renderer renders Markdown nodes as MarkdownV2. Its fields say what is
+// open around the node: MarkdownV2 toggles bold, italic and strikethrough, so
+// one inside its like would end it, and cannot nest quotes.
+type v2Renderer struct {
+	bold, italic, strike bool
+	quote                bool
+	// inLine is set for the first block of a list item, which starts after
+	// the item's marker, where MarkdownV2 allows no quote.
+	inLine bool
+	// depth is how many list items hold the node.
+	depth int
+}
+
+func (r v2Renderer) node(n markdown.Node) string {
 	switch n := n.(type) {
 	case *markdown.Root:
-		return children("\n\n")
+		return r.blocks(n.Children, "\n\n")
 	case *markdown.Paragraph:
-		return children("")
+		return r.inline(n)
 	case *markdown.Text:
 		return EscapeMarkdownV2(n.Value)
 	case *markdown.Strong:
-		return "*" + children("") + "*"
+		return r.strong(n)
+	case *markdown.Heading:
+		// Telegram has no headings.
+		return r.strong(n)
 	case *markdown.Emphasis:
-		return "_" + children("") + "_"
+		if r.italic {
+			return r.inline(n)
+		}
+		r.italic = true
+		return "_" + r.inline(n) + "_"
 	case *markdown.Delete:
-		return "~" + children("") + "~"
+		if r.strike {
+			return r.inline(n)
+		}
+		r.strike = true
+		return "~" + r.inline(n) + "~"
 	case *markdown.InlineCode:
 		return "`" + escapeCode(n.Value) + "`"
 	case *markdown.Code:
-		return "```" + n.Lang + "\n" + escapeCode(n.Value) + "\n```"
+		return r.code(n.Lang, n.Value)
 	case *markdown.Link:
-		return "[" + children("") + "](" + escapeLinkURL(n.URL) + ")"
+		return "[" + firstNonEmpty(r.inline(n), EscapeMarkdownV2(n.URL)) + "](" + escapeLinkURL(n.URL) + ")"
 	case *markdown.Blockquote:
-		lines := strings.Split(children("\n"), "\n")
-		for i, l := range lines {
-			lines[i] = ">" + l
-		}
-		return strings.Join(lines, "\n")
+		return r.blockquote(n)
 	case *markdown.List:
-		items := make([]string, len(n.Children))
-		for i, item := range n.Children {
-			content := renderV2(item)
-			if n.Ordered {
-				start := n.Start
-				if start == 0 {
-					start = 1
-				}
-				items[i] = EscapeMarkdownV2(strconv.Itoa(start+i)+".") + " " + content
-			} else {
-				items[i] = `\- ` + content
-			}
-		}
-		return strings.Join(items, "\n")
+		return r.list(n)
 	case *markdown.ListItem:
-		return children("\n")
-	case *markdown.Heading:
-		// Telegram has no headings.
-		return "*" + children("") + "*"
+		return r.blocks(n.Children, "\n")
 	case *markdown.ThematicBreak:
 		return "———"
 	case *markdown.Break:
 		return "\n"
 	case *markdown.Image:
-		return "[" + EscapeMarkdownV2(n.Alt) + "](" + escapeLinkURL(n.URL) + ")"
+		return "[" + EscapeMarkdownV2(firstNonEmpty(n.Alt, n.URL)) + "](" + escapeLinkURL(n.URL) + ")"
 	case *markdown.HTML:
 		// MarkdownV2 has no HTML; show it as written.
 		return EscapeMarkdownV2(n.Value)
 	case *markdown.Table:
 		// Telegram shows pipe tables as garbled text.
-		return "```\n" + escapeCode(markdown.TableASCII(n)) + "\n```"
+		return r.code("", markdown.TableASCII(n))
 	}
 	return EscapeMarkdownV2(markdown.PlainText(n))
+}
+
+// blocks renders blocks, of which only the first can be inLine.
+func (r v2Renderer) blocks(nodes []markdown.Node, sep string) string {
+	parts := make([]string, len(nodes))
+	rest := r
+	rest.inLine = false
+	for i, n := range nodes {
+		if i == 0 {
+			parts[i] = r.node(n)
+		} else {
+			parts[i] = rest.node(n)
+		}
+	}
+	return strings.Join(parts, sep)
+}
+
+// inline renders the children of n one after another.
+func (r v2Renderer) inline(n markdown.Node) string {
+	out := ""
+	for _, c := range markdown.Children(n) {
+		s := r.node(c)
+		if strings.HasPrefix(s, "_") && strings.HasSuffix(out, "_") && !endsWithOrphanBackslash(out[:len(out)-1]) {
+			// Telegram reads "__" as underline. An empty bold entity keeps
+			// two italics apart, as its documentation advises.
+			out += "**"
+		}
+		out += s
+	}
+	return out
+}
+
+func (r v2Renderer) strong(n markdown.Node) string {
+	if r.bold {
+		return r.inline(n)
+	}
+	r.bold = true
+	return "*" + r.inline(n) + "*"
+}
+
+// code renders a code block. In a quote every line starts with ">", which a
+// code block would show, so there each line is code of its own.
+func (r v2Renderer) code(lang, value string) string {
+	if !r.quote {
+		return "```" + strings.ReplaceAll(lang, "`", "") + "\n" + escapeCode(value) + "\n```"
+	}
+	lines := strings.Split(value, "\n")
+	for i, l := range lines {
+		if l != "" {
+			lines[i] = "`" + escapeCode(l) + "`"
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// blockquote renders a quote. Where MarkdownV2 allows none, its lines start
+// with a literal ">".
+func (r v2Renderer) blockquote(n *markdown.Blockquote) string {
+	marker := ">"
+	if r.quote || r.inLine {
+		marker = `\> `
+	}
+	r.quote, r.inLine = true, false
+	lines := strings.Split(r.blocks(n.Children, "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = marker + l
+	}
+	return strings.Join(lines, "\n")
+}
+
+// list renders a list, with the items of a nested one indented.
+func (r v2Renderer) list(n *markdown.List) string {
+	indent := strings.Repeat("  ", r.depth)
+	r.depth++
+	r.inLine = true
+	start := max(n.Start, 1)
+	items := make([]string, len(n.Children))
+	for i, item := range n.Children {
+		marker := `\-`
+		if n.Ordered {
+			marker = strconv.Itoa(start+i) + `\.`
+		}
+		items[i] = indent + marker + " " + r.node(item)
+	}
+	return strings.Join(items, "\n")
 }
 
 // truncate cuts rendered text to limit UTF-16 code units, ending it with

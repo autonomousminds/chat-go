@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
@@ -474,6 +475,22 @@ func TestManagedUserToken(t *testing.T) {
 	}
 }
 
+func TestTheConfiguredRefreshTokenReplacesARefusedOne(t *testing.T) {
+	b := newTestBot(t, Config{RefreshToken: "configured"})
+	b.api.deadRefresh = "revoked"
+	seed := sha256.Sum256([]byte("configured"))
+	saved := mustJSON(map[string]any{"accessToken": "stale", "expiresAt": 0, "refreshToken": "revoked", "seed": hex.EncodeToString(seed[:])})
+	if err := b.chat.State().Set(t.Context(), "twitch:oauth:client:999", json.RawMessage(saved), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), "twitch:whisper:5678", chat.Text("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if r := b.api.refreshes(); len(r) != 2 || r[1].Form["refresh_token"] != "configured" {
+		t.Errorf("refreshes %+v", r)
+	}
+}
+
 func TestErrorsAndUsers(t *testing.T) {
 	b := newTestBot(t, Config{})
 	ctx := t.Context()
@@ -651,6 +668,7 @@ type fakeAPI struct {
 	reject       map[string]bool // access tokens answered with 401
 	drop         bool            // chat messages are dropped
 	refuseTokens bool
+	deadRefresh  string                      // a refresh token that is refused
 	status       func(w http.ResponseWriter) // answers chat messages
 
 	mu     sync.Mutex
@@ -689,11 +707,21 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 			reply(`{"error":"Unauthorized","status":401,"message":"Invalid OAuth token"}`)
 			return
 		}
+		if why := refusal(call); why != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			reply(mustJSON(map[string]any{"error": "Bad Request", "status": 400, "message": why}))
+			return
+		}
 		switch call.Route {
 		case "POST /token":
 			if f.refuseTokens {
 				w.WriteHeader(http.StatusForbidden)
 				reply(`{"status":403,"message":"invalid client secret"}`)
+				return
+			}
+			if f.deadRefresh != "" && call.Form["refresh_token"] == f.deadRefresh {
+				w.WriteHeader(http.StatusBadRequest)
+				reply(`{"error":"Bad Request","status":400,"message":"Invalid refresh token"}`)
 				return
 			}
 			kind := "app"
@@ -729,6 +757,47 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// refusal returns why Twitch would refuse a call, or "".
+//
+// See https://dev.twitch.tv/docs/api/reference/
+func refusal(call apiCall) string {
+	required := func(values url.Values, names ...string) string {
+		for _, name := range names {
+			if values.Get(name) == "" {
+				return "Missing required parameter \"" + name + "\""
+			}
+		}
+		return ""
+	}
+	text, _ := call.Body["message"].(string)
+	switch call.Route {
+	case "POST /chat/messages":
+		for _, name := range []string{"broadcaster_id", "sender_id"} {
+			if s, _ := call.Body[name].(string); s == "" {
+				return "The " + name + " field is required"
+			}
+		}
+		if strings.TrimSpace(text) == "" || utf8.RuneCountInString(text) > 500 {
+			return "The message must be 1 to 500 characters"
+		}
+	case "POST /whispers":
+		if strings.TrimSpace(text) == "" {
+			return "The message must not be empty"
+		}
+		return required(call.Query, "from_user_id", "to_user_id")
+	case "DELETE /moderation/chat":
+		return required(call.Query, "broadcaster_id", "moderator_id")
+	case "POST /eventsub/subscriptions":
+		transport, _ := call.Body["transport"].(map[string]any)
+		secret, _ := transport["secret"].(string)
+		callback, _ := transport["callback"].(string)
+		if len(secret) < 10 || len(secret) > 100 || !strings.HasPrefix(callback, "https://") {
+			return "The transport needs an HTTPS callback and a secret of 10 to 100 characters"
+		}
+	}
+	return ""
 }
 
 func (f *fakeAPI) callsTo(route string) []apiCall {

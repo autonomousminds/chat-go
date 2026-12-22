@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
 )
 
@@ -98,8 +99,44 @@ func TestCardLimits(t *testing.T) {
 	if _, err := RenderCard(&card.Card{Children: many}, ContentComponentsV2, nil); !errors.Is(err, ErrCardTooLarge) {
 		t.Errorf("41 components: %v", err)
 	}
+	many = nil
+	for range 26 {
+		many = append(many, card.Fields{{Label: "a", Value: "b"}})
+	}
+	if _, err := RenderCard(&card.Card{Children: many}, ContentEmbeds, nil); !errors.Is(err, ErrCardTooLarge) {
+		t.Errorf("26 fields: %v", err)
+	}
+	option := card.Select{ID: "s", Options: []card.Option{{Label: "a", Value: strings.Repeat("x", 101)}}}
+	if _, err := RenderCard(&card.Card{Children: []card.Child{card.Actions{option}}}, ContentComponentsV2, nil); !errors.Is(err, ErrCustomIDTooLong) {
+		t.Errorf("long option value: %v", err)
+	}
 	if _, err := RenderCard(&card.Card{Children: []card.Child{card.Text{Content: strings.Repeat("x", 4001)}}}, ContentComponentsV2, nil); !errors.Is(err, ErrCardTooLarge) {
 		t.Errorf("4,001 characters: %v", err)
+	}
+}
+
+// TestDiscordTakesLongAndEmptyCardTexts sends cards whose texts are at odds
+// with Discord's limits, which the fake API enforces.
+func TestDiscordTakesLongAndEmptyCardTexts(t *testing.T) {
+	long := strings.Repeat("x", 1500)
+	c := &card.Card{Title: long, Children: []card.Child{
+		card.Text{}, card.Text{Style: card.Bold}, card.Text{Content: long},
+		card.Fields{{Label: long, Value: long}, {}},
+		card.Link{URL: "https://example.com"},
+		card.Section{card.Text{}, card.Actions{card.Button{ID: "nameless"}}},
+		card.Actions{
+			card.Button{ID: "long", Label: long}, card.LinkButton{URL: "https://example.com"},
+			card.Select{ID: "env", Label: long, Options: []card.Option{{Label: long, Value: "a", Description: long}}},
+		},
+	}}
+	for _, format := range []ContentFormat{ContentEmbeds, ContentComponentsV2} {
+		if format == ContentComponentsV2 {
+			c.Title, c.Children[3] = "Title", card.Fields{{Label: "a", Value: "b"}}
+		}
+		b := newTestBot(t, Config{ContentFormat: format})
+		if _, err := b.adapter.PostMessage(t.Context(), "discord:111:222", chat.CardMessage(c)); err != nil {
+			t.Errorf("format %v: %v", format, err)
+		}
 	}
 }
 

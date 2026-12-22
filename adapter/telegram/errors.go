@@ -65,6 +65,13 @@ func notModified(err error) bool {
 	return ok && badRequest(e) && strings.Contains(strings.ToLower(e.Description), "message is not modified")
 }
 
+// noText reports whether err is Telegram refusing to edit the text of a
+// message that has a caption instead.
+func noText(err error) bool {
+	e, ok := errors.AsType[*APIError](err)
+	return ok && badRequest(e) && strings.Contains(strings.ToLower(e.Description), "there is no text in the message to edit")
+}
+
 // richUnavailable reports whether err means the Bot API, or the gateway in
 // front of it, has no rich messages, so the adapter stops trying them.
 func richUnavailable(err error, method string) bool {

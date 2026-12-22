@@ -131,22 +131,36 @@ const (
 	maxComponentsV2     = 40
 	maxTextV2           = 4000
 	maxCustomIDLength   = 100
+	maxEmbedTitle       = 256
+	maxEmbedDescription = 4096
+	maxEmbedFields      = 25
+	maxEmbedFieldName   = 256
+	maxEmbedFieldValue  = 1024
+	maxEmbedText        = 6000
+	maxEmbedRows        = 5
+	maxButtonLabel      = 80
+	maxOptionLength     = 100
+	maxPlaceholder      = 150
+	maxAltLength        = 1024
+	emptyText           = "\u200b" // where Discord refuses an empty string
 	customIDDelimiter   = "\n"
 	separatorSmall      = 1
 	embedDividerText    = "───────────"
 	componentsV2Heading = "# "
 )
 
-// ErrCardTooLarge means a card has more components or text than a
-// Components v2 message holds: 40 components and 4,000 characters.
-var ErrCardTooLarge = errors.New("discord: card too large for a Components v2 message")
+// ErrCardTooLarge means a card has more than a message holds: 40 components
+// and 4,000 characters in Components v2; 25 fields, 5 rows of buttons and
+// 6,000 characters as an embed.
+var ErrCardTooLarge = errors.New("discord: card too large for a message")
 
-// ErrCustomIDTooLong means a button's ID and value, or a select's ID, are
-// longer than the 100 characters Discord allows.
-var ErrCustomIDTooLong = errors.New("discord: button ID and value over 100 characters")
+// ErrCustomIDTooLong means a button's ID and value, a select's ID or an
+// option's value are longer than the 100 characters Discord allows.
+var ErrCustomIDTooLong = errors.New("discord: button ID and value, or option value, over 100 characters")
 
 // RenderCard draws a card in format: an embed with button rows under it,
-// or a Components v2 container. Emoji placeholders are converted with
+// or a Components v2 container. Titles, labels and field values longer than
+// Discord allows are cut. Emoji placeholders are converted with
 // emoji, or the well-known emoji when it is nil.
 func RenderCard(c *card.Card, format ContentFormat, emoji *chat.EmojiResolver) (*MessagePayload, error) {
 	if emoji == nil {
@@ -196,7 +210,7 @@ func (r *cardRenderer) text(s string) string {
 // under the embed. Selects and images in the body have no place in an
 // embed and are left out.
 func (r *cardRenderer) embed(c *card.Card) (*MessagePayload, error) {
-	e := Embed{Title: r.text(c.Title), Description: r.text(c.Subtitle), Color: blurple}
+	e := Embed{Title: utf16.Truncate(r.text(c.Title), maxEmbedTitle), Description: r.text(c.Subtitle), Color: blurple}
 	if c.ImageURL != "" {
 		e.Image = &Media{URL: c.ImageURL}
 	}
@@ -207,7 +221,9 @@ func (r *cardRenderer) embed(c *card.Card) (*MessagePayload, error) {
 		for _, child := range children {
 			switch ch := child.(type) {
 			case card.Text:
-				parts = append(parts, r.textElement(ch))
+				if s := r.textElement(ch); s != "" {
+					parts = append(parts, s)
+				}
 			case card.Image:
 			case card.Divider:
 				parts = append(parts, embedDividerText)
@@ -217,7 +233,7 @@ func (r *cardRenderer) embed(c *card.Card) (*MessagePayload, error) {
 				add(ch)
 			case card.Fields:
 				for _, f := range ch {
-					e.Fields = append(e.Fields, EmbedField{Name: r.text(f.Label), Value: r.text(f.Value), Inline: true})
+					e.Fields = append(e.Fields, EmbedField{Name: r.fieldText(f.Label, maxEmbedFieldName), Value: r.fieldText(f.Value, maxEmbedFieldValue), Inline: true})
 				}
 			case card.Link:
 				parts = append(parts, r.link(ch))
@@ -238,8 +254,12 @@ func (r *cardRenderer) embed(c *card.Card) (*MessagePayload, error) {
 		}
 		e.Description = body
 	}
+	e.Description = utf16.Truncate(e.Description, maxEmbedDescription)
 	if r.err != nil {
 		return nil, r.err
+	}
+	if err := checkEmbed(&e, rows); err != nil {
+		return nil, err
 	}
 	return &MessagePayload{Embeds: []Embed{e}, Components: rows}, nil
 }
@@ -275,7 +295,10 @@ func (r *cardRenderer) componentsV2(c *card.Card) (*MessagePayload, error) {
 func (r *cardRenderer) v2Child(child card.Child) []Component {
 	switch ch := child.(type) {
 	case card.Text:
-		return []Component{textDisplay(r.textElement(ch))}
+		if s := r.textElement(ch); s != "" {
+			return []Component{textDisplay(s)}
+		}
+		return nil
 	case card.Image:
 		return []Component{r.gallery(ch.URL, ch.Alt)}
 	case card.Divider:
@@ -329,13 +352,15 @@ func (r *cardRenderer) v2Section(section card.Section) []Component {
 	for _, child := range section {
 		switch ch := child.(type) {
 		case card.Text:
-			texts = append(texts, textDisplay(r.textElement(ch)))
+			if s := r.textElement(ch); s != "" {
+				texts = append(texts, textDisplay(s))
+			}
 		case card.Image:
 			if accessory != nil {
 				extra = append(extra, r.gallery(ch.URL, ch.Alt))
 				break
 			}
-			accessory = &Component{Type: ComponentThumbnail, Media: &Media{URL: ch.URL}, Description: r.text(ch.Alt)}
+			accessory = &Component{Type: ComponentThumbnail, Media: &Media{URL: ch.URL}, Description: r.alt(ch.Alt)}
 		case card.Fields:
 			texts = append(texts, r.v2Fields(ch)...)
 		case card.Link:
@@ -417,9 +442,9 @@ func (r *cardRenderer) button(action card.Action) (Component, bool) {
 		case card.Danger:
 			style = buttonDanger
 		}
-		return Component{Type: ComponentButton, Style: style, Label: r.text(b.Label), CustomID: r.customID(b.ID, b.Value), Disabled: b.Disabled}, true
+		return Component{Type: ComponentButton, Style: style, Label: utf16.Truncate(r.text(firstNonEmpty(b.Label, b.ID)), maxButtonLabel), CustomID: r.customID(b.ID, b.Value), Disabled: b.Disabled}, true
 	case card.LinkButton:
-		return Component{Type: ComponentButton, Style: buttonLink, Label: r.text(b.Label), URL: b.URL}, true
+		return Component{Type: ComponentButton, Style: buttonLink, Label: utf16.Truncate(r.text(firstNonEmpty(b.Label, b.URL)), maxButtonLabel), URL: b.URL}, true
 	}
 	return Component{}, false
 }
@@ -449,12 +474,15 @@ func (r *cardRenderer) selectMenu(action card.Action) (Component, bool) {
 		return Component{}, false
 	}
 	options = options[:min(len(options), maxSelectOptions)]
-	c := Component{Type: ComponentStringSelect, CustomID: r.customID(id, ""), Placeholder: r.text(firstNonEmpty(placeholder, label))}
+	c := Component{Type: ComponentStringSelect, CustomID: r.customID(id, ""), Placeholder: utf16.Truncate(r.text(firstNonEmpty(placeholder, label)), maxPlaceholder)}
 	for _, o := range options {
+		if utf16.Len(o.Value) > maxOptionLength && r.err == nil {
+			r.err = fmt.Errorf("%w: %q", ErrCustomIDTooLong, o.Value)
+		}
 		c.Options = append(c.Options, SelectOption{
-			Label:       r.text(o.Label),
+			Label:       utf16.Truncate(r.text(o.Label), maxOptionLength),
 			Value:       o.Value,
-			Description: r.text(o.Description),
+			Description: utf16.Truncate(r.text(o.Description), maxOptionLength),
 			Default:     o.Value != "" && slices.Contains(initial, o.Value),
 		})
 	}
@@ -480,6 +508,9 @@ func (r *cardRenderer) customID(actionID, value string) string {
 
 func (r *cardRenderer) textElement(t card.Text) string {
 	s := r.text(t.Content)
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
 	switch t.Style {
 	case card.Bold:
 		return "**" + s + "**"
@@ -490,11 +521,26 @@ func (r *cardRenderer) textElement(t card.Text) string {
 }
 
 func (r *cardRenderer) link(l card.Link) string {
+	if strings.TrimSpace(l.Label) == "" {
+		return l.URL
+	}
 	return "[" + r.text(l.Label) + "](" + l.URL + ")"
 }
 
+// fieldText cuts the name or value of an embed field to limit. Neither may
+// be empty.
+func (r *cardRenderer) fieldText(s string, limit int) string {
+	if s = strings.TrimSpace(r.text(s)); s == "" {
+		return emptyText
+	}
+	return utf16.Truncate(s, limit)
+}
+
+// alt cuts an image's description to the length Discord allows.
+func (r *cardRenderer) alt(s string) string { return utf16.Truncate(r.text(s), maxAltLength) }
+
 func (r *cardRenderer) gallery(url, alt string) Component {
-	return Component{Type: ComponentMediaGallery, Items: []MediaItem{{Media: Media{URL: url}, Description: r.text(alt)}}}
+	return Component{Type: ComponentMediaGallery, Items: []MediaItem{{Media: Media{URL: url}, Description: r.alt(alt)}}}
 }
 
 // buttonRows puts buttons in action rows of up to five.
@@ -532,6 +578,25 @@ func gfmRow(cells []string) string {
 		escaped[i] = strings.Join(strings.Fields(strings.ReplaceAll(c, "\n", " ")), " ")
 	}
 	return "| " + strings.Join(escaped, " | ") + " |"
+}
+
+// checkEmbed checks the limits on an embed and the rows of buttons under it
+// that cutting a text cannot meet.
+func checkEmbed(e *Embed, rows []Component) error {
+	if n := len(e.Fields); n > maxEmbedFields {
+		return fmt.Errorf("%w: %d fields, at most %d", ErrCardTooLarge, n, maxEmbedFields)
+	}
+	if n := len(rows); n > maxEmbedRows {
+		return fmt.Errorf("%w: %d rows of buttons, at most %d", ErrCardTooLarge, n, maxEmbedRows)
+	}
+	total := utf16.Len(e.Title) + utf16.Len(e.Description)
+	for _, f := range e.Fields {
+		total += utf16.Len(f.Name) + utf16.Len(f.Value)
+	}
+	if total > maxEmbedText {
+		return fmt.Errorf("%w: %d characters of text, at most %d", ErrCardTooLarge, total, maxEmbedText)
+	}
+	return nil
 }
 
 // checkComponentsV2 checks Discord's limits on a Components v2 message:

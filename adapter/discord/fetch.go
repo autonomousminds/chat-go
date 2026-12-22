@@ -212,7 +212,9 @@ func (a *Adapter) appendArchived(ctx context.Context, channel string, threads []
 func (a *Adapter) threadSummary(ctx context.Context, channel ThreadID, th Channel) (chat.ThreadSummary, error) {
 	id := ThreadID{Guild: channel.Guild, Channel: channel.Channel, Thread: th.ID}.String()
 	s := chat.ThreadSummary{ID: id, ReplyCount: max(th.TotalMessageSent, th.MessageCount)}
-	if th.ThreadMetadata != nil {
+	if sent, ok := snowflakeTime(th.LastMessageID); ok {
+		s.LastReplyAt = sent
+	} else if th.ThreadMetadata != nil {
 		s.LastReplyAt, _ = time.Parse(time.RFC3339Nano, th.ThreadMetadata.ArchiveTimestamp)
 	}
 	var first []Message
@@ -223,6 +225,19 @@ func (a *Adapter) threadSummary(ctx context.Context, channel ThreadID, th Channe
 		s.RootMessage = a.parseMessage(&first[0], id)
 	}
 	return s, nil
+}
+
+// snowflakeTime returns when the object with a Discord ID was created, and
+// false when id is not one.
+//
+// See https://discord.com/developers/docs/reference#snowflakes
+func snowflakeTime(id string) (time.Time, bool) {
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 {
+		return time.Time{}, false
+	}
+	const epoch = 1420070400000 // the first millisecond of 2015
+	return time.UnixMilli(n>>22 + epoch), true
 }
 
 // FetchUser implements chat.UserFetcher. It returns nil and no error when
