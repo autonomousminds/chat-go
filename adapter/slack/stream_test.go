@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strconv"
@@ -234,7 +235,7 @@ func TestStreamThatFailsToEndKeepsItsText(t *testing.T) {
 			if tt.lost != (sent.Delivered != "") || strings.Contains(sent.Delivered, theEnd) || !strings.HasPrefix(text, sent.Delivered) {
 				t.Errorf("Delivered = %q", sent.Delivered)
 			}
-			if !tt.lost && !tt.streamed && sent.ID != "1700000000.000500" {
+			if !tt.lost && !tt.streamed && sent.ID != "1700000000.000501" {
 				t.Errorf("ID = %s, want the last message's", sent.ID)
 			}
 		})
@@ -341,6 +342,217 @@ func TestFailedReplyKeepsSlacksResponse(t *testing.T) {
 	}
 	if res, _ := sent.Raw.(*StreamResult).Raw.(*streamResponse); res == nil {
 		t.Errorf("Raw = %#v, want Slack's response", sent.Raw)
+	}
+}
+
+// One call that fails in passing must not cost the reader the rest of the
+// reply, which the model has yet to write.
+func TestStreamOutlivesAFailedCall(t *testing.T) {
+	long := strings.Repeat("Some words. ", 30) + "\n\n"
+	task := chat.StreamChunk{Task: &chat.TaskUpdate{ID: "1", Title: "Search", Status: chat.TaskInProgress}}
+	tests := []struct {
+		name, method, code string
+		chunks             []chat.StreamChunk
+		messages           int
+	}{
+		{"append", "chat.appendStream", "internal_error", []chat.StreamChunk{chat.TextChunk(long), chat.TextChunk(long), chat.TextChunk("The end.")}, 1},
+		{"append after Slack ended the stream", "chat.appendStream", "message_not_in_streaming_state", []chat.StreamChunk{chat.TextChunk(long), chat.TextChunk(long), chat.TextChunk("The end.")}, 2},
+		{"task", "chat.appendStream", "internal_error", []chat.StreamChunk{chat.TextChunk(long), task, chat.TextChunk("The end.")}, 1},
+		{"task when the message is full", "chat.appendStream", "msg_too_long", []chat.StreamChunk{chat.TextChunk(long), task, chat.TextChunk("The end.")}, 2},
+		{"edit", "chat.update", "internal_error", []chat.StreamChunk{chat.TextChunk(long), chat.TextChunk(long), chat.TextChunk("The end.")}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			if tt.method == "chat.update" {
+				b.api.respond("chat.startStream", func(url.Values) any { return slackError("unknown_method") })
+			}
+			ordinary, calls := b.api.responses[tt.method], 0
+			b.api.respond(tt.method, func(v url.Values) any {
+				if calls++; calls == 1 {
+					return slackError(tt.code)
+				}
+				return ordinary(v)
+			})
+			want := ""
+			chunks := func(yield func(chat.StreamChunk, error) bool) {
+				for _, c := range tt.chunks {
+					want += c.Markdown
+					if !yield(c, nil) {
+						return
+					}
+				}
+			}
+			sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{UpdateInterval: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := len(sent.Raw.(*StreamResult).MessageIDs); n != tt.messages {
+				t.Errorf("%d messages, want %d", n, tt.messages)
+			}
+			got, tasks := "", 0
+			for _, m := range b.api.messages {
+				got += m.text
+				tasks += len(m.tasks)
+			}
+			if got != want {
+				t.Errorf("Slack has %q, want %q", got, want)
+			}
+			if slices.ContainsFunc(tt.chunks, func(c chat.StreamChunk) bool { return c.Task != nil }) && tasks != 1 {
+				t.Errorf("%d task cards, want 1", tasks)
+			}
+		})
+	}
+}
+
+// Text that arrives in one piece when a message is due to end may be more
+// than that message has room for.
+func TestStreamRotatesWithMoreTextThanFits(t *testing.T) {
+	b := newTestBot(t, Config{StreamSegmentMaxAge: time.Minute})
+	clock := time.Now()
+	b.adapter.now = func() time.Time { return clock }
+	text := strings.Repeat(strings.Repeat("word ", 60)+"\n\n", 60)
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		if !yield(chat.TextChunk(text), nil) {
+			return
+		}
+		clock = clock.Add(70 * time.Second)
+		yield(chat.TextChunk(text), nil)
+	}
+	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.api.streamedText(); got != text+text {
+		t.Errorf("streamed %d bytes, want %d", len(got), 2*len(text))
+	}
+}
+
+// Code is sent as it arrives, so the end of a message can fall in the middle
+// of a line. The line must be whole in one of the messages.
+func TestStreamDoesNotCutALineOfCode(t *testing.T) {
+	b := newTestBot(t, Config{StreamSegmentMaxAge: time.Minute})
+	clock := time.Now()
+	b.adapter.now = func() time.Time { return clock }
+	filler := strings.Repeat("x := 1\n", 50)
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		if !yield(chat.TextChunk("```go\n"+filler+"total := fir"), nil) {
+			return
+		}
+		clock = clock.Add(95 * time.Second)
+		_ = yield(chat.TextChunk("st + sec"), nil) && yield(chat.TextChunk("ond\nreturn"), nil) && yield(chat.TextChunk(" total\n```\n"), nil)
+	}
+	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	segments := b.api.streamedSegments()
+	if len(segments) != 2 || !strings.HasSuffix(segments[0], "\ntotal := first + second\n```") || segments[1] != "```go\nreturn total\n```\n" {
+		t.Errorf("messages end and start with %.60q and %.60q", segments[0][max(0, len(segments[0])-60):], segments[1:])
+	}
+}
+
+// When the text ends together with a message, there is no next message.
+func TestStreamPostsNoEmptyMessageAtItsEnd(t *testing.T) {
+	b := newTestBot(t, Config{StreamSegmentMaxAge: time.Minute, AgentView: true})
+	clock := time.Now()
+	b.adapter.now = func() time.Time { return clock }
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		if !yield(chat.TextChunk(strings.Repeat("Some words. ", 30)+"\n\n"), nil) {
+			return
+		}
+		clock = clock.Add(70 * time.Second)
+		yield(chat.TextChunk("The end.\n\n"), nil)
+	}
+	sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.api.messages) != 1 || sent.ID != b.api.messages[0].ts {
+		t.Errorf("sent %s of %d messages, want the only one", sent.ID, len(b.api.messages))
+	}
+	if calls := b.api.callsTo("agents.sessions.setStatus"); len(calls) != 1 || calls[0].Args.Get("status") != "active" {
+		t.Errorf("status calls %v, want the session active again", calls)
+	}
+}
+
+// Slack shows at most 50 tasks in a message.
+func TestStreamWithManyTasksGoesOnInANewMessage(t *testing.T) {
+	for _, status := range []chat.TaskStatus{chat.TaskComplete, chat.TaskInProgress} {
+		t.Run(string(status), func(t *testing.T) { testStreamWithManyTasks(t, status) })
+	}
+}
+
+func testStreamWithManyTasks(t *testing.T, status chat.TaskStatus) {
+	b := newTestBot(t, Config{})
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		for i := range 60 {
+			if !yield(chat.StreamChunk{Task: &chat.TaskUpdate{ID: strconv.Itoa(i), Title: "Search", Status: status}}, nil) {
+				return
+			}
+		}
+		yield(chat.TextChunk("Done."), nil)
+	}
+	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	shown := map[string]bool{}
+	for _, m := range b.api.messages {
+		maps.Copy(shown, m.tasks)
+	}
+	if len(b.api.messages) < 2 || len(shown) != 60 {
+		t.Errorf("%d messages show %d tasks, want several with all 60", len(b.api.messages), len(shown))
+	}
+}
+
+// A model often starts with blank lines, which Slack refuses as a message.
+func TestFallbackStreamWaitsForText(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("chat.startStream", func(url.Values) any { return slackError("feature_not_enabled") })
+	task := chat.StreamChunk{Task: &chat.TaskUpdate{ID: "1", Title: "Search", Status: chat.TaskComplete}}
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk(strings.Repeat("\n", 300)), nil) && yield(task, nil) && yield(chat.TextChunk("Hello"), nil)
+	}
+	sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{})
+	if err != nil || sent == nil {
+		t.Fatalf("sent %+v, %v; want the reply", sent, err)
+	}
+	if len(b.api.messages) != 1 || strings.TrimSpace(b.api.messages[0].text) != "Hello" {
+		t.Errorf("Slack has %d messages, want the reply", len(b.api.messages))
+	}
+}
+
+// Code is code in a list or a quote too, and its annotations are no mentions.
+func TestStreamKeepsCodeInListsLiteral(t *testing.T) {
+	for _, text := range []string{
+		"- Do this:\n\n    ```java\n    @Override\n    ```\n\nThanks @bob.",
+		"> ~~~\n> @Override\n> ~~~\n\nThanks @bob.",
+		"> ```\n> @Override\n\nThanks @bob.",
+		"- ```\n  @Override\n  - ```\n  @Override\n  ```\n\nThanks @bob.",
+	} {
+		b := newTestBot(t, Config{})
+		if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(text), chat.StreamOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := b.api.streamedText(), strings.Replace(text, "@bob", "<@bob>", 1); got != want {
+			t.Errorf("streamed %q, want %q", got, want)
+		}
+	}
+}
+
+// A cancelled context must not cost the reader the end of a short reply, which
+// Slack has not seen before the stream ends.
+func TestShortReplySurvivesCancellationAtItsEnd(t *testing.T) {
+	b := newTestBot(t, Config{})
+	ctx, cancel := context.WithCancel(t.Context())
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		yield(chat.TextChunk("Hello"), nil)
+		cancel()
+	}
+	sent, err := b.adapter.Stream(ctx, "slack:D1:1700000000.000100", chunks, chat.StreamOptions{})
+	if err != nil || sent == nil {
+		t.Fatalf("sent %+v, %v; want the reply", sent, err)
+	}
+	if got := b.api.streamedText(); got != "Hello" {
+		t.Errorf("streamed %q", got)
 	}
 }
 

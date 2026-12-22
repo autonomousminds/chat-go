@@ -7,12 +7,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +23,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -495,14 +499,17 @@ func sign(secret, ts, body string) string {
 	return "v0=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-// fakeSlack is a Slack Web API that records calls and answers with canned
-// responses.
+// fakeSlack is a Slack Web API that records calls. It answers with canned
+// responses, but for posting and streaming it keeps the messages and refuses
+// what the real one does, unless a test sets a response of its own.
 type fakeSlack struct {
 	srv *httptest.Server
+	now func() time.Time
 
 	mu        sync.Mutex
 	calls     []apiCall
 	responses map[string]func(url.Values) any
+	messages  []*fakeMessage
 }
 
 type apiCall struct {
@@ -511,8 +518,17 @@ type apiCall struct {
 	Auth   string
 }
 
+// fakeMessage is a message the fake Slack has.
+type fakeMessage struct {
+	ts, text  string
+	streaming bool
+	startedAt time.Time
+	size      int             // of the text streamed so far
+	tasks     map[string]bool // that were shown
+}
+
 func newFakeSlack(t *testing.T) *fakeSlack {
-	f := &fakeSlack{responses: map[string]func(url.Values) any{
+	f := &fakeSlack{now: time.Now, responses: map[string]func(url.Values) any{
 		"auth.test": func(url.Values) any {
 			return map[string]any{"ok": true, "user_id": "UBOT", "bot_id": "B1", "user": "bot"}
 		},
@@ -522,10 +538,13 @@ func newFakeSlack(t *testing.T) *fakeSlack {
 				"profile": map[string]any{"display_name": "alice", "real_name": "Alice A"},
 			}}
 		},
-		"chat.postMessage": func(url.Values) any { return map[string]any{"ok": true, "channel": "C1", "ts": "1700000000.000500"} },
-		"chat.startStream": func(url.Values) any { return map[string]any{"ok": true, "ts": "1700000000.000900"} },
 	}}
-	streams := 0
+	f.responses["chat.postMessage"] = f.post
+	f.responses["chat.update"] = f.update
+	f.responses["chat.delete"] = f.delete
+	f.responses["chat.startStream"] = f.startStream
+	f.responses["chat.appendStream"] = f.appendStream
+	f.responses["chat.stopStream"] = f.stopStream
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		args, _ := url.ParseQuery(string(body))
@@ -533,17 +552,10 @@ func newFakeSlack(t *testing.T) *fakeSlack {
 		f.mu.Lock()
 		f.calls = append(f.calls, apiCall{Method: method, Args: args, Auth: r.Header.Get("Authorization")})
 		respond := f.responses[method]
-		if method == "chat.startStream" {
-			streams++
-		}
-		n := streams
 		f.mu.Unlock()
 		var res any = map[string]any{"ok": true}
 		if respond != nil {
 			res = respond(args)
-		}
-		if m, ok := res.(map[string]any); ok && method == "chat.startStream" && m["ok"] == true && n > 1 {
-			m["ts"] = "1700000000.00090" + strconv.Itoa(n)
 		}
 		if _, ok := res.(tooManyRequests); ok {
 			w.Header().Set("Retry-After", "1")
@@ -556,6 +568,154 @@ func newFakeSlack(t *testing.T) *fakeSlack {
 	t.Cleanup(f.srv.Close)
 	return f
 }
+
+func (f *fakeSlack) post(v url.Values) any {
+	if code := contentError(v); code != "" {
+		return slackError(code)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.add("5")
+	m.text = v.Get("markdown_text")
+	return map[string]any{"ok": true, "channel": v.Get("channel"), "ts": m.ts}
+}
+
+func (f *fakeSlack) update(v url.Values) any {
+	if code := contentError(v); code != "" {
+		return slackError(code)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m := f.message(v.Get("ts")); m != nil {
+		m.text = v.Get("markdown_text")
+	}
+	return map[string]any{"ok": true, "channel": v.Get("channel"), "ts": v.Get("ts")}
+}
+
+func (f *fakeSlack) delete(v url.Values) any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.messages = slices.DeleteFunc(f.messages, func(m *fakeMessage) bool { return m.ts == v.Get("ts") })
+	return map[string]any{"ok": true}
+}
+
+func (f *fakeSlack) startStream(v url.Values) any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case v.Get("thread_ts") == "":
+		return slackError("invalid_thread_ts")
+	case !strings.HasPrefix(v.Get("channel"), "D") && v.Get("recipient_user_id") == "":
+		return slackError("missing_recipient_user_id")
+	case !strings.HasPrefix(v.Get("channel"), "D") && v.Get("recipient_team_id") == "":
+		return slackError("missing_recipient_team_id")
+	}
+	m := &fakeMessage{streaming: true, startedAt: f.now(), tasks: map[string]bool{}}
+	if code := m.stream(v); code != "" {
+		return slackError(code)
+	}
+	added := f.add("9")
+	m.ts = added.ts
+	*added = *m
+	return map[string]any{"ok": true, "channel": v.Get("channel"), "ts": m.ts}
+}
+
+func (f *fakeSlack) appendStream(v url.Values) any {
+	if !v.Has("chunks") {
+		return slackError("markdown_text_or_chunks_required")
+	}
+	return f.toStream(v, false)
+}
+
+func (f *fakeSlack) stopStream(v url.Values) any { return f.toStream(v, true) }
+
+func (f *fakeSlack) toStream(v url.Values, stop bool) any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.message(v.Get("ts"))
+	if m == nil {
+		return slackError("message_not_found")
+	}
+	if f.now().Sub(m.startedAt) >= 10*time.Minute {
+		m.streaming = false
+	}
+	if !m.streaming {
+		return slackError("message_not_in_streaming_state")
+	}
+	if code := m.stream(v); code != "" {
+		return slackError(code)
+	}
+	m.streaming = !stop
+	return map[string]any{"ok": true, "channel": v.Get("channel"), "ts": m.ts}
+}
+
+// add adds a message whose ts ends in kind and its number.
+func (f *fakeSlack) add(kind string) *fakeMessage {
+	m := &fakeMessage{ts: fmt.Sprintf("1700000000.000%s%02d", kind, len(f.messages))}
+	f.messages = append(f.messages, m)
+	return m
+}
+
+func (f *fakeSlack) message(ts string) *fakeMessage {
+	for _, m := range f.messages {
+		if m.ts == ts {
+			return m
+		}
+	}
+	return nil
+}
+
+// stream adds the chunks of a streaming call to m, or returns the error of a
+// call Slack refuses as a whole.
+func (m *fakeMessage) stream(v url.Values) (code string) {
+	if v.Has("markdown_text") {
+		return "streaming_mode_mismatch" // the adapter always uses chunks
+	}
+	if !v.Has("chunks") {
+		return ""
+	}
+	var chunks []struct{ Type, Text, ID, Title, Status string }
+	if json.Unmarshal([]byte(v.Get("chunks")), &chunks) != nil || len(chunks) == 0 {
+		return "invalid_chunks"
+	}
+	text, tasks := "", maps.Clone(m.tasks)
+	for _, c := range chunks {
+		switch {
+		case c.Type == "markdown_text" && c.Text != "":
+			text += c.Text
+		case c.Type == "task_update" && c.ID != "" && c.Title != "" && c.Status != "":
+			tasks[c.ID] = true
+		case c.Type == "plan_update" && c.Title != "":
+		default:
+			return "invalid_chunks"
+		}
+	}
+	size := m.size + utf16.Len(text)
+	if size > maxMarkdownText {
+		return "msg_too_long"
+	}
+	if len(tasks) > 50 {
+		return "invalid_chunks"
+	}
+	m.text, m.size, m.tasks = m.text+text, size, tasks
+	return ""
+}
+
+// contentError returns Slack's error for a message without content or with
+// more than it takes, or "".
+func contentError(v url.Values) string {
+	switch {
+	case v.Get("channel") == "":
+		return "channel_not_found"
+	case utf16.Len(v.Get("markdown_text")) > maxMarkdownText:
+		return "msg_too_long"
+	case strings.TrimSpace(v.Get("markdown_text")+v.Get("text")+v.Get("blocks")) == "":
+		return "no_text"
+	}
+	return ""
+}
+
+func slackError(code string) map[string]any { return map[string]any{"ok": false, "error": code} }
 
 // tooManyRequests is a response that refuses the call with HTTP 429.
 type tooManyRequests struct{}
