@@ -231,7 +231,7 @@ func (w *Writer) joinEmphasis(nodes []Node) []Node {
 	out := make([]Node, 0, len(nodes))
 	for _, n := range nodes {
 		last := len(out) - 1
-		if last < 0 || !w.emphasises(n) || out[last].Kind() != n.Kind() {
+		if last < 0 || !w.emphasises(n) || out[last].Kind() != n.Kind() || codeMeets(out[last], n) {
 			out = append(out, n)
 			continue
 		}
@@ -246,6 +246,16 @@ func (w *Writer) joinEmphasis(nodes []Node) []Node {
 		}
 	}
 	return out
+}
+
+// codeMeets reports whether a ends and b starts in inline code. Without the
+// markers between them the two would read as one, as in "`a``b`".
+func codeMeets(a, b Node) bool {
+	end, start := Children(a), Children(b)
+	if len(end) == 0 || len(start) == 0 {
+		return false
+	}
+	return end[len(end)-1].Kind() == "inlineCode" && start[0].Kind() == "inlineCode"
 }
 
 // emphasises reports whether the Writer puts emphasis markers around n.

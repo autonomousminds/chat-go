@@ -62,6 +62,7 @@ func TestStringKeepsTrees(t *testing.T) {
 		"+1 is fine, 1986\\. was not, \\- nor this",
 		"[a\\]b](<c d> \"e\\\"f\")",
 		"a\\\\\\\nb",
+		"_*Tip* `foo`_*`bar`*",
 	}
 	for _, tt := range mdastCases(t) {
 		if strings.Contains(tt.Markdown, "| 3\n") {

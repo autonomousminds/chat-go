@@ -191,8 +191,19 @@ func indentation(line string) int {
 	return columns(line[:len(line)-len(strings.TrimLeft(line, "> \t"))])
 }
 
-// columns returns how wide s is when a tab counts as four spaces.
-func columns(s string) int { return len(s) + 3*strings.Count(s, "\t") }
+// columns returns how wide s, the start of a line, is. A tab reaches to the
+// next multiple of four.
+func columns(s string) int {
+	n := 0
+	for i := range len(s) {
+		if s[i] == '\t' {
+			n += 4 - n%4
+		} else {
+			n++
+		}
+	}
+	return n
+}
 
 func isHeadingLine(text string) bool {
 	rest := strings.TrimLeft(text, "#")
@@ -215,7 +226,7 @@ type openFence struct {
 	marker string // the characters that opened it
 	prefix string // what its closing line needs in front to stay in its containers
 	quotes int    // the block quotes around it
-	column int    // where the text of the list item it starts begins
+	column int    // how far the list item it starts indents its text
 }
 
 func fenceIn(line string, c containers) (openFence, bool) {
@@ -235,7 +246,7 @@ func fenceIn(line string, c containers) (openFence, bool) {
 	}, line[:c.width])
 	f := openFence{marker: text[:n], prefix: prefix, quotes: c.quotes}
 	if c.item {
-		f.column = columns(prefix[strings.LastIndexByte(prefix, '>')+1:])
+		f.column = columns(prefix) - columns(prefix[:strings.LastIndexByte(prefix, '>')+1])
 	}
 	return f, true
 }
@@ -253,8 +264,11 @@ func (f openFence) closedBy(line string) bool {
 // item around f.
 func (f openFence) holds(line string) bool {
 	text, ok := f.inside(line)
-	code := strings.TrimLeft(text, " \t")
-	return ok && (strings.TrimSpace(code) == "" || columns(text[:len(text)-len(code)]) >= f.column)
+	if !ok || strings.TrimSpace(text) == "" {
+		return ok
+	}
+	quotes, code := len(line)-len(text), len(line)-len(strings.TrimLeft(text, " \t"))
+	return columns(line[:code])-columns(line[:quotes]) >= f.column
 }
 
 // inside returns line without the markers of the block quotes around f, and

@@ -35,6 +35,11 @@ func TestParse(t *testing.T) {
 			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"one\\"},{"type":"break"},{"type":"text","value":"two"}]}]}`,
 		},
 		{
+			name: "no hard break after a backslash and a space",
+			in:   "one\\ \ntwo",
+			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"one\\\ntwo"}]}]}`,
+		},
+		{
 			name: "bare URL autolink",
 			in:   "see www.example.com",
 			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"see "},{"type":"link","children":[{"type":"text","value":"www.example.com"}],"url":"http://www.example.com"}]}]}`,
@@ -302,6 +307,8 @@ func TestFinishLeavesCompleteTextAlone(t *testing.T) {
 		"*~~**(see a/b v1.2**~~*, yes",
 		"***",
 		"- ```\n  x\nafter",
+		"-\t```\n    x\n    ```\n",
+		"> -\t```\n>   x\n>   ```\n",
 	} {
 		var r markdown.StreamRenderer
 		r.Push(in)

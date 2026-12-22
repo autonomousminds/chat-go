@@ -87,7 +87,7 @@ func (c *converter) text(first *gast.Text) ([]Node, gast.Node) {
 	run := first.Segment.WithStop(stop)
 	v := string(run.Value(c.source))
 	hard := last.HardLineBreak()
-	if last.SoftLineBreak() && endsInEscape(v) {
+	if last.SoftLineBreak() && c.source[stop] == '\n' && endsInEscape(v) {
 		// goldmark misses the "\\" that breaks the line after an escaped one.
 		v, hard = v[:len(v)-1], true
 	} else if last.SoftLineBreak() || last.HardLineBreak() && c.source[stop] == ' ' {
