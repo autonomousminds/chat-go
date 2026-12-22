@@ -27,6 +27,7 @@ type event struct {
 	BotID       string `json:"bot_id"`
 	BotProfile  *struct {
 		UserID string `json:"user_id"`
+		Name   string `json:"name"`
 	} `json:"bot_profile"`
 	Text     string `json:"text"`
 	TS       string `json:"ts"`
@@ -522,17 +523,17 @@ func (a *Adapter) trackParticipant(ctx context.Context, host chat.Services, thre
 const maxThreadParticipants = 100
 
 // messageFromEvent builds a chat message from a message event. u is the
-// author's profile, if known, and name labels mentions with names.
-func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID string, u *cachedUser, name func(string) string) *chat.Message {
+// author's profile, if known, and named labels mentions with names.
+func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID string, u *cachedUser, named func(string) string) *chat.Message {
 	botUserID, botID := a.botIdentity(ctx)
-	userID := ev.User
+	userID, name := ev.User, cmp.Or(ev.Username, ev.User)
 	if userID == "" && ev.BotProfile != nil {
-		userID = ev.BotProfile.UserID
+		userID, name = ev.BotProfile.UserID, cmp.Or(name, ev.BotProfile.Name)
 	}
 	author := chat.Author{
 		UserID:   cmp.Or(userID, ev.BotID, "unknown"),
-		UserName: cmp.Or(ev.Username, ev.User, "unknown"),
-		FullName: cmp.Or(ev.Username, ev.User, "unknown"),
+		UserName: cmp.Or(name, "unknown"),
+		FullName: cmp.Or(name, "unknown"),
 		IsSystem: ev.User == slackSystemUser,
 		IsMe:     userID != "" && userID == botUserID || botID != "" && ev.BotID == botID,
 	}
@@ -542,7 +543,7 @@ func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID stri
 	if u != nil {
 		author.UserName, author.FullName, author.Email = u.DisplayName, u.RealName, u.Email
 	}
-	formatted := messageContent(ev, name)
+	formatted := messageContent(ev, named)
 	m := &chat.Message{
 		ID:        ev.TS,
 		ThreadID:  threadID,
@@ -560,10 +561,29 @@ func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID stri
 		m.Metadata.EditedAt = parseTS(ev.Edited.TS)
 	}
 	m.IsMention, m.MentionChecked = mentionsBot(ev, botUserID)
-	for _, f := range ev.Files {
+	for _, f := range append(slices.Clone(ev.Files), sharedFiles(ev)...) {
 		m.Attachments = append(m.Attachments, a.attachment(ctx, f, ev))
 	}
 	return m
+}
+
+// sharedFiles returns the files of the messages that this one forwards, but
+// those that it has itself.
+func sharedFiles(ev *event) []file {
+	var files []file
+	for _, att := range ev.Attachments {
+		if !isShare(att) {
+			continue
+		}
+		for _, v := range list(att["files"]) {
+			var f file
+			raw, _ := json.Marshal(v) // was JSON
+			if json.Unmarshal(raw, &f) == nil && f.ID != "" && !slices.ContainsFunc(append(files, ev.Files...), func(g file) bool { return g.ID == f.ID }) {
+				files = append(files, f)
+			}
+		}
+	}
+	return files
 }
 
 // attachment describes a file shared in a message. Fetch downloads it with

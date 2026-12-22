@@ -71,6 +71,37 @@ func TestMessageContent(t *testing.T) {
 			want: "alert\n\nrm \\*.log\\\n[Bug](https://x.com/1)\n\n**down**\n\nHost: a_b\\\nUp",
 		},
 		{
+			name: "attachment with blocks",
+			event: `{"attachments":[{"color":"#f00","fallback":"[no preview available]","blocks":[
+				{"type":"section","text":{"type":"mrkdwn","text":"*Build* failed"}},
+				{"type":"new"},
+				{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"user","user_id":"U1"}]}]}]}]}`,
+			want: "**Build** failed\n\n@alice",
+		},
+		{
+			name:  "attachment with blocks that have no text",
+			event: `{"text":"see","attachments":[{"fallback":"[no preview available]","blocks":[{"type":"image","image_url":"x"}]}]}`,
+			want:  "see",
+		},
+		{
+			name: "forwarded message",
+			event: `{"text":"summarize","attachments":[{"is_msg_unfurl":true,"is_share":true,"from_url":"https://x.slack.com/archives/C7/p1700000000000100",
+				"author_name":"Bob *B*","text":"flat","fallback":"unused","message_blocks":[{"team":"T0","channel":"C7","ts":"1700000000.000100","message":{"blocks":[
+					{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"ship "},{"type":"text","text":"it","style":{"bold":true}}]}]}]}}]}]}`,
+			want: "summarize\n\n> Bob \\*B\\*:\n\n> ship **it**",
+		},
+		{
+			name:  "forwarded message without blocks or words of its own",
+			event: `{"text":"","attachments":[{"is_share":true,"author_name":"Bob","text":"*late* <@U1>"}]}`,
+			want:  "> Bob:\n\n> **late** @alice",
+		},
+		{
+			name: "forwarded message with a block of an unknown kind",
+			event: `{"attachments":[{"is_share":true,"text":"all of it","message_blocks":[{"message":{"blocks":[
+				{"type":"section","text":{"type":"mrkdwn","text":"some"}},{"type":"new"}]}}]}]}`,
+			want: "> all of it",
+		},
+		{
 			name:  "attachment with only a fallback",
 			event: `{"attachments":[{"fallback":"Build 1 passed"}]}`,
 			want:  "Build 1 passed",
@@ -255,6 +286,20 @@ func TestEmptyItemMakesNoHeading(t *testing.T) {
 	}
 }
 
+func TestNestedListsStayLists(t *testing.T) {
+	for name, nested := range map[string]string{
+		"empty item":   `"elements":[{"type":"rich_text_section","elements":[]}]`,
+		"later number": `"offset":2,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"two"}]}]`,
+	} {
+		ev := parseEvent(t, `{"blocks":[{"type":"rich_text","elements":[
+			{"type":"rich_text_list","style":"bullet","indent":0,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"one"}]}]},
+			{"type":"rich_text_list","style":"ordered","indent":1,`+nested+`}]}]}`)
+		if got := markdown.PlainText(messageContent(ev, func(s string) string { return s })); strings.Contains(got, ".") {
+			t.Errorf("%s: text = %q, which has the number", name, got)
+		}
+	}
+}
+
 func TestLongListIsReadable(t *testing.T) {
 	line := strings.Repeat("a.b-c ", 1500)
 	event, _ := json.Marshal(map[string]any{"text": "• " + line, "blocks": []any{map[string]any{"type": "rich_text", "elements": []any{
@@ -315,6 +360,7 @@ func TestMentionsBot(t *testing.T) {
 		{"attachment in code", `{"attachments":[{"text":"` + "`<@UBOT>`" + `","mrkdwn_in":["text"]}]}`, false},
 		{"attachment blocks", `{"attachments":[{` + richText(user) + `}]}`, true},
 		{"link preview", `{"attachments":[{"from_url":"https://x.com","text":"<@UBOT>"}]}`, false},
+		{"forwarded message", `{"attachments":[{"is_share":true,"text":"<@UBOT>"}]}`, false},
 	}
 	for _, tt := range tests {
 		if mentioned, checked := mentionsBot(parseEvent(t, tt.event), "UBOT"); mentioned != tt.want || !checked {
@@ -343,6 +389,11 @@ func TestLinks(t *testing.T) {
 		{"layout blocks, not the fallback", `{"text":"<https://no.com>","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com>"}}]}`, []string{"https://a.com"}},
 		{"rich text among layout blocks", `{"text":"<https://no.com>","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com>"}},{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"link","url":"mailto:a@b.com","text":"B"}]}]},{"type":"section","text":{"type":"mrkdwn","text":"<https://c.com>"}}]}`, []string{"https://a.com", "mailto:a@b.com", "https://c.com"}},
 		{"attachment title", `{"text":"x","attachments":[{"title":"T","title_link":"https://a.com"}]}`, []string{"https://a.com"}},
+		{"forwarded message", `{"text":"<https://a.com>","attachments":[
+			{"is_share":true,"from_url":"https://x.slack.com/archives/C7/p1","text":"<https://no.com>","message_blocks":[{"message":{"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[
+				{"type":"link","url":"https://b.com","text":"plan"},{"type":"link","url":"https://a.com"}]}]}]}}]},
+			{"is_share":true,"text":"<https://c.com|C>"}]}`, []string{"https://a.com", "https://x.slack.com/archives/C7/p1", "https://b.com", "https://c.com"}},
+		{"attachment blocks", `{"text":"x","attachments":[{"blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com|A>"}}]}]}`, []string{"https://a.com"}},
 	}
 	for _, tt := range tests {
 		var got []string

@@ -124,7 +124,7 @@ type teamsStream struct {
 	sent     string // the text of the last update
 	progress progress
 	shown    string // the progress Teams shows
-	waiting  bool   // showLater is running
+	waiting  bool   // showLater will show what is due
 	id       string // the streamed message, once Teams has started it
 	sequence int
 	next     time.Time // when Teams takes another request
@@ -145,41 +145,59 @@ func (s *teamsStream) consume(ctx context.Context, chunks iter.Seq2[chat.StreamC
 		switch {
 		case c.Markdown != "":
 			s.text.WriteString(c.Markdown)
-			s.update(ctx)
 		case c.Task != nil || c.PlanTitle != "":
 			s.progress.add(c)
-			s.update(ctx)
-			if s.progressDue() && !s.waiting {
-				s.waiting = true
-				waiting.Go(func() { s.showLater(ctx, waitCtx) })
-			}
+		}
+		s.update(ctx)
+		if s.due() && !s.waiting {
+			s.waiting = true
+			wait := s.nextPoll.Sub(s.a.now())
+			waiting.Go(func() { s.showLater(ctx, waitCtx, wait) })
 		}
 		s.mu.Unlock()
 	}
 	return nil
 }
 
-// showLater shows progress that came too soon after the last update, since a
-// task may run for long before the next chunk. It gives up when waitCtx is
-// done; an update under way is not cut short, as it may start the stream.
-func (s *teamsStream) showLater(ctx, waitCtx context.Context) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	defer func() { s.waiting = false }()
-	for s.progressDue() {
-		wait := s.nextPoll.Sub(s.a.now())
-		s.mu.Unlock()
+// showLater shows, after wait, what came too soon after the last update, since
+// it may be long before the next chunk, such as while a tool runs. It gives up
+// when waitCtx is done; an update under way is not cut short, as it may start
+// the stream.
+func (s *teamsStream) showLater(ctx, waitCtx context.Context, wait time.Duration) {
+	for {
 		err := s.a.sleep(waitCtx, wait)
 		s.mu.Lock()
-		if err != nil || waitCtx.Err() != nil {
-			return
+		if err == nil && waitCtx.Err() == nil {
+			s.update(ctx)
+			if s.due() {
+				wait = s.nextPoll.Sub(s.a.now())
+				s.mu.Unlock()
+				continue
+			}
 		}
-		s.update(ctx)
+		s.waiting = false
+		s.mu.Unlock()
+		return
 	}
 }
 
-// progressDue reports whether there is progress that Teams would show but does
-// not yet.
+// due reports whether there is something that Teams would show but does not
+// yet.
+func (s *teamsStream) due() bool { return s.progressDue() || s.textDue() }
+
+// textDue is due for the text.
+func (s *teamsStream) textDue() bool {
+	text := s.showable()
+	return s.native && text != s.sent && strings.TrimSpace(text) != ""
+}
+
+// showable is the text so far that an update can carry. Each update must
+// start with the text Teams accepted before, so an emoji placeholder still
+// arriving is held back rather than sent as text and replaced once it is
+// complete.
+func (s *teamsStream) showable() string { return withoutOpenPlaceholder(s.text.String()) }
+
+// progressDue is due for the progress, which Teams shows only before any text.
 func (s *teamsStream) progressDue() bool {
 	title := s.progress.title()
 	return s.native && !s.hasText() && title != "" && title != s.shown
@@ -196,15 +214,12 @@ func (s *teamsStream) update(ctx context.Context) {
 	if !s.native || now.Before(s.nextPoll) {
 		return
 	}
-	// Each update must start with the text Teams accepted before, so an
-	// emoji placeholder still arriving is held back rather than sent as
-	// text and replaced once it is complete.
-	text := withoutOpenPlaceholder(s.text.String())
+	text := s.showable()
 	streamType, content := "streaming", unicodeEmoji(text, s.a.emoji)
 	switch {
 	case s.progressDue():
 		streamType, content = "informative", s.progressText(s.progress.title())
-	case text == s.sent || strings.TrimSpace(text) == "":
+	case !s.textDue():
 		return
 	}
 	sequence := s.sequence + 1

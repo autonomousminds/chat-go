@@ -101,8 +101,8 @@ func richTextBlock(elements []any) string {
 		if i > 0 {
 			want := 1
 			first, _, _ := strings.Cut(text, "\n")
-			if isList(e) != isList(previous) || previous.(Block)["type"] == "rich_text_quote" || strings.TrimSpace(first) == "-" {
-				want = 2 // a "-" alone would make a heading of the line before it
+			if isList(e) != isList(previous) || previous.(Block)["type"] == "rich_text_quote" || bareMarker.MatchString(first) || continuesNumbers(e) && indentOf(e) > indentOf(previous.(Block)) {
+				want = 2
 			}
 			b.WriteString(strings.Repeat("\n", max(0, want-newlines)))
 		}
@@ -117,8 +117,7 @@ func richTextBlock(elements []any) string {
 // nested list follows its parent as a list of its own with a higher indent,
 // so each item is indented to the content of the last item one level up.
 func richTextList(e Block, columns []int) (string, []int) {
-	indent, _ := e["indent"].(float64)
-	level := min(max(int(indent), 0), len(columns))
+	level := min(max(indentOf(e), 0), len(columns))
 	base := 0
 	if level > 0 {
 		base = columns[level-1]
@@ -143,6 +142,18 @@ func richTextList(e Block, columns []int) (string, []int) {
 		}
 	}
 	return strings.Join(lines, "\n"), columns
+}
+
+// continuesNumbers reports whether an ordered list starts after 1, which
+// Markdown does not take for a list right below a line of text.
+func continuesNumbers(e Block) bool {
+	offset, _ := e["offset"].(float64)
+	return e["style"] == "ordered" && offset > 0
+}
+
+func indentOf(list Block) int {
+	indent, _ := list["indent"].(float64)
+	return int(indent)
 }
 
 // richTextElement renders a section, quote or preformatted element.
@@ -178,6 +189,10 @@ func richTextInline(elements []any) string {
 	// Spaces that start a line are the author's, not indented code.
 	return leadingBlank.ReplaceAllStringFunc(writeRuns(runs), encodeByte)
 }
+
+// bareMarker matches a list item without text. Below a line of text a "-" alone
+// would make a heading of that line, and a "1." would be read as part of it.
+var bareMarker = regexp.MustCompile(`^ *(?:-|\d+\.) *$`)
 
 var leadingBlank = regexp.MustCompile(`(?m)^[ \t]`)
 

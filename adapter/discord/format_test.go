@@ -10,6 +10,15 @@ import (
 func TestRenderMarkdownSource(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"**bold text**", "**bold text**"},
+		{`C:\\.config \\( \\é \d`, `C:\\.config \\( \\é \d`},
+		{"```python:main.py\nx\n```", "```python\nx\n```"},
+		{"```` ``` ````", "` ``` `"},
+		{"``` a`b``c ```", "``a`b`\u200b`c``"},
+		{"*a*__b__", "*a*\u200b**b**"},
+		{"1. ```sh\n   npm i\n   ```\n2. next", "1. ```sh\n   npm i\n   ```\n2. next"},
+		{"- a\n  b\n  - c\n    d\n- e", "- a\n  b\n  - c\n    d\n- e"},
+		{"- [ ] a\n  b", "- [ ] a\n  b"},
+		{"- <b>x</b>", "- <b>x</b>"},
 		{"*italic text*", "*italic text*"},
 		{"_italic text_", "*italic text*"},
 		{"~~strikethrough~~", "~~strikethrough~~"},

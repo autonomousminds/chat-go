@@ -160,6 +160,7 @@ type Chat struct {
 	slots   map[string]*slot
 
 	arrivals arrivals
+	watches  watches
 }
 
 // New returns a Chat for cfg and initialises its adapters.

@@ -131,6 +131,9 @@ func unlocked() *heartbeat {
 	return hb
 }
 
+// unlocked reports whether h came from the function unlocked.
+func (h *heartbeat) unlocked() bool { return h.lostFlag == nil }
+
 // startTurn restarts the clock of Concurrency.MaxLockLifetime, which limits
 // each handler and not a busy thread's whole queue.
 func (h *heartbeat) startTurn() {

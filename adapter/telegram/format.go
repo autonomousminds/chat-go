@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"cmp"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -365,7 +366,7 @@ func (r v2Renderer) node(n markdown.Node) string {
 	case *markdown.Code:
 		return r.code(n.Lang, n.Value)
 	case *markdown.Link:
-		return "[" + cmp.Or(r.inline(n), EscapeMarkdownV2(n.URL)) + "](" + escapeLinkURL(n.URL) + ")"
+		return v2Link(r.inline(n), markdown.PlainText(&markdown.Paragraph{Container: n.Container}), n.URL)
 	case *markdown.Blockquote:
 		return r.blockquote(n)
 	case *markdown.List:
@@ -377,7 +378,7 @@ func (r v2Renderer) node(n markdown.Node) string {
 	case *markdown.Break:
 		return "\n"
 	case *markdown.Image:
-		return "[" + EscapeMarkdownV2(cmp.Or(n.Alt, n.URL)) + "](" + escapeLinkURL(n.URL) + ")"
+		return v2Link(EscapeMarkdownV2(n.Alt), n.Alt, n.URL)
 	case *markdown.HTML:
 		// MarkdownV2 has no HTML; show it as written.
 		return EscapeMarkdownV2(n.Value)
@@ -387,6 +388,23 @@ func (r v2Renderer) node(n markdown.Node) string {
 	}
 	return EscapeMarkdownV2(markdown.PlainText(n))
 }
+
+// v2Link writes a link whose rendered label is shown and whose plain one is
+// label. Telegram opens web and Telegram addresses only, so any other, such as
+// that of an email, is written out for people to use.
+func v2Link(shown, label, url string) string {
+	if absoluteURL.MatchString(url) && !linkable.MatchString(url) {
+		plain := plainLink(label, url)
+		if address, ok := strings.CutPrefix(plain, strings.TrimSpace(label)); ok && shown != "" {
+			return shown + EscapeMarkdownV2(address)
+		}
+		return EscapeMarkdownV2(plain)
+	}
+	return "[" + cmp.Or(shown, EscapeMarkdownV2(url)) + "](" + escapeLinkURL(url) + ")"
+}
+
+// linkable matches the addresses that a link in a Telegram message can have.
+var linkable = regexp.MustCompile(`(?i)^(?:(?:https?|tg|ton|tonsite):|//)`)
 
 // blocks renders blocks, of which only the first can be inLine.
 func (r v2Renderer) blocks(nodes []markdown.Node, sep string) string {
@@ -488,19 +506,16 @@ func truncate(text string, limit int, mode parseMode) string {
 	if iutf16.Len(text) <= limit || mode == modeMarkdownV2 && shownLen(text) <= limit {
 		return text
 	}
-	ellipsis := "..."
-	if mode == modeMarkdownV2 {
-		ellipsis = `\.\.\.`
+	if mode != modeMarkdownV2 {
+		return truncatePlain(text, limit)
 	}
+	const ellipsis = `\.\.\.`
 	cut := iutf16.Prefix(text, limit-len(ellipsis))
-	if mode == modeMarkdownV2 {
-		trimmed := trimMarkdownV2(cut)
-		if len(cut)-len(trimmed) > maxDropped {
-			trimmed = closeMarkdownV2(cut)
-		}
-		cut = trimmed
+	trimmed := trimMarkdownV2(cut)
+	if len(cut)-len(trimmed) > maxDropped {
+		trimmed = closeMarkdownV2(cut)
 	}
-	return cut + ellipsis
+	return trimmed + ellipsis
 }
 
 // maxDropped is the most text that a cut gives up to end before an entity.

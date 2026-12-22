@@ -121,11 +121,11 @@ func (r *blockRenderer) text(t card.Text) []Block {
 	switch t.Style {
 	case card.Muted:
 		// Slack has no muted text; a context block is the closest.
-		return []Block{{"type": "context", "elements": []any{mrkdwnText(truncateMrkdwn(markdownBoldToMrkdwn(text), textObjectMax))}}}
+		return []Block{{"type": "context", "elements": []any{mrkdwnText(truncateMrkdwn(markdownToMrkdwn(text), textObjectMax))}}}
 	case card.Bold:
-		return []Block{section(boldMrkdwn(stripMarkdownBold(text), sectionTextMax))}
+		return []Block{section(boldMrkdwn(stripMarkdownBold(linksToMrkdwn(text)), sectionTextMax))}
 	}
-	return []Block{section(truncateMrkdwn(markdownBoldToMrkdwn(text), sectionTextMax))}
+	return []Block{section(truncateMrkdwn(markdownToMrkdwn(text), sectionTextMax))}
 }
 
 // actions renders interactive elements as actions blocks, as many as it takes:
@@ -301,8 +301,8 @@ func (r *blockRenderer) fields(f card.Fields) []Block {
 	const budget = fieldTextMax - len("\n")
 	fields := make([]any, len(f))
 	for i, field := range f {
-		rawLabel := stripMarkdownBold(r.convertEmoji(field.Label))
-		rawValue := markdownBoldToMrkdwn(r.convertEmoji(field.Value))
+		rawLabel := stripMarkdownBold(linksToMrkdwn(r.convertEmoji(field.Label)))
+		rawValue := markdownToMrkdwn(r.convertEmoji(field.Value))
 		reserve := min(textLen(rawValue), budget/2)
 		label := boldMrkdwn(rawLabel, budget-reserve)
 		value := truncateMrkdwn(rawValue, budget-textLen(label))
@@ -573,9 +573,25 @@ func hasDuplicates(values []string) bool {
 
 var markdownBoldPattern = regexp.MustCompile(`\*\*(.+?)\*\*`)
 
-// markdownBoldToMrkdwn turns Markdown **bold** into mrkdwn *bold*.
-func markdownBoldToMrkdwn(s string) string {
-	return markdownBoldPattern.ReplaceAllString(s, "*$1*")
+// markdownToMrkdwn turns the **bold** and the links of Markdown into mrkdwn. The
+// rest of a card's text may be mrkdwn already.
+func markdownToMrkdwn(s string) string {
+	return markdownBoldPattern.ReplaceAllString(linksToMrkdwn(s), "*$1*")
+}
+
+// markdownLinkPattern matches a Markdown link or image. Its first alternatives
+// match code, in which there are none.
+var markdownLinkPattern = regexp.MustCompile("(?s)```.*?```|``(?:(?:`|`{3,})?[^`\n])+``|`[^`\n]*`|" +
+	`!?\[([^\[\]\n]+)\]\(((?:https?://|mailto:)(?:[^\s()<>]|\([^\s()<>]*\))+)\)`)
+
+// linksToMrkdwn turns Markdown links into Slack's.
+func linksToMrkdwn(s string) string {
+	return markdownLinkPattern.ReplaceAllStringFunc(s, func(m string) string {
+		if g := markdownLinkPattern.FindStringSubmatch(m); g[2] != "" {
+			return mrkdwnLink(g[2], g[1])
+		}
+		return m
+	})
 }
 
 // boldMrkdwn returns text in bold, cut to at most maxLen characters. mrkdwn

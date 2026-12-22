@@ -111,7 +111,9 @@ func flattenLine(line string) string {
 	for before := ""; line != before; {
 		before = line
 		line = strings.TrimLeft(quotePrefix.ReplaceAllString(line, ""), "\t ")
-		line = listMarker.ReplaceAllString(line, "")
+		if rest := listMarker.ReplaceAllString(line, ""); rest != "" {
+			line = rest // else it may be no list, as "2026. " is not
+		}
 	}
 	if m := headingLine.FindStringSubmatch(line); m != nil {
 		// Bold inside a bold line would end it.
@@ -244,7 +246,8 @@ func dollarText(source string, equation bool) string {
 
 // replaceDollars replaces each equation in md, and each other dollar sign
 // with its escape. An equation has no space inside its dollar signs, does not
-// end in "(" or "{", and has no letter or digit after it. Between "$$" it
+// end in "(" or "{", and has no letter or digit after it, nor an amount if its
+// last dollar sign belongs to a currency, as in "US$ 5". Between "$$" it
 // may also have lines of its own.
 func replaceDollars(md string, replace func(source string, equation bool) string) string {
 	var b strings.Builder
@@ -257,7 +260,8 @@ func replaceDollars(md string, replace func(source string, equation bool) string
 		match, rest := md[loc[0]:loc[1]], md[loc[1]:]
 		next, _ := utf8.DecodeRuneInString(rest)
 		switch {
-		case match == "$" || match[0] == '$' && (unicode.IsLetter(next) || unicode.IsDigit(next)):
+		case match == "$" || match[0] == '$' && (unicode.IsLetter(next) || unicode.IsDigit(next) ||
+			amount.MatchString(rest) && currencyCode.MatchString(match)):
 			b.WriteString(replace("$", false))
 			rest = md[loc[0]+1:]
 		case match == `\$`:
@@ -285,7 +289,14 @@ func inlineEquation(source string) string {
 // needs no escape in: another escape, inline code and URLs.
 var dollars = regexp.MustCompile(literal + `|\]\([^)\s]*\)|https?://[^\s)]+` +
 	`|\$\$[\t ]*\n(?:[\t ]*(?:\\.|[^\s$\\])(?:\\.|[^$\\\n])*\\?\n)+[\t ]*\$\$` +
-	`|\$\$(?:\\.|[^$\\\n])+\$\$|\$(?:\\.|[^\s$\\])(?:(?:\\.|[^$\\\n])*(?:\\.|[^\s$\\({]))?\$|\$`)
+	`|\$\$(?:\\.|[^$\\\n])+\$\$|\$(?:\\.|[^\s$\\])(?:(?:\\.|[^$\\\n])*(?:\\\S|[^\s$\\({]))?\$|\$`)
+
+// currencyCode and amount match what comes before and after a dollar sign that
+// is a price's and ends no equation, as in "from $5 to US$ 10".
+var (
+	currencyCode = regexp.MustCompile(`[\s(][A-Z]{1,3}\$$`)
+	amount       = regexp.MustCompile(`^[ \x{a0}]\d`)
+)
 
 var paragraphBreak = regexp.MustCompile(`\n{2,}`)
 

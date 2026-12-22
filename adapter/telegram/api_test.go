@@ -300,6 +300,11 @@ func TestDownloadFile(t *testing.T) {
 		case "/botbot-token/getFile":
 			var args map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&args)
+			if args["file_id"] == "refused" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"ok":false,"error_code":400,"description":"Bad Request: file is too big"}`)
+				return
+			}
 			_, _ = io.WriteString(w, `{"ok":true,"result":`+files[args["file_id"]]+`}`)
 		case "/file/botbot-token/docs/a.txt":
 			_, _ = io.WriteString(w, "hello")
@@ -321,7 +326,7 @@ func TestDownloadFile(t *testing.T) {
 	if data, err := io.ReadAll(body); err != nil || string(data) != "hello" {
 		t.Errorf("file = %q, %v", data, err)
 	}
-	for id, want := range map[string]error{"missing": nil, "nopath": nil, "huge": ErrFileTooLarge} {
+	for id, want := range map[string]error{"missing": nil, "nopath": nil, "huge": ErrFileTooLarge, "refused": ErrFileTooLarge} {
 		if _, err := b.adapter.DownloadFile(t.Context(), id); err == nil || want != nil && !errors.Is(err, want) || strings.Contains(err.Error(), "bot-token") {
 			t.Errorf("DownloadFile(%q) = %v", id, err)
 		}

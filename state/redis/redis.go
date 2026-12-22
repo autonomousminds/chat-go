@@ -84,8 +84,8 @@ func (s *Store) AcquireLock(ctx context.Context, id string, ttl time.Duration) (
 	// Start the local deadline before the round trip, so it never runs past
 	// the one Redis keeps.
 	expires := time.Now().Add(ttl)
-	ok, err := s.client.SetNX(ctx, s.key("lock", id), token, lockExpiry(ttl)).Result()
-	if err != nil || !ok {
+	n, err := acquireScript.Run(ctx, s.client, []string{s.key("lock", id)}, token, lockExpiry(ttl).Milliseconds()).Int()
+	if err != nil || n == 0 {
 		return nil, err
 	}
 	return &chat.Lock{ID: id, Token: token, ExpiresAt: expires}, nil
@@ -246,6 +246,17 @@ var (
 	releaseScript = redis.NewScript(`
 if redis.call("get", KEYS[1]) == ARGV[1] then
   return redis.call("del", KEYS[1])
+end
+return 0`)
+
+	// acquireScript has no counterpart in the TypeScript SDK. The client runs
+	// it again when the answer is lost, and then finds its own token.
+	acquireScript = redis.NewScript(`
+if redis.call("set", KEYS[1], ARGV[1], "NX", "PX", ARGV[2]) then
+  return 1
+end
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return 1
 end
 return 0`)
 

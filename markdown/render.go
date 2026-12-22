@@ -87,7 +87,8 @@ func taskBox(item Node) string {
 }
 
 // item renders the blocks of a list item, the first of them after marker and,
-// when it is a paragraph, box.
+// when it is a paragraph, box. An item without content is its marker: "2026."
+// on a line of its own is a list to Markdown.
 func (r listRenderer) item(item Node, marker, box string) []string {
 	// Content after the marker starts at this column, so "1. " needs
 	// three spaces for a nested list to stay inside the item.
@@ -121,6 +122,9 @@ func (r listRenderer) item(item Node, marker, box string) []string {
 		}
 		lines = append(lines, block...)
 		previous = child
+	}
+	if len(lines) == 0 {
+		lines = append(lines, strings.TrimRight(marker+box, " "))
 	}
 	return lines
 }

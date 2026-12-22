@@ -172,6 +172,26 @@ func TestFetchMessageThatIsGone(t *testing.T) {
 	}
 }
 
+func TestHistoryLeavesOutDeletedMessages(t *testing.T) {
+	b := newTestBot(t, Config{})
+	history := func(url.Values) any {
+		return map[string]any{"ok": true, "messages": []any{
+			map[string]any{"ts": "1.1", "thread_ts": "1.1", "user": "USLACKBOT", "subtype": "tombstone", "text": "This message was deleted."},
+			map[string]any{"ts": "1.2", "thread_ts": "1.1", "user": "U1", "text": "reply"},
+		}}
+	}
+	b.api.respond("conversations.replies", history)
+	b.api.respond("conversations.history", history)
+	thread, err := b.adapter.FetchMessages(t.Context(), "slack:C1:1.1", chat.FetchOptions{})
+	if err != nil || len(thread.Messages) != 1 || thread.Messages[0].ID != "1.2" {
+		t.Errorf("thread = %+v, %v; want only the reply", thread, err)
+	}
+	channel, err := b.adapter.FetchChannelMessages(t.Context(), "slack:C1", chat.FetchOptions{})
+	if err != nil || len(channel.Messages) != 1 {
+		t.Errorf("channel = %+v, %v; want only the reply", channel, err)
+	}
+}
+
 // fetchAll follows a fetch's cursors to the end and returns the IDs of the
 // messages.
 func fetchAll(t *testing.T, fetch func(cursor string) (*chat.MessagePage, error)) []string {

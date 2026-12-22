@@ -299,6 +299,9 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 func (a *Adapter) page(ctx context.Context, host chat.Host, msgs []*event, threadIDOf func(*event) string, next string) (*chat.MessagePage, error) {
 	page := &chat.MessagePage{NextCursor: next, Messages: make([]*chat.Message, 0, len(msgs))}
 	for _, m := range msgs {
+		if m.Subtype == "tombstone" {
+			continue // stands in for a deleted message that has replies
+		}
 		parsed, err := a.parseMessage(ctx, host, m, threadIDOf(m))
 		if err != nil {
 			return nil, err

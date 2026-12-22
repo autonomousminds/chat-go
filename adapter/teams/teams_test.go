@@ -507,7 +507,11 @@ func TestStreamSendsAtMostOneRequestASecond(t *testing.T) {
 	clock := time.Unix(1_700_000_000, 0)
 	b.adapter.now = func() time.Time { return clock }
 	var waited time.Duration
-	b.adapter.sleep = func(_ context.Context, d time.Duration) error {
+	b.adapter.sleep = func(ctx context.Context, d time.Duration) error {
+		if waitsForChunks(ctx) {
+			<-ctx.Done()
+			return ctx.Err()
+		}
 		if d > 0 {
 			waited += d
 			clock = clock.Add(d)
@@ -1037,10 +1041,21 @@ func (b *testBot) fakeClock() *time.Time {
 	clock := time.Unix(1_700_000_000, 0)
 	b.adapter.now = func() time.Time { return clock }
 	b.adapter.sleep = func(ctx context.Context, d time.Duration) error {
+		if waitsForChunks(ctx) {
+			<-ctx.Done()
+			return ctx.Err()
+		}
 		clock = clock.Add(max(d, 0))
 		return ctx.Err()
 	}
 	return &clock
+}
+
+// waitsForChunks reports whether ctx is that of an update waiting for its turn
+// while a stream goes on. The final message has a deadline.
+func waitsForChunks(ctx context.Context) bool {
+	_, final := ctx.Deadline()
+	return !final
 }
 
 // personalThread is a one-to-one chat with the bot.

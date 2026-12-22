@@ -2,7 +2,10 @@ package discord
 
 import (
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/autonomousminds/chat-go/internal/linktext"
 	"github.com/autonomousminds/chat-go/internal/mention"
@@ -65,7 +68,7 @@ func (r renderer) node(n markdown.Node) string {
 	case *markdown.Delete:
 		return r.wrap("~~", n, &r.strike)
 	case *markdown.InlineCode:
-		return strings.TrimSuffix(markdown.String(n), "\n")
+		return inlineCode(n.Value)
 	case *markdown.Code:
 		return codeBlock(n.Lang, n.Value)
 	case *markdown.Image:
@@ -78,7 +81,7 @@ func (r renderer) node(n markdown.Node) string {
 		return "[" + n.Alt + "](" + linktext.Destination(n.URL) + ")"
 	case *markdown.Link:
 		r.inLink = true
-		text := markdown.RenderChildren(n, r.node)
+		text := r.children(n)
 		label := markdown.PlainText(&markdown.Paragraph{Container: n.Container}) // without escapes
 		if strings.TrimSpace(text) == "" {
 			text, label = n.URL, n.URL
@@ -100,7 +103,7 @@ func (r renderer) node(n markdown.Node) string {
 		// lines keep the space.
 		return markdown.RenderBlockquote(n, r.node, "> ")
 	case *markdown.List:
-		return markdown.RenderList(n, r.node, markdown.ListStyle{})
+		return r.list(n)
 	case *markdown.Break:
 		return "\n"
 	case *markdown.ThematicBreak:
@@ -108,17 +111,78 @@ func (r renderer) node(n markdown.Node) string {
 	case *markdown.Table:
 		return codeBlock("", markdown.TableASCII(n))
 	}
-	return markdown.RenderChildren(n, r.node)
+	if len(markdown.Children(n)) == 0 {
+		return markdown.Value(n) // such as HTML, shown as written
+	}
+	return r.children(n)
+}
+
+// children renders the children of n one after another. A zero-width space
+// keeps the marks of two apart, which would otherwise read as other marks: in
+// "*a***b**" the italic text would not end after "a".
+func (r renderer) children(n markdown.Node) string {
+	var b strings.Builder
+	last := byte(0) // of the formatted text or code before, or 0
+	for _, c := range markdown.Children(n) {
+		s := r.node(c)
+		if s == "" {
+			continue
+		}
+		switch c.(type) {
+		case *markdown.Strong, *markdown.Emphasis, *markdown.Delete, *markdown.InlineCode:
+			if s[0] == last {
+				b.WriteString("\u200b")
+			}
+			last = s[len(s)-1]
+		default:
+			last = 0
+		}
+		b.WriteString(s)
+	}
+	return b.String()
+}
+
+// list renders a list. A list item of Discord's ends at a line that is not
+// indented, and with it a code block that it starts with, so the lines of an
+// item's first block are indented to stay in it. Later blocks follow a blank
+// line, after which nothing is in the item.
+func (r renderer) list(l *markdown.List) string {
+	indents := map[markdown.Node]string{}
+	indentFirstBlocks(l, "", indents)
+	return markdown.RenderList(l, func(n markdown.Node) string {
+		return strings.ReplaceAll(r.node(n), "\n", "\n"+indents[n])
+	}, markdown.ListStyle{})
+}
+
+// indentFirstBlocks records in indents where the text of each item of l and of
+// the lists in it starts, for the item's first block. l is indented by indent.
+func indentFirstBlocks(l *markdown.List, indent string, indents map[markdown.Node]string) {
+	for i, item := range l.Children {
+		width := len("- ")
+		if l.Ordered {
+			width = len(strconv.Itoa(l.Start+i) + ". ")
+		}
+		column := indent + strings.Repeat(" ", width)
+		li, _ := item.(*markdown.ListItem)
+		for j, child := range markdown.Children(item) {
+			_, isParagraph := child.(*markdown.Paragraph)
+			if nested, ok := child.(*markdown.List); ok {
+				indentFirstBlocks(nested, column, indents)
+			} else if j == 0 && (isParagraph || li == nil || li.Checked == nil) { // else it follows its box
+				indents[child] = column
+			}
+		}
+	}
 }
 
 // wrap renders n's children between marks, once: inside is the field of r
 // that says whether they are inside such marks already.
 func (r *renderer) wrap(marks string, n markdown.Node, inside *bool) string {
 	if *inside {
-		return markdown.RenderChildren(n, r.node)
+		return r.children(n)
 	}
 	*inside = true
-	return marks + markdown.RenderChildren(n, r.node) + marks
+	return marks + r.children(n) + marks
 }
 
 // escapeMarks escapes the characters of plain text that Discord would read
@@ -159,7 +223,8 @@ func escapeMarks(text string) string {
 		case '_':
 			escape = !isWord(before) || !isWord(after) || before == '_' || after == '_'
 		case '\\':
-			escape = after == 0 || strings.IndexByte("*_~`\\|<>#-", after) >= 0
+			// Discord hides one before anything but a letter, a digit or space.
+			escape = after == 0 || !isSpace(after) && (after >= utf8.RuneSelf || !isWord(after))
 		}
 		if escape {
 			b.WriteByte('\\')
@@ -194,19 +259,41 @@ func isWord(c byte) bool {
 	return c >= 0x80 || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
-// codeBlock writes a code block. Discord ends one at the first ```, however
-// long the opening fence, so a zero-width space splits those in the code.
-func codeBlock(lang, code string) string {
-	if strings.Contains(lang, "`") {
-		lang = ""
+// inlineCode writes a code span. Discord takes three backticks or more for the
+// start of a code block, so its marks are one or two, whichever the code has no
+// run of; one that has both gets a zero-width space in its runs of two.
+func inlineCode(code string) string {
+	marks := "`"
+	runs := backticks.FindAllString(code, -1)
+	if slices.Contains(runs, marks) {
+		marks = "``"
+		code = backticks.ReplaceAllStringFunc(code, func(run string) string {
+			if run == marks {
+				return "`\u200b`"
+			}
+			return run
+		})
 	}
-	return "```" + lang + "\n" + strings.ReplaceAll(code, "```", "``\u200b`") + "\n```"
+	if strings.HasPrefix(code, "`") || strings.HasSuffix(code, "`") {
+		code = " " + code + " "
+	}
+	return marks + code + marks
+}
+
+// codeBlock writes a code block. Discord ends one at the first ```, however
+// long the opening fence, so a zero-width space splits those in the code. It
+// shows a language with other characters than those of a name, as in
+// "python:main.py", as the first line of the code, so only the name is kept.
+func codeBlock(lang, code string) string {
+	return "```" + languageName.FindString(lang) + "\n" + strings.ReplaceAll(code, "```", "``\u200b`") + "\n```"
 }
 
 // Go's regular expressions run in linear time, so these are safe on any
 // input.
 var (
 	customEmojiID        = regexp.MustCompile(`^<a?:(\w+:\d+)>$`)
+	backticks            = regexp.MustCompile("`+")
+	languageName         = regexp.MustCompile(`(?i)^[a-z0-9_+\-.#]*`)
 	blockMarker          = regexp.MustCompile(`^(?:#{1,3}|>|>>>|[-*])[ \t]`)
 	linkAddress          = regexp.MustCompile(`^\((?:$|<?https?://)`)
 	discordToken         = regexp.MustCompile(`^<(?:[@#:/]|a:|t:|https?:)[^<>\n]*>`)

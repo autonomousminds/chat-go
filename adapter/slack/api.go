@@ -366,9 +366,11 @@ func (c *Client) postResponseURL(ctx context.Context, responseURL string, payloa
 		return &chat.PlatformError{Adapter: "slack", Op: "response_url", Err: err}
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseSize))
-	if resp.StatusCode != http.StatusOK {
-		return &chat.PlatformError{Adapter: "slack", Op: "response_url", StatusCode: resp.StatusCode}
+	answer, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize)) // the status tells enough
+	// Slack answers "ok" or, also with status 200, like a Web API method.
+	env := Response{OK: true}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(answer, &env) == nil && !env.OK {
+		return &chat.PlatformError{Adapter: "slack", Op: "response_url", Code: env.Error, StatusCode: resp.StatusCode}
 	}
 	return nil
 }

@@ -24,20 +24,24 @@ func (a *Adapter) links(ev *event) []chat.LinkPreview {
 	}
 	previews := map[string]Block{}
 	for _, att := range ev.Attachments {
-		if isPreview(att) {
-			u := unfurledURL(att)
-			if u == "" || cmp.Or(str(att["title"]), str(att["text"])) == "" {
-				continue
-			}
+		var shown []part
+		if !isPreview(att) {
+			add(str(att["title_link"]))
+			shown, _ = blockListParts(list(att["blocks"]), "")
+		} else if u := unfurledURL(att); u != "" && cmp.Or(str(att["title"]), str(att["text"])) != "" {
 			bare := strings.TrimSuffix(u, "/")
 			previews[bare] = att
 			// The message may spell the address without the last slash.
 			if !slices.Contains(urls, bare) && !slices.Contains(urls, bare+"/") {
 				add(u)
 			}
-			continue
 		}
-		add(str(att["title_link"]))
+		if isShare(att) {
+			shown = sharedMessage(att)
+		}
+		for _, u := range partLinks(shown) {
+			add(u)
+		}
 	}
 	var links []chat.LinkPreview
 	for _, u := range urls {
@@ -71,13 +75,7 @@ func bodyLinks(ev *event) []string {
 		}
 	}
 	if body := layoutParts(ev); body != nil {
-		for _, p := range body {
-			if p.links != nil {
-				add(p.links)
-			} else {
-				add(linkTokens(p.mrkdwn))
-			}
-		}
+		add(partLinks(body))
 		return urls
 	}
 	for _, b := range ev.Blocks {
@@ -89,6 +87,19 @@ func bodyLinks(ev *event) []string {
 		// The text also says what rich_text blocks do, and stands in for
 		// blocks this package cannot read.
 		add(linkTokens(ev.Text))
+	}
+	return urls
+}
+
+// partLinks returns the addresses that parts link to, tables aside.
+func partLinks(parts []part) []string {
+	var urls []string
+	for _, p := range parts {
+		if p.links != nil {
+			urls = append(urls, p.links...)
+		} else {
+			urls = append(urls, linkTokens(p.mrkdwn)...)
+		}
 	}
 	return urls
 }

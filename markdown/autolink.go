@@ -52,8 +52,8 @@ func (bareURLParser) Parse(parent gast.Node, block text.Reader, pc parser.Contex
 		return nil
 	}
 	address := string(line[before:min(len(line), before+len("https://"))])
-	if !startsURL(address) {
-		return nil
+	if !startsURL(address) || before > 0 && line[before-1] == '@' && isWWW(address) {
+		return nil // "me@www.example.com" is an email address
 	}
 	address = string(line[before:])
 	n := bareURL(address)

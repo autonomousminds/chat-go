@@ -124,6 +124,11 @@ The core differs from the TypeScript SDK in these ways:
   before the message counts as failed. If the store queued a message but its
   answer got lost, and another handler takes the message before the second try,
   it is handled twice.
+- Messages wait in the queue for whoever has the lock. Every 5 seconds the
+  process that queued them checks that somebody has it, so they are also
+  answered when the holder crashed or the store was down for a while, unless
+  they have expired by then. A message that the store kept from the queue, or
+  a turn that it kept from starting, is tried again for as long.
 - A message whose history cannot be recorded is still handled; the failure goes
   to `Config.OnError`.
 - A `Shutdown` that is cut short waits two seconds more for the handlers it
@@ -200,6 +205,12 @@ Slack differs from the TypeScript adapter in these ways:
   that looks like Markdown, such as `__init__` or `2.`, stays in its text.
 - Rich text between other blocks, such as a header and buttons, is read with
   them, where the TypeScript adapter falls back to the notification text.
+- An attachment with blocks is read from them, and a message that the author
+  forwards is a quote after their own text, with its files in `Attachments`.
+  Users named in a forwarded message are not mentioned by it.
+- History leaves out Slack's stand-ins for deleted messages.
+- Markdown links in the texts and fields of cards are links.
+- Slack's refusal of a request to a `response_url` is an error.
 - Addresses that Slack links inside code are read as the text Slack shows, and
   a date token as its fallback.
 - `@names` in any fenced code block stay as they are, and names may have
@@ -315,6 +326,8 @@ Teams, different on purpose:
   being handled or `teams.StreamOptions.ReplyToID`. Teams no longer has a stop
   button (Microsoft's SDKs dropped it in November 2026), so there is no
   counterpart to Slack's `stopped_by_user`.
+- Text or progress that comes within a second of the last update is shown once
+  Teams takes another, even when no further chunk follows for a while.
 - A streamed reply survives a failed update: updates are skipped while Teams
   refuses them, `Retry-After` is respected and the final message is retried.
   When the producer fails or the context ends, the text so far is sent and
@@ -442,6 +455,8 @@ Discord, not yet ported or different on purpose:
   invisible description, as Discord refuses an empty embed.
 - Characters escaped in Markdown stay escaped, code that holds backticks stays
   code, images become links, and bold in bold stays bold.
+- The lines of a list item's first block are indented, as Discord ends an item
+  at a line that is not, and a code block's language is cut to its name.
 - Incoming messages are read by a parser that follows Discord's own rules, not
   Markdown's: a quote or a list ends where Discord ends it, `**Note:**text` is
   bold, links lead to http(s) only, code is kept as written, and what Discord
@@ -723,6 +738,9 @@ Notion, not yet ported or different on purpose:
 
 Telegram, not yet ported or different on purpose:
 
+- A link to an address that a message can't link to, such as `mailto:` or
+  `tel:`, is written as "label (address)" in MarkdownV2.
+- A file that Telegram refuses to serve for its size returns `ErrFileTooLarge`.
 - Polling is a blocking `RunPolling(ctx, cfg)` in place of start/stop and
   the automatic webhook-or-polling mode; there is no serverless detection.
   Telegram keeps the update offset, so there is no local checkpoint or
@@ -790,6 +808,9 @@ Go additions beyond the TypeScript SDK:
 - `Host.Do` runs an adapter's own fetching as work that `Shutdown` waits for,
   so Gmail's `Sync` never marks an email as delivered that the Chat refused.
 - Task lists keep their `[x]` and `[ ]` on every platform.
+- A list item without content keeps its number or bullet, so that an answer such
+  as "42.", which Markdown reads as an empty list, is not lost. The plain text
+  of a numbered list keeps the numbers when they are all it has.
 - URLs found in plain text (X, Twitch) leave out the punctuation that follows
   them and keep balanced parentheses.
 - Cards take `Checkboxes` and `MultiSelect` in `Actions`, and Slack draws a
