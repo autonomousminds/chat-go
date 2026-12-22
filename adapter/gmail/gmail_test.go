@@ -21,6 +21,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/jwt"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
@@ -570,6 +571,69 @@ func TestStreamSendsOnce(t *testing.T) {
 	}
 }
 
+// Mail in the trash or spam folder stays in Gmail's thread, and so does an
+// unsent draft.
+func TestHiddenMail(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "Subject: plan", "", "hi")
+	b.api.addEmail("m2", "t1", []string{"SPAM"}, "Message-ID: <m2@example.com>", "From: spammer@example.org", "Subject: plan", "", "buy")
+	b.api.addEmail("m3", "t1", []string{"TRASH"}, "Message-ID: <m3@example.com>", "From: gone@example.com", "Subject: plan", "", "deleted")
+	b.api.addEmail("m4", "t1", []string{"DRAFT"}, "Message-ID: <m4@example.com>", "From: agent@example.com", "Subject: plan", "", "not sent")
+	th := b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"})
+	page, err := b.adapter.FetchMessages(t.Context(), th, chat.FetchOptions{Limit: 1})
+	if err != nil || texts(page) != "hi" || page.NextCursor != "" {
+		t.Errorf("history %+v, %v", page, err)
+	}
+	// A cursor whose message was deleted meanwhile still marks its place.
+	page, err = b.adapter.FetchMessages(t.Context(), th, chat.FetchOptions{Cursor: b.adapter.encodeMessageID("m3")})
+	if err != nil || texts(page) != "hi" {
+		t.Errorf("before a deleted cursor %+v, %v", page, err)
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), th, chat.Text("update")); err != nil {
+		t.Fatal(err)
+	}
+	if to := addresses(b.api.sent()[0].Email.To); !slices.Equal(to, []string{"ann@example.com"}) {
+		t.Errorf("the update went to %v", to)
+	}
+}
+
+// A reply to the bot's own email goes to the person that email went to.
+func TestReplyToOwnEmail(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.addEmail("m1", "t1", []string{"SENT"}, "Message-ID: <m1@example.com>", "From: agent@example.com", "Reply-To: agent@example.com", "To: ann@example.com", "Subject: plan", "", "ours")
+	if _, err := b.adapter.Reply(t.Context(), b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"}), b.adapter.encodeMessageID("m1"), chat.Text("one more thing")); err != nil {
+		t.Fatal(err)
+	}
+	if to := addresses(b.api.sent()[0].Email.To); !slices.Equal(to, []string{"ann@example.com"}) {
+		t.Errorf("the reply went to %v", to)
+	}
+}
+
+func TestEmojiPlaceholders(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "", "hi")
+	th := b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"})
+	const text = "Hi {{emoji:wave}}"
+	for _, m := range []chat.PostableMessage{
+		chat.Text(text), chat.Markdown(text), chat.CardMessage(&card.Card{Children: []card.Child{card.Text{Content: text}}}),
+		{Card: &card.Card{Title: "x"}, FallbackText: text},
+	} {
+		if _, err := b.adapter.PostMessage(t.Context(), th, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.adapter.Stream(t.Context(), th, func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk("Hi {{emoji:"), nil) && yield(chat.TextChunk("wave}}"), nil)
+	}, chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for i, s := range b.api.sent() {
+		if got := strings.TrimSpace(s.Email.Text); got != "Hi 👋" {
+			t.Errorf("email %d: %q", i, got)
+		}
+	}
+}
+
 func TestHistoryPages(t *testing.T) {
 	b := newTestBot(t, nil)
 	for i := 1; i <= 5; i++ {
@@ -906,6 +970,7 @@ func readAll(t *testing.T, att chat.Attachment) string {
 
 // fakeGmail is the Gmail API for the mailbox agent@example.com.
 type fakeGmail struct {
+	t   *testing.T
 	srv *httptest.Server
 
 	mu            sync.Mutex
@@ -928,7 +993,7 @@ type sentEmail struct {
 }
 
 func newFakeGmail(t *testing.T) *fakeGmail {
-	f := &fakeGmail{messages: map[string]*Message{}, threads: map[string][]string{}, bodies: map[string][]string{},
+	f := &fakeGmail{t: t, messages: map[string]*Message{}, threads: map[string][]string{}, bodies: map[string][]string{},
 		profile: Profile{EmailAddress: "agent@example.com", HistoryID: "1"}, watch: Watch{HistoryID: "1", Expiration: "1"}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
@@ -1003,8 +1068,13 @@ func (f *fakeGmail) serve(w http.ResponseWriter, r *http.Request) {
 		threadID := req.ThreadID
 		if threadID == "" {
 			threadID = "new-thread"
+		} else {
+			f.checkThreading(threadID, e)
 		}
-		reply(Reference{ID: fmt.Sprintf("sent%d", len(f.sends)), ThreadID: threadID})
+		sent := &Message{Reference: Reference{ID: fmt.Sprintf("sent%d", len(f.sends)), ThreadID: threadID, LabelIDs: []string{"SENT"}}, Raw: req.Raw}
+		f.messages[sent.ID] = sent
+		f.threads[threadID] = append(f.threads[threadID], sent.ID)
+		reply(sent.Reference)
 	case strings.HasPrefix(path, "messages/") && r.Method == http.MethodGet:
 		m, ok := f.messages[strings.TrimPrefix(path, "messages/")]
 		if !ok {
@@ -1025,12 +1095,28 @@ func (f *fakeGmail) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		th := Thread{ID: id}
 		for _, m := range ids {
-			th.Messages = append(th.Messages, Reference{ID: m, ThreadID: id})
+			r := Reference{ID: m, ThreadID: id}
+			if fields := q.Get("fields"); fields == "" || strings.Contains(fields, "labelIds") {
+				r.LabelIDs = f.messages[m].LabelIDs
+			}
+			th.Messages = append(th.Messages, r)
 		}
 		reply(th)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// checkThreading fails the test for a reply that Gmail would not put in the
+// thread: its subject and references must be those of an email there.
+func (f *fakeGmail) checkThreading(threadID string, e *Email) {
+	for _, id := range f.threads[threadID] {
+		in, err := ParseMessage(f.messages[id])
+		if err == nil && in.MessageID != "" && strings.Contains(e.References, in.MessageID) && in.Subject == e.Subject {
+			return
+		}
+	}
+	f.t.Errorf("an email %q with references %q does not belong in thread %s", e.Subject, e.References, threadID)
 }
 
 func (f *fakeGmail) calls() []string {

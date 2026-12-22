@@ -49,9 +49,21 @@ func TestForwardPagesOfAThreadHaveItsParentOnce(t *testing.T) {
 }
 
 func TestChannelHistoryPages(t *testing.T) {
-	for _, dir := range []chat.FetchDirection{chat.Backward, chat.Forward} {
+	newest := func(v url.Values) any {
+		if !v.Has("latest") {
+			v.Set("latest", "99")
+		}
+		return history(5, 0)(v)
+	}
+	for _, tt := range []struct {
+		dir   chat.FetchDirection
+		slack func(url.Values) any
+	}{
+		{chat.Backward, newest}, {chat.Forward, newest}, {chat.Forward, history(5, 0)},
+	} {
+		dir := tt.dir
 		b := newTestBot(t, Config{})
-		b.api.respond("conversations.history", history(5, 0))
+		b.api.respond("conversations.history", tt.slack)
 		got := fetchAll(t, func(cursor string) (*chat.MessagePage, error) {
 			return b.adapter.FetchChannelMessages(t.Context(), "slack:C1", chat.FetchOptions{Cursor: cursor, Limit: 2, Direction: dir})
 		})
@@ -126,6 +138,14 @@ func TestHistoryGoesOnWhenSlackSendsOnlyACursor(t *testing.T) {
 	}
 }
 
+func TestFetchMessageThatIsGone(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("conversations.replies", func(url.Values) any { return slackError("thread_not_found") })
+	if m, err := b.adapter.FetchMessage(t.Context(), "slack:C1:1.1", "1.1"); m != nil || err != nil {
+		t.Errorf("got %+v, %v; want nothing", m, err)
+	}
+}
+
 // fetchAll follows a fetch's cursors to the end and returns the IDs of the
 // messages.
 func fetchAll(t *testing.T, fetch func(cursor string) (*chat.MessagePage, error)) []string {
@@ -149,9 +169,9 @@ func fetchAll(t *testing.T, fetch func(cursor string) (*chat.MessagePage, error)
 }
 
 // history answers conversations.history for a channel of n messages with
-// timestamps from 11, each with replies replies. As Slack does, it returns
-// the newest messages of the range, newest first, or with only oldest the
-// ones closest to it.
+// timestamps from 11, each with replies replies. It returns the newest messages
+// of the range, newest first, or with only oldest the ones closest to it, as
+// Slack once documented; see historyAfter.
 func history(n, replies int) func(url.Values) any {
 	return func(v url.Values) any {
 		var all []any

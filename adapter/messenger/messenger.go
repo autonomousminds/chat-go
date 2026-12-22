@@ -35,6 +35,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -206,11 +207,9 @@ func (a *Adapter) ChannelID(threadID string) (string, error) {
 // IsDM reports true: every Messenger conversation is direct.
 func (a *Adapter) IsDM(string) bool { return true }
 
-// RenderMarkdown renders Markdown as Markdown text: Messenger shows text as
-// it is sent.
-func (a *Adapter) RenderMarkdown(root *markdown.Root) string {
-	return strings.TrimSpace(markdown.String(root))
-}
+// RenderMarkdown renders Markdown as Markdown text, without escapes and with
+// tables as monospace blocks: Messenger shows text as it is sent.
+func (a *Adapter) RenderMarkdown(root *markdown.Root) string { return plaintext.Markdown(root) }
 
 // OpenDM returns the thread ID of the conversation with the person whose
 // Page-scoped ID is userID. Messenger delivers messages only within 24

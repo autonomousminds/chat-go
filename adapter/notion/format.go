@@ -3,6 +3,8 @@ package notion
 import (
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/autonomousminds/chat-go/internal/utf16"
 )
@@ -30,8 +32,8 @@ var (
 // flattenMarkdown reduces Markdown to the inline Markdown Notion comments
 // take: headings become bold, quote and list markers and
 // thematic breaks are dropped, and table rows become their cells joined by
-// " — ". A short one-line code block becomes inline code; any other is left as
-// its lines, as indented code is.
+// " — ". A short one-line code block becomes inline code; any other becomes its
+// lines, as indented code does, escaped so that Notion shows them as they are.
 func flattenMarkdown(md string) string {
 	var out []string
 	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
@@ -41,7 +43,7 @@ func flattenMarkdown(md string) string {
 	for i := 0; i < len(lines); i++ {
 		blank := strings.TrimSpace(lines[i]) == ""
 		if !inList && codeCanStart && !blank && indentedCode.MatchString(lines[i]) {
-			out = append(out, lines[i])
+			out = append(out, escapeCode(lines[i]))
 			continue
 		}
 		codeCanStart = blank
@@ -118,8 +120,43 @@ func codeBlock(lines []string, prefix, fence string) (code string, read int) {
 	if !strings.ContainsAny(code, "\n`") && utf16.Len(code) < 200 && strings.TrimSpace(code) != "" {
 		return "`" + strings.TrimSpace(code) + "`", read
 	}
-	return code, read
+	return escapeCode(code), read
 }
+
+// escapeCode escapes the characters of code that Notion's inline Markdown
+// would read as formatting, a link, an equation or a tag.
+func escapeCode(code string) string { return codeEscaper.Replace(code) }
+
+var codeEscaper = strings.NewReplacer(`\`, `\\`, "*", `\*`, "~", `\~`, "`", "\\`", "$", `\$`, "[", `\[`, "]", `\]`, "<", `\<`)
+
+// escapeDollars escapes the dollar signs of inline Markdown that do not
+// enclose an equation, so that "$5 to $10" stays two prices. An equation
+// has no space inside its dollar signs, does not end in "(" or "{",
+// and has no letter or digit after it.
+func escapeDollars(md string) string {
+	var b strings.Builder
+	for {
+		loc := dollars.FindStringIndex(md)
+		if loc == nil {
+			return b.String() + md
+		}
+		b.WriteString(md[:loc[0]])
+		match, rest := md[loc[0]:loc[1]], md[loc[1]:]
+		next, _ := utf8.DecodeRuneInString(rest)
+		if match == "$" || match[0] == '$' && (unicode.IsLetter(next) || unicode.IsDigit(next)) {
+			b.WriteString(`\$`)
+			md = md[loc[0]+1:]
+			continue
+		}
+		b.WriteString(match)
+		md = rest
+	}
+}
+
+// dollars matches an equation or a lone dollar sign, and what a dollar sign
+// needs no escape in: another escape, inline code and URLs.
+var dollars = regexp.MustCompile("\\\\.|`+[^`]*`+|\\]\\([^)\\s]*\\)|https?://[^\\s)]+" +
+	`|\$\$(?:\\.|[^$\\\n])+\$\$|\$(?:\\.|[^\s$\\])(?:(?:\\.|[^$\\\n])*(?:\\.|[^\s$\\({]))?\$|\$`)
 
 var paragraphBreak = regexp.MustCompile(`\n{2,}`)
 

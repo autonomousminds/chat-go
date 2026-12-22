@@ -136,8 +136,9 @@ type Adapter struct {
 	oidcKeys *jwt.KeySet
 	chatKeys *jwt.KeySet
 
-	users *userCache
-	subs  subscriptionGroup
+	users  *userCache
+	subs   subscriptionGroup
+	spaces spaceKinds
 
 	mu       sync.RWMutex
 	host     chat.Host

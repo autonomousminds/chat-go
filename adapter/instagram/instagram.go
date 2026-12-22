@@ -96,7 +96,6 @@ type Adapter struct {
 
 	mu       sync.RWMutex
 	host     chat.Host
-	botID    string
 	userName string
 
 	profiles meta.Cache[Profile] // by user ID
@@ -134,7 +133,6 @@ func New(cfg Config) *Adapter {
 		cfg:      cfg,
 		graph:    &graph.Client{Adapter: "instagram", BaseURL: apiURL + "/" + version, Token: cfg.AccessToken, HTTP: httpClient},
 		emoji:    emoji,
-		botID:    cfg.AccountID,
 		userName: cfg.UserName,
 	}
 }
@@ -150,11 +148,7 @@ func (a *Adapter) UserName() string {
 }
 
 // BotUserID returns the account's ID, which stands for the bot.
-func (a *Adapter) BotUserID() string {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.botID
-}
+func (a *Adapter) BotUserID() string { return a.cfg.AccountID }
 
 // Traits reports that an Instagram conversation is one channel, handled
 // one message at a time, whose history the Chat must record.
@@ -178,23 +172,18 @@ func (a *Adapter) Initialize(ctx context.Context, host chat.Host) error {
 	if !validID(a.cfg.AccountID) {
 		return fmt.Errorf("instagram: Config.AccountID %q is not an ID", a.cfg.AccountID)
 	}
-	var account *Profile
-	if a.cfg.UserName == "" {
-		p, err := a.fetchProfile(ctx, a.cfg.AccountID)
+	userName := a.cfg.UserName
+	if userName == "" {
+		account, err := a.fetchProfile(ctx, a.cfg.AccountID, "name,username")
 		if err != nil {
 			return fmt.Errorf("instagram: learning the account's username: %w", err)
 		}
-		account = p
+		userName = account.DisplayName()
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.host = host
-	if account != nil {
-		if account.ID != "" {
-			a.botID = account.ID
-		}
-		a.userName = account.DisplayName()
-	}
+	a.userName = userName
 	return nil
 }
 
@@ -285,7 +274,7 @@ func (a *Adapter) Profile(ctx context.Context, userID string) (*Profile, error) 
 	if !validID(userID) {
 		return nil, fmt.Errorf("instagram: invalid user ID %q: %w", userID, chat.ErrInvalidThreadID)
 	}
-	p, err := a.fetchProfile(ctx, userID)
+	p, err := a.fetchProfile(ctx, userID, "name,username,profile_pic")
 	if unreadable(err) {
 		return &Profile{ID: userID}, nil
 	}
@@ -296,16 +285,20 @@ func (a *Adapter) Profile(ctx context.Context, userID string) (*Profile, error) 
 	return p, nil
 }
 
-func (a *Adapter) fetchProfile(ctx context.Context, id string) (*Profile, error) {
-	p := &Profile{}
-	path := "/" + id + "?" + url.Values{"fields": {"id,name,username,profile_picture_url"}}.Encode()
-	if err := a.graph.Do(ctx, "get profile", http.MethodGet, path, nil, "", p); err != nil {
+// fetchProfile reads the given fields of the account or person id.
+//
+// See https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/messaging-api/user-profile
+func (a *Adapter) fetchProfile(ctx context.Context, id, fields string) (*Profile, error) {
+	var res struct {
+		Name       string `json:"name"`
+		Username   string `json:"username"`
+		ProfilePic string `json:"profile_pic"`
+	}
+	path := "/" + id + "?" + url.Values{"fields": {fields}}.Encode()
+	if err := a.graph.Do(ctx, "get profile", http.MethodGet, path, nil, "", &res); err != nil {
 		return nil, err
 	}
-	if p.ID == "" {
-		p.ID = id
-	}
-	return p, nil
+	return &Profile{ID: id, Name: res.Name, Username: res.Username, ProfilePictureURL: res.ProfilePic}, nil
 }
 
 // ThreadID identifies an Instagram conversation: the professional account

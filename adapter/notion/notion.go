@@ -259,9 +259,10 @@ func (a *Adapter) ChannelID(threadID string) (string, error) {
 // IsDM implements chat.DMChecker: Notion has no direct messages.
 func (a *Adapter) IsDM(string) bool { return false }
 
-// RenderMarkdown implements chat.Adapter: comments take inline Markdown.
+// RenderMarkdown implements chat.Adapter: comments take inline Markdown,
+// with equations between dollar signs, as in "$x^2$".
 func (a *Adapter) RenderMarkdown(root *markdown.Root) string {
-	return flattenMarkdown(strings.TrimSpace(markdown.String(root)))
+	return escapeDollars(flattenMarkdown(strings.TrimSpace(markdown.String(root))))
 }
 
 // StartTyping implements chat.Adapter. Notion has no typing indicator.

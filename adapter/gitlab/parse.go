@@ -1,8 +1,10 @@
 package gitlab
 
 import (
+	"cmp"
 	"regexp"
 	"strconv"
+	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/mdcard"
@@ -29,7 +31,7 @@ func (a *Adapter) message(raw *RawMessage, id string) *chat.Message {
 		// turns a comment into a thread, and the API has no edit time, so
 		// edits cannot be told.
 		Metadata:       chat.MessageMetadata{DateSent: raw.Note.CreatedAt.Time},
-		IsMention:      mdcard.MentionsGitLabUser(formatted, a.UserName()),
+		IsMention:      mdcard.MentionsUser(formatted, a.UserName()),
 		MentionChecked: true,
 	}
 }
@@ -71,16 +73,35 @@ var emojiOfAward = func() map[string]chat.Emoji {
 }()
 
 // awardName is GitLab's name for e. A name the resolver does not know is
-// read as a Slack alias first, such as "+1".
+// read as a character, such as "👍", or else a Slack alias, such as "+1".
 func (a *Adapter) awardName(e chat.Emoji) string {
-	if a.emoji.Unicode(e) == string(e) {
-		e = a.emoji.FromSlack(string(e))
+	if character := string(e); a.emoji.Unicode(e) == character && a.emoji.Slack(e) == character {
+		e = a.emoji.FromUnicode(character)
+		name, ok := awardOfCharacter[strings.TrimSuffix(character, "\uFE0F")]
+		switch unknown := string(e) == character; {
+		case ok && (unknown || e == wellKnown.FromUnicode(character) && a.emoji.Slack(e) == wellKnown.Slack(e)):
+			// Config.Emoji has not given the character another meaning.
+			return name
+		case unknown:
+			e = a.emoji.FromSlack(character)
+		}
 	}
 	if name, ok := awardNames[e]; ok {
 		return name
 	}
-	return a.emoji.Slack(e)
+	// Config.Emoji holds Slack's names, such as "+1".
+	name := a.emoji.Slack(e)
+	return cmp.Or(awardNames[wellKnown.FromSlack(name)], name)
 }
+
+// awardOfCharacter is GitLab's name of the characters whose well-known emoji
+// is awarded as another character: 🥳 and 🎉 are both "party".
+var awardOfCharacter = map[string]string{
+	"👆": "point_up_2", "😊": "blush", "😂": "joy", "🥳": "partying_face", "📅": "date",
+	"⏳": "hourglass_flowing_sand", "📢": "loudspeaker", "✔": "heavy_check_mark", "✖": "heavy_multiplication_x",
+}
+
+var wellKnown = chat.NewEmojiResolver(nil)
 
 // skinTone ends the award name of an emoji with a skin tone.
 var skinTone = regexp.MustCompile(`_tone[1-5]$`)

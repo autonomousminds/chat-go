@@ -74,7 +74,7 @@ type Comment struct {
 const commentFields = `fragment CommentFields on Comment {
   id body createdAt updatedAt editedAt url
   issue { id } parent { id }
-  user { id name displayName email avatarUrl }
+  user { id name displayName email avatarUrl app }
   botActor { id name userDisplayName avatarUrl }
   externalUser { id name displayName email avatarUrl }
 }`
@@ -90,10 +90,12 @@ type User struct {
 	DisplayName string `json:"displayName"`
 	Email       string `json:"email"`
 	AvatarURL   string `json:"avatarUrl"`
+	// App is whether the user is an app, such as an agent.
+	App bool `json:"app"`
 }
 
 // userFields selects a User.
-const userFields = `fragment UserFields on User { id name displayName email avatarUrl }`
+const userFields = `fragment UserFields on User { id name displayName email avatarUrl app }`
 
 // BotActor is the app or integration that wrote a comment without a user.
 type BotActor struct {
@@ -290,5 +292,8 @@ type reactionEvent struct {
 		CommentID string       `json:"commentId"`
 		UserID    string       `json:"userId"`
 		User      *webhookUser `json:"user"`
+		// ExternalUserID is set in place of UserID when the reaction came
+		// from an integration such as Slack.
+		ExternalUserID string `json:"externalUserId"`
 	} `json:"data"`
 }

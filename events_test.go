@@ -181,12 +181,16 @@ func TestModals(t *testing.T) {
 		t.Errorf("response = %q, want the second handler's", got)
 	}
 	submit(id, "")
-	host.ProcessSlashCommand(ctx, chat.SlashCommandEvent{Adapter: a, ChannelID: "test:C2", Command: "/edit", TriggerID: "tr"})
 	closing := press()
+	// This opens its modal in the background, so no press may follow.
+	host.ProcessSlashCommand(ctx, chat.SlashCommandEvent{Adapter: a, ChannelID: "test:C2", Command: "/edit", TriggerID: "tr"})
 	host.ProcessModalClose(ctx, chat.ModalCloseEvent{Adapter: a, CallbackID: "form", ContextID: closing})
 	if _, err := host.ProcessModalSubmit(ctx, chat.ModalSubmitEvent{Adapter: a, CallbackID: "broken"}); !errors.Is(err, errStop) {
 		t.Errorf("failing submit handler: error = %v", err)
 	}
+	// It opens its modal in the background, so nothing reads a.modals until the
+	// bot has shut down.
+	host.ProcessSlashCommand(ctx, chat.SlashCommandEvent{Adapter: a, ChannelID: "test:C2", Command: "/edit", TriggerID: "tr"})
 	shutdown(t, bot)
 	if want := []string{"test:C1:T1 fetched", "test:C1:T1 fetched", "nowhere"}; !slices.Equal(submits, want) {
 		t.Errorf("submitted from %q, want %q", submits, want)

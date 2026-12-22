@@ -116,6 +116,7 @@ type Adapter struct {
 	client  *Client
 	keys    jwt.KeySource
 	now     func() time.Time
+	emoji   *chat.EmojiResolver
 
 	mu   sync.RWMutex
 	host chat.Host
@@ -152,6 +153,7 @@ func New(cfg Config) *Adapter {
 		client:  &Client{Mailbox: cfg.Mailbox, Token: token, HTTP: httpClient, BaseURL: cfg.APIURL},
 		keys:    &jwt.KeySet{URL: googleOIDCKeysURL, Format: jwt.JWKS, Adapter: "gmail", HTTP: httpClient, MaxAge: time.Hour},
 		now:     time.Now,
+		emoji:   chat.NewEmojiResolver(nil),
 	}
 }
 
@@ -281,17 +283,21 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	if err != nil {
 		return nil, err
 	}
+	var cursor string
+	if opts.Cursor != "" {
+		if cursor, err = a.decodeMessageID(opts.Cursor); err != nil {
+			return nil, err
+		}
+	}
+	// The cursor's message stays, even in the trash: it only marks a place.
+	refs := slices.DeleteFunc(th.Messages, func(r Reference) bool { return r.ID != cursor && r.hasLabel(hiddenLabels) })
 	forward := opts.Direction == chat.Forward
-	pos := len(th.Messages)
+	pos := len(refs)
 	if forward {
 		pos = 0
 	}
-	if opts.Cursor != "" {
-		cursor, err := a.decodeMessageID(opts.Cursor)
-		if err != nil {
-			return nil, err
-		}
-		i := indexOf(th.Messages, cursor)
+	if cursor != "" {
+		i := indexOf(refs, cursor)
 		if i < 0 {
 			return nil, errors.New("gmail: the cursor's message is no longer in the thread; restart paging")
 		}
@@ -302,10 +308,10 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	}
 	start, end := max(0, pos-limit), pos
 	if forward {
-		start, end = pos, min(len(th.Messages), pos+limit)
+		start, end = pos, min(len(refs), pos+limit)
 	}
 	page := &chat.MessagePage{}
-	for _, ref := range th.Messages[start:end] {
+	for _, ref := range refs[start:end] {
 		m, err := a.loadMessage(ctx, ref.ID)
 		if err != nil {
 			return nil, err
@@ -314,7 +320,7 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	}
 	more := start > 0
 	if forward {
-		more = end < len(th.Messages)
+		more = end < len(refs)
 	}
 	if more && len(page.Messages) > 0 {
 		anchor := page.Messages[0]

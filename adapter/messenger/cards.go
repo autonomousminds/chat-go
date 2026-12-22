@@ -52,10 +52,11 @@ type TemplateButton struct {
 // CardToTemplate renders c as a Messenger template, or reports false when
 // a template cannot show it: a card with a table, chart, select or text
 // input, or without a button. A card with buttons and a title or image
-// becomes a generic template; one with buttons and only body text becomes
-// a button template. Only the first three buttons are kept, and titles and
-// texts are cut to Messenger's limits; PostMessage sends the card's text
-// first when that would lose some.
+// becomes a generic template; any other with buttons becomes a button
+// template. Only the first three buttons are kept, and titles and texts are
+// cut to Messenger's limits; PostMessage sends the card's text first when that
+// would lose some. A link button that is not to a web page is not a button but
+// text, since Messenger refuses it.
 func CardToTemplate(c *card.Card) (*Template, bool) {
 	if unsupported(c.Children) {
 		return nil, false
@@ -84,11 +85,13 @@ func CardToTemplate(c *card.Card) (*Template, bool) {
 			Buttons:  buttons,
 		}}}, true
 	}
-	if body == "" {
-		return nil, false
-	}
-	return &Template{TemplateType: "button", Text: utf16.Truncate(body, maxButtonTemplateText), Buttons: buttons}, true
+	text := cmp.Or(joinNonEmpty(c.Subtitle, body), emptyCardText)
+	return &Template{TemplateType: "button", Text: utf16.Truncate(text, maxButtonTemplateText), Buttons: buttons}, true
 }
+
+// emptyCardText is the text of a card with buttons and no text: a button
+// template requires one.
+const emptyCardText = "Choose an option"
 
 // CardToText renders c as plain text, for a card no template can show:
 // title, subtitle, image URL, then each element, separated by blank lines.
@@ -224,6 +227,9 @@ func overflowText(c *card.Card, tmpl *Template) string {
 		shown = append(shown, b.URL)
 	}
 	texts := []string{c.Title, c.Subtitle, bodyText(c.Children)}
+	if tmpl.Text != "" {
+		texts = []string{joinNonEmpty(c.Subtitle, bodyText(c.Children))}
+	}
 	texts = append(texts, imageLines(c.Children)...)
 	for _, a := range allActions(c.Children) {
 		if l, ok := a.(card.LinkButton); ok && !slices.Contains(shown, l.URL) {
@@ -274,6 +280,9 @@ func templateButtons(actions card.Actions) []TemplateButton {
 			}
 			buttons = append(buttons, TemplateButton{Type: "postback", Title: utf16.Truncate(b.Label, maxButtonTitle), Payload: callback.Encode(b.ID, b.Value)})
 		case card.LinkButton:
+			if !meta.IsWebURL(b.URL) {
+				continue
+			}
 			buttons = append(buttons, TemplateButton{Type: "web_url", Title: utf16.Truncate(b.Label, maxButtonTitle), URL: b.URL})
 		}
 	}
@@ -313,4 +322,9 @@ func plainText(child card.Child) string {
 		return c.Label + ": " + c.URL
 	}
 	return ""
+}
+
+// joinNonEmpty puts each part that is not empty on a line of its own.
+func joinNonEmpty(parts ...string) string {
+	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), "\n")
 }

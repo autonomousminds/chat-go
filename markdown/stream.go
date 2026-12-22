@@ -10,8 +10,8 @@ import (
 // emphasis and code are closed, and a table is held back until its header
 // separator arrives so its first row never flashes as plain text.
 //
-// Its work is proportional to the text pushed, not to how often the text so
-// far is asked for.
+// Push and Committable take time proportional to the text pushed. Render and
+// Finish copy the whole text so far, and read its last block again.
 //
 // The zero value is ready to use. A StreamRenderer is not safe for
 // concurrent use.
@@ -24,6 +24,10 @@ type StreamRenderer struct {
 	// block is where the inline content that is still open to change starts:
 	// emphasis, code and links cannot reach back over it.
 	block int
+	// inline has read the complete lines from inlineBlock, which is block at
+	// the time.
+	inline      inlineScanner
+	inlineBlock int
 	// fence is the open code fence, if any.
 	fence openFence
 	// table is the state of the table rows that end the complete lines, and
@@ -76,8 +80,11 @@ func (r *StreamRenderer) Render() string {
 	if r.finished {
 		return text[:r.block] + closeMarkers(text[r.block:])
 	}
-	if r.table == tableHeld {
+	switch {
+	case r.table == tableHeld:
 		text = text[:r.held]
+	case r.table == noTable && strings.HasPrefix(strings.TrimLeft(text[r.line:], " \t"), "|"):
+		text = text[:r.line] // the header row is arriving
 	}
 	// Everything before block is complete, so only the rest needs healing.
 	block := min(r.block, len(text))
@@ -149,92 +156,17 @@ func (r *StreamRenderer) commit() {
 		limit = r.held
 	}
 	if r.block < limit {
-		if open := openInline(r.text.String()[r.block:limit]); open >= 0 {
+		if r.inlineBlock != r.block {
+			r.inline, r.inlineBlock = inlineScanner{}, r.block
+		}
+		r.inline.scan(r.text.String()[r.block:limit])
+		if open := r.inline.firstOpen(); open >= 0 {
 			limit = r.block + open
 		}
 	}
 	// A line that starts a new block can only release text, never take
 	// back what was sent.
 	r.committed = max(r.committed, limit)
-}
-
-// openInline returns the offset of the first emphasis, code span or link in
-// text that is not closed in it, or -1.
-func openInline(text string) int {
-	type opener struct {
-		char byte
-		at   int
-	}
-	var stack []opener
-	for i := 0; i < len(text); {
-		switch c := text[i]; c {
-		case '\\':
-			i += 2
-		case '`':
-			run := leadingRun(text[i:])
-			end := codeSpanEnd(text[i+len(run):], run)
-			if end < 0 {
-				if len(stack) > 0 {
-					return stack[0].at
-				}
-				return i
-			}
-			i += len(run) + end
-		case '*', '_', '~':
-			run := leadingRun(text[i:])
-			end := i + len(run)
-			before := i > 0 && !isSpace(text[i-1])
-			after := end < len(text) && !isSpace(text[end])
-			if c == '_' && before && after && isWordRune(rune(text[i-1])) && isWordRune(rune(text[end])) || c == '~' && len(run) < 2 {
-				i = end // snake_case, or "~5 minutes"
-				continue
-			}
-			// Each marker closes the innermost one like it, and what is left
-			// opens. Anything opened in between was literal.
-			left := len(run)
-			for before && left > 0 {
-				j := len(stack) - 1
-				for j >= 0 && stack[j].char != c && stack[j].char != '[' {
-					j--
-				}
-				if j < 0 || stack[j].char != c {
-					break
-				}
-				stack = stack[:j]
-				left--
-			}
-			for ; after && left > 0; left-- {
-				stack = append(stack, opener{c, end - left})
-			}
-			i = end
-		case '[':
-			stack = append(stack, opener{c, i})
-			i++
-		case ']':
-			j := len(stack) - 1
-			for j >= 0 && stack[j].char != '[' {
-				j--
-			}
-			i++
-			if j < 0 {
-				continue
-			}
-			if i < len(text) && text[i] == '(' {
-				n := strings.IndexAny(text[i:], ")\n")
-				if n < 0 || text[i+n] == '\n' {
-					return stack[0].at // the URL is still arriving
-				}
-				i += n + 1
-			}
-			stack = stack[:j]
-		default:
-			i++
-		}
-	}
-	if len(stack) > 0 {
-		return stack[0].at
-	}
-	return -1
 }
 
 // codeSpanEnd returns the offset in text just past the backtick run that

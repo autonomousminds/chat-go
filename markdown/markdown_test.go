@@ -2,6 +2,7 @@ package markdown_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/autonomousminds/chat-go/markdown"
@@ -164,6 +165,9 @@ func TestHeal(t *testing.T) {
 		{"**bold *both", "**bold *both***"},
 		{"see [the docs](https://exa", "see the docs"},
 		{"see [the do", "see the do"},
+		{"see [the docs]", "see the docs"},
+		{"see [the docs] ", "see [the docs] "},
+		{"see ![a cat]", "see "},
 		{"```go\nfmt.", "```go\nfmt.\n```"},
 		{"snake_case is fine", "snake_case is fine"},
 		{"* a list item", "* a list item"},
@@ -223,6 +227,39 @@ func TestHeal(t *testing.T) {
 		{"Intro:\n- ", "Intro:\n-\u200b"},
 		{"Intro:\n- a", "Intro:\n- a"},
 		{"- a\n-", "- a\n-"},
+		{"1. *a*\n   -", "1. *a*\n   -\u200b"},
+		{"1. a\n   - [", "1. a\n   - \u200b"},
+		{"a [^1]", "a [^1]"},
+		{"- [x]", "- [x]"},
+		{"see [a](b \"c\n-", "see a"},
+		{"x\nsee *[a](b \"c\n-", "x\nsee *a*"},
+		{"*see [a*](b) c", "*see [a*](b) c*"},
+		{"**[**a**](b)", "**[**a**](b)**"},
+		{"1. a\n   - [ ]", "1. a\n   - \u200b"},
+		{"1. a\n   - b\n   -", "1. a\n   - b\n   -"},
+		{"a *b\n-", "a *b*\n-\u200b"},
+
+		// Asterisks, underscores and tildes in an address or an HTML tag.
+		{"https://a.b/?q=*c and", "https://a.b/?q=*c and"},
+		{"**https://a.b/_c", "**https://a.b/_c**"},
+		{"**https://a.b/c** and", "**https://a.b/c** and"},
+		{"<https://a.b/ *c> and", "<https://a.b/ *c> and*"},
+		{"<https://a.b/*c> and", "<https://a.b/*c> and"},
+		{`<a title=" *b"> and`, `<a title=" *b"> and`},
+
+		// What a closing marker would not work after.
+		{"*a **", "*a*"},
+		{"**a *", "**a**"},
+		{"**a `", "**a**"},
+		{"**a \\", "**a**"},
+		{"**a \\\\", "**a \\\\**"},
+		{"~~a ~~b", "~~a ~~b~~"},
+
+		// Emphasis inside a link does not reach out of it.
+		{"[a *b](https://c.d) e", "[a *b](https://c.d) e"},
+		{"*a [b](https://c.d) e", "*a [b](https://c.d) e*"},
+		{"see [a](<https://b.c/d e", "see a"},
+		{"[a](<https://b.c/d e>) *f", "[a](<https://b.c/d e>) *f*"},
 	}
 	for _, tt := range tests {
 		if got := markdown.Heal(tt.in); got != tt.want {
@@ -233,9 +270,11 @@ func TestHeal(t *testing.T) {
 
 func TestStreamRendererHoldsBackTables(t *testing.T) {
 	var r markdown.StreamRenderer
-	r.Push("Intro\n\n| a | b |\n")
-	if got := r.Render(); got != "Intro\n\n" {
-		t.Errorf("table header shown before its separator: %q", got)
+	for _, chunk := range []string{"Intro\n\n| a", " | b |", "\n"} {
+		r.Push(chunk)
+		if got := r.Render(); got != "Intro\n\n" {
+			t.Errorf("table header shown before its separator: %q", got)
+		}
 	}
 	r.Push("|---|---|\n| 1 | 2 |\n")
 	if got := r.Render(); got != "Intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n" {
@@ -244,6 +283,56 @@ func TestStreamRendererHoldsBackTables(t *testing.T) {
 	r.Push("Partial **li")
 	if got := r.Finish(); got != "Intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\nPartial **li**" {
 		t.Errorf("Finish = %q", got)
+	}
+}
+
+// A reader of a reply that is still being written sees the beginning of what
+// the whole reply shows, and no markup.
+func TestRenderShowsABeginningOfTheReply(t *testing.T) {
+	const reply = `# Plan for **Q3**
+
+Costs rose *5%*, see [the report](<https://x.co/a b>) or
+https://x.co/search?q=*cost&page=_next_ for ` + "`a * b`" + `, and ***all*** of ~~it~~ that.
+
+1. **Collect** the _data_
+   - from [Drive](https://x.co/go_(game))
+   - from <https://x.co/_z_>
+2. **Check it: ` + "`SELECT *`" + ` works**
+
+| Name | Cost |
+|------|------|
+| *A*  | 5    |
+
+> **Note:** 2 * 3 is 6
+`
+	whole := visible(reply)
+	var r markdown.StreamRenderer
+	for i, c := range reply {
+		r.Push(string(c))
+		// A marker or a bracket at the end may still become anything.
+		shown := strings.TrimRight(visible(r.Render()), "*_~`<>[]|#-12")
+		if tag := strings.LastIndexByte(shown, '<'); tag > strings.LastIndexByte(shown, '>') {
+			shown = shown[:tag]
+		}
+		if !strings.HasPrefix(whole, shown) {
+			t.Fatalf("after %q the reader sees %q", reply[:i+1], shown)
+		}
+	}
+	if got := r.Finish(); got != reply {
+		t.Errorf("Finish = %q, want the reply unchanged", got)
+	}
+}
+
+// visible returns the characters that a reader of src sees.
+func visible(src string) string {
+	text := markdown.FromMarkdownToPlainText(src)
+	return strings.Join(strings.Fields(strings.ReplaceAll(text, "\u200b", "")), "")
+}
+
+func TestTableKeepsExcessCells(t *testing.T) {
+	tree := markdown.Parse("before\n| a |\n|---|\n| 1 | *2* | 3\n| 4 |")
+	if got, want := markdown.PlainText(tree), "before\n\na\n1\t2\t3\n4"; got != want {
+		t.Errorf("PlainText = %q, want %q", got, want)
 	}
 }
 

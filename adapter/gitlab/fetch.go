@@ -36,26 +36,23 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 }
 
 // FetchMessage implements chat.MessageFetcher. It returns nil, nil for a
-// missing or internal note.
+// missing, system or internal note, and for one that is not in the thread.
 func (a *Adapter) FetchMessage(ctx context.Context, threadID, msgID string) (*chat.Message, error) {
-	t, path, err := notePath(threadID, msgID)
+	t, _, err := notePath(threadID, msgID)
 	if err != nil {
 		if _, terr := DecodeThreadID(threadID); terr != nil {
 			return nil, terr
 		}
 		return nil, nil
 	}
-	var n Note
-	if _, err := a.request(ctx, "GET", path, nil, &n); err != nil {
-		if isNotFound(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if n.private() {
+	n, err := a.findNote(ctx, t, msgID)
+	if isNotFound(err) || err == nil && (n == nil || n.System || n.private()) {
 		return nil, nil
 	}
-	return a.ParseRaw(rawOf(n, t)), nil
+	if err != nil {
+		return nil, err
+	}
+	return a.ParseRaw(rawOf(*n, t)), nil
 }
 
 // FetchThread implements chat.Adapter, with the merge request's or issue's
@@ -152,6 +149,31 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 	}, nil
 }
 
+// findNote returns a note of a merge request, issue or discussion, or nil when a
+// discussion has no such note. GitLab does not say which discussion a note is
+// in, so a discussion's notes are searched.
+func (a *Adapter) findNote(ctx context.Context, t ThreadID, msgID string) (*Note, error) {
+	if t.DiscussionID == "" {
+		path, err := t.notePath(msgID)
+		if err != nil {
+			return nil, err
+		}
+		var n Note
+		_, err = a.request(ctx, "GET", path, nil, &n)
+		return &n, err
+	}
+	d, err := a.discussion(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	for i, n := range d.Notes {
+		if strconv.FormatInt(n.ID, 10) == msgID {
+			return &d.Notes[i], nil
+		}
+	}
+	return nil, nil
+}
+
 // notesPage returns one of GitLab's pages of a merge request's or issue's
 // comments.
 func (a *Adapter) notesPage(ctx context.Context, t ThreadID, cursor string, dir chat.FetchDirection, limit int) (*chat.MessagePage, error) {
@@ -177,8 +199,8 @@ func (a *Adapter) notesPage(ctx context.Context, t ThreadID, cursor string, dir 
 // discussionPage returns a page of a discussion's comments. GitLab returns
 // a discussion whole, so the pages are cut here.
 func (a *Adapter) discussionPage(ctx context.Context, t ThreadID, opts chat.FetchOptions, limit int) (*chat.MessagePage, error) {
-	var d Discussion
-	if _, err := a.request(ctx, "GET", t.path()+"/discussions/"+url.PathEscape(t.DiscussionID), nil, &d); err != nil {
+	d, err := a.discussion(ctx, t)
+	if err != nil {
 		return nil, err
 	}
 	all := a.publicMessages(d.Notes, t)
@@ -198,6 +220,13 @@ func (a *Adapter) discussionPage(ctx context.Context, t ThreadID, opts chat.Fetc
 	}
 	out.Messages = all[start:end]
 	return out, nil
+}
+
+// discussion fetches a thread's discussion with all its notes.
+func (a *Adapter) discussion(ctx context.Context, t ThreadID) (*Discussion, error) {
+	var d Discussion
+	_, err := a.request(ctx, "GET", t.path()+"/discussions/"+url.PathEscape(t.DiscussionID), nil, &d)
+	return &d, err
 }
 
 // publicMessages returns the messages of notes, without system and internal

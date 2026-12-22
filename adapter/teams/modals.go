@@ -16,11 +16,16 @@ func ModalToAdaptiveCard(m *card.Modal, contextID string, emoji *chat.EmojiResol
 	if emoji == nil {
 		emoji = chat.NewEmojiResolver(nil)
 	}
+	r := &cardRenderer{emoji: emoji}
 	body := []Object{}
 	for _, child := range m.Children {
-		if o := modalChild(child, emoji); o != nil {
+		if o := r.modalChild(child); o != nil {
 			body = append(body, o)
 		}
+	}
+	data := Object{dialogContextKey: contextID, dialogCallbackKey: m.CallbackID}
+	if len(r.multiInputs) > 0 {
+		data[multiInputsKey] = r.multiInputs
 	}
 	return Object{
 		"type":    "AdaptiveCard",
@@ -31,7 +36,7 @@ func ModalToAdaptiveCard(m *card.Modal, contextID string, emoji *chat.EmojiResol
 			"type":  "Action.Submit",
 			"title": firstNonEmpty(m.SubmitLabel, "Submit"),
 			"style": "positive",
-			"data":  Object{dialogContextKey: contextID, dialogCallbackKey: m.CallbackID},
+			"data":  data,
 		}},
 	}
 }
@@ -42,19 +47,18 @@ const (
 	dialogCallbackKey = "__callbackId"
 )
 
-func modalChild(child card.ModalChild, emoji *chat.EmojiResolver) Object {
-	text := func(s string) string { return unicodeEmoji(s, emoji) }
+func (r *cardRenderer) modalChild(child card.ModalChild) Object {
 	switch c := child.(type) {
 	case card.TextInput:
-		return textInput(c, emoji)
+		return textInput(c, r.emoji)
 	case card.DateInput:
-		o := Object{"type": "Input.Date", "id": c.ID, "label": text(c.Label), "isRequired": !c.Optional}
+		o := Object{"type": "Input.Date", "id": c.ID, "label": r.text(c.Label), "isRequired": !c.Optional}
 		setIf(o, "placeholder", c.Placeholder)
 		setIf(o, "value", c.InitialValue)
 		return o
 	case card.NumberInput:
 		// Input.Number always takes decimals; only Slack enforces Decimal.
-		o := Object{"type": "Input.Number", "id": c.ID, "label": text(c.Label), "isRequired": !c.Optional}
+		o := Object{"type": "Input.Number", "id": c.ID, "label": r.text(c.Label), "isRequired": !c.Optional}
 		setIf(o, "placeholder", c.Placeholder)
 		if c.InitialValue != nil {
 			o["value"] = *c.InitialValue
@@ -67,34 +71,36 @@ func modalChild(child card.ModalChild, emoji *chat.EmojiResolver) Object {
 		}
 		return o
 	case card.Select:
-		r := cardRenderer{emoji: emoji}
 		return r.choiceSet(c.ID, c.Label, c.Placeholder, c.Options, c.InitialOption, c.Optional, "compact")
 	case card.RadioSelect:
-		r := cardRenderer{emoji: emoji}
 		return r.choiceSet(c.ID, c.Label, "", c.Options, c.InitialOption, c.Optional, "expanded")
+	case card.Checkboxes:
+		return r.multiChoiceSet(c.ID, c.Label, "", c.Options, c.InitialOptions, c.Optional, "expanded")
+	case card.MultiSelect:
+		return r.multiChoiceSet(c.ID, c.Label, c.Placeholder, c.Options, c.InitialOptions, c.Optional, "compact")
 	case card.ExternalSelect:
 		choices := []Object{}
 		o := Object{
 			"type":         "Input.ChoiceSet",
 			"id":           c.ID,
-			"label":        text(c.Label),
+			"label":        r.text(c.Label),
 			"style":        "filtered",
 			"isRequired":   !c.Optional,
 			"choices.data": Object{"type": "Data.Query", "dataset": c.ID},
 		}
 		if c.InitialOption != nil {
-			choices = append(choices, Object{"title": text(c.InitialOption.Label), "value": c.InitialOption.Value})
+			choices = append(choices, Object{"title": r.text(c.InitialOption.Label), "value": c.InitialOption.Value})
 			o["value"] = c.InitialOption.Value
 		}
 		o["choices"] = choices
 		setIf(o, "placeholder", c.Placeholder)
 		return o
 	case card.Text:
-		return textBlock(c, emoji)
+		return textBlock(c, r.emoji)
 	case card.Fields:
 		facts := make([]Object, len(c))
 		for i, f := range c {
-			facts[i] = Object{"title": text(f.Label), "value": text(f.Value)}
+			facts[i] = Object{"title": r.text(f.Label), "value": r.text(f.Value)}
 		}
 		return Object{"type": "FactSet", "facts": facts}
 	}
@@ -105,15 +111,19 @@ func modalChild(child card.ModalChild, emoji *chat.EmojiResolver) Object {
 type dialogSubmit struct {
 	contextID, callbackID string
 	values                map[string]string
+	multiValues           map[string][]string
 }
 
 // parseDialogSubmit reads the data of a dialog's Action.Submit.
 func parseDialogSubmit(data map[string]any) dialogSubmit {
-	s := dialogSubmit{values: map[string]string{}}
+	s := dialogSubmit{values: map[string]string{}, multiValues: cardMultiValues(data)}
 	s.contextID, _ = data[dialogContextKey].(string)
 	s.callbackID, _ = data[dialogCallbackKey].(string)
 	for k, v := range data {
-		if k == dialogContextKey || k == dialogCallbackKey || k == "msteams" {
+		if k == dialogContextKey || k == dialogCallbackKey || k == multiInputsKey || k == "msteams" {
+			continue
+		}
+		if _, multi := s.multiValues[k]; multi {
 			continue
 		}
 		if str, ok := submitValue(v); ok {
@@ -128,10 +138,10 @@ func parseDialogSubmit(data map[string]any) dialogSubmit {
 func taskModuleResponse(r chat.ModalResponse, contextID string, emoji *chat.EmojiResolver, log *slog.Logger) Object {
 	switch r.Action {
 	case chat.ModalUpdate:
-		return continueResponse(r.Modal.Title, ModalToAdaptiveCard(r.Modal, contextID, emoji))
+		return modalResponse(r.Modal, contextID, emoji)
 	case chat.ModalPush:
 		log.Warn("teams: dialogs can't be stacked; updating the dialog instead of pushing one", "callback", r.Modal.CallbackID)
-		return continueResponse(r.Modal.Title, ModalToAdaptiveCard(r.Modal, contextID, emoji))
+		return modalResponse(r.Modal, contextID, emoji)
 	case chat.ModalErrors:
 		// Teams can't mark an input as invalid, so the errors replace the
 		// form.
@@ -147,6 +157,11 @@ func taskModuleResponse(r chat.ModalResponse, contextID string, emoji *chat.Emoj
 		})
 	}
 	return nil
+}
+
+// modalResponse shows a modal in the dialog.
+func modalResponse(m *card.Modal, contextID string, emoji *chat.EmojiResolver) Object {
+	return continueResponse(firstNonEmpty(m.Title, "Dialog"), ModalToAdaptiveCard(m, contextID, emoji))
 }
 
 // continueResponse shows a card in the dialog.

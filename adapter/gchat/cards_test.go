@@ -156,3 +156,15 @@ func renderJSON(t *testing.T, c *card.Card, opts CardOptions) string {
 	}
 	return strings.TrimSpace(b.String())
 }
+
+func TestMultiSelectIsNotLimitedToThree(t *testing.T) {
+	// Google Chat allows three choices when a menu names no limit.
+	for limit, want := range map[int]int{0: 4, 2: 2} {
+		c := RenderCard(&card.Card{Children: []card.Child{card.Actions{card.MultiSelect{
+			ID: "m", MaxSelectedItems: limit, Options: []card.Option{{Value: "1"}, {Value: "2"}, {Value: "3"}, {Value: "4"}},
+		}}}}, CardOptions{})
+		if got := c.Card.Sections[0].Widgets[0].SelectionInput.MultiSelectMaxSelectedItems; got != want {
+			t.Errorf("limit %d is sent as %d, want %d", limit, got, want)
+		}
+	}
+}

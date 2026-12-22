@@ -181,10 +181,15 @@ type Space struct {
 // isDM reports whether the space is a direct message. A space that does
 // not say its type is a DM when fallback is.
 func (s *Space) isDM(fallback bool) bool {
-	if s == nil || s.Type == "" && s.SpaceType == "" && !s.SingleUserBotDM {
+	if !s.saysType() {
 		return fallback
 	}
 	return s.Type == "DM" || s.SpaceType == "DIRECT_MESSAGE" || s.SingleUserBotDM
+}
+
+// saysType reports whether s has the space's type and not only its name.
+func (s *Space) saysType() bool {
+	return s != nil && (s.Type != "" || s.SpaceType != "" || s.SingleUserBotDM)
 }
 
 // User is a Google Chat user or app.
@@ -272,7 +277,8 @@ type Notification struct {
 // spaceName returns the notification's space: from its target resource,
 // else from its space or message.
 func (n *Notification) spaceName() string {
-	if name := trimTargetResource(n.TargetResource); name != "" {
+	// A subscription to a user's events has the user as its target.
+	if name := trimTargetResource(n.TargetResource); spaceNamePattern.MatchString(name) {
 		return name
 	}
 	if n.Space != nil && n.Space.Name != "" {

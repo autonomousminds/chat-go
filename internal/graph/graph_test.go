@@ -24,6 +24,9 @@ func TestErrors(t *testing.T) {
 		{"Meta error", 400, `{"error":{"message":"Bad","code":100}}`, 100, "Bad", false},
 		{"code as a string", 400, `{"error":{"message":"Slow down","code":"130429"}}`, 130429, "Slow down", true},
 		{"HTTP 429", 429, `{"error":{"message":"Wait","code":1}}`, 1, "Wait", true},
+		{"Page limit", 400, `{"error":{"message":"There have been too many calls to this Page account.","code":80001}}`, 80001, "There have been too many calls to this Page account.", true},
+		{"Instagram limit", 400, `{"error":{"message":"There have been too many calls to this Instagram account.","code":80002}}`, 80002, "There have been too many calls to this Instagram account.", true},
+		{"Messenger limit", 400, `{"error":{"message":"Too many calls","code":80006}}`, 80006, "Too many calls", true},
 		{"not JSON", 502, "<html>", 0, "", false},
 	}
 	for _, tt := range tests {
@@ -40,6 +43,23 @@ func TestErrors(t *testing.T) {
 		if limited != tt.rateLimited || limited && rl.RetryAfter != 7*time.Second {
 			t.Errorf("%s: rate limit %+v", tt.name, rl)
 		}
+	}
+}
+
+func TestUploadIsRepeatedWhole(t *testing.T) {
+	calls := 0
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		if calls++; calls == 1 {
+			w.Header().Set("Retry-After", "0.01")
+			http.Error(w, `{"error":{"code":4}}`, http.StatusTooManyRequests)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"`+string(data)+`"}`)
+	})
+	var res struct{ ID string }
+	if err := c.Upload(t.Context(), "upload", "/x", "text/plain", []byte("file"), &res); err != nil || res.ID != "file" || calls != 2 {
+		t.Errorf("uploaded %q in %d calls: %v", res.ID, calls, err)
 	}
 }
 
