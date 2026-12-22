@@ -42,6 +42,8 @@ func TestCommittable(t *testing.T) {
 		{"code with a double backtick", "``a`b``\n", "``a`b``\n"},
 		{"bold italic", "***a*** b\n", "***a*** b\n"},
 		{"backticks inside a tilde fence", "~~~\n```\n*x", "~~~\n```\n*x"},
+		{"line being written in a quoted fence", "> ```\n> a", "> ```\n> a"},
+		{"line being written after a quoted fence", "> ```\n> a\n@ali", "> ```\n> a\n"},
 		{"longer fence", "````\n```\n| a |\n", "````\n```\n| a |\n"},
 	}
 	for _, tt := range tests {
@@ -86,8 +88,10 @@ func FuzzStreamRenderer(f *testing.F) {
 		"Intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter **bold** text\n",
 		"```go\n| x |\n```\n| a |\nplain\n",
 		"| a |\n| b |\n| c\nend",
+		"> ```\n> a\n@alice **b**\n",
 		"a *b\n- c* [d](e) `f\n> g` ~~h~~\n# i_\n",
 	} {
+		f.Add(s, uint8(0))
 		f.Add(s, uint8(1))
 		f.Add(s, uint8(7))
 	}

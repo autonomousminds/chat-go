@@ -24,8 +24,8 @@ type StreamRenderer struct {
 	// block is where the inline content that is still open to change starts:
 	// emphasis, code and links cannot reach back over it.
 	block int
-	// fence is the marker of the open code fence, such as "```", or "".
-	fence string
+	// fence is the open code fence, if any.
+	fence openFence
 	// table is the state of the table rows that end the complete lines, and
 	// held where they start.
 	table tableState
@@ -68,11 +68,15 @@ func (r *StreamRenderer) Text() string { return r.text.String() }
 // Render returns the Markdown to show now.
 func (r *StreamRenderer) Render() string {
 	text := r.text.String()
-	switch {
-	case r.fence != "":
-		return r.closeFence(text)
-	case r.finished:
-	case r.table == tableHeld:
+	if r.fence.marker != "" {
+		if line := text[r.line:]; line == "" || r.fence.holds(line) {
+			return r.fence.close(text, !r.finished)
+		}
+	}
+	if r.finished {
+		return text[:r.block] + closeMarkers(text[r.block:])
+	}
+	if r.table == tableHeld {
 		text = text[:r.held]
 	}
 	// Everything before block is complete, so only the rest needs healing.
@@ -91,7 +95,7 @@ func (r *StreamRenderer) Render() string {
 // everything pushed.
 func (r *StreamRenderer) Committable() string {
 	text := r.text.String()
-	if r.finished || r.fence != "" {
+	if r.finished || r.fence.marker != "" && r.fence.holds(text[r.line:]) {
 		return text
 	}
 	return text[:r.committed]
@@ -106,15 +110,16 @@ func (r *StreamRenderer) Finish() string {
 // scanLine takes in one complete line, which ends at offset end.
 func (r *StreamRenderer) scanLine(line string, end int) {
 	t := strings.TrimSpace(line)
-	if r.fence != "" {
-		if closesFence(t, r.fence) {
-			r.fence = ""
+	if r.fence.marker != "" && r.fence.holds(line) {
+		if r.fence.closedBy(line) {
+			r.fence = openFence{}
 		}
 		r.block = end
 		return
 	}
-	if marker := opensFence(t); marker != "" {
-		r.fence, r.block, r.table = marker, end, noTable
+	r.fence = openFence{}
+	if fence, ok := fenceIn(line, scanContainers(line)); ok {
+		r.fence, r.block, r.table = fence, end, noTable
 		return
 	}
 	switch {
@@ -151,39 +156,6 @@ func (r *StreamRenderer) commit() {
 	// A line that starts a new block can only release text, never take
 	// back what was sent.
 	r.committed = max(r.committed, limit)
-}
-
-// closeFence closes the open code fence at the end of text.
-func (r *StreamRenderer) closeFence(text string) string {
-	last := strings.TrimSpace(text[r.line:])
-	if closesFence(last, r.fence) {
-		return text
-	}
-	if !strings.HasSuffix(text, "\n") {
-		text += "\n"
-	}
-	return text + r.fence
-}
-
-// opensFence returns the marker of the code fence that the trimmed line
-// opens, or "". Models indent fences inside lists, so unlike CommonMark it
-// accepts any indentation.
-func opensFence(line string) string {
-	marker := leadingRun(line)
-	if len(marker) < 3 || marker[0] != '`' && marker[0] != '~' {
-		return ""
-	}
-	if marker[0] == '`' && strings.Contains(line[len(marker):], "`") {
-		return "" // inline code
-	}
-	return marker
-}
-
-// closesFence reports whether the trimmed line closes a fence opened with
-// marker.
-func closesFence(line, marker string) bool {
-	run := leadingRun(line)
-	return len(run) >= len(marker) && run[0] == marker[0] && len(run) == len(line)
 }
 
 // openInline returns the offset of the first emphasis, code span or link in
@@ -297,118 +269,7 @@ func isSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\
 // startsBlock matches a line that starts a new list item or quote.
 var startsBlock = regexp.MustCompile(`^(?:[-*+]|\d{1,9}[.)]|>)(?:\s|$)`)
 
-// Heal closes the Markdown constructs left open at the end of a partial
-// document: code fences, inline code, bold, italic and strikethrough. A link
-// whose URL has not arrived yet is shown as its label.
-func Heal(s string) string {
-	if insideFence(s) {
-		if !strings.HasSuffix(s, "\n") {
-			s += "\n"
-		}
-		return s + "```"
-	}
-	s = healLink(s)
-	var closers []string
-	// Inline code first: markers inside it don't count.
-	if strings.Count(stripFencedBlocks(s), "`")%2 == 1 {
-		closers = append(closers, "`")
-	}
-	plain := stripCode(s)
-	for _, m := range []string{"**", "__", "~~"} {
-		if strings.Count(plain, m)%2 == 1 && !strings.HasSuffix(strings.TrimRight(s, " "), m) {
-			closers = append(closers, m)
-		}
-		plain = strings.ReplaceAll(plain, m, "")
-	}
-	for _, m := range []string{"*", "_"} {
-		if countEmphasis(plain, m[0])%2 == 1 {
-			closers = append(closers, m)
-		}
-	}
-	if len(closers) == 0 {
-		return s
-	}
-	s = strings.TrimRight(s, " ")
-	for i := len(closers) - 1; i >= 0; i-- {
-		s += closers[i]
-	}
-	return s
-}
-
 var (
 	tableRow       = regexp.MustCompile(`^\|.*\|$`)
 	tableSeparator = regexp.MustCompile(`^\|[\s:]*-+[\s:]*(\|[\s:]*-+[\s:]*)*\|$`)
-	openLink       = regexp.MustCompile(`\[([^\]\n]*)\]\([^)\s]*$|\[([^\]\n]*)$`)
-	inlineCode     = regexp.MustCompile("`[^`\n]*`")
 )
-
-func insideFence(text string) bool {
-	inside := false
-	for _, line := range strings.Split(text, "\n") {
-		t := strings.TrimLeft(line, " \t")
-		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-			inside = !inside
-		}
-	}
-	return inside
-}
-
-func healLink(s string) string {
-	loc := openLink.FindStringSubmatchIndex(s)
-	if loc == nil {
-		return s
-	}
-	label := ""
-	switch {
-	case loc[2] >= 0:
-		label = s[loc[2]:loc[3]]
-	case loc[4] >= 0:
-		label = s[loc[4]:loc[5]]
-	}
-	return s[:loc[0]] + label
-}
-
-func stripFencedBlocks(s string) string {
-	var b strings.Builder
-	inside := false
-	for _, line := range strings.SplitAfter(s, "\n") {
-		t := strings.TrimLeft(line, " \t")
-		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-			inside = !inside
-			continue
-		}
-		if !inside {
-			b.WriteString(line)
-		}
-	}
-	return b.String()
-}
-
-func stripCode(s string) string {
-	s = stripFencedBlocks(s)
-	s = inlineCode.ReplaceAllString(s, "")
-	if i := strings.LastIndexByte(s, '`'); i >= 0 {
-		s = s[:i]
-	}
-	return s
-}
-
-// countEmphasis counts single emphasis markers, ignoring list bullets and
-// markers inside words such as snake_case.
-func countEmphasis(s string, marker byte) int {
-	n := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] != marker {
-			continue
-		}
-		atLineStart := i == 0 || s[i-1] == '\n'
-		if marker == '*' && atLineStart && i+1 < len(s) && s[i+1] == ' ' {
-			continue // list bullet
-		}
-		if marker == '_' && i > 0 && i+1 < len(s) && isWordRune(rune(s[i-1])) && isWordRune(rune(s[i+1])) {
-			continue
-		}
-		n++
-	}
-	return n
-}

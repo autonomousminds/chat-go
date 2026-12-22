@@ -1,6 +1,7 @@
 package markdown
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -51,15 +52,15 @@ func (w *Writer) Node(n Node) string {
 	case *Root:
 		return w.Blocks(n.Children)
 	case *Paragraph:
-		return w.Inline(n.Children)
+		return w.inline(n.Children, true)
 	case *Heading:
-		return strings.Repeat("#", max(1, min(6, n.Depth))) + " " + w.Inline(n.Children)
+		return strings.TrimRight(strings.Repeat("#", max(1, min(6, n.Depth)))+" "+w.heading(n), " ")
 	case *ThematicBreak:
 		return "***"
 	case *Blockquote:
 		return prefixLines(w.Blocks(n.Children), "> ", ">")
 	case *List:
-		return w.list(n)
+		return w.list(n, false)
 	case *ListItem:
 		return w.Blocks(n.Children)
 	case *Code:
@@ -67,27 +68,24 @@ func (w *Writer) Node(n Node) string {
 	case *HTML:
 		return n.Value
 	case *Text:
-		return escapeText(n.Value)
+		return escapeText(n.Value, true, strings.Count(n.Value, "~") > 1)
 	case *Emphasis:
-		m := string(w.opts.Emphasis)
-		return m + w.Inline(n.Children) + m
+		return wrap(w.Inline(n.Children), w.emphasisMarker(n))
 	case *Strong:
-		m := strings.Repeat(string(w.opts.Emphasis), 2)
-		return m + w.Inline(n.Children) + m
+		return wrap(w.Inline(n.Children), strings.Repeat(string(w.opts.Emphasis), 2))
 	case *Delete:
-		return "~~" + w.Inline(n.Children) + "~~"
+		return wrap(w.Inline(n.Children), "~~")
 	case *InlineCode:
 		return codeSpan(n.Value)
 	case *Break:
 		return "\\\n"
 	case *Link:
-		label := w.Inline(n.Children)
-		if n.Title == "" && (label == n.URL || "mailto:"+label == n.URL) && isAutolinkable(n.URL) {
-			return "<" + n.URL + ">"
+		if address, ok := autolink(n); ok {
+			return "<" + address + ">"
 		}
-		return "[" + label + "](" + destination(n.URL) + title(n.Title) + ")"
+		return "[" + w.Inline(n.Children) + "](" + destination(n.URL) + title(n.Title) + ")"
 	case *Image:
-		return "![" + escapeText(n.Alt) + "](" + destination(n.URL) + title(n.Title) + ")"
+		return "![" + escapeText(n.Alt, false, true) + "](" + destination(n.URL) + title(n.Title) + ")"
 	case *Table:
 		return w.table(n)
 	case *TableRow, *TableCell:
@@ -96,72 +94,176 @@ func (w *Writer) Node(n Node) string {
 	return ""
 }
 
-// Blocks writes block nodes separated by blank lines.
-func (w *Writer) Blocks(nodes []Node) string { return w.blocks(nodes, "\n\n") }
-
-func (w *Writer) blocks(nodes []Node, sep string) string {
-	parts := make([]string, 0, len(nodes))
-	for i, n := range nodes {
-		// Two adjacent lists would merge into one; a comment keeps them apart.
-		if i > 0 {
-			if _, ok := n.(*List); ok {
-				if _, ok := nodes[i-1].(*List); ok {
-					parts = append(parts, "<!---->")
-				}
-			}
-		}
-		parts = append(parts, w.Node(n))
+// emphasisMarker returns the marker for n. Emphasis right inside emphasis
+// takes the other one, since "**a**" is strong.
+func (w *Writer) emphasisMarker(n *Emphasis) string {
+	nested := false
+	if last := len(n.Children) - 1; last >= 0 {
+		_, first := n.Children[0].(*Emphasis)
+		_, final := n.Children[last].(*Emphasis)
+		nested = first || final
 	}
-	return strings.Join(parts, sep)
+	if nested == (w.opts.Emphasis == '*') {
+		return "_"
+	}
+	return "*"
 }
 
+// Blocks writes block nodes separated by blank lines.
+func (w *Writer) Blocks(nodes []Node) string { return w.blocks(nodes, true) }
+
 // Inline writes inline nodes one after another.
-func (w *Writer) Inline(nodes []Node) string {
+func (w *Writer) Inline(nodes []Node) string { return w.inline(nodes, false) }
+
+// blocks writes block nodes. Unless they are spread, only the blank lines
+// that keep two blocks from merging are written.
+func (w *Writer) blocks(nodes []Node, spread bool) string {
 	var b strings.Builder
+	var previous Node
+	alternate := false
 	for _, n := range nodes {
-		b.WriteString(w.Node(n))
+		if previous != nil {
+			b.WriteString("\n")
+			if spread || !canFollow(previous, n) {
+				b.WriteString("\n")
+			}
+		}
+		// Two lists of the same kind in a row need different markers, or
+		// they would read as one.
+		list, isList := n.(*List)
+		last, wasList := previous.(*List)
+		alternate = isList && wasList && list.Ordered == last.Ordered && !alternate
+		if _, custom := w.opts.Handlers[n.Kind()]; alternate && !custom {
+			b.WriteString(w.list(list, true))
+		} else {
+			b.WriteString(w.Node(n))
+		}
+		previous = n
 	}
 	return b.String()
 }
 
-func (w *Writer) list(n *List) string {
-	sep := "\n"
-	if n.Spread {
-		sep = "\n\n"
+// canFollow reports whether next can start on the line after previous
+// without becoming part of it.
+func canFollow(previous, next Node) bool {
+	switch previous.(type) {
+	case *HTML, *Table:
+		return false
+	case *Heading, *Code, *ThematicBreak:
+		return true
 	}
-	items := make([]string, 0, len(n.Children))
-	for i, item := range n.Children {
-		marker := string(w.opts.Bullet) + " "
-		if n.Ordered {
-			start := n.Start
-			if start == 0 {
-				start = 1
-			}
-			marker = strconv.Itoa(start+i) + ". "
+	switch next := next.(type) {
+	case *List:
+		// Only a list that starts at 1 can interrupt a paragraph.
+		_, afterList := previous.(*List)
+		return !afterList && (!next.Ordered || next.Start == 1)
+	case *Code, *Heading:
+		return true
+	case *Blockquote:
+		_, afterQuote := previous.(*Blockquote)
+		return !afterQuote
+	}
+	return false
+}
+
+// inline writes inline nodes one after another. lineStart is whether they
+// start a line of the document, where a character such as "-" could begin a
+// block.
+func (w *Writer) inline(nodes []Node, lineStart bool) string {
+	var b strings.Builder
+	last := ""    // the previous node as written
+	bang := false // whether a "!" is held back
+	tildes := 0
+	for _, n := range nodes {
+		if t, ok := n.(*Text); ok {
+			tildes += strings.Count(t.Value, "~")
 		}
+	}
+	for i, n := range nodes {
+		var s string
+		_, custom := w.opts.Handlers[n.Kind()]
+		switch t, isText := n.(*Text); {
+		case isText && !custom:
+			s = escapeText(t.Value, lineStart && b.Len() == 0 || strings.HasSuffix(last, "\n"), tildes > 1)
+		case n.Kind() == "break" && i == len(nodes)-1:
+			// A break with nothing after it would read as a backslash.
+		default:
+			s = w.Node(n)
+		}
+		if bang && s != "" {
+			// Keep "!" and a link from reading as an image.
+			if n.Kind() == "link" && s[0] == '[' {
+				b.WriteByte('\\')
+			}
+			b.WriteByte('!')
+			bang = false
+		}
+		if s != "" {
+			last = s
+		}
+		if i+1 < len(nodes) && nodes[i+1].Kind() == "link" {
+			s, bang = strings.CutSuffix(s, "!")
+		}
+		b.WriteString(s)
+	}
+	if bang {
+		b.WriteByte('!')
+	}
+	return b.String()
+}
+
+// heading writes the content of a heading, which must stay on one line.
+func (w *Writer) heading(n *Heading) string {
+	s := oneLine(w.Inline(n.Children))
+	// "#"s that end the line would read as the heading's closing sequence.
+	if text := strings.TrimRight(s, "#"); text != s && (text == "" || strings.HasSuffix(text, " ")) {
+		s = s[:len(s)-1] + `\#`
+	}
+	return s
+}
+
+func (w *Writer) list(n *List, alternate bool) string {
+	bullet, delimiter := w.opts.Bullet, "."
+	if alternate {
+		delimiter = ")"
+		if bullet == '-' {
+			bullet = '*'
+		} else {
+			bullet = '-'
+		}
+	}
+	var b strings.Builder
+	for i, item := range n.Children {
+		if i > 0 {
+			b.WriteString("\n")
+			if n.Spread {
+				b.WriteString("\n")
+			}
+		}
+		marker := string(bullet) + " "
+		if n.Ordered {
+			marker = strconv.Itoa(n.Start+i) + delimiter + " "
+		}
+		indent := strings.Repeat(" ", len(marker))
 		var content string
 		if li, ok := item.(*ListItem); ok {
+			content = w.blocks(li.Children, li.Spread)
+			if strings.HasPrefix(content, "***") && li.Children[0].Kind() == "thematicBreak" {
+				// "* ***" would be a rule outside the list.
+				content = "___" + strings.TrimPrefix(content, "***")
+			}
 			if li.Checked != nil {
-				marker += map[bool]string{true: "[x] ", false: "[ ] "}[*li.Checked]
+				content = map[bool]string{true: "[x] ", false: "[ ] "}[*li.Checked] + content
 			}
-			sep := "\n"
-			if li.Spread || n.Spread {
-				sep = "\n\n"
-			}
-			content = w.blocks(li.Children, sep)
 		} else {
 			content = w.Node(item)
 		}
-		indent := strings.Repeat(" ", len(marker))
-		lines := strings.Split(content, "\n")
-		for j := 1; j < len(lines); j++ {
-			if lines[j] != "" {
-				lines[j] = indent + lines[j]
-			}
+		if content == "" {
+			marker = strings.TrimRight(marker, " ")
 		}
-		items = append(items, marker+strings.Join(lines, "\n"))
+		b.WriteString(marker + strings.TrimPrefix(prefixLines(content, indent, ""), indent))
 	}
-	return strings.Join(items, sep)
+	return b.String()
 }
 
 func (w *Writer) table(n *Table) string {
@@ -170,7 +272,7 @@ func (w *Writer) table(n *Table) string {
 	for _, row := range n.Children {
 		var cells []string
 		for _, cell := range Children(row) {
-			cells = append(cells, strings.ReplaceAll(w.Inline(Children(cell)), "|", `\|`))
+			cells = append(cells, strings.ReplaceAll(oneLine(w.Inline(Children(cell))), "|", `\|`))
 		}
 		cols = max(cols, len(cells))
 		rows = append(rows, cells)
@@ -226,19 +328,42 @@ func (w *Writer) table(n *Table) string {
 }
 
 func fence(n *Code) string {
-	marker := "```"
-	for strings.Contains(n.Value, marker) {
-		marker += "`"
-	}
 	info := n.Lang
 	if n.Meta != "" {
 		info += " " + n.Meta
 	}
+	tick := "`"
+	if strings.Contains(info, tick) {
+		tick = "~" // the only fence whose first line may hold a "`"
+	}
+	marker := strings.Repeat(tick, 3)
+	for strings.Contains(n.Value, marker) {
+		marker += tick
+	}
 	return marker + info + "\n" + n.Value + "\n" + marker
+}
+
+// wrap puts marker around s. White space at either end goes outside, since
+// "** bold **" is not bold.
+func wrap(s, marker string) string {
+	content := strings.TrimFunc(s, unicode.IsSpace)
+	if content == "" {
+		return s
+	}
+	start := strings.Index(s, content)
+	return s[:start] + marker + content + marker + s[start+len(content):]
+}
+
+// oneLine joins the lines of written inline content with spaces.
+func oneLine(s string) string {
+	return strings.NewReplacer("\\\n", " ", "\n", " ").Replace(s)
 }
 
 // codeSpan wraps value in enough backticks that none inside close it early.
 func codeSpan(value string) string {
+	if value == "" {
+		return ""
+	}
 	longest, run := 0, 0
 	for _, r := range value {
 		if r == '`' {
@@ -257,63 +382,119 @@ func codeSpan(value string) string {
 }
 
 // escapeText escapes the characters of a text node that Markdown would
-// otherwise read as markup.
-func escapeText(s string) string {
-	var b strings.Builder
-	runes := []rune(s)
-	atLineStart := true
-	for i, r := range runes {
-		switch r {
-		case '\\', '*', '`', '[', ']', '<':
-			b.WriteByte('\\')
-		case '_':
-			// An underscore inside a word, as in snake_case, cannot open
-			// emphasis.
-			if !(i > 0 && i < len(runes)-1 && isWordRune(runes[i-1]) && isWordRune(runes[i+1])) {
-				b.WriteByte('\\')
-			}
-		case '~':
-			if i+1 < len(runes) && runes[i+1] == '~' {
-				b.WriteByte('\\')
-			}
-		case '#', '>':
-			if atLineStart {
-				b.WriteByte('\\')
-			}
-		case '-', '+':
-			if atLineStart && (i+1 == len(runes) || runes[i+1] == ' ') {
-				b.WriteByte('\\')
-			}
-		case '&':
-			if looksLikeEntity(runes[i:]) {
-				b.WriteByte('\\')
-			}
-		}
-		b.WriteRune(r)
-		if r == '\n' {
-			atLineStart = true
-		} else if r != ' ' {
-			atLineStart = false
-		}
-	}
-	return orderedMarkerEscape(b.String())
-}
-
-// orderedMarkerEscape stops a line such as "1. not a list" from becoming a
-// list item.
-func orderedMarkerEscape(s string) string {
+// otherwise read as markup. lineStart is whether the text starts a line,
+// and strikes whether two "~" could pair up.
+func escapeText(s string, lineStart, strikes bool) string {
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
-		j := 0
-		for j < len(line) && j < 9 && line[j] >= '0' && line[j] <= '9' {
-			j++
+		if i < len(lines)-1 {
+			line = strings.TrimRight(line, " \t") // two spaces would break the line
 		}
-		if j > 0 && j < len(line) && (line[j] == '.' || line[j] == ')') && (j+1 == len(line) || line[j+1] == ' ') {
-			lines[i] = line[:j] + `\` + line[j:]
+		if i == 0 && !lineStart {
+			lines[i] = escapeInline(line, strikes)
+			continue
+		}
+		// White space that starts a line is not shown, and four spaces would
+		// make it code.
+		line = strings.TrimLeft(line, " \t")
+		if at := blockMarker(line); at >= 0 {
+			lines[i] = line[:at] + `\` + line[at:at+1] + escapeInline(line[at+1:], strikes)
+		} else {
+			lines[i] = escapeInline(line, strikes)
 		}
 	}
 	return strings.Join(lines, "\n")
 }
+
+// blockMarker returns the index of the character to escape to stop line
+// from starting a block, such as the "." of "1. one", or -1. It leaves the
+// characters that escapeInline always escapes to it.
+func blockMarker(line string) int {
+	if line == "" {
+		return -1
+	}
+	endsMarker := func(i int) bool { return i == len(line) || line[i] == ' ' || line[i] == '\t' }
+	switch c := line[0]; c {
+	case '>':
+		return 0
+	case '#':
+		n := len(line) - len(strings.TrimLeft(line, "#"))
+		if n <= 6 && endsMarker(n) {
+			return 0
+		}
+	case '-', '+', '=', '|', ':':
+		if (c == '-' || c == '+') && endsMarker(1) {
+			return 0
+		}
+		// The underline of a heading or of a table's header row.
+		if strings.ContainsAny(line, "-=") && strings.Trim(line, "-=|: \t") == "" {
+			return 0
+		}
+	default:
+		n := 0
+		for n < len(line) && isASCIIDigit(line[n]) {
+			n++
+		}
+		if 0 < n && n <= 9 && n < len(line) && (line[n] == '.' || line[n] == ')') && endsMarker(n+1) {
+			return n
+		}
+	}
+	return -1
+}
+
+// escapeInline escapes the inline markup in one line of text.
+func escapeInline(s string, strikes bool) string {
+	var b strings.Builder
+	done := 0
+	for _, at := range githubLabel.FindAllStringIndex(s, -1) {
+		if rest := s[at[1]:]; strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") {
+			continue // it would be a link
+		}
+		b.WriteString(escapeMarkup(s[done:at[0]], strikes))
+		b.WriteString(s[at[0]:at[1]])
+		done = at[1]
+	}
+	b.WriteString(escapeMarkup(s[done:], strikes))
+	return b.String()
+}
+
+func escapeMarkup(s string, strikes bool) string {
+	var b strings.Builder
+	runes := []rune(s)
+	for i, r := range runes {
+		var before, after rune // 0 at the ends, where the neighbour is unknown
+		if i > 0 {
+			before = runes[i-1]
+		}
+		if i+1 < len(runes) {
+			after = runes[i+1]
+		}
+		escape := false
+		switch r {
+		case '*', '`', '[', ']', '<':
+			escape = true
+		case '\\':
+			escape = after == 0 || isASCIIPunct(after)
+		case '_':
+			// Inside a word, as in snake_case, it cannot open emphasis.
+			escape = !isWordRune(before) || !isWordRune(after)
+		case '~':
+			escape = after == 0 || strikes && !(before == ' ' && after == ' ')
+		case '&':
+			escape = looksLikeEntity(runes[i:])
+		}
+		if escape {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// githubLabel matches a footnote reference such as "[^1]", and the "[!NOTE]"
+// that makes a GitHub block quote an alert. Parse keeps both as text, and
+// escaping them would break them.
+var githubLabel = regexp.MustCompile(`\[\^[\w-]+\]|^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]`)
 
 func looksLikeEntity(rs []rune) bool {
 	for i := 1; i < len(rs) && i < 33; i++ {
@@ -330,17 +511,33 @@ func looksLikeEntity(rs []rune) bool {
 
 func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 
-func isAutolinkable(url string) bool {
-	if strings.ContainsAny(url, " <>") {
-		return false
+func isASCIIPunct(r rune) bool { return r < utf8.RuneSelf && isPunct(r) }
+
+// autolink returns what to write between "<" and ">" for a link that shows
+// its own address, and whether n is one.
+func autolink(n *Link) (string, bool) {
+	if n.Title != "" || len(n.Children) != 1 {
+		return "", false
 	}
-	scheme, _, ok := strings.Cut(url, ":")
-	return ok && len(scheme) >= 2
+	label, ok := n.Children[0].(*Text)
+	if !ok {
+		return "", false
+	}
+	return label.Value, label.Value == n.URL && uriAutolink.MatchString(n.URL) ||
+		"mailto:"+label.Value == n.URL && emailAutolink.MatchString(label.Value)
 }
 
+// The addresses CommonMark allows in an autolink.
+var (
+	uriAutolink   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20\x7f<>]*$`)
+	emailAutolink = regexp.MustCompile("^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*$")
+)
+
 func destination(url string) string {
-	if url == "" || strings.ContainsAny(url, " ()<>") {
-		return "<" + strings.NewReplacer("<", `\<`, ">", `\>`).Replace(url) + ">"
+	url = escapeQuoted(url, "<>")
+	url = strings.NewReplacer("\n", "%0A", "\r", "%0D").Replace(url)
+	if url == "" || strings.ContainsAny(url, " ()<>\t") {
+		return "<" + url + ">"
 	}
 	return url
 }
@@ -349,7 +546,27 @@ func title(t string) string {
 	if t == "" {
 		return ""
 	}
-	return ` "` + strings.ReplaceAll(t, `"`, `\"`) + `"`
+	// A blank line would end the paragraph the title is in.
+	for strings.Contains(t, "\n\n") {
+		t = strings.ReplaceAll(t, "\n\n", "\n")
+	}
+	return ` "` + escapeQuoted(t, `"`) + `"`
+}
+
+// escapeQuoted escapes delimiters in s, a link's destination or title, and
+// what would read as an escape or a character reference.
+func escapeQuoted(s, delimiters string) string {
+	var b strings.Builder
+	runes := []rune(s)
+	for i, r := range runes {
+		if strings.ContainsRune(delimiters, r) ||
+			r == '\\' && (i+1 == len(runes) || isASCIIPunct(runes[i+1])) ||
+			r == '&' && looksLikeEntity(runes[i:]) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // prefixLines puts prefix before every line of s, and blank before empty
