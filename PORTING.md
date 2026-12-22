@@ -109,7 +109,9 @@ Slack differs from the TypeScript adapter in these ways:
 - Links in rich text lists are in `Links`, and a link to a reply in a thread
   can fetch it.
 - `ListThreads` pages by timestamp, so threads beyond a page's limit are on
-  the next one, and paging a channel forward starts at its beginning.
+  the next one, and paging a channel forward starts at its beginning, whether
+  Slack answers with the oldest or the newest messages first.
+- `FetchMessage` returns nil for a message that is gone.
 - Cards split fields and actions over as many blocks as Slack's limits need,
   leave out empty texts, and refuse a menu with too many options.
 - An edit, ephemeral or scheduled message with more text than Slack takes is
@@ -120,7 +122,12 @@ Slack differs from the TypeScript adapter in these ways:
 - Streaming that one workspace rejects stays on for the others.
 - A native stream sends its text as chunks only, as Slack rejects a stream
   that mixes them with `markdown_text`, and goes on in a new message before it
-  reaches Slack's 12,000 characters.
+  reaches Slack's 12,000 characters or 50 tasks.
+- A streaming call that fails in passing is made once more, and a stream that
+  Slack ended early goes on in a new message, instead of ending the reply.
+- A streamed reply is not cut within a line of code unless the line takes
+  longer than a minute, and `@names` in code in lists and quotes stay as they
+  are.
 - The time, date-time, user, channel and conversation pickers of native
   blocks have their values in actions and modal submissions.
 - An installation store that fails is a 500 to Slack, also for interactions
