@@ -20,6 +20,7 @@ func (c *Chat) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID st
 		return
 	}
 	c.background(ctx, c.traceEvent("chat.processMessageUpdated", "message_updated", a, func(ctx context.Context) error {
+		c.identify(ctx, a, m)
 		t := c.newThread(ctx, a, threadID, m)
 		for _, h := range snapshot(c, &c.handlers.updated) {
 			if err := h(ctx, t, m, previous); err != nil {
@@ -203,20 +204,25 @@ func (c *Chat) modalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalRespon
 			c.background(ctx, func(ctx context.Context) error { return c.callBackModal(ctx, e, callbackURL) })
 		}
 	}
-	if resp.Action != ModalUpdate && resp.Action != ModalPush {
+	switch {
+	case resp.Action == ModalUpdate, resp.Action == ModalPush:
+		return resp, c.followUp(ctx, e, resp, stored)
+	case resp.Action == ModalClear || !stored.Pushed:
 		c.deleteModalContext(ctx, e.Adapter, e.ContextID)
-		return resp, nil
 	}
-	return resp, c.followUp(ctx, e, resp.Modal, stored)
+	return resp, nil
 }
 
 // ProcessModalClose implements Host.
 func (c *Chat) ProcessModalClose(ctx context.Context, e ModalCloseEvent) {
 	c.background(ctx, c.traceEvent("chat.processModalClose", "modal_close", e.Adapter, func(ctx context.Context) error {
-		if _, err := c.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel); err != nil {
+		stored, err := c.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel)
+		if err != nil {
 			return err
 		}
-		defer c.deleteModalContext(ctx, e.Adapter, e.ContextID)
+		if !stored.Pushed {
+			defer c.deleteModalContext(ctx, e.Adapter, e.ContextID)
+		}
 		for _, h := range matching(c, &c.handlers.modalClose, equals(e.CallbackID)) {
 			if err := h(ctx, &e); err != nil {
 				return err
@@ -227,7 +233,7 @@ func (c *Chat) ProcessModalClose(ctx context.Context, e ModalCloseEvent) {
 }
 
 // ProcessOptionsLoad implements Host. The first handler that returns options
-// wins.
+// wins; those for every select are asked last.
 func (c *Chat) ProcessOptionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGroup, error) {
 	var groups []OptionGroup
 	err := c.foreground(ctx, c.traceEvent("chat.processOptionsLoad", "options_load", e.Adapter, func(ctx context.Context) error {
@@ -239,7 +245,7 @@ func (c *Chat) ProcessOptionsLoad(ctx context.Context, e OptionsLoadEvent) ([]Op
 }
 
 func (c *Chat) optionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGroup, error) {
-	for _, h := range matching(c, &c.handlers.options, equals(e.ActionID)) {
+	for _, h := range specificFirst(c, &c.handlers.options, e.ActionID) {
 		groups, err := h(ctx, &e)
 		if err != nil {
 			return nil, err
@@ -297,12 +303,18 @@ func (c *Chat) openModal(ctx context.Context, a Adapter, triggerID string, m *ca
 	return opener.OpenModal(ctx, triggerID, m, contextID)
 }
 
-// followUp remembers the CallbackURL of a modal that a submission was
-// answered with. The platform gives it the context ID of the first one.
-func (c *Chat) followUp(ctx context.Context, e ModalSubmitEvent, m *card.Modal, stored *storedModalContext) error {
-	if m == nil || m.CallbackURL == "" && stored.CallbackURL == "" && len(stored.CallbackURLs) == 0 {
+// followUp remembers the modal that a submission was answered with, and its
+// CallbackURL. The platform gives it the context ID of the first one.
+func (c *Chat) followUp(ctx context.Context, e ModalSubmitEvent, resp ModalResponse, stored *storedModalContext) error {
+	m := resp.Modal
+	if m == nil {
 		return nil
 	}
+	pushes := resp.Action == ModalPush && !stored.Pushed && e.ContextID != ""
+	if !pushes && m.CallbackURL == "" && stored.CallbackURL == "" && len(stored.CallbackURLs) == 0 {
+		return nil
+	}
+	stored.Pushed = stored.Pushed || pushes
 	if e.ContextID == "" {
 		return fmt.Errorf("chat: modal %q cannot have a CallbackURL: the modal before it was not opened by this Chat", m.CallbackID)
 	}
@@ -329,6 +341,9 @@ type storedModalContext struct {
 	// CallbackURLs holds those of the modals that followed, by CallbackID.
 	// The TypeScript SDK does not call them.
 	CallbackURLs map[string]string `json:"callbackUrls,omitempty"`
+	// Pushed reports that a modal was shown over another. Nothing tells
+	// when the last of them closes, so the context is then left to expire.
+	Pushed bool `json:"pushed,omitempty"`
 }
 
 // callback returns the CallbackURL of the submitted modal, or "", and the
@@ -361,7 +376,7 @@ func (c *Chat) loadModalContext(ctx context.Context, a Adapter, contextID string
 			if err := json.Unmarshal(stored.Message, &m); err != nil {
 				return nil, err
 			}
-			*msg = (*thread).Posted(&m)
+			*msg = (*thread).Posted(c.rehydrate(a, &m))
 		}
 	}
 	if len(stored.Channel) > 0 {

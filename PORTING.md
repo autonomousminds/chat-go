@@ -88,6 +88,31 @@ Known gaps, to close before calling the core complete:
 - `state/pg` does not yet check table grants at start-up, as the TypeScript
   adapter's `verifySchema` does.
 
+The core differs from the TypeScript SDK in these ways:
+
+- Under a channel-wide lock, each thread with queued messages gets a turn.
+  TypeScript handles the newest message of the whole channel and drops those
+  of its other threads.
+- A message queued just as the lock is let go is handled at once, not when the
+  next one arrives, and messages already taken from the queue are handled when
+  the state store then fails.
+- The key that drops duplicate messages has the channel's ID in it
+  (`dedupe:<channel ID>:<message ID>`), because Slack's and Teams' message IDs
+  repeat across channels. While a Go and a TypeScript bot share a store, both
+  could handle the same message.
+- `queueEntryTtlMs` does not count the wait of `debounce` and `burst`.
+- When a handler outlives its lock, the messages of other threads that were
+  taken from the same queue wait until the lock is free again.
+- A cancelled stream ends at once, not at the source's next chunk.
+- When the last edit of a streamed reply fails, other than for a rate limit,
+  the reply is posted as a new message and the unfinished one deleted. Slack
+  refuses edits longer than one message, which used to lose the reply.
+- The identity resolver also runs for skipped messages.
+- The context of a modal outlives the modals pushed over it.
+- `Reply` and `PostEphemeral` clear the typing indicator, and a thread knows
+  that its handler has unsubscribed it.
+- A stream whose first post was cut short does not post its text again.
+
 Slack, not yet ported:
 
 - Socket mode and Slack Code channels.

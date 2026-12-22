@@ -55,6 +55,18 @@ func TestTelemetrySpansAndEvents(t *testing.T) {
 	}
 }
 
+func TestTelemetryCountsEveryFailure(t *testing.T) {
+	rec := &recordingTelemetry{}
+	a := chattest.New("test")
+	bot, _ := newBotWith(t, a, chat.Config{Telemetry: rec, OnError: func(context.Context, error) {}})
+	bot.OnMessage(nil, func(context.Context, *chat.Thread, *chat.Message) error { panic("bug") })
+	a.Receive(t.Context(), "test:C1:T1", "hi")
+	shutdown(t, bot)
+	if want := "message.processed test drop error"; !slices.Contains(rec.eventList(), want) {
+		t.Errorf("events after a panic = %q, want %q", rec.eventList(), want)
+	}
+}
+
 func TestTelemetryDroppedMessages(t *testing.T) {
 	ctx := context.Background()
 	rec := &recordingTelemetry{}

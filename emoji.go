@@ -1,7 +1,9 @@
 package chat
 
 import (
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -147,7 +149,8 @@ type EmojiResolver struct {
 }
 
 // NewEmojiResolver returns a resolver for the well-known emoji plus custom,
-// whose entries add to or replace the well-known ones.
+// whose entries add to or replace the well-known ones. A form that several
+// entries have stands for a custom one, and of those for the last by name.
 func NewEmojiResolver(custom map[Emoji]EmojiFormats) *EmojiResolver {
 	r := &EmojiResolver{
 		formats:     make(map[Emoji]EmojiFormats, len(wellKnownEmoji)+len(custom)),
@@ -155,20 +158,25 @@ func NewEmojiResolver(custom map[Emoji]EmojiFormats) *EmojiResolver {
 		fromUnicode: make(map[string]Emoji),
 	}
 	for _, e := range wellKnownEmoji {
-		r.formats[e.name] = EmojiFormats{Slack: e.slack, Unicode: e.unicode}
-	}
-	for name, f := range custom {
-		r.formats[name] = f
-	}
-	for name, f := range r.formats {
-		for _, s := range f.Slack {
-			r.fromSlack[strings.ToLower(s)] = name
+		if _, replaced := custom[e.name]; !replaced {
+			r.add(e.name, EmojiFormats{Slack: e.slack, Unicode: e.unicode})
 		}
-		for _, u := range f.Unicode {
-			r.fromUnicode[u] = name
-		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(custom)) {
+		r.add(name, custom[name])
 	}
 	return r
+}
+
+// add makes f the formats of name, before others that have the same forms.
+func (r *EmojiResolver) add(name Emoji, f EmojiFormats) {
+	r.formats[name] = f
+	for _, s := range f.Slack {
+		r.fromSlack[strings.ToLower(s)] = name
+	}
+	for _, u := range f.Unicode {
+		r.fromUnicode[u] = name
+	}
 }
 
 // FromSlack returns the emoji for a Slack shortcode, with or without colons.

@@ -1,0 +1,472 @@
+package chat_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/chattest"
+	"github.com/autonomousminds/chat-go/state/memory"
+)
+
+var queueing = []chat.Strategy{chat.Queue, chat.Debounce, chat.Burst}
+
+// The holder of the lock has found the queue empty, but has not let go yet,
+// when a message is queued.
+func TestMessageQueuedWhileTheLockIsReleasedIsHandled(t *testing.T) {
+	for _, strategy := range queueing {
+		t.Run(string(strategy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				state := &slowRelease{StateStore: memory.New()}
+				bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: strategy, Debounce: time.Second}})
+				state.before = sync.OnceFunc(func() {
+					a.Receive(t.Context(), "test:C1:T1", "two")
+					time.Sleep(time.Second)
+				})
+				turns := recordTurns(bot)
+				a.Receive(t.Context(), "test:C1:T1", "one")
+				time.Sleep(time.Minute)
+				shutdown(t, bot)
+				if got := turns.sorted(); !slices.Equal(got, []string{"T1: one", "T1: two"}) {
+					t.Errorf("turns = %q, want one for each message", got)
+				}
+			})
+		})
+	}
+}
+
+// A message that was taken from the queue is nowhere else, so it is handled
+// even when the store fails right after.
+func TestDequeuedMessagesSurviveAStoreFailure(t *testing.T) {
+	for _, strategy := range queueing {
+		for _, op := range []string{"Dequeue", "QueueDepth"} {
+			t.Run(fmt.Sprint(strategy, " ", op), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := chattest.New("test")
+					errs := &errorLog{}
+					state := &failAfterDequeue{StateStore: memory.New(), op: op}
+					bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: errs.add, Concurrency: chat.Concurrency{Strategy: strategy, Debounce: time.Second}})
+					turns := recordTurns(bot)
+					a.Receive(t.Context(), "test:C1:T1", "one")
+					synctest.Wait()
+					a.Receive(t.Context(), "test:C1:T1", "two")
+					time.Sleep(time.Minute)
+					shutdown(t, bot)
+					if got := strings.Join(turns.sorted(), " "); !strings.Contains(got, "one") || !strings.Contains(got, "two") {
+						t.Errorf("turns = %q, want both messages", got)
+					}
+					if !errors.Is(errors.Join(errs.all()...), errStore) {
+						t.Error("nobody heard of the failure")
+					}
+				})
+			})
+		}
+	}
+}
+
+// Under LockChannel the threads of a channel share a queue. Each gets its
+// own answer.
+func TestChannelQueueAnswersEveryThread(t *testing.T) {
+	for _, strategy := range queueing {
+		t.Run(string(strategy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				a.TraitsValue.LockScope = chat.LockChannel
+				bot, _ := newBot(t, a, chat.Concurrency{Strategy: strategy, Debounce: time.Second})
+				turns := recordTurns(bot)
+				for _, m := range []string{"T0 first", "T1 a", "T2 b", "T1 c", "T3 d"} {
+					thread, text, _ := strings.Cut(m, " ")
+					a.Receive(t.Context(), "test:C1:"+thread, text)
+					synctest.Wait()
+				}
+				time.Sleep(time.Minute)
+				shutdown(t, bot)
+				if got, want := turns.sorted(), []string{"T0: first", "T1: a c", "T2: b", "T3: d"}; !slices.Equal(got, want) {
+					t.Errorf("turns = %q, want %q", got, want)
+				}
+			})
+		})
+	}
+}
+
+// While the turn of one thread outlives the channel's lock, somebody else
+// takes it. The batch's other threads must wait for the lock again.
+func TestChannelQueueWaitsForALapsedLock(t *testing.T) {
+	for _, down := range []bool{false, true} {
+		t.Run(fmt.Sprint("store down ", down), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				a.TraitsValue.LockScope = chat.LockChannel
+				state := &failRelock{StateStore: memory.New()}
+				errs := &errorLog{}
+				bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: errs.add, Concurrency: chat.Concurrency{
+					Strategy: chat.Queue, MaxQueueSize: 2, MaxLockLifetime: time.Minute,
+				}})
+				var turns callLog
+				var running atomic.Int32
+				bot.OnMessage(nil, func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+					if running.Add(1) > 1 && !down && m.Text != "d" {
+						t.Errorf("%q is handled while another handler has the lock", m.Text)
+					}
+					defer running.Add(-1)
+					turns.add(m.Text + fmt.Sprint(len(th.Skipped())))
+					switch m.Text {
+					case "a":
+						a.Receive(ctx, "test:C1:TB", "b")
+						time.Sleep(time.Second)
+						a.Receive(ctx, "test:C1:TC", "c1")
+						time.Sleep(time.Second)
+					case "b":
+						time.Sleep(3 * time.Minute) // the lock lapses
+						a.Receive(ctx, "test:C1:TD", "d")
+						time.Sleep(time.Second)
+						a.Receive(ctx, "test:C1:TC", "c2")
+						time.Sleep(time.Second)
+						a.Receive(ctx, "test:C1:TE", "e")
+						time.Sleep(time.Second)
+						state.down.Store(down)
+					case "d":
+						time.Sleep(30 * time.Second)
+					}
+					return nil
+				})
+				a.Receive(t.Context(), "test:C1:TA", "a")
+				time.Sleep(10 * time.Minute)
+				shutdown(t, bot)
+				want := []string{"a0", "b0", "c10", "c20", "d0", "e0"}
+				if got := turns.sorted(); !slices.Equal(got, want) {
+					t.Errorf("turns = %q, want %q", got, want)
+				}
+				if failed := errors.Is(errors.Join(errs.all()...), errStore); failed != down {
+					t.Errorf("errors = %v", errs.all())
+				}
+			})
+		})
+	}
+}
+
+// A message that is queued while Burst's handler runs gets no wait, so it
+// expires as in Queue. One that is queued during the wait does not.
+func TestBurstExpiresFollowUps(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBot(t, a, chat.Concurrency{Strategy: chat.Burst, Debounce: 5 * time.Second, QueueEntryTTL: 2 * time.Second})
+		var turns callLog
+		bot.OnMessage(nil, func(_ context.Context, th *chat.Thread, m *chat.Message) error {
+			turns.add(m.Text + fmt.Sprint(len(th.Skipped())))
+			time.Sleep(5 * time.Second)
+			return nil
+		})
+		for _, m := range []string{"one", "two", "stale", "fresh"} {
+			a.Receive(t.Context(), "test:C1:T1", m)
+			synctest.Wait()
+			switch m {
+			case "one":
+				time.Sleep(time.Second)
+			case "two":
+				time.Sleep(5 * time.Second)
+			case "stale":
+				time.Sleep(3 * time.Second)
+			}
+		}
+		time.Sleep(time.Minute)
+		shutdown(t, bot)
+		if got := turns.sorted(); !slices.Equal(got, []string{"fresh0", "two1"}) {
+			t.Errorf("turns = %q, want the stale message dropped", got)
+		}
+	})
+}
+
+// Nobody else takes the lapsed lock, and the wait is longer than the time to
+// live of a queued message.
+func TestLapsedLockIsTakenAgain(t *testing.T) {
+	for _, strategy := range queueing {
+		synctest.Test(t, func(t *testing.T) {
+			a := chattest.New("test")
+			a.TraitsValue.LockScope = chat.LockChannel
+			bot, _ := newBot(t, a, chat.Concurrency{
+				Strategy: strategy, Debounce: 5 * time.Second, QueueEntryTTL: 2 * time.Second, MaxLockLifetime: time.Minute,
+			})
+			var turns callLog
+			bot.OnMessage(nil, func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+				turns.add(m.Text)
+				if m.Text == "b" {
+					time.Sleep(3 * time.Minute)
+				}
+				time.Sleep(time.Second)
+				return nil
+			})
+			for _, m := range []string{"a", "b", "c"} {
+				a.Receive(t.Context(), "test:C1:T"+m, m)
+				synctest.Wait()
+			}
+			time.Sleep(10 * time.Minute)
+			shutdown(t, bot)
+			if got := turns.sorted(); !slices.Equal(got, []string{"a", "b", "c"}) {
+				t.Errorf("%s: turns = %q, want one for each thread", strategy, got)
+			}
+		})
+	}
+}
+
+// Shutdown gives up while a message that was taken from the queue waits for
+// its turn. Another process can still handle it.
+func TestShutdownPutsDequeuedMessagesBack(t *testing.T) {
+	for _, tt := range []string{"batch cut short", "lock held", "lock just taken"} {
+		t.Run(tt, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				a.TraitsValue.LockScope = chat.LockChannel
+				state := &slowAcquire{StateStore: memory.New()}
+				bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{
+					Strategy: chat.Queue, MaxLockLifetime: time.Minute,
+				}})
+				var turns callLog
+				var other *chat.Lock
+				bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, m *chat.Message) error {
+					turns.add(m.Text)
+					if m.Text == "a" {
+						time.Sleep(time.Second)
+						return nil
+					}
+					time.Sleep(time.Second)
+					a.Receive(ctx, "test:C1:Tc", "c2")
+					if tt == "batch cut short" {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					time.Sleep(3 * time.Minute)
+					if tt == "lock just taken" {
+						state.slow.Store(true)
+						return nil
+					}
+					var err error
+					other, err = state.AcquireLock(ctx, "test:C1", time.Hour)
+					return err
+				})
+				for _, m := range []string{"a", "b", "c"} {
+					a.Receive(t.Context(), "test:C1:T"+m, m)
+					synctest.Wait()
+				}
+				time.Sleep(3*time.Minute + 10*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if err := bot.Shutdown(ctx); err == nil {
+					t.Error("Shutdown did not give up")
+				}
+				time.Sleep(15 * time.Second) // too short for the lock to lapse
+				var queued []string
+				for {
+					e, err := state.Dequeue(t.Context(), "test:C1")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if e == nil {
+						break
+					}
+					queued = append(queued, e.Message.Text)
+				}
+				if want := []string{"c2", "c"}; !slices.Equal(queued, want) {
+					t.Errorf("the queue has %q, want %q", queued, want)
+				}
+				if got := turns.sorted(); !slices.Equal(got, []string{"a", "b"}) {
+					t.Errorf("turns = %q", got)
+				}
+				state.slow.Store(false)
+				if lock, err := state.AcquireLock(t.Context(), "test:C1", time.Minute); err != nil || (lock == nil) != (other != nil) {
+					t.Errorf("AcquireLock = %v, %v after Shutdown; the bot should have let go", lock, err)
+				}
+			})
+		})
+	}
+}
+
+func TestWaitDoesNotMakeAMessageStale(t *testing.T) {
+	for _, strategy := range []chat.Strategy{chat.Debounce, chat.Burst} {
+		synctest.Test(t, func(t *testing.T) {
+			a := chattest.New("test")
+			bot, _ := newBot(t, a, chat.Concurrency{Strategy: strategy, Debounce: 2 * time.Minute})
+			turns := recordTurns(bot)
+			a.Receive(t.Context(), "test:C1:T1", "hi")
+			time.Sleep(10 * time.Minute)
+			shutdown(t, bot)
+			if got := turns.sorted(); !slices.Equal(got, []string{"T1: hi"}) {
+				t.Errorf("%s: turns = %q, want the message handled", strategy, got)
+			}
+		})
+	}
+}
+
+// The store extends the lock at once but takes long to say so, and then
+// fails. The next handler must not run under a lock that has lapsed.
+func TestSlowHeartbeatDoesNotStretchTheLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		state := &extendStore{StateStore: memory.New()}
+		calls := 0
+		state.extendLock = func(ctx context.Context, lock *chat.Lock, ttl time.Duration) (bool, error) {
+			if calls++; calls > 1 && calls < 5 {
+				return false, errStore
+			}
+			ok, err := state.StateStore.ExtendLock(ctx, lock, ttl)
+			if calls == 1 {
+				time.Sleep(15 * time.Second)
+			}
+			return ok, err
+		}
+		bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		var got []string
+		bot.OnMessage(nil, func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+			got = append(got, m.Text)
+			if m.Text == "first" {
+				a.Receive(ctx, th.ID(), "second")
+				time.Sleep(45 * time.Second) // the lock lapses after 40
+				return nil
+			}
+			if lock, err := state.AcquireLock(ctx, th.ID(), time.Second); err != nil || lock != nil {
+				t.Errorf("the lock was free while the second handler ran (%v)", err)
+			}
+			return nil
+		})
+		a.Receive(t.Context(), "test:C1:T1", "first")
+		time.Sleep(5 * time.Minute)
+		shutdown(t, bot)
+		if !slices.Equal(got, []string{"first", "second"}) {
+			t.Errorf("handled %q", got)
+		}
+	})
+}
+
+func TestSkippedMentionDoesNotMarkTheNewestMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBotWith(t, a, chat.Config{
+			Concurrency: chat.Concurrency{Strategy: chat.Burst},
+			Identity:    func(_ context.Context, _ string, m *chat.Message) (string, error) { return "key-" + m.Text, nil },
+		})
+		handled := false
+		bot.OnMention(func(_ context.Context, th *chat.Thread, m *chat.Message) error {
+			handled = true
+			skipped := th.Skipped()
+			if m.IsMention || len(skipped) != 1 || !skipped[0].IsMention {
+				t.Errorf("IsMention = %v, skipped %v; want only the skipped message to be a mention", m.IsMention, skipped)
+			}
+			if m.UserKey != "key-please" || skipped[0].UserKey != "key-@bot hi" {
+				t.Errorf("user keys %q and %q; want one on every message", m.UserKey, skipped[0].UserKey)
+			}
+			return nil
+		})
+		a.Receive(t.Context(), "test:C1:T1", "@bot hi")
+		synctest.Wait()
+		a.Receive(t.Context(), "test:C1:T1", "please")
+		time.Sleep(time.Minute)
+		shutdown(t, bot)
+		if !handled {
+			t.Error("the mention was not handled")
+		}
+	})
+}
+
+// recordTurns registers a handler that logs, for each turn, the thread and
+// the messages in it.
+func recordTurns(bot *chat.Chat) *callLog {
+	turns := &callLog{}
+	bot.OnMessage(nil, func(_ context.Context, th *chat.Thread, m *chat.Message) error {
+		var texts []string
+		for _, s := range th.Skipped() {
+			texts = append(texts, s.Text)
+		}
+		id := th.ID()
+		turns.add(id[strings.LastIndex(id, ":")+1:] + ": " + strings.Join(append(texts, m.Text), " "))
+		time.Sleep(100 * time.Millisecond)
+		return nil
+	})
+	return turns
+}
+
+// slowRelease is a state store that calls before when a lock is about to be
+// released.
+type slowRelease struct {
+	chat.StateStore
+	before func()
+}
+
+func (s *slowRelease) ReleaseLock(ctx context.Context, lock *chat.Lock) error {
+	s.before()
+	return s.StateStore.ReleaseLock(ctx, lock)
+}
+
+// failAfterDequeue is a state store whose operation op fails once, right
+// after a message was dequeued.
+type failAfterDequeue struct {
+	chat.StateStore
+	op string
+
+	mu            sync.Mutex
+	armed, failed bool
+}
+
+func (s *failAfterDequeue) fault(op string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if op != s.op || !s.armed || s.failed {
+		return nil
+	}
+	s.failed = true
+	return errStore
+}
+
+func (s *failAfterDequeue) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error) {
+	if err := s.fault("Dequeue"); err != nil {
+		return nil, err
+	}
+	e, err := s.StateStore.Dequeue(ctx, id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.armed = s.armed || e != nil
+	return e, err
+}
+
+func (s *failAfterDequeue) QueueDepth(ctx context.Context, id string) (int, error) {
+	if err := s.fault("QueueDepth"); err != nil {
+		return 0, err
+	}
+	return s.StateStore.QueueDepth(ctx, id)
+}
+
+// failRelock is a state store whose AcquireLock fails while it is down.
+type failRelock struct {
+	chat.StateStore
+	down atomic.Bool
+}
+
+func (s *failRelock) AcquireLock(ctx context.Context, id string, ttl time.Duration) (*chat.Lock, error) {
+	if s.down.Load() {
+		return nil, errStore
+	}
+	return s.StateStore.AcquireLock(ctx, id, ttl)
+}
+
+// slowAcquire is a state store that, while slow, takes long to say that it
+// has given out a lock.
+type slowAcquire struct {
+	chat.StateStore
+	slow atomic.Bool
+}
+
+func (s *slowAcquire) AcquireLock(ctx context.Context, id string, ttl time.Duration) (*chat.Lock, error) {
+	lock, err := s.StateStore.AcquireLock(ctx, id, ttl)
+	if s.slow.Load() {
+		time.Sleep(20 * time.Second)
+	}
+	return lock, err
+}

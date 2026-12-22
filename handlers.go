@@ -73,7 +73,8 @@ func (c *Chat) OnAction(actionID string, h func(ctx context.Context, e *ActionEv
 }
 
 // OnOptionsLoad registers h to supply the options of the external select
-// with ID actionID, or of every external select when actionID is "".
+// with ID actionID, or of every external select when actionID is "". A
+// handler for the select's own ID is asked before those for every select.
 func (c *Chat) OnOptionsLoad(actionID string, h func(ctx context.Context, e *OptionsLoadEvent) ([]OptionGroup, error)) {
 	addKeyed(c, &c.handlers.options, actionID, h)
 }
@@ -167,6 +168,23 @@ func matching[H any](c *Chat, list *[]keyed[H], match func(key string) bool) []H
 		}
 	}
 	return out
+}
+
+// specificFirst returns the handlers in list for key, then those for all
+// keys.
+func specificFirst[H any](c *Chat, list *[]keyed[H], key string) []H {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var specific, all []H
+	for _, k := range *list {
+		switch k.key {
+		case "":
+			all = append(all, k.handler)
+		case key:
+			specific = append(specific, k.handler)
+		}
+	}
+	return append(specific, all...)
 }
 
 // snapshot returns a copy of list, one of c.handlers' fields.
