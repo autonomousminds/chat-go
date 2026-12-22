@@ -311,8 +311,7 @@ func (a *Adapter) inDM(ctx context.Context, described *Space, name string) (bool
 		return false, nil
 	}
 	s, err := a.getSpace(ctx, name)
-	var apiErr *APIError
-	if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusForbidden || apiErr.StatusCode == http.StatusNotFound) {
+	if isUnreadable(err) {
 		return false, nil // the app is not in the space, so it is no DM with the app
 	}
 	if err != nil {
@@ -321,6 +320,13 @@ func (a *Adapter) inDM(ctx context.Context, described *Space, name string) (bool
 	dm := s.isDM(false)
 	a.spaces.learn(name, dm)
 	return dm, nil
+}
+
+// isUnreadable reports whether err says that something does not exist or is
+// not for the app to see.
+func isUnreadable(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusForbidden || apiErr.StatusCode == http.StatusNotFound)
 }
 
 // spaceKinds remembers which spaces are direct messages. A space never

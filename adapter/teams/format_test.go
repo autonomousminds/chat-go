@@ -30,6 +30,20 @@ func TestMessageToMarkdown(t *testing.T) {
 	}
 }
 
+func TestParseMessageKeepsLinesOfDashes(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"Status<br>---", "Status\n---"},
+		{"Status<br>===<br>ok", "Status\n===\nok"},
+		{"<p>one</p>\n<p>---</p>\n<p>two</p>", "one\n\n---\n\ntwo"},
+		{"<div>a</div><div>* * *</div>", "a\n* * *"},
+	}
+	for _, tt := range tests {
+		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {
+			t.Errorf("ParseMessage(%q) has the text %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
 func TestMessageToPlainText(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"<p>one</p><p>two</p>", "one\ntwo"},

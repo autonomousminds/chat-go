@@ -190,6 +190,10 @@ func (r *cardRenderer) actionsBlock(a card.Actions) []Object {
 	for _, action := range a {
 		switch b := action.(type) {
 		case card.Button:
+			if b.Disabled {
+				elems = append(elems, r.disabledButton(b))
+				continue
+			}
 			buttons = append(buttons, r.button(b))
 		case card.LinkButton:
 			buttons = append(buttons, r.linkButton(b))
@@ -229,9 +233,6 @@ func (r *cardRenderer) button(b card.Button) Object {
 	}
 	o := r.actionOptions(b.Label, b.Style, b.Tooltip)
 	o["type"], o["data"] = "Action.Submit", data
-	if b.Disabled {
-		o["isEnabled"] = false
-	}
 	if b.OpensModal {
 		data["msteams"] = Object{"type": "task/fetch"}
 		// The dialog collects its own input, and Teams would otherwise
@@ -239,6 +240,12 @@ func (r *cardRenderer) button(b card.Button) Object {
 		o["associatedInputs"] = "none"
 	}
 	return o
+}
+
+// disabledButton draws a button that can't be pressed as subtle text. Teams
+// ignores isEnabled on an Action.Submit, and would send the action.
+func (r *cardRenderer) disabledButton(b card.Button) Object {
+	return Object{"type": "TextBlock", "text": r.text(b.Label), "isSubtle": true, "wrap": true}
 }
 
 func (r *cardRenderer) linkButton(b card.LinkButton) Object {
@@ -414,7 +421,7 @@ func hasContentAfterButtons(children []card.Child) bool {
 	probe := &cardRenderer{emoji: chat.NewEmojiResolver(nil)}
 	for _, c := range leaves[first+1:] {
 		if a, ok := c.(card.Actions); ok {
-			if slices.ContainsFunc(a, isInput) {
+			if slices.ContainsFunc(a, func(a card.Action) bool { return !isButton(a) }) {
 				return true
 			}
 			continue
@@ -440,7 +447,7 @@ func submitsInputs(children []card.Child) bool {
 			case card.Actions:
 				button := slices.ContainsFunc(c, func(a card.Action) bool {
 					b, ok := a.(card.Button)
-					return ok && !b.OpensModal // the dialog collects its own input
+					return ok && !b.Disabled && !b.OpensModal // a dialog collects its own input
 				})
 				submits = button || submits && !slices.ContainsFunc(c, isInput)
 			}
@@ -450,9 +457,13 @@ func submitsInputs(children []card.Child) bool {
 	return submits
 }
 
+// isButton reports whether a is drawn as a button, which a disabled one is
+// not.
 func isButton(a card.Action) bool {
-	switch a.(type) {
-	case card.Button, card.LinkButton:
+	switch a := a.(type) {
+	case card.Button:
+		return !a.Disabled
+	case card.LinkButton:
 		return true
 	}
 	return false

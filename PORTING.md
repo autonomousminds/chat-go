@@ -171,7 +171,7 @@ Teams, different on purpose:
 - Line breaks and paragraphs in a message's HTML become newlines, where
   TypeScript joins the words on either side.
 - Dialogs can have `Checkboxes` and `MultiSelect`, a disabled button is
-  drawn disabled, and an updated dialog without a title is called "Dialog".
+  drawn as text, since Teams would let it be pressed, and an updated dialog without a title is called "Dialog".
 
 - A streamed reply survives a failed update: updates are skipped while Teams
   refuses them, `Retry-After` is respected and the final message is retried.

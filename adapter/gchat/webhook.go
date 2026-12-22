@@ -271,10 +271,18 @@ func (a *Adapter) handlePush(ctx context.Context, host chat.Host, push *PubSubPu
 		host.Logger().WarnContext(ctx, "gchat: undecodable Pub/Sub push", "subscription", push.Subscription, "error", err)
 		return nil
 	}
-	// Find out about every message's space before dispatching any.
+	// Complete every message and find out about its space before dispatching
+	// any.
 	dms := make([]bool, len(events))
 	for i, n := range events {
 		if n.Message == nil {
+			continue
+		}
+		if n.Message, err = a.completeMessage(ctx, n.Message); err != nil {
+			return err
+		}
+		if n.Message == nil {
+			host.Logger().WarnContext(ctx, "gchat: a pushed message can't be read", "subscription", push.Subscription, "event", n.EventID)
 			continue
 		}
 		described := n.Message.Space
@@ -294,6 +302,28 @@ func (a *Adapter) handlePush(ctx context.Context, host chat.Host, push *PubSubPu
 		}
 	}
 	return nil
+}
+
+// completeMessage returns a pushed message, fetching it when the push has
+// only its name, as from a subscription made without includeResource.
+// Delivered as it is, it would be empty and have the webhook's copy dropped
+// as a duplicate. It returns nil when the app can't read the message.
+func (a *Adapter) completeMessage(ctx context.Context, m *Message) (*Message, error) {
+	if m.Sender != nil || m.CreateTime != "" {
+		return m, nil
+	}
+	if !messageNamePattern.MatchString(m.Name) {
+		return nil, nil
+	}
+	var full Message
+	err := a.call(ctx, asBot, "spaces.messages.get", http.MethodGet, a.api, resourcePath(m.Name), nil, nil, &full)
+	if isUnreadable(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &full, nil
 }
 
 // handlePushedMessage delivers a message from a Workspace Events

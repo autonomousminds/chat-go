@@ -334,6 +334,50 @@ func TestBatchedWorkspaceEvents(t *testing.T) {
 	}
 }
 
+func TestPushedMessageWithOnlyItsNameIsFetched(t *testing.T) {
+	b := newTestBot(t, Config{})
+	status := http.StatusBadGateway
+	b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
+		if !strings.HasPrefix(c.Path, "/v1/spaces/S1/messages/") {
+			return false
+		}
+		if status != http.StatusOK {
+			http.Error(w, "{}", status)
+			return true
+		}
+		id := strings.TrimPrefix(c.Path, "/v1/")
+		_ = json.NewEncoder(w).Encode(message(id, "spaces/S1/threads/T1", "@Chatbot hi", mention(0, 8)))
+		return true
+	}
+	var got []string
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		got = append(got, m.ID+" "+m.Text)
+		return nil
+	})
+	push := func(id string) map[string]any {
+		return pushBody("google.workspace.chat.message.v1.batchCreated", map[string]any{"messages": []any{
+			map[string]any{"message": map[string]any{"name": "spaces/S1/messages/" + id}},
+		}})
+	}
+	token := b.oidcToken(claims{"aud": testPushAudience, "email": testPushAccount})
+	if w := b.serve(push("M1"), token); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status %d while Google is down, want a retry", w.Code)
+	}
+	status = http.StatusOK
+	b.mustServe(push("M1"))
+	if want := []string{"spaces/S1/messages/M1 @Bot hi"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+
+	// One the app may not read must not use up the webhook's copy.
+	status = http.StatusForbidden
+	b.mustServe(push("M2"))
+	b.mustServe(messageEvent("spaces/S1", "SPACE", message("spaces/S1/messages/M2", "spaces/S1/threads/T1", "@Chatbot two", mention(0, 8))))
+	if len(got) != 2 || got[1] != "spaces/S1/messages/M2 @Bot two" {
+		t.Errorf("got %q, want the webhook's copy", got)
+	}
+}
+
 func TestPushedDirectMessageHasTheDMsThreadID(t *testing.T) {
 	// A push names the message's space and doesn't say what it is.
 	b := newTestBot(t, Config{})

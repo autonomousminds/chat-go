@@ -265,18 +265,22 @@ func TestFileTypeMIME(t *testing.T) {
 	}
 }
 
-func TestDisabledButton(t *testing.T) {
+func TestDisabledButtonCannotBePressed(t *testing.T) {
 	ac, err := CardToAdaptiveCard(&card.Card{Children: []card.Child{card.Actions{
-		card.Button{ID: "a", Label: "A", Disabled: true}, card.Button{ID: "b", Label: "B"},
+		card.Button{ID: "approve", Label: "Approve", Disabled: true},
+		card.Button{ID: "open", Label: "Open", Disabled: true, OpensModal: true},
+		card.Select{ID: "why", Label: "Why", Options: []card.Option{{Label: "A", Value: "a"}}},
 	}}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	actions := ac["actions"].([]Object)
-	if actions[0]["isEnabled"] != false {
-		t.Errorf("disabled button = %v", actions[0])
+	body := ac["body"].([]Object)
+	if len(body) != 3 || body[0]["text"] != "Approve" || body[1]["text"] != "Open" {
+		t.Errorf("body = %v, want the two labels and the select", body)
 	}
-	if _, ok := actions[1]["isEnabled"]; ok {
-		t.Errorf("enabled button = %v", actions[1])
+	// Neither button can send the select, so the card has its own Submit.
+	actions := ac["actions"].([]Object)
+	if len(actions) != 1 || actions[0]["title"] != "Submit" {
+		t.Errorf("actions = %v, want only the added Submit", actions)
 	}
 }
