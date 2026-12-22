@@ -575,6 +575,20 @@ func TestRichCardsShowNoMarkers(t *testing.T) {
 	}
 }
 
+func TestCardsKeepTheStarsOfAddresses(t *testing.T) {
+	c := &card.Card{ImageURL: "https://x.dev/*a*.png", Children: []card.Child{
+		card.Link{Label: "Search", URL: "https://x.dev/s?q=*blue*&sort=new"}, card.Text{Content: "**see https://x.dev/a** now"},
+		card.Actions{card.Button{ID: "a", Label: "A"}},
+	}}
+	want := "Search (https://x.dev/s?q=*blue*&sort=new)\nsee https://x.dev/a now"
+	if got := RenderRichCard(c).Types["twilio/card"].(cardContent).Body; got != want {
+		t.Errorf("body = %q, want %q", got, want)
+	}
+	if got := CardText(c); got != "https://x.dev/*a*.png\n"+want {
+		t.Errorf("CardText = %q", got)
+	}
+}
+
 func TestTablesAreDrawnAroundTheirEmoji(t *testing.T) {
 	want := "```\nA | B\n--|--\n👍 | 1\n```"
 	table := card.Table{Headers: []string{"A", "B"}, Rows: [][]string{{"{{emoji:thumbs_up}}", "1"}}}

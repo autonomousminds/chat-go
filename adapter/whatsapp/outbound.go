@@ -167,15 +167,13 @@ func (a *Adapter) MarkAsRead(ctx context.Context, threadID, messageID string) er
 	if err != nil {
 		return err
 	}
-	host, err := a.hostOf()
-	if err != nil {
-		return err
+	// Without a Chat no button press has been received.
+	if host, err := a.hostOf(); err == nil {
+		if messageID, err = userMessageID(ctx, host.State(), messageID); err != nil {
+			return err
+		}
 	}
-	target, err := userMessageID(ctx, host.State(), messageID)
-	if err != nil {
-		return err
-	}
-	return a.markRead(ctx, thread.PhoneNumberID, target, false)
+	return a.markRead(ctx, thread.PhoneNumberID, messageID, false)
 }
 
 // userMessageID returns the ID of the user's message that messageID stands
