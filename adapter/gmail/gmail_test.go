@@ -42,11 +42,12 @@ func TestThreadIDs(t *testing.T) {
 	if got, err := a.DecodeThreadID(dm); err != nil || got.Recipient != "Person@example.com" || !a.IsDM(dm) || a.IsDM(id) {
 		t.Errorf("route %q decodes to %+v, %v", dm, got, err)
 	}
+	route := func(to string) string { return a.channel() + ":dm:" + base64.RawURLEncoding.EncodeToString([]byte(to)) }
 	other := "gmail:" + base64.RawURLEncoding.EncodeToString([]byte("other@example.com")) + ":t1"
 	if _, err := a.DecodeThreadID(other); !errors.Is(err, ErrOtherMailbox) {
 		t.Errorf("other mailbox: %v", err)
 	}
-	for _, bad := range []string{"slack:C1", id + "/x", a.channel() + ":dm:!!"} {
+	for _, bad := range []string{"slack:C1", id + "/x", a.channel() + ":dm:!!", route("ann"), route("ann@example.com") + "="} {
 		if _, err := a.DecodeThreadID(bad); !errors.Is(err, chat.ErrInvalidThreadID) {
 			t.Errorf("DecodeThreadID(%q) = %v", bad, err)
 		}
@@ -903,6 +904,29 @@ func TestHistoryLimits(t *testing.T) {
 	dm, _ := b.adapter.OpenDM(t.Context(), "ann@example.com")
 	if _, err := b.adapter.FetchMessages(t.Context(), th, chat.FetchOptions{Cursor: dm}); err == nil {
 		t.Error("a recipient was accepted as a cursor")
+	}
+}
+
+func TestMessageDates(t *testing.T) {
+	a := New(testConfig(""))
+	for in, want := range map[string]time.Time{"1788481753000": time.UnixMilli(1788481753000), "": {}, "soon": {}} {
+		m := a.parseMessage(&Email{Message: &Message{InternalDate: in}})
+		if !m.Metadata.DateSent.Equal(want) {
+			t.Errorf("%q: sent %v, want %v", in, m.Metadata.DateSent, want)
+		}
+	}
+}
+
+func TestRefreshTokenUsesTheAdaptersClient(t *testing.T) {
+	var asked []string
+	cfg := testConfig("https://gmail.test")
+	cfg.Token, cfg.OAuth = nil, OAuthConfig{ClientID: "c", ClientSecret: "s", RefreshToken: "r"}
+	cfg.HTTPClient = answer(func(r *http.Request) (int, string) {
+		asked = append(asked, r.URL.Host)
+		return http.StatusOK, `{"access_token":"at","expires_in":3600,"historyId":"7"}`
+	})
+	if _, err := New(cfg).Client().Profile(t.Context()); err != nil || !slices.Equal(asked, []string{"oauth2.googleapis.com", "gmail.test"}) {
+		t.Errorf("asked %v, %v", asked, err)
 	}
 }
 

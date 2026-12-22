@@ -558,7 +558,7 @@ func TestReplyKeepsTheNewestReferences(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := append(ids[n-(maxReferences-1):], "<last@example.com>"); !slices.Equal(c.References, want) {
+		if want := slices.Concat(ids[n-(maxReferences-1):], []string{"<last@example.com>"}); !slices.Equal(c.References, want) {
 			t.Errorf("of %d references, the reply has %d: %.80v…", n, len(c.References), c.References)
 		}
 	}
@@ -617,6 +617,64 @@ func TestDecodeEscapes(t *testing.T) {
 	for in, want := range map[string]string{"=41": "A", "a=41b": "aAb", "=4": "=4", "=": "=", "=4x": "=4x", "==41": "=A"} {
 		if got := string(decodeEscapes(in, '=')); got != want {
 			t.Errorf("decodeEscapes(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestReadHeader(t *testing.T) {
+	tests := []struct{ name, src, subject, body string }{
+		{"LF", "Subject: a\n\nb\r\n\r\nc", "a", "b\r\n\r\nc"},
+		{"CRLF", "Subject: a\r\n\r\nb\n\nc", "a", "b\n\nc"},
+		{"no header", "\nSubject: a\n\nb", "", "Subject: a\n\nb"},
+		{"no header, CRLF", "\r\nSubject: a\r\n\r\nb", "", "Subject: a\r\n\r\nb"},
+		{"no body", "Subject: a", "a", ""},
+		{"tab before a folded line", "Subject: a\n\tb\n\nc", "a b", "c"},
+		{"nothing", "", "", ""},
+	}
+	for _, tt := range tests {
+		h, body, err := readHeader([]byte(tt.src))
+		if err != nil || h.Get("Subject") != tt.subject || string(body) != tt.body {
+			t.Errorf("%s: subject %q, body %q, %v", tt.name, h.Get("Subject"), body, err)
+		}
+	}
+}
+
+// scanAddresses reads the lists that net/mail refuses.
+func TestScanAddresses(t *testing.T) {
+	ann, bob := Address{Address: "ann@example.com"}, Address{Address: "bob@example.com"}
+	tests := []struct {
+		in   string
+		want []Address
+	}{
+		{"<ann@example.com>", []Address{ann}},
+		{"<ann@example.com>, <bob@example.com>", []Address{ann, bob}},
+		{"<ann@example.com> <bob@example.com>", []Address{ann, bob}},
+		{"<ann@example.com", []Address{ann}},
+		{"Ann <ann@example.com", []Address{{ann.Address, "Ann"}}},
+		{"ann@example.com;bob@example.com", []Address{ann, bob}},
+		{"ann@example.com,", []Address{ann}},
+		{",ann@example.com", []Address{ann}},
+		{">ann@example.com", nil},
+		{"Team:ann@example.com;", []Address{ann}},
+		{"Lee, Ann <ann@example.com>, bob@example.com", []Address{{ann.Address, "Lee, Ann"}, bob}},
+		{"ann@example.com, Bob <bob@example.com>", []Address{ann, {bob.Address, "Bob"}}},
+		{`"Ann \"A\" Lee\\" <ann@example.com>`, []Address{{ann.Address, `Ann "A" Lee\`}}},
+		{"ann@example.com (Ann (Lee) x", []Address{{ann.Address, "x Ann (Lee"}}},
+		{"ann@example.com (Ann", []Address{{ann.Address, "Ann"}}},
+		{"(Ann) ann@example.com (Lee)", []Address{{ann.Address, "Ann Lee"}}},
+		{"@example.com, ann@, a@b@c", nil},
+	}
+	for _, tt := range tests {
+		if got := scanAddresses(tt.in); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: %+v, want %+v", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestInvalidTextIsReplaced(t *testing.T) {
+	for _, charset := range []string{"utf-8", "UTF8", " utf-8 ", "utf-8*en"} {
+		if got := toUTF8([]byte("a\xffb"), charset); got != "a\uFFFDb" {
+			t.Errorf("%q: %q", charset, got)
 		}
 	}
 }

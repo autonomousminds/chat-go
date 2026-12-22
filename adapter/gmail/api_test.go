@@ -64,6 +64,9 @@ func TestClientAsksForWhatTheOptionsSay(t *testing.T) {
 func TestWatchOfTheWholeMailbox(t *testing.T) {
 	var body string
 	c := testClient(func(r *http.Request) (int, string) {
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("Content-Type %q", got)
+		}
 		data, _ := io.ReadAll(r.Body)
 		body = string(data)
 		return http.StatusOK, `{"historyId":"7","expiration":"1"}`

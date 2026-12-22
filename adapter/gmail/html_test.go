@@ -63,8 +63,8 @@ func TestLinks(t *testing.T) {
 	}
 }
 
-// Cells and rows without end tags, deeper than text is shown if they nested.
-func TestLongTableWithoutEndTags(t *testing.T) {
+// Cells, rows and definitions without end tags, deeper than text is shown if they nested.
+func TestLongTablesAndListsWithoutEndTags(t *testing.T) {
 	got := htmlToText("<table>" + strings.Repeat("<tr><td>a<td>b", maxHTMLDepth) + "</table>")
 	if want := strings.TrimSuffix(strings.Repeat("a\tb\n", maxHTMLDepth), "\n"); got != want {
 		t.Errorf("%d rows: %.60q…", strings.Count(got, "\n")+1, got)
@@ -72,6 +72,10 @@ func TestLongTableWithoutEndTags(t *testing.T) {
 	got = htmlToText("<table><tr>" + strings.Repeat("<td>a", maxHTMLDepth+1) + "</table>")
 	if want := strings.TrimSuffix(strings.Repeat("a\t", maxHTMLDepth+1), "\t"); got != want {
 		t.Errorf("cells: %.60q…", got)
+	}
+	got = htmlToText("<dl>" + strings.Repeat("<dt>a<dd>b", maxHTMLDepth) + "</dl>")
+	if want := strings.TrimSuffix(strings.Repeat("a\nb\n", maxHTMLDepth), "\n"); got != want {
+		t.Errorf("definitions: %.60q…", got)
 	}
 	// A table in a cell ends neither the cell nor its row.
 	if got := htmlToText("<table><tr><td>a<table><tr><td>b</table>c<td>d</table>"); got != "a\n\nb\n\nc\td" {
