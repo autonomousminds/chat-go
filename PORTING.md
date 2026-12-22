@@ -173,7 +173,8 @@ Slack differs from the TypeScript adapter in these ways:
 - `ListThreads` pages by timestamp, so threads beyond a page's limit are on
   the next one, and paging a channel forward starts at its beginning, whether
   Slack answers with the oldest or the newest messages first.
-- `FetchMessage` returns nil for a message that is gone.
+- `FetchMessage` returns nil for a message that is gone, also when Slack keeps
+  a stand-in for it because it has replies.
 - Cards split fields and actions over as many blocks as Slack's limits need,
   leave out empty texts, and refuse a menu with too many options.
 - An edit, ephemeral or scheduled message with more text than Slack takes is
@@ -197,6 +198,8 @@ Slack differs from the TypeScript adapter in these ways:
 - `MemberJoinedChannelEvent.ChannelID` is a channel ID, `slack:C1`.
 - A message typed in Slack is read from its rich text blocks, so punctuation
   that looks like Markdown, such as `__init__` or `2.`, stays in its text.
+- Rich text between other blocks, such as a header and buttons, is read with
+  them, where the TypeScript adapter falls back to the notification text.
 - Addresses that Slack links inside code are read as the text Slack shows, and
   a date token as its fallback.
 - `@names` in any fenced code block stay as they are, and names may have
@@ -690,7 +693,9 @@ Notion, not yet ported or different on purpose:
   comment with the text that arrived.
 - Code blocks keep their content when flattened, with the characters Notion
   would read as formatting escaped; thematic breaks are dropped. Dollar signs
-  that do not enclose an equation are escaped in Markdown and cards.
+  that do not enclose an equation are escaped in Markdown and cards. An
+  equation keeps its LaTeX as written, and one between `$$`, also on lines of
+  its own, goes between single dollar signs, which is all a comment takes.
 - A mention picked from Notion's menu is recognized by the bot's user ID, not
   only by its name in the text.
 - The stream edits as chunks arrive once the interval has passed, with no
