@@ -63,6 +63,10 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 			a.warn(ctx, "notion: streaming edit failed", "thread", s.sent.ThreadID, "error", err)
 		}
 	}
+	if s.sent != nil {
+		// Part of the reply is showing, so it must be completed.
+		ctx = context.WithoutCancel(ctx)
+	}
 	return s.finish(ctx)
 }
 

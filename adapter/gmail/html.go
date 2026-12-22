@@ -2,24 +2,29 @@ package gmail
 
 import (
 	"bytes"
+	"cmp"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
+	"golang.org/x/net/html/charset"
 )
 
 const (
 	// maxHTMLDepth bounds how deep htmlToText follows nested elements.
 	maxHTMLDepth = 256
-	// maxQuoteDepth bounds how many "> " a line gets.
+	// maxQuoteDepth bounds how many "> " a line gets, and how many lists it
+	// is indented for.
 	maxQuoteDepth = 10
 )
 
 // htmlToText renders an HTML email body as plain text: blocks on their own
-// lines, list items with " * " or their number, quotes with "> ", links as
+// lines, list items with " * " or their number or letter and nested ones
+// indented, quotes with "> ", links as
 // "text [url]", and scripts, styles and the head left out. Text nested
 // deeper than maxHTMLDepth becomes "...". Images are never fetched.
 //
@@ -40,6 +45,21 @@ func htmlToText(src string) string {
 	}
 	r.closeTo(0)
 	return string(tidyLines(r.b))
+}
+
+// htmlCharset returns the charset that an HTML document names in a meta
+// element, or "" when it names none or is UTF-8.
+func htmlCharset(src []byte) string {
+	// Text that is UTF-8 may name another charset by mistake. Only the escape
+	// characters of iso-2022-jp, which is all ASCII, show that it is not.
+	sevenBit := !bytes.ContainsFunc(src, func(r rune) bool { return r >= utf8.RuneSelf })
+	if utf8.Valid(src) && !(sevenBit && bytes.Contains(src, []byte("\x1b"))) {
+		return ""
+	}
+	if _, name, _ := charset.DetermineEncoding(src, ""); name != "utf-8" {
+		return name
+	}
+	return ""
 }
 
 // tidyLines drops trailing spaces, runs of blank lines, and the blank lines
@@ -72,7 +92,12 @@ type openElement struct {
 	a     atom.Atom
 	href  string
 	start int // where the element's text starts, in htmlRenderer.b
-	items int // the list items seen, in a list
+	// kind and value are the type and the start or value of a list or its
+	// item: kind is "a", "A", "i" or "I" for letters or Roman numerals.
+	kind   string
+	value  *int
+	next   int // the number of the next item, in a list
+	marker int // the length of a list item's marker
 }
 
 // hidden are the elements whose content is not text to show.
@@ -106,6 +131,12 @@ func (r *htmlRenderer) token(z *html.Tokenizer, tt html.TokenType) {
 			switch string(k) {
 			case "href":
 				e.href = strings.TrimSpace(string(v))
+			case "type":
+				e.kind = strings.TrimSpace(string(v))
+			case "start", "value":
+				if n, err := strconv.Atoi(strings.TrimSpace(string(v))); err == nil {
+					e.value = &n
+				}
 			case "alt":
 				alt = string(v)
 			}
@@ -177,10 +208,12 @@ func (r *htmlRenderer) void(a atom.Atom, alt string) {
 func (r *htmlRenderer) start(e openElement) {
 	visible := r.skip == 0 && len(r.stack) < maxHTMLDepth
 	if visible {
-		r.breakLines(blocks[e.a])
+		r.breakLines(r.lineBreaks(e.a))
 		switch e.a {
 		case atom.Li:
-			r.b = append(r.b, r.marker()...)
+			marker := r.marker(e)
+			e.marker = len(marker)
+			r.b = append(r.b, marker...)
 			r.bullet = len(r.b)
 		case atom.Td, atom.Th:
 			if !r.atLineStart() {
@@ -195,17 +228,24 @@ func (r *htmlRenderer) start(e openElement) {
 		r.pre++
 	}
 	e.start = len(r.b)
+	e.next = 1
+	if e.value != nil {
+		e.next = *e.value
+	}
 	r.stack = append(r.stack, e)
 	r.open[e.name]++
 }
 
-// marker counts a list item and returns what it starts with.
-func (r *htmlRenderer) marker() string {
+// marker counts the list item e and returns what it starts with.
+func (r *htmlRenderer) marker(e openElement) string {
 	for i := len(r.stack) - 1; i >= 0; i-- {
 		switch list := &r.stack[i]; list.a {
 		case atom.Ol:
-			list.items++
-			return " " + strconv.Itoa(list.items) + ". "
+			if e.value != nil {
+				list.next = *e.value
+			}
+			list.next++
+			return " " + listNumber(list.next-1, cmp.Or(e.kind, list.kind)) + ". "
 		case atom.Ul:
 			return " * "
 		}
@@ -235,9 +275,12 @@ func (r *htmlRenderer) end(e openElement) {
 	switch e.a {
 	case atom.A:
 		href := strings.TrimPrefix(e.href, "mailto:")
-		if href != "" && !strings.HasPrefix(href, "#") && !strings.HasPrefix(strings.ToLower(href), "javascript:") && !bytes.HasSuffix(r.b, []byte(href)) {
-			r.b = append(r.b, " ["+href+"]"...)
+		text := bytes.TrimRight(r.b, " ")
+		if href != "" && !strings.HasPrefix(href, "#") && !strings.HasPrefix(strings.ToLower(href), "javascript:") && !bytes.HasSuffix(text, []byte(href)) {
+			r.b = append(r.b[:len(text)], " ["+href+"]"...)
 		}
+	case atom.Li:
+		r.indent(e)
 	case atom.Blockquote:
 		if r.open[e.name] > maxQuoteDepth {
 			break
@@ -247,7 +290,32 @@ func (r *htmlRenderer) end(e openElement) {
 			r.b = append(r.b[:e.start], quoted...)
 		}
 	}
-	r.breakLines(blocks[e.a])
+	r.breakLines(r.lineBreaks(e.a))
+}
+
+// indent puts the lines of the list item e under the text of its first one,
+// so that a nested list reads as part of the item.
+func (r *htmlRenderer) indent(e openElement) {
+	r.bullet = 0 // the next item starts on its own line, even after an empty one
+	if r.open[e.name] > maxQuoteDepth {
+		return
+	}
+	end := len(bytes.TrimRight(r.b, " \t\n"))
+	if end <= e.start || !bytes.Contains(r.b[e.start:end], []byte("\n")) {
+		return
+	}
+	breaks := bytes.Clone(r.b[end:])
+	indented := bytes.ReplaceAll(r.b[e.start:end], []byte("\n"), []byte("\n"+strings.Repeat(" ", e.marker)))
+	r.b = append(append(r.b[:e.start], indented...), breaks...)
+}
+
+// lineBreaks returns how many line breaks set an element apart. A list in a
+// list item has no blank line around it.
+func (r *htmlRenderer) lineBreaks(a atom.Atom) int {
+	if (a == atom.Ul || a == atom.Ol) && r.open["li"] > 0 {
+		return 1
+	}
+	return blocks[a]
 }
 
 // breakLines makes the text end with at least n line breaks, unless nothing
@@ -261,6 +329,41 @@ func (r *htmlRenderer) breakLines(n int) {
 			r.b = append(r.b, '\n')
 		}
 	}
+}
+
+// listNumber writes the number n of a list item as the list's type attribute
+// says: as letters, Roman numerals or, by default, digits.
+func listNumber(n int, kind string) string {
+	var s string
+	switch kind {
+	case "a", "A":
+		for ; n > 0; n = (n - 1) / 26 {
+			s = string(rune('a'+(n-1)%26)) + s
+		}
+	case "i", "I":
+		for i := 0; n > 0 && n < 4000 && i < len(romanNumerals); {
+			if n < romanNumerals[i].value {
+				i++
+				continue
+			}
+			s += romanNumerals[i].letters
+			n -= romanNumerals[i].value
+		}
+	}
+	switch {
+	case s == "":
+		return strconv.Itoa(n)
+	case kind == "A" || kind == "I":
+		return strings.ToUpper(s)
+	}
+	return s
+}
+
+var romanNumerals = []struct {
+	value   int
+	letters string
+}{
+	{1000, "m"}, {900, "cm"}, {500, "d"}, {400, "cd"}, {100, "c"}, {90, "xc"}, {50, "l"}, {40, "xl"}, {10, "x"}, {9, "ix"}, {5, "v"}, {4, "iv"}, {1, "i"},
 }
 
 func (r *htmlRenderer) atLineStart() bool {

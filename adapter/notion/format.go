@@ -27,7 +27,7 @@ var (
 	tableRow       = regexp.MustCompile(`^\|(.+)\|$`)
 	// fenceOpen is the first line of a code block, after the markers of the
 	// quote or list item it is in.
-	fenceOpen = regexp.MustCompile("^([\\t >]*(?:(?:[-*+]|\\d+\\.)[\\t ]+)?)(`{3,})[^`]*$")
+	fenceOpen = regexp.MustCompile("^([\\t >]*(?:(?:[-*+]|\\d+\\.)[\\t ]+)?)(?:(`{3,})[^`]*|(~{3,}).*)$")
 )
 
 // flattenMarkdown reduces Markdown to the inline Markdown Notion comments
@@ -58,7 +58,7 @@ func flatten(md string, written bool) string {
 		}
 		inList = inList || listMarker.MatchString(strings.TrimLeft(lines[i], "\t "))
 		if m := fenceOpen.FindStringSubmatch(lines[i]); m != nil {
-			code, end := codeBlock(lines[i+1:], m[1], m[2])
+			code, end := codeBlock(lines[i+1:], m[1], m[2]+m[3])
 			out = append(out, code)
 			i += end
 			continue
@@ -133,8 +133,7 @@ func codeBlock(lines []string, prefix, fence string) (code string, read int) {
 		} else if indent := len(line) - len(strings.TrimLeft(line, "\t ")); indent > 0 {
 			line = line[min(indent, len(prefix)):]
 		}
-		if last, ok := strings.CutSuffix(strings.TrimRight(line, "\t "), fence); ok {
-			body = append(body, last)
+		if end := strings.Trim(line, "\t "); strings.HasPrefix(end, fence) && strings.Trim(end, fence[:1]) == "" {
 			break
 		}
 		body = append(body, line)

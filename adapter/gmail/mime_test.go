@@ -40,6 +40,18 @@ func TestReplyAllSkipsTheMailboxAndHiddenRecipients(t *testing.T) {
 	}
 }
 
+// Leaving the mailbox out must not leave the reply without a recipient.
+func TestReplyAllToTheMailboxItself(t *testing.T) {
+	source := mustParse(t, "From: agent@example.com", "To: agent@example.com", "Cc: ann@example.com", "Message-ID: <a@example.com>", "", "note to self")
+	c, err := ExtractContinuation(source, "agent@example.com", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if to, cc := addresses(c.To), addresses(c.Cc); !reflect.DeepEqual(to, []string{"agent@example.com"}) || !reflect.DeepEqual(cc, []string{"ann@example.com"}) {
+		t.Errorf("To %v, Cc %v", to, cc)
+	}
+}
+
 func TestReplyGoesToReplyToAndKeepsThreading(t *testing.T) {
 	source := mustParse(t, "From: Sender <sender@example.com>",
 		"Reply-To: replies@example.com",
@@ -101,8 +113,14 @@ func TestHTMLBodies(t *testing.T) {
 		{"many unclosed paragraphs", strings.Repeat("<p>a", 300), strings.TrimSpace(strings.Repeat("a\n\n", 300))},
 		{"escaped markup", "<p>&amp;lt;b&amp;gt; &lt;i&gt; a?b=1&amp;copy=2</p>", "&lt;b&gt; <i> a?b=1&copy=2"},
 		{"quotes and numbers", "<ol><li>a</li><li>b</li></ol><blockquote>old<div>text</div></blockquote>new", " 1. a\n 2. b\n\n> old\n> text\n\nnew"},
+		{"nested lists", "<ol><li>a<ul><li>b<br>c</li></ul></li><li>d</li></ol>e", " 1. a\n     * b\n       c\n 2. d\n\ne"},
+		{"paragraphs in a list", "<ul><li><p>a</p><p>b</p></li><li><p>c</p></li></ul>", " * a\n\n   b\n\n * c"},
+		{"empty list item", "<ul><li></li><li>b</li></ul>", " *\n * b"},
+		{"list numbers", `<ol start="3"><li>a<li value=7>b<li>c</ol><ol type=a start=26><li>d<li>e</ol><ol type=I start=4><li>f</ol><ol type=i start=0><li>g</ol>`,
+			" 3. a\n 7. b\n 8. c\n\n z. d\n aa. e\n\n IV. f\n\n 0. g"},
 		{"preformatted", "<pre>a\n  b</pre>  c  <b> d</b>", "a\n  b\n\nc d"},
 		{"mail link", `<a href="mailto:a@example.com">a@example.com</a>`, "a@example.com"},
+		{"spaces in a link", "<a href='https://x.dev'>\n <b>docs</b>\n</a>, <a href='https://x.dev'> https://x.dev </a>.", "docs [https://x.dev], https://x.dev ."},
 		{"unmatched end tags", strings.Repeat("<b>", 10) + "a</i></p>b", "ab"},
 		{"self-closing tags", `one<p/>two<script/>alert(1)</script><br/><a href=https://x.dev/>docs</a>` + strings.Repeat("<o:p/>", 300) + ".", "one\n\ntwo\ndocs [https://x.dev/]."},
 		{"centred blocks", "<center>a</center><center>b</center><main>c</main>d", "a\nb\nc\nd"},
@@ -136,6 +154,24 @@ func TestCharsetsAndEncodings(t *testing.T) {
 		"", "D=E9j=E0 vu, soft=", "break")
 	if e.From.Name != "André" || e.Subject != "café" || e.Text != "Déjà vu, softbreak" {
 		t.Errorf("parsed %q %q %q", e.From.Name, e.Subject, e.Text)
+	}
+}
+
+func TestUnusualCharsets(t *testing.T) {
+	tests := []struct{ name, contentType, body, want string }{
+		{"no longer decoded", "text/plain; charset=iso-2022-kr", "hello", "hello"},
+		{"undefined", "text/plain; charset=x-user-defined", "caf\xe9", "café"},
+		{"big-endian byte order mark", "text/plain; charset=utf-16", "\xfe\xff\x00h\x00i", "hi"},
+		{"named in the HTML", "text/html", "<meta charset=windows-1251><p>\xcf\xf0\xe8</p>", "При"},
+		{"seven-bit Japanese named in the HTML", "text/html", "<meta charset=iso-2022-jp><p>\x1b$BF|K\\\x1b(B</p>", "日本"},
+		{"UTF-8 under another name", "text/html", "<meta charset=windows-1251><p>é</p>", "é"},
+		{"UTF-8 with an escape under another name", "text/html", "<meta charset=windows-1251><p>é \x1b[1m</p>", "é \x1b[1m"},
+		{"named nowhere", "text/html", "<p>caf\xe9</p>", "café"},
+	}
+	for _, tt := range tests {
+		if e := mustParse(t, "Content-Type: "+tt.contentType, "", tt.body); strings.TrimSpace(e.Text) != tt.want {
+			t.Errorf("%s: %q, want %q", tt.name, e.Text, tt.want)
+		}
 	}
 }
 
