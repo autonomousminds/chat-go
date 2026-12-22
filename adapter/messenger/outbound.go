@@ -41,7 +41,7 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 				err = fmt.Errorf("messenger: message %d of %d: %w", i+1, len(messages), err)
 			}
 			if i > 0 {
-				last.Delivered = plaintext.ToMarkdown(texts(messages[:i])...)
+				last.Delivered = new(plaintext.ToMarkdown(texts(messages[:i])...))
 			}
 			return last, err
 		}

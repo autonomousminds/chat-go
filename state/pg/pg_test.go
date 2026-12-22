@@ -106,7 +106,12 @@ func TestGetReadsNonJSONAsString(t *testing.T) {
 	}
 }
 
-func open(t *testing.T) *sql.DB {
+func BenchmarkStore(b *testing.B) {
+	db := open(b)
+	statetest.Benchmark(b, func(b *testing.B) chat.StateStore { return newStore(b, db) })
+}
+
+func open(t testing.TB) *sql.DB {
 	t.Helper()
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
@@ -123,7 +128,7 @@ func open(t *testing.T) *sql.DB {
 	return db
 }
 
-func newStore(t *testing.T, db *sql.DB) *pg.Store {
+func newStore(t testing.TB, db *sql.DB) *pg.Store {
 	t.Helper()
 	return pg.New(db, pg.Options{Prefix: "chat-go-test-" + rand.Text()})
 }

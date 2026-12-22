@@ -195,6 +195,8 @@ tel, err := otel.New(otel.Options{}) // github.com/autonomousminds/chat-go/otel
 bot, err := chat.New(ctx, chat.Config{Telemetry: tel /* ... */})
 ```
 
+[BENCHMARKS.md](BENCHMARKS.md) says what a message costs.
+
 ## Adapters
 
 Every adapter is an `http.Handler` that checks its platform's signature or token.

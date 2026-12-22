@@ -84,7 +84,7 @@ func (s *stream) finish(ctx context.Context) (*chat.SentMessage, error) {
 		return s.sent, err
 	}
 	if err := s.edit(ctx, bodies[0]); err != nil {
-		s.sent.Delivered = s.shown
+		s.sent.Delivered = new(s.shown)
 		return s.sent, err
 	}
 	if len(bodies) == 1 {
@@ -99,10 +99,10 @@ func (s *stream) finish(ctx context.Context) (*chat.SentMessage, error) {
 	case err == nil:
 		return s.sent, nil
 	case rest == nil:
-		s.sent.Delivered = s.shown
+		s.sent.Delivered = new(s.shown)
 		return s.sent, err
 	}
-	rest.Delivered = s.shown + "\n\n" + rest.Delivered
+	rest.Delivered = new(s.shown + "\n\n" + *rest.Delivered)
 	return rest, err
 }
 
@@ -121,7 +121,7 @@ func (s *stream) abandon(ctx context.Context, cause error) (*chat.SentMessage, e
 	sent, err := s.finish(ctx)
 	if err == nil {
 		// The Chat may have taken a chunk more from the stream.
-		sent.Delivered = s.renderer.Finish()
+		sent.Delivered = new(s.renderer.Finish())
 	}
 	return sent, errors.Join(cause, err)
 }

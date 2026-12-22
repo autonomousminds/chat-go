@@ -1,0 +1,10 @@
+# Actions are pinned to commits, so something has to move them on.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

@@ -689,7 +689,7 @@ func TestStreamSaysWhatWasDelivered(t *testing.T) {
 				yield(chat.StreamChunk{}, errors.New("model overloaded"))
 			}
 			sent, err := b.adapter.Stream(t.Context(), b.personalThread(), chunks, chat.StreamOptions{})
-			if err == nil || sent == nil || sent.Delivered != tt.want {
+			if err == nil || sent == nil || sent.Delivered == nil || *sent.Delivered != tt.want {
 				t.Errorf("sent %+v, %v; want %q delivered", sent, err, tt.want)
 			}
 		})

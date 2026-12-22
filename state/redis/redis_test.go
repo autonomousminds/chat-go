@@ -13,9 +13,25 @@ import (
 	"github.com/autonomousminds/chat-go/state/statetest"
 )
 
-// TestStore runs the conformance suite against the Redis at REDIS_URL, and
-// is skipped when it is unset. Each store gets its own key prefix.
+// The tests use the Redis at REDIS_URL and are skipped when it is unset. Each
+// store gets its own key prefix.
+
 func TestStore(t *testing.T) {
+	client := connect(t)
+	statetest.Run(t, func(*testing.T) chat.StateStore {
+		return redis.New(client, redis.Options{Prefix: "chat-go-test-" + rand.Text()})
+	})
+}
+
+func BenchmarkStore(b *testing.B) {
+	client := connect(b)
+	statetest.Benchmark(b, func(*testing.B) chat.StateStore {
+		return redis.New(client, redis.Options{Prefix: "chat-go-test-" + rand.Text()})
+	})
+}
+
+func connect(t testing.TB) *goredis.Client {
+	t.Helper()
 	url := os.Getenv("REDIS_URL")
 	if url == "" {
 		t.Skip("REDIS_URL is not set")
@@ -29,7 +45,5 @@ func TestStore(t *testing.T) {
 	if err := client.Ping(context.Background()).Err(); err != nil {
 		t.Fatal(err)
 	}
-	statetest.Run(t, func(*testing.T) chat.StateStore {
-		return redis.New(client, redis.Options{Prefix: "chat-go-test-" + rand.Text()})
-	})
+	return client
 }

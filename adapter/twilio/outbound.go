@@ -145,7 +145,7 @@ func (a *Adapter) sendRichCard(ctx context.Context, t ThreadID, content *Content
 	}
 	if err != nil {
 		if first != nil {
-			first.Delivered = deliveredMarkdown(t, before)
+			first.Delivered = new(deliveredMarkdown(t, before))
 		}
 		return first, err
 	}
@@ -163,7 +163,7 @@ func (a *Adapter) sendAll(ctx context.Context, t ThreadID, forms []url.Values) (
 				err = fmt.Errorf("twilio: message %d of %d: %w", i+1, len(forms), err)
 			}
 			if last != nil {
-				last.Delivered = deliveredMarkdown(t, forms[:i])
+				last.Delivered = new(deliveredMarkdown(t, forms[:i]))
 			}
 			return last, err
 		}
