@@ -162,18 +162,20 @@ func TestString(t *testing.T) {
 			name: "cell with a line that starts with a pipe",
 			in: markdown.Doc(&markdown.Table{Container: markdown.Container{Children: []markdown.Node{
 				&markdown.TableRow{Container: markdown.Container{Children: []markdown.Node{
-					&markdown.TableCell{Container: markdown.Container{Children: []markdown.Node{markdown.T("a\n|-")}}},
+					&markdown.TableCell{Container: markdown.Container{Children: []markdown.Node{markdown.T("a\n|-"), markdown.C("b\n\\|c")}}},
 				}}},
 			}}}),
-			want: "| a \\|- |\n| ----- |\n",
+			want: "| a \\|-`b \\\\|c` |\n| ------------- |\n",
 		},
 		{
 			name: "blank start of a list item",
 			in: markdown.Doc(&markdown.List{Container: markdown.Container{Children: []markdown.Node{
 				&markdown.ListItem{Container: markdown.Container{Children: []markdown.Node{markdown.P(markdown.T(" ")), markdown.P(markdown.T("- a"))}}},
 				&markdown.ListItem{Container: markdown.Container{Children: []markdown.Node{markdown.P(markdown.T("\n\n- b"))}}},
+				&markdown.ListItem{Container: markdown.Container{Children: []markdown.Node{markdown.P(markdown.T(" ")), &markdown.ThematicBreak{}}}},
+				&markdown.ListItem{Checked: new(bool), Container: markdown.Container{Children: []markdown.Node{markdown.P(), &markdown.Heading{Depth: 2, Container: markdown.Container{Children: []markdown.Node{markdown.T("c")}}}}}},
 			}}}),
-			want: "* \\- a\n* \\- b\n",
+			want: "* \\- a\n* \\- b\n* ___\n* ## c\n",
 		},
 		{
 			name: "GitHub alert",

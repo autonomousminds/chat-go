@@ -46,6 +46,8 @@ type Writer struct {
 	opts StringifyOptions
 	// Whether the node being written is, or may be put, in one.
 	strong, emphasis, deleted, link bool
+	// Whether the node is in a table, where no line of text starts a block.
+	cell bool
 	// Whether the text around has more than one "~", which could pair up.
 	tildes bool
 	// How many bold and italic nodes were written with each marker.
@@ -211,10 +213,14 @@ func (w *Writer) inline(nodes []Node, lineStart bool) string {
 	bang := false // whether a "!" is held back
 	for i, n := range nodes {
 		s := written[i]
-		startsLine := lineStart && b.Len() == 0 || strings.HasSuffix(last, "\n")
+		startsLine := !w.cell && (lineStart && b.Len() == 0 || strings.HasSuffix(last, "\n"))
 		switch t, isText := n.(*Text); {
 		case isText && !w.custom(n):
-			s = escapeText(t.Value, startsLine, w.tildes || w.deleted)
+			value := t.Value
+			if w.cell {
+				value = oneLine(unixLines.Replace(value))
+			}
+			s = escapeText(value, startsLine, w.tildes || w.deleted)
 			s = w.besideEmphasis(s, nodes, written, i)
 		case n.Kind() == "break" && isBlank(nodes[i+1:]):
 			s = "" // with nothing after it, a break would read as a backslash
@@ -574,12 +580,13 @@ func (w *Writer) list(n *List, alternate bool) string {
 		indent := strings.Repeat(" ", len(marker))
 		var content string
 		if li, ok := item.(*ListItem); ok {
-			content = w.blocks(li.Children, li.Spread)
-			if strings.HasPrefix(content, "***") && li.Children[0].Kind() == "thematicBreak" {
+			children := w.dropBlank(li.Children)
+			content = w.blocks(children, li.Spread)
+			if strings.HasPrefix(content, "***") && children[0].Kind() == "thematicBreak" {
 				// "* ***" would be a rule outside the list.
 				content = "___" + strings.TrimPrefix(content, "***")
 			}
-			if li.Checked != nil && (len(li.Children) == 0 || li.Children[0].Kind() == "paragraph") {
+			if li.Checked != nil && (len(children) == 0 || children[0].Kind() == "paragraph") {
 				// Before any other block, the checkbox would keep the
 				// block's own markup from starting a line.
 				content = map[bool]string{true: "[x] ", false: "[ ] "}[*li.Checked] + content
@@ -595,15 +602,23 @@ func (w *Writer) list(n *List, alternate bool) string {
 	return b.String()
 }
 
+// dropBlank returns the children of a list item without the blank paragraphs
+// they start with.
+func (w *Writer) dropBlank(children []Node) []Node {
+	for len(children) > 0 && children[0].Kind() == "paragraph" && !w.custom(children[0]) && isBlank(Children(children[0])) {
+		children = children[1:]
+	}
+	return children
+}
+
 func (w *Writer) table(n *Table) string {
+	defer set(&w.cell)()
 	rows := make([][]string, 0, len(n.Children))
 	cols := len(n.Align)
 	for _, row := range n.Children {
 		var cells []string
 		for _, cell := range Children(row) {
-			// Pipes are all escaped here, so not before for starting a line.
-			s := strings.ReplaceAll(w.Inline(Children(cell)), "\n\\|", "\n|")
-			cells = append(cells, strings.ReplaceAll(oneLine(s), "|", `\|`))
+			cells = append(cells, strings.ReplaceAll(oneLine(w.Inline(Children(cell))), "|", `\|`))
 		}
 		cols = max(cols, len(cells))
 		rows = append(rows, cells)
