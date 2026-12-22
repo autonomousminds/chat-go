@@ -17,6 +17,10 @@ func TestMessageToMarkdown(t *testing.T) {
 		{"<code>const x</code>", "`const x`"},
 		{"<pre>const x = 1;</pre>", "```\nconst x = 1;\n```"},
 		{"<div><span>hello</span></div>", "hello"},
+		{"one<br>two<br/>\nthree", "one\ntwo\nthree"},
+		{"<p>one</p>\n<p class=\"x\">two</p>", "one\n\ntwo"},
+		{"<div>one</div>\n<div>two</div>", "one\ntwo"},
+		{`<at id="0">Bot</at> hi`, "@Bot hi"},
 		{"&lt;b&gt; &amp;lt; &quot;q&quot; &#39;s&#39;", `<b> &lt; "q" 's'`},
 	}
 	for _, tt := range tests {

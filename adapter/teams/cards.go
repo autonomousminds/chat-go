@@ -201,16 +201,10 @@ func (r *cardRenderer) actionsBlock(a card.Actions) []Object {
 			elems = append(elems, r.choiceSet(b.ID, b.Label, "", b.Options, b.InitialOption, b.Optional, "expanded"))
 		case card.Checkboxes:
 			hasInputs = true
-			r.multiInputs = append(r.multiInputs, b.ID)
-			set := r.choiceSet(b.ID, b.Label, "", encodeChoices(b.Options), joinChoices(b.InitialOptions), b.Optional, "expanded")
-			set["isMultiSelect"] = true
-			elems = append(elems, set)
+			elems = append(elems, r.multiChoiceSet(b.ID, b.Label, "", b.Options, b.InitialOptions, b.Optional, "expanded"))
 		case card.MultiSelect:
 			hasInputs = true
-			r.multiInputs = append(r.multiInputs, b.ID)
-			set := r.choiceSet(b.ID, b.Label, b.Placeholder, encodeChoices(b.Options), joinChoices(b.InitialOptions), b.Optional, "compact")
-			set["isMultiSelect"] = true
-			elems = append(elems, set)
+			elems = append(elems, r.multiChoiceSet(b.ID, b.Label, b.Placeholder, b.Options, b.InitialOptions, b.Optional, "compact"))
 		}
 	}
 	switch {
@@ -235,6 +229,9 @@ func (r *cardRenderer) button(b card.Button) Object {
 	}
 	o := r.actionOptions(b.Label, b.Style, b.Tooltip)
 	o["type"], o["data"] = "Action.Submit", data
+	if b.Disabled {
+		o["isEnabled"] = false
+	}
 	if b.OpensModal {
 		data["msteams"] = Object{"type": "task/fetch"}
 		// The dialog collects its own input, and Teams would otherwise
@@ -279,6 +276,15 @@ func (r *cardRenderer) choiceSet(id, label, placeholder string, options []card.O
 	}
 	setIf(o, "placeholder", placeholder)
 	setIf(o, "value", initial)
+	return o
+}
+
+// multiChoiceSet is choiceSet for an input that takes several choices. It
+// records the input in r.multiInputs.
+func (r *cardRenderer) multiChoiceSet(id, label, placeholder string, options []card.Option, initial []string, optional bool, style string) Object {
+	r.multiInputs = append(r.multiInputs, id)
+	o := r.choiceSet(id, label, placeholder, encodeChoices(options), joinChoices(initial), optional, style)
+	o["isMultiSelect"] = true
 	return o
 }
 

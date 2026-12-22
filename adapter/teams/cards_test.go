@@ -264,3 +264,19 @@ func TestFileTypeMIME(t *testing.T) {
 		}
 	}
 }
+
+func TestDisabledButton(t *testing.T) {
+	ac, err := CardToAdaptiveCard(&card.Card{Children: []card.Child{card.Actions{
+		card.Button{ID: "a", Label: "A", Disabled: true}, card.Button{ID: "b", Label: "B"},
+	}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions := ac["actions"].([]Object)
+	if actions[0]["isEnabled"] != false {
+		t.Errorf("disabled button = %v", actions[0])
+	}
+	if _, ok := actions[1]["isEnabled"]; ok {
+		t.Errorf("enabled button = %v", actions[1])
+	}
+}

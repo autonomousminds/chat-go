@@ -160,8 +160,18 @@ Teams, not yet ported:
 - Targeted (ephemeral) messages and the post-ephemeral fallback.
 - The dependency-free `cards-primitives` subpath. Raw Adaptive Cards are
   posted with `PostableMessage.Native`.
+- Deleted messages (`messageDelete`), which the TypeScript adapter ignores
+  too.
 
 Teams, different on purpose:
+
+- A reaction arrives as the emoji it shows: `1f525_fire` as `fire`, and
+  `1f440_eyes` as `eyes`, which is also what sends it. TypeScript knows only
+  the six oldest reactions.
+- Line breaks and paragraphs in a message's HTML become newlines, where
+  TypeScript joins the words on either side.
+- Dialogs can have `Checkboxes` and `MultiSelect`, a disabled button is
+  drawn disabled, and an updated dialog without a title is called "Dialog".
 
 - A streamed reply survives a failed update: updates are skipped while Teams
   refuses them, `Retry-After` is respected and the final message is retried.
@@ -216,6 +226,17 @@ Google Chat, not yet ported or different on purpose:
   reactivated, since Google allows an app only one per space. A failed
   operation is returned as an error.
 - Editing a message to a card clears the text it had.
+- Batched Workspace Events (`message.v1.batchCreated` and those of
+  reactions), which Google sends in place of single ones when several happen
+  close together, are delivered one by one. TypeScript drops them.
+- A pushed message does not say whether its space is a direct message, so
+  Google Chat is asked once for each space. When it can't be, the push gets a
+  503 and Pub/Sub sends it again.
+- A `MultiSelect` without a limit allows every option, where Google Chat's
+  default is three, and a card without a title is given a header Google
+  accepts.
+- App commands of add-ons (`appCommandPayload`) are not handled yet, as in
+  TypeScript.
 - `PostChannelMessage` returns the ID of the thread it started, and
   `PostMessage` that of the new thread when the old one is gone.
 - Listed messages of a direct message have the DM's thread ID, and removing

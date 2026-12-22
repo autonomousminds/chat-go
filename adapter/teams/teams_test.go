@@ -284,6 +284,78 @@ func TestDialogOpensAndValidates(t *testing.T) {
 	}
 }
 
+func TestDialogWithMultiChoiceInputs(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnAction("plan", func(_ context.Context, e *chat.ActionEvent) error {
+		_, err := e.OpenModal(&card.Modal{CallbackID: "plan", Children: []card.ModalChild{
+			card.Checkboxes{ID: "days", Label: "Days", Options: []card.Option{{Label: "Mon", Value: "mon"}, {Label: "Tue, late", Value: "tue,late"}}, InitialOptions: []string{"tue,late"}},
+			card.MultiSelect{ID: "teams", Label: "Teams", Options: []card.Option{{Label: "A", Value: "a"}}, Optional: true},
+		}})
+		return err
+	})
+	var got *chat.ModalSubmitEvent
+	b.chat.OnModalSubmit("plan", func(_ context.Context, e *chat.ModalSubmitEvent) (chat.ModalResponse, error) {
+		got = e
+		return chat.ModalResponse{Action: chat.ModalUpdate, Modal: &card.Modal{CallbackID: "done"}}, nil
+	})
+	type dialog struct {
+		Task struct {
+			Value struct {
+				Title string
+				Card  struct {
+					Content struct {
+						Body    []map[string]any
+						Actions []struct{ Data map[string]any }
+					}
+				}
+			}
+		}
+	}
+	var opened dialog
+	w := b.mustServe(b.activity(invokeActivity("task/fetch", map[string]any{"data": map[string]any{"actionId": "plan"}})))
+	if err := json.Unmarshal(w.Body.Bytes(), &opened); err != nil {
+		t.Fatal(err)
+	}
+	content := opened.Task.Value.Card.Content
+	if len(content.Body) != 2 || content.Body[0]["isMultiSelect"] != true || content.Body[0]["value"] != "tue%2Clate" {
+		t.Fatalf("dialog inputs = %v", content.Body)
+	}
+
+	data := content.Actions[0].Data
+	data["days"], data["teams"] = "mon,tue%2Clate", ""
+	w = b.mustServe(b.activity(invokeActivity("task/submit", map[string]any{"data": data})))
+	if got == nil || !slices.Equal(got.MultiValues["days"], []string{"mon", "tue,late"}) || len(got.Values) != 0 {
+		t.Errorf("submission = %+v", got)
+	}
+	var updated dialog
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil || updated.Task.Value.Title == "" {
+		t.Errorf("an update without a title = %s, %v", w.Body.String(), err)
+	}
+}
+
+func TestReactionEmojiReversesReactionType(t *testing.T) {
+	a := New(Config{})
+	for name := range teamsReactions {
+		if got := a.reactionEmoji(reactionType(chat.Emoji(name))); got != chat.Emoji(name) {
+			t.Errorf("%s comes back as %s", name, got)
+		}
+	}
+	for reaction, want := range map[string]chat.Emoji{
+		"like":                           chat.EmojiThumbsUp,
+		"like-tone2":                     chat.EmojiThumbsUp,
+		"heart":                          chat.EmojiHeart,
+		"1f525_fire":                     chat.EmojiFire,
+		"1f44b_wavinghand-tone3":         chat.EmojiWave,
+		"26a0_warning":                   chat.EmojiWarning,
+		"1f468_200d_1f9b0_maleredhaired": "1f468_200d_1f9b0_maleredhaired",
+		"stareyes":                       "stareyes",
+	} {
+		if got := a.reactionEmoji(reaction); got != want {
+			t.Errorf("%s = %s, want %s", reaction, got, want)
+		}
+	}
+}
+
 func TestReactionsAndFeedback(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var reactions []chat.ReactionEvent
@@ -1086,9 +1158,17 @@ type fakeTeams struct {
 	// keysDown makes the signing keys unavailable.
 	keysDown bool
 
-	mu    sync.Mutex
-	calls []connectorCall
-	next  int
+	mu      sync.Mutex
+	calls   []connectorCall
+	next    int
+	streams map[string]*fakeStream // by ID
+}
+
+// fakeStream is what Teams remembers of a streamed message.
+type fakeStream struct {
+	text     string
+	sequence float64
+	ended    bool
 }
 
 type connectorCall struct {
@@ -1132,11 +1212,66 @@ func newFakeTeams(t *testing.T, pub *rsa.PublicKey) *fakeTeams {
 		if f.fail != nil && f.fail(w, call) {
 			return
 		}
+		if code, message := f.stream(call, id); message != "" {
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, `{"error":{"code":"ContentStreamNotAllowed","message":"`+message+`"}}`)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"id":"` + id + `"}`))
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// stream applies Teams' rules for streamed messages to an activity, and
+// returns the status and message Teams refuses it with, if it does.
+//
+// See https://learn.microsoft.com/microsoftteams/platform/bots/streaming-ux#error-codes
+func (f *fakeTeams) stream(c connectorCall, id string) (int, string) {
+	entities, _ := c.Body["entities"].([]any)
+	var info map[string]any
+	for _, e := range entities {
+		if e, _ := e.(map[string]any); e["type"] == "streaminfo" {
+			info = e
+		}
+	}
+	if c.Method != http.MethodPost || info == nil {
+		return 0, ""
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	text, _ := c.Body["text"].(string)
+	streamID, _ := info["streamId"].(string)
+	sequence, numbered := info["streamSequence"].(float64)
+	final := info["streamType"] == "final"
+	switch {
+	case strings.TrimSpace(text) == "":
+		return http.StatusBadRequest, "Start streaming activities should include text"
+	case final != (c.Body["type"] == "message") || final == numbered:
+		return http.StatusBadRequest, "Bad stream type or sequence"
+	case streamID == "" && (final || sequence != 1):
+		return http.StatusBadRequest, "A stream starts at 1"
+	case streamID == "":
+		if f.streams == nil {
+			f.streams = map[string]*fakeStream{}
+		}
+		f.streams[id] = &fakeStream{text: text, sequence: 1}
+		return 0, ""
+	}
+	s := f.streams[streamID]
+	switch {
+	case s == nil:
+		return 0, "" // started by a test's own answer
+	case s.ended:
+		return http.StatusForbidden, "Content stream is not allowed on an already completed streamed message"
+	case !strings.HasPrefix(text, s.text):
+		return http.StatusForbidden, "Request streamed content should contain the previously streamed content"
+	case !final && sequence <= s.sequence:
+		return http.StatusBadRequest, "Sequence number already seen"
+	}
+	s.text, s.sequence, s.ended = text, sequence, final
+	return 0, ""
 }
 
 func (f *fakeTeams) callsTo(method, path string) []connectorCall {

@@ -49,7 +49,11 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			refuse(w, err)
 			return
 		}
-		a.handlePush(ctx, host, &push)
+		if err := a.handlePush(ctx, host, &push); err != nil {
+			host.Logger().ErrorContext(ctx, "gchat: handling a Pub/Sub push", "error", err)
+			http.Error(w, "cannot handle the push now", http.StatusServiceUnavailable) // Pub/Sub sends it again
+			return
+		}
 		writeJSON(w, map[string]bool{"success": true})
 		return
 	}
@@ -159,6 +163,9 @@ func (a *Adapter) handleEvent(ctx context.Context, host chat.Host, e *Event) {
 	}
 	if e.Chat != nil && e.Chat.MessagePayload != nil {
 		p := e.Chat.MessagePayload
+		if p.Space.saysType() {
+			a.spaces.learn(p.Space.Name, p.Space.isDM(false))
+		}
 		threadID := a.eventThreadID(&p.Space, &p.Message)
 		if err := a.users.set(ctx, p.Message.Sender); err != nil {
 			host.Logger().WarnContext(ctx, "gchat: caching the sender", "error", err)
@@ -238,54 +245,79 @@ func formValues(e *Event) (map[string]string, map[string][]string) {
 	return single, multi
 }
 
-// Workspace Events the adapter handles; others are acknowledged unread.
-var pushEventTypes = []string{
-	"google.workspace.chat.message.v1.created",
-	"google.workspace.chat.reaction.v1.created",
-	"google.workspace.chat.reaction.v1.deleted",
+// pushEventTypes are the Workspace Events the adapter handles; others are
+// acknowledged unread. A batch, which Google sends in place of several
+// events that happen close together, whether or not the subscription names
+// it, maps to the type of the events in it.
+var pushEventTypes = map[string]string{
+	"google.workspace.chat.message.v1.created":       "google.workspace.chat.message.v1.created",
+	"google.workspace.chat.message.v1.batchCreated":  "google.workspace.chat.message.v1.created",
+	"google.workspace.chat.reaction.v1.created":      "google.workspace.chat.reaction.v1.created",
+	"google.workspace.chat.reaction.v1.batchCreated": "google.workspace.chat.reaction.v1.created",
+	"google.workspace.chat.reaction.v1.deleted":      "google.workspace.chat.reaction.v1.deleted",
+	"google.workspace.chat.reaction.v1.batchDeleted": "google.workspace.chat.reaction.v1.deleted",
 }
 
 // handlePush dispatches a Workspace Events notification. A push that cannot
 // be decoded is logged and acknowledged, since Pub/Sub would only send it
-// again.
-func (a *Adapter) handlePush(ctx context.Context, host chat.Host, push *PubSubPush) {
-	if t := push.Message.Attributes["ce-type"]; t != "" && !slices.Contains(pushEventTypes, t) {
-		return
+// again. An error means that nothing was dispatched and the push should be
+// sent again.
+func (a *Adapter) handlePush(ctx context.Context, host chat.Host, push *PubSubPush) error {
+	if t := push.Message.Attributes["ce-type"]; t != "" && pushEventTypes[t] == "" {
+		return nil
 	}
-	n, err := DecodePush(push)
+	events, err := decodeEvents(push)
 	if err != nil {
 		host.Logger().WarnContext(ctx, "gchat: undecodable Pub/Sub push", "subscription", push.Subscription, "error", err)
-		return
+		return nil
 	}
+	// Find out about every message's space before dispatching any.
+	dms := make([]bool, len(events))
+	for i, n := range events {
+		if n.Message == nil {
+			continue
+		}
+		described := n.Message.Space
+		if n.Space.saysType() {
+			described = n.Space
+		}
+		if dms[i], err = a.inDM(ctx, described, n.spaceName()); err != nil {
+			return err
+		}
+	}
+	for i, n := range events {
+		if n.Message != nil {
+			a.handlePushedMessage(ctx, host, n, dms[i])
+		}
+		if n.Reaction != nil {
+			host.Go(ctx, func(ctx context.Context) error { return a.handleReaction(ctx, host, n) })
+		}
+	}
+	return nil
+}
+
+// handlePushedMessage delivers a message from a Workspace Events
+// notification. dm says whether it is in a direct message.
+func (a *Adapter) handlePushedMessage(ctx context.Context, host chat.Host, n *Notification, dm bool) {
 	space := n.spaceName()
-	if n.Message != nil {
-		if space != "" {
-			host.Go(ctx, func(ctx context.Context) error { return a.EnsureSpaceSubscription(ctx, space) })
-		}
-		msgSpace := Space{Name: space}
-		if n.Space != nil {
-			msgSpace = *n.Space
-			msgSpace.Name = firstNonEmpty(space, n.Space.Name)
-		}
-		threadID := a.eventThreadID(&msgSpace, n.Message)
-		// Pub/Sub messages carry no display names: they come from the
-		// cache. Names are cosmetic, so a failed lookup falls back.
-		name, email, err := a.users.resolve(ctx, n.Message.senderID(), n.Message.senderName(), a.cfg.BotUserID, a.UserName())
-		if err != nil {
-			host.Logger().WarnContext(ctx, "gchat: looking up the sender", "error", err)
-			name = strings.Replace(n.Message.senderID(), "users/", "User ", 1)
-		}
-		host.ProcessMessage(ctx, a, threadID, a.parseMessage(n.Message, threadID, name, firstNonEmpty(n.Message.senderEmail(), email), n))
+	if space != "" {
+		host.Go(ctx, func(ctx context.Context) error { return a.EnsureSpaceSubscription(ctx, space) })
 	}
-	if n.Reaction != nil {
-		host.Go(ctx, func(ctx context.Context) error { return a.handleReaction(ctx, host, n, space) })
+	threadID := conversationID(space, n.Message.threadName(), dm)
+	// Pub/Sub messages carry no display names: they come from the cache.
+	// Names are cosmetic, so a failed lookup falls back.
+	name, email, err := a.users.resolve(ctx, n.Message.senderID(), n.Message.senderName(), a.cfg.BotUserID, a.UserName())
+	if err != nil {
+		host.Logger().WarnContext(ctx, "gchat: looking up the sender", "error", err)
+		name = strings.Replace(n.Message.senderID(), "users/", "User ", 1)
 	}
+	host.ProcessMessage(ctx, a, threadID, a.parseMessage(n.Message, threadID, name, firstNonEmpty(n.Message.senderEmail(), email), n))
 }
 
 // handleReaction delivers a reaction. It fetches the message to find its
 // thread, which the notification does not say.
-func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notification, space string) error {
-	r := n.Reaction
+func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notification) error {
+	r, space := n.Reaction, n.spaceName()
 	messageName, _, _ := strings.Cut(r.Name, "/reactions/")
 	if !messageNamePattern.MatchString(messageName) {
 		messageName = ""
@@ -309,7 +341,13 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 		msgSpace = msg.Space
 		space = firstNonEmpty(space, spaceOf(msg))
 	}
-	dm := n.Space.isDM(msgSpace.isDM(false))
+	if n.Space.saysType() {
+		msgSpace = n.Space
+	}
+	dm, err := a.inDM(ctx, msgSpace, space)
+	if err != nil {
+		host.Logger().WarnContext(ctx, "gchat: looking up a reaction's space", "space", space, "error", err)
+	}
 	userID := "unknown"
 	var user User
 	if r.User != nil {
@@ -337,8 +375,55 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 	return nil
 }
 
+// decodeEvents decodes the events a Pub/Sub push carries: one, or each of a
+// batch as if it had been pushed alone.
+func decodeEvents(push *PubSubPush) ([]*Notification, error) {
+	n, err := DecodePush(push)
+	if err != nil {
+		return nil, err
+	}
+	single := pushEventTypes[n.EventType]
+	if single == n.EventType {
+		return []*Notification{n}, nil
+	}
+	data, err := base64.StdEncoding.DecodeString(push.Message.Data)
+	if err != nil {
+		return nil, fmt.Errorf("gchat: push data: %w", err)
+	}
+	var batch struct {
+		Messages []struct {
+			Message *Message `json:"message"`
+		} `json:"messages"`
+		Reactions []struct {
+			Reaction *Reaction `json:"reaction"`
+		} `json:"reactions"`
+	}
+	if err := json.Unmarshal(data, &batch); err != nil {
+		return nil, fmt.Errorf("gchat: push data: %w", err)
+	}
+	var events []*Notification
+	add := func(name string, m *Message, r *Reaction) {
+		e := *n
+		e.EventType, e.EventID = single, n.EventID+"|"+name
+		e.Message, e.Reaction = m, r
+		events = append(events, &e)
+	}
+	for _, m := range batch.Messages {
+		if m.Message != nil {
+			add(m.Message.Name, m.Message, nil)
+		}
+	}
+	for _, r := range batch.Reactions {
+		if r.Reaction != nil {
+			add(r.Reaction.Name, nil, r.Reaction)
+		}
+	}
+	return events, nil
+}
+
 // DecodePush decodes the Workspace Events notification a Pub/Sub push
-// carries. Its metadata comes from the push's CloudEvents attributes.
+// carries. Its metadata comes from the push's CloudEvents attributes. The
+// notification of a batch of events has only the metadata.
 func DecodePush(push *PubSubPush) (*Notification, error) {
 	data, err := base64.StdEncoding.DecodeString(push.Message.Data)
 	if err != nil {
@@ -371,11 +456,7 @@ func (a *Adapter) eventThreadID(space *Space, msg *Message) string {
 	var thread string
 	var msgSpace *Space
 	if msg != nil {
-		thread = msg.Name
-		if msg.Thread != nil && msg.Thread.Name != "" {
-			thread = msg.Thread.Name
-		}
-		msgSpace = msg.Space
+		thread, msgSpace = msg.threadName(), msg.Space
 	}
 	return conversationID(space.Name, thread, space.isDM(msgSpace.isDM(false)))
 }
@@ -537,6 +618,15 @@ func author(u *User, isMe bool) chat.Author {
 		IsBot:    bot,
 		IsMe:     isMe,
 	}
+}
+
+// threadName returns the name of the message's thread, or of the message
+// itself when it has none.
+func (m *Message) threadName() string {
+	if m.Thread != nil && m.Thread.Name != "" {
+		return m.Thread.Name
+	}
+	return m.Name
 }
 
 func (m *Message) senderID() string {
