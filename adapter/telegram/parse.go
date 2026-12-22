@@ -32,10 +32,7 @@ func (a *Adapter) parseMessage(raw *Message, threadID string, content *sentConte
 		richMarkdown = RichToMarkdown(raw.RichMessage)
 	}
 	plain := messageText(raw)
-	entities := raw.Entities
-	if entities == nil {
-		entities = raw.CaptionEntities
-	}
+	entities := messageEntities(raw)
 
 	m := &chat.Message{
 		ID:          messageID(strconv.FormatInt(raw.Chat.ID, 10), raw.MessageID),
@@ -87,8 +84,22 @@ func messageText(raw *Message) string {
 	return ""
 }
 
+// messageEntities returns the formatting of messageText's text.
+func messageEntities(raw *Message) []MessageEntity {
+	switch {
+	case raw.Entities != nil:
+		return raw.Entities
+	case raw.CaptionEntities != nil:
+		return raw.CaptionEntities
+	case raw.Checklist != nil:
+		_, entities := checklistText(raw.Checklist)
+		return entities
+	}
+	return nil
+}
+
 // describeContent describes the kinds of message that carry neither text
-// nor a file. The details stay on Message.Raw.
+// nor a file, or may not show it. The details stay on Message.Raw.
 func describeContent(raw *Message) string {
 	switch {
 	// Telegram sets location beside venue, so venue goes first.
@@ -101,6 +112,11 @@ func describeContent(raw *Message) string {
 		return strings.TrimSpace("👤 " + name + " " + raw.Contact.PhoneNumber)
 	case raw.Poll != nil:
 		return "📊 " + raw.Poll.Question
+	case raw.Checklist != nil:
+		text, _ := checklistText(raw.Checklist)
+		return text
+	case raw.PaidMedia != nil:
+		return "⭐ Paid media"
 	case raw.Dice != nil:
 		return raw.Dice.Emoji + " " + strconv.Itoa(raw.Dice.Value)
 	case raw.Game != nil:
@@ -111,6 +127,34 @@ func describeContent(raw *Message) string {
 		return "📖 Story"
 	}
 	return ""
+}
+
+// checklistText writes a checklist as a title and a task list, and returns the
+// formatting of its parts at their place in that text.
+func checklistText(c *Checklist) (string, []MessageEntity) {
+	var b strings.Builder
+	var entities []MessageEntity
+	units := 0 // written so far, in UTF-16
+	write := func(s string, formats []MessageEntity) {
+		for _, e := range formats {
+			e.Offset += units
+			entities = append(entities, e)
+		}
+		b.WriteString(s)
+		units += len(utf16.Encode([]rune(s)))
+	}
+	write("☑️ ", nil)
+	write(c.Title, c.TitleEntities)
+	write("\n", nil)
+	for _, task := range c.Tasks {
+		box := "\n- [ ] "
+		if task.CompletionDate != 0 {
+			box = "\n- [x] "
+		}
+		write(box, nil)
+		write(task.Text, task.TextEntities)
+	}
+	return b.String(), entities
 }
 
 func formatFloat(f float64) string { return strconv.FormatFloat(f, 'f', -1, 64) }
@@ -192,11 +236,7 @@ func (a *Adapter) mentioned(raw *Message, text string) bool {
 		return false
 	}
 	handle := "@" + strings.ToLower(a.UserName())
-	entities := raw.Entities
-	if entities == nil {
-		entities = raw.CaptionEntities
-	}
-	for _, e := range entities {
+	for _, e := range messageEntities(raw) {
 		switch e.Type {
 		case "mention":
 			if strings.ToLower(entityText(text, e)) == handle {
@@ -253,6 +293,17 @@ func (a *Adapter) attachments(raw *Message) []chat.Attachment {
 	}
 	if v := raw.Video; v != nil {
 		out = append(out, a.attachment(chat.AttachmentVideo, v.File, v.FileName, v.MIMEType, v.Width, v.Height))
+	}
+	if raw.PaidMedia != nil {
+		for _, m := range raw.PaidMedia.Media {
+			if n := len(m.Photo); n > 0 {
+				p := m.Photo[n-1]
+				out = append(out, a.attachment(chat.AttachmentImage, p.File, "", "image/jpeg", p.Width, p.Height))
+			}
+			if v := m.Video; v != nil {
+				out = append(out, a.attachment(chat.AttachmentVideo, v.File, v.FileName, v.MIMEType, v.Width, v.Height))
+			}
+		}
 	}
 	if v := raw.Audio; v != nil {
 		out = append(out, a.attachment(chat.AttachmentAudio, v.File, v.FileName, v.MIMEType, 0, 0))

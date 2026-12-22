@@ -40,6 +40,26 @@ func TestCardAsEmbed(t *testing.T) {
 	}
 }
 
+func TestCardTextThatDiscordWouldShowLiterally(t *testing.T) {
+	c := &card.Card{Children: []card.Child{
+		card.Link{Label: "https://x.dev", URL: "https://x.dev"},
+		card.Link{Label: "Docs", URL: "https://x.dev/a b)"},
+		card.Text{Content: "Updated today\n", Style: card.Muted},
+		card.Text{Content: " Done ", Style: card.Bold},
+		card.Fields{{Value: "no label"}},
+	}}
+	p, err := RenderCard(c, ContentComponentsV2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"https://x.dev", "[Docs](https://x.dev/a%20b%29)", "*Updated today*", "**Done**", "no label"}
+	for i, shown := range p.Components[0].Components {
+		if shown.Content != want[i] {
+			t.Errorf("shown as %q, want %q", shown.Content, want[i])
+		}
+	}
+}
+
 func TestCardButtonsWrapAtFive(t *testing.T) {
 	var actions card.Actions
 	for _, id := range []string{"a", "b", "c", "d", "e", "f", "g"} {
@@ -149,6 +169,19 @@ func TestDiscordTakesACardThatShowsNoText(t *testing.T) {
 		b := newTestBot(t, Config{})
 		if _, err := b.adapter.PostMessage(t.Context(), "discord:111:222", chat.CardMessage(c)); err != nil {
 			t.Error(err)
+		}
+	}
+}
+
+func TestDiscordTakesBlankFields(t *testing.T) {
+	button := card.Actions{card.Button{ID: "go", Label: "Go"}}
+	for _, fields := range []card.Fields{{{}}, {{Label: " ", Value: "\n"}}, {{}, {}}} {
+		for _, child := range []card.Child{fields, card.Section{fields, button}} {
+			b := newTestBot(t, Config{ContentFormat: ContentComponentsV2})
+			msg := chat.CardMessage(&card.Card{Title: "Title", Children: []card.Child{child}})
+			if _, err := b.adapter.PostMessage(t.Context(), "discord:111:222", msg); err != nil {
+				t.Errorf("%q: %v", fields, err)
+			}
 		}
 	}
 }

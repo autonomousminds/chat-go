@@ -418,7 +418,13 @@ Discord, not yet ported or different on purpose:
 - Characters escaped in Markdown stay escaped, code that holds backticks stays
   code, images become links, and bold in bold stays bold.
 - Code in an incoming message is kept as written: `a || b || c` in it is no
-  spoiler, and `<@id>` no mention.
+  spoiler, and `<@id>` no mention. A code block ends where Discord ends it, also
+  in the middle of a line.
+- What Markdown would read in an incoming message and Discord does not, such as
+  `2.` alone, `---`, `1) x`, `&amp;` or a code fence that is never closed, stays
+  text.
+- A select that the user cleared has an empty `Value`, not its action ID.
+- Neither `@name` nor an image in a link's label becomes a mention or a link.
 - A reply sets `ReplyTo` to the message Discord sends with it.
 - The bot's own forwarded messages start no thread, thread titles are cut to
   100 characters, and a thread's last reply is dated by its last message.
@@ -724,6 +730,8 @@ Telegram, not yet ported or different on purpose:
   fixed order, and marks that would run into others are left out.
 - `ReplyTo` is not set for a message that only answers the notice that its
   topic was created, as every message in a topic does.
+- Checklists and paid media are delivered with a short text, and expandable
+  quotes, documents and buttons in rich messages are read.
 - Reactions are sent without a trailing variation selector, as Telegram writes
   them.
 - With `LongMessagesSplit`, a stream whose first text needs several messages is

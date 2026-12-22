@@ -247,6 +247,13 @@ type ComponentData struct {
 	Values        []string `json:"values,omitempty"`
 }
 
+// isSelect reports whether the component is a select, whose user may have
+// cleared it.
+func (d *ComponentData) isSelect() bool {
+	return d.ComponentType == ComponentStringSelect ||
+		d.ComponentType >= componentUserSelect && d.ComponentType <= componentChannelSelect
+}
+
 // ForwardedEvent is a Gateway event a listener forwarded to the webhook, in
 // the TypeScript SDK's format.
 type ForwardedEvent struct {
