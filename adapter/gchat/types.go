@@ -148,6 +148,9 @@ type Message struct {
 	Annotations   []Annotation `json:"annotations,omitempty"`
 	Attachment    []Attachment `json:"attachment,omitempty"`
 	CardsV2       []CardV2     `json:"cardsV2,omitempty"`
+	// FallbackText describes the cards in plain text, for notifications and
+	// clients that can't show them.
+	FallbackText string `json:"fallbackText,omitempty"`
 	// PrivateMessageViewer, when set, is the only user who sees the message.
 	PrivateMessageViewer *User `json:"privateMessageViewer,omitempty"`
 }
@@ -255,6 +258,8 @@ type Notification struct {
 	Subscription string
 	// TargetResource is the space, "//chat.googleapis.com/spaces/{space}".
 	TargetResource string
+	// EventID identifies the event, the same when it is pushed again.
+	EventID string
 	// EventType is such as "google.workspace.chat.message.v1.created".
 	EventType string
 	// EventTime is when the event happened.

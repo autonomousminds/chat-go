@@ -124,8 +124,26 @@ Teams, not yet ported:
   lists, channel info), user lookup with email, and Graph-hosted files.
 - Agent 365 (Entra-issued) inbound tokens, and certificate credentials.
 - Targeted (ephemeral) messages and the post-ephemeral fallback.
-- Raw Adaptive Card messages (`adaptiveCard` postables) and the
-  dependency-free `cards-primitives` subpath.
+- The dependency-free `cards-primitives` subpath. Raw Adaptive Cards are
+  posted with `PostableMessage.Native`.
+
+Teams, different on purpose:
+
+- A streamed reply survives a failed update: updates are skipped while Teams
+  refuses them, `Retry-After` is respected and the final message is retried.
+  When the producer fails or the context ends, the text so far is sent and
+  `Stream` returns both the message and the error.
+- Files, and attachments whose bytes are at hand, go out inline when they are
+  PNG, JPEG or GIF images of up to 1 MB and 1024 pixels a side. Any other
+  gives `ErrNotSupported`: Teams shows nothing for other images, and takes
+  documents only through OneDrive or SharePoint. An edit sends them again,
+  since it replaces the message's attachments.
+- The bot's token is only sent to the connector the message came from.
+- A request whose signature can't be checked because the signing keys are out
+  of reach gets a 503, so Teams sends it again, instead of a 401.
+- A dialog button is answered as soon as its handler is done, and a search
+  handler that takes too long gives an empty result.
+- A card has a `summary` made from its content when `FallbackText` is empty.
 
 Twilio, not yet ported or different on purpose:
 
@@ -144,11 +162,24 @@ Google Chat, not yet ported or different on purpose:
 - A failed Workspace Events subscription returns its error (to the
   `Host.Go` task) instead of being logged and swallowed.
 - `BotUserID` must be a `users/{id}` name; without it the adapter warns.
-- Links and table text in cards are HTML-escaped, since card text is HTML.
+- Card text is HTML to Google Chat, so Markdown in cards is rendered as
+  HTML and everything else is escaped; the TypeScript SDK writes `*bold*`,
+  which cards show with its asterisks. Empty sections are left out, since
+  Google refuses them, and `fallbackText` describes the card.
+- A subscription about to expire is renewed and a suspended one is
+  reactivated, since Google allows an app only one per space. A failed
+  operation is returned as an error.
+- Editing a message to a card clears the text it had.
+- `PostChannelMessage` returns the ID of the thread it started, and
+  `PostMessage` that of the new thread when the old one is gone.
+- Listed messages of a direct message have the DM's thread ID, and removing
+  a reaction looks through every page of them.
+- A request whose signature can't be checked because the signing keys are out
+  of reach gets a 503 instead of a 401.
 - Card clicks fill `Values` and `MultiValues` from the card's form inputs.
-- Channel message pages use a `pageToken|skip` cursor, so a page never
-  skips the thread roots that a filtered page left out; forward channel
-  fetches read one page. Channel info has no member count.
+- Channel message and thread pages use a `pageToken|skip` cursor, so a page
+  never skips what did not fit on the one before; forward channel fetches
+  read one page. Channel info has no member count.
 - `PostableMessage.Native` takes `[]gchat.CardV2`.
 
 Discord, not yet ported or different on purpose:

@@ -8,11 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // defaultServiceURL is the global Teams Bot Connector endpoint, for
@@ -78,8 +78,14 @@ func (a *Adapter) createConversation(ctx context.Context, serviceURL, userID, te
 }
 
 // connector calls the Bot Connector API at the conversation's service URL,
-// or at Config.APIURL when set.
+// or at Config.APIURL when set. It waits out rate limits.
 func (a *Adapter) connector(ctx context.Context, op, method, serviceURL, path string, body, out any) error {
+	return retry.Do(ctx, func(ctx context.Context) error {
+		return a.connectorOnce(ctx, op, method, serviceURL, path, body, out)
+	})
+}
+
+func (a *Adapter) connectorOnce(ctx context.Context, op, method, serviceURL, path string, body, out any) error {
 	base := a.cfg.APIURL
 	if base == "" {
 		base = serviceURL
@@ -144,11 +150,7 @@ func responseError(op string, resp *http.Response, data []byte) error {
 		perr.Err = errors.New(body.Error.Message)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		var after time.Duration
-		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
-			after = time.Duration(s) * time.Second
-		}
-		return &chat.RateLimitError{RetryAfter: after, Err: perr}
+		return &chat.RateLimitError{RetryAfter: retry.After(resp.Header.Get("Retry-After"), time.Now()), Err: perr}
 	}
 	return perr
 }

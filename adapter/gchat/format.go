@@ -80,6 +80,8 @@ func nodeToText(n markdown.Node) string {
 		return codeFence + "\n" + n.Value + "\n" + codeFence
 	case *markdown.Link:
 		return renderLink(n.URL, markdown.RenderChildren(n, nodeToText))
+	case *markdown.Image:
+		return renderLink(n.URL, n.Alt)
 	case *markdown.Blockquote:
 		return markdown.RenderBlockquote(n, nodeToText, ">")
 	case *markdown.List:
@@ -96,15 +98,19 @@ func nodeToText(n markdown.Node) string {
 
 // renderLink writes a link as its bare URL when the label adds nothing,
 // which Google Chat links by itself, and as <url|label> otherwise. A mailto:
-// or tel: link labelled with its address or number is written bare too.
+// or tel: link labelled with its address or number is written bare too. A
+// label that would end the link early goes before the URL instead.
 func renderLink(url, label string) string {
-	if label == url {
+	if label == url || label == "" {
 		return url
 	}
 	for _, scheme := range []string{"mailto:", "tel:"} {
 		if bare, ok := strings.CutPrefix(url, scheme); ok && bare == label {
 			return bare
 		}
+	}
+	if strings.ContainsAny(label, "<>|\n") {
+		return label + " (" + url + ")"
 	}
 	return "<" + url + "|" + label + ">"
 }

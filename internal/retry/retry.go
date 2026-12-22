@@ -6,7 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
+	"net/http"
+	"strconv"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -62,3 +65,18 @@ func Do(ctx context.Context, op func(ctx context.Context) error) error {
 		}
 	}
 }
+
+// After returns how long a Retry-After header asks to wait from now on: a
+// number of seconds or an HTTP date. It is 0 when the header says neither.
+func After(header string, now time.Time) time.Duration {
+	if s, err := strconv.ParseFloat(header, 64); err == nil && s >= 0 && s < maxSeconds {
+		return time.Duration(s * float64(time.Second))
+	}
+	if t, err := http.ParseTime(header); err == nil {
+		return max(t.Sub(now), 0)
+	}
+	return 0
+}
+
+// maxSeconds is about what a time.Duration can hold.
+const maxSeconds = float64(math.MaxInt64 / int64(time.Second))

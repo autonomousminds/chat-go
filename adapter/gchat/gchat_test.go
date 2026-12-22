@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/jwt"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
@@ -268,17 +270,21 @@ func TestCardClickBecomesAnAction(t *testing.T) {
 func TestReactionIsDeliveredInItsThread(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var got *chat.ReactionEvent
+	delivered := 0
 	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
 		got = e
+		delivered++
 		return nil
 	})
-	b.mustServe(pushBody("google.workspace.chat.reaction.v1.created", map[string]any{"reaction": map[string]any{
+	push := pushBody("google.workspace.chat.reaction.v1.created", map[string]any{"reaction": map[string]any{
 		"name":  "spaces/S1/messages/M1/reactions/R1",
 		"user":  map[string]any{"name": "users/alice", "type": "HUMAN"},
 		"emoji": map[string]any{"unicode": "👍"},
-	}}))
-	if got == nil {
-		t.Fatal("reaction handler did not run")
+	}})
+	b.mustServe(push)
+	b.mustServe(push) // Pub/Sub delivers at least once
+	if delivered != 1 {
+		t.Fatalf("reaction delivered %d times, want once", delivered)
 	}
 	wantThread := ThreadID{Space: "spaces/S1", Thread: "spaces/S1/threads/T1"}.String()
 	if got.ThreadID != wantThread || got.MessageID != "spaces/S1/messages/M1" || got.Emoji != chat.EmojiThumbsUp || !got.Added {
@@ -351,6 +357,252 @@ func TestEditReplacesCardsWithText(t *testing.T) {
 	}
 }
 
+func TestEditReplacesTextWithCards(t *testing.T) {
+	b := newTestBot(t, Config{})
+	c := &card.Card{Title: "Done"}
+	if _, err := b.adapter.EditMessage(t.Context(), ThreadID{Space: "spaces/A"}.String(), "spaces/A/messages/M1", chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	call := b.api.callsTo(http.MethodPatch, "/v1/spaces/A/messages/M1")[0]
+	if text, ok := call.JSON["text"]; !ok || text != "" || call.Query.Get("updateMask") != "text,cardsV2" {
+		t.Errorf("edit %v with mask %q, want the text the message had cleared", call.JSON, call.Query.Get("updateMask"))
+	}
+}
+
+func TestCardHasFallbackText(t *testing.T) {
+	b := newTestBot(t, Config{})
+	thread := ThreadID{Space: "spaces/A"}.String()
+	m := chat.CardMessage(&card.Card{Title: "CI", Children: []card.Child{card.Text{Content: "**Build** failed"}}})
+	for _, want := range []string{"CI\nBuild failed", "CI is red"} {
+		if _, err := b.adapter.PostMessage(t.Context(), thread, m); err != nil {
+			t.Fatal(err)
+		}
+		calls := b.api.callsTo(http.MethodPost, "/v1/spaces/A/messages")
+		if got := calls[len(calls)-1].JSON["fallbackText"]; got != want {
+			t.Errorf("fallbackText = %q, want %q", got, want)
+		}
+		m.FallbackText = "CI is red"
+	}
+}
+
+func TestPostedMessageNamesItsThread(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
+		_, _ = io.WriteString(w, `{"name":"spaces/A/messages/M9","thread":{"name":"spaces/A/threads/NEW"},"space":{"name":"spaces/A","spaceType":"SPACE"}}`)
+		return true
+	}
+	want := ThreadID{Space: "spaces/A", Thread: "spaces/A/threads/NEW"}.String()
+	sent, err := b.adapter.PostChannelMessage(t.Context(), "gchat:spaces/A", chat.Text("hi"))
+	if err != nil || sent.ThreadID != want {
+		t.Errorf("channel message is in %+v, %v; want %s", sent, err, want)
+	}
+	// Google starts a new thread when the one replied to is gone.
+	sent, err = b.adapter.PostMessage(t.Context(), ThreadID{Space: "spaces/A", Thread: "spaces/A/threads/GONE"}.String(), chat.Text("hi"))
+	if err != nil || sent.ThreadID != want {
+		t.Errorf("reply is in %+v, %v; want %s", sent, err, want)
+	}
+	dm := ThreadID{Space: "spaces/A", DM: true}.String()
+	b.api.answer = nil
+	if sent, err = b.adapter.PostMessage(t.Context(), dm, chat.Text("hi")); err != nil || sent.ThreadID != dm {
+		t.Errorf("direct message is in %+v, %v; want %s", sent, err, dm)
+	}
+}
+
+func TestReplyToAMessageWithoutAThread(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnMention(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		_, err := th.Post(ctx, chat.Text("hi"))
+		return err
+	})
+	b.mustServe(messageEvent("spaces/S1", "SPACE", message("spaces/S1/messages/M1", "", "@Chatbot hi", mention(0, 8))))
+	posts := b.api.callsTo(http.MethodPost, "/v1/spaces/S1/messages")
+	if len(posts) != 1 || posts[0].JSON["thread"] != nil {
+		t.Errorf("posts %+v, want one without a thread, since a message name is not one", posts)
+	}
+}
+
+func TestMalformedNamesNeverReachThePath(t *testing.T) {
+	b := newTestBot(t, Config{})
+	for _, space := range []string{"spaces/A/../../x", "spaces/A?x=1", "users/A", "spaces/"} {
+		if _, err := b.adapter.PostMessage(t.Context(), "gchat:"+space, chat.Text("hi")); !errors.Is(err, chat.ErrInvalidThreadID) {
+			t.Errorf("posting to %q: %v, want ErrInvalidThreadID", space, err)
+		}
+	}
+	att := b.adapter.RehydrateAttachment(chat.Attachment{FetchMetadata: map[string]string{"resourceName": "a/../../spaces/A"}})
+	if _, err := att.Fetch(t.Context()); err == nil {
+		t.Error("downloaded a resource name with dot segments")
+	}
+	if calls := b.api.all(); len(calls) != 0 {
+		t.Errorf("API called: %+v", calls)
+	}
+}
+
+func TestRemoveReactionLooksThroughEveryPage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
+		if c.Method != http.MethodGet {
+			return false
+		}
+		body := `{"reactions":[{"name":"spaces/A/messages/M/reactions/r1","user":{"name":"users/alice"},"emoji":{"unicode":"👍"}}],"nextPageToken":"p2"}`
+		if c.Query.Get("pageToken") == "p2" {
+			body = `{"reactions":[{"name":"spaces/A/messages/M/reactions/r2","user":{"name":"` + testBotUserID + `"},"emoji":{"unicode":"👍"}}]}`
+		}
+		_, _ = io.WriteString(w, body)
+		return true
+	}
+	// The fake has no reaction to delete, so it says 404.
+	_ = b.adapter.RemoveReaction(t.Context(), ThreadID{Space: "spaces/A"}.String(), "spaces/A/messages/M", chat.EmojiThumbsUp)
+	all := b.api.all()
+	if last := all[len(all)-1]; last.Method != http.MethodDelete || last.Path != "/v1/spaces/A/messages/M/reactions/r2" {
+		t.Errorf("last call %s %s, want the bot's reaction deleted", last.Method, last.Path)
+	}
+}
+
+func TestWebhookAsksForARetryWithoutSigningKeys(t *testing.T) {
+	b := newTestBot(t, Config{ProjectNumber: testProjectNumber})
+	b.api.keysDown = true
+	body := messageEvent("spaces/S1", "SPACE", message("spaces/S1/messages/M1", "", "hi"))
+	if w := b.serve(body, b.chatToken(claims{"aud": testProjectNumber})); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("webhook status = %d, want 503 so that Google tries again", w.Code)
+	}
+	push := pushBody("google.workspace.chat.message.v1.created", map[string]any{})
+	if w := b.serve(push, b.oidcToken(claims{"aud": testPushAudience, "email": testPushAccount})); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("push status = %d, want 503 so that Pub/Sub tries again", w.Code)
+	}
+}
+
+func TestMentionAnnotationOffsets(t *testing.T) {
+	b := newTestBot(t, Config{})
+	at := func(start, length *int, name string) Annotation {
+		an := Annotation{Type: "USER_MENTION", StartIndex: start, Length: length}
+		if err := json.Unmarshal([]byte(`{"user":{"name":"`+testBotUserID+`","displayName":"`+name+`"}}`), &an.UserMention); err != nil {
+			t.Fatal(err)
+		}
+		return an
+	}
+	tests := []struct {
+		name, text string
+		an         Annotation
+		want       string
+	}{
+		{"offsets", "🙂 @Chatbot hi", at(new(3), new(8), ""), "🙂 @Bot hi"},
+		{"zero start left out", "@Chatbot hi", at(nil, new(8), "Chatbot"), "@Bot hi"},
+		{"zero start, no name", "@Chatbot hi", at(nil, new(8), ""), "@Bot hi"},
+		{"negative length", "@Chatbot hi", at(new(5), new(-3), ""), "@Chatbot hi"},
+		{"past the end", "hi", at(new(50), new(8), ""), "hi@Bot"},
+		{"no offsets", "hi @Chatbot", at(nil, nil, "Chatbot"), "hi @Bot"},
+	}
+	for _, tt := range tests {
+		if got := b.adapter.normalizeMentions(&Message{Text: tt.text, Annotations: []Annotation{tt.an}}); got != tt.want {
+			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestChannelPagesEnd(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
+		body := `{"messages":[` + root("5") + `,` + root("4") + `],"nextPageToken":"p2"}`
+		if c.Query.Get("pageToken") == "p2" {
+			body = `{"messages":[` + root("3") + `]}`
+		}
+		_, _ = io.WriteString(w, body)
+		return true
+	}
+	var got []string
+	cursor := ""
+	for range 10 {
+		page, err := b.adapter.FetchChannelMessages(t.Context(), "gchat:spaces/A", chat.FetchOptions{Limit: 4, Cursor: cursor})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range page.Messages {
+			got = append(got, strings.TrimPrefix(m.ID, "spaces/A/messages/"))
+		}
+		if cursor = page.NextCursor; cursor == "" {
+			break
+		}
+	}
+	if want := []string{"3.3", "4.4", "5.5"}; !slices.Equal(got, want) {
+		t.Errorf("messages %v, want each once: %v", got, want)
+	}
+}
+
+func TestListThreadsLeavesNoneOut(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
+		body := `{"messages":[` + root("5") + `,` + root("4") + `,` + root("3") + `],"nextPageToken":"p2"}`
+		if c.Query.Get("pageToken") == "p2" {
+			body = `{"messages":[` + root("2") + `]}`
+		}
+		_, _ = io.WriteString(w, body)
+		return true
+	}
+	var got []string
+	cursor := ""
+	for range 10 {
+		page, err := b.adapter.ListThreads(t.Context(), "gchat:spaces/A", cursor, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, th := range page.Threads {
+			got = append(got, strings.TrimPrefix(th.RootMessage.ID, "spaces/A/messages/"))
+		}
+		if cursor = page.NextCursor; cursor == "" {
+			break
+		}
+	}
+	if want := []string{"5.5", "4.4", "3.3", "2.2"}; !slices.Equal(got, want) {
+		t.Errorf("threads %v, want %v", got, want)
+	}
+}
+
+func TestListingADirectMessageKeepsItsThreadID(t *testing.T) {
+	// Read as a user, messages say only the name of their space.
+	b := newTestBot(t, Config{})
+	b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
+		body := `{"name":"spaces/A","spaceType":"DIRECT_MESSAGE"}`
+		if strings.HasSuffix(c.Path, "/messages") {
+			body = `{"messages":[` + strings.Replace(root("5"), `"text"`, `"space":{"name":"spaces/A"},"text"`, 1) + `]}`
+		}
+		_, _ = io.WriteString(w, body)
+		return true
+	}
+	want := ThreadID{Space: "spaces/A", DM: true}.String()
+	threads, err := b.adapter.ListThreads(t.Context(), "gchat:spaces/A", "", 0)
+	if err != nil || len(threads.Threads) != 1 || threads.Threads[0].ID != want {
+		t.Errorf("threads %+v, %v; want %s", threads, err, want)
+	}
+	page, err := b.adapter.FetchChannelMessages(t.Context(), "gchat:spaces/A", chat.FetchOptions{Limit: 1})
+	if err != nil || len(page.Messages) != 1 || page.Messages[0].ThreadID != want {
+		t.Errorf("messages %+v, %v; want them in %s", page, err, want)
+	}
+}
+
+func TestRateLimitIsWaitedOut(t *testing.T) {
+	b := newTestBot(t, Config{})
+	tokens := 0
+	b.adapter.tokens.custom = func(context.Context, []string, string) (string, error) {
+		tokens++
+		return "token", nil
+	}
+	calls := 0
+	b.api.answer = func(w http.ResponseWriter, _ apiCall) bool {
+		if calls++; calls > 1 {
+			return false
+		}
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), ThreadID{Space: "spaces/A"}.String(), chat.Text("hi")); err != nil || calls != 2 {
+		t.Errorf("posting: %v after %d calls, want it to work the second time", err, calls)
+	}
+	if tokens != 2 {
+		t.Errorf("asked for %d tokens, want a fresh one after the wait", tokens)
+	}
+}
+
 func TestFilesAreNotSupported(t *testing.T) {
 	b := newTestBot(t, Config{})
 	m := chat.Text("see file")
@@ -395,6 +647,7 @@ func TestSpaceSubscriptionIsCreatedOnce(t *testing.T) {
 func TestExistingSpaceSubscriptionIsReused(t *testing.T) {
 	b := newTestBot(t, Config{PubSubTopic: "projects/p/topics/chat"})
 	b.api.existing = `{"subscriptions":[` +
+		`{"name":"subscriptions/suspended","state":"DELETED","expireTime":"` + time.Now().Add(22*time.Hour).Format(time.RFC3339) + `"},` +
 		`{"name":"subscriptions/stale","expireTime":"` + time.Now().Add(10*time.Minute).Format(time.RFC3339) + `"},` +
 		`{"name":"subscriptions/live","expireTime":"` + time.Now().Add(20*time.Hour).Format(time.RFC3339) + `"}]}`
 	if err := b.adapter.EnsureSpaceSubscription(t.Context(), "spaces/S1"); err != nil {
@@ -413,6 +666,132 @@ func TestExistingSpaceSubscriptionIsReused(t *testing.T) {
 	}
 	if err := b.adapter.EnsureSpaceSubscription(t.Context(), "spaces/S1/../../x"); err == nil {
 		t.Error("a malformed space was accepted")
+	}
+}
+
+func TestSubscriptionUpkeep(t *testing.T) {
+	expires := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(time.RFC3339) }
+	done := func(d time.Duration) string {
+		return `{"done":true,"response":{"name":"subscriptions/s1","expireTime":"` + expires(d) + `"}}`
+	}
+	tests := []struct {
+		name, existing string
+		answers        map[string]string // by method and path; "409" is a conflict
+		wantCalls      []string          // without the first list
+		wantErr        string
+		wantLife       time.Duration // about how long the record says it lives
+	}{
+		{"about to expire", `{"subscriptions":[{"name":"subscriptions/s1","state":"ACTIVE","expireTime":"` + expires(20*time.Minute) + `"}]}`,
+			map[string]string{"PATCH /v1/subscriptions/s1": done(24 * time.Hour)},
+			[]string{"PATCH /v1/subscriptions/s1"}, "", 24 * time.Hour},
+		{"suspended", `{"subscriptions":[{"name":"subscriptions/s1","state":"SUSPENDED","expireTime":"` + expires(20*time.Hour) + `"}]}`,
+			map[string]string{"POST /v1/subscriptions/s1:reactivate": done(20 * time.Hour)},
+			[]string{"POST /v1/subscriptions/s1:reactivate"}, "", 20 * time.Hour},
+		{"operation failed", `{}`,
+			map[string]string{"POST /v1/subscriptions": `{"done":true,"error":{"code":7,"message":"no access to the topic"}}`},
+			[]string{"POST /v1/subscriptions"}, "no access to the topic", 0},
+		{"operation takes a moment", `{}`,
+			map[string]string{"POST /v1/subscriptions": `{"name":"operations/1"}`, "GET /v1/operations/1": done(24 * time.Hour)},
+			[]string{"POST /v1/subscriptions", "GET /v1/operations/1"}, "", 24 * time.Hour},
+		{"reactivated about to expire", `{"subscriptions":[{"name":"subscriptions/s1","state":"SUSPENDED","expireTime":"` + expires(2*time.Minute) + `"}]}`,
+			map[string]string{
+				"POST /v1/subscriptions/s1:reactivate": `{"name":"operations/1"}`,
+				"GET /v1/operations/1":                 done(2 * time.Minute),
+				"PATCH /v1/subscriptions/s1":           done(24 * time.Hour),
+			},
+			[]string{"POST /v1/subscriptions/s1:reactivate", "GET /v1/operations/1", "PATCH /v1/subscriptions/s1"}, "", 24 * time.Hour},
+		{"operation never finishes", `{}`,
+			map[string]string{"POST /v1/subscriptions": `{"name":"operations/1"}`, "GET /v1/operations/1": `{"name":"operations/1"}`},
+			append([]string{"POST /v1/subscriptions"}, slices.Repeat([]string{"GET /v1/operations/1"}, 5)...), "not finished", 0},
+		{"lost a race", `{}`,
+			map[string]string{"POST /v1/subscriptions": "409"},
+			[]string{"POST /v1/subscriptions", "GET /v1/subscriptions"}, "ALREADY_EXISTS", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{PubSubTopic: "projects/p/topics/chat"})
+			b.api.existing = tt.existing
+			b.adapter.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+			b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
+				body, ok := tt.answers[c.Method+" "+c.Path]
+				if body == "409" {
+					w.WriteHeader(http.StatusConflict)
+					body = `{"error":{"code":409,"status":"ALREADY_EXISTS","message":"exists"}}`
+				}
+				_, _ = io.WriteString(w, body)
+				return ok
+			}
+			err := b.adapter.EnsureSpaceSubscription(t.Context(), "spaces/S1")
+			if tt.wantErr == "" && err != nil || tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Errorf("err = %v, want %q", err, tt.wantErr)
+			}
+			var calls []string
+			for _, c := range b.api.all()[1:] {
+				calls = append(calls, c.Method+" "+c.Path)
+			}
+			if !slices.Equal(calls, tt.wantCalls) {
+				t.Errorf("calls %q, want %q", calls, tt.wantCalls)
+			}
+			record, err := readSpaceSubscription(t.Context(), b.state, spaceSubscriptionKey("spaces/S1"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.wantErr != "" {
+				if record != nil {
+					t.Errorf("recorded %+v for a failed subscription", record)
+				}
+				return
+			}
+			if life := time.Until(record.expires()); life > tt.wantLife+time.Minute || life < tt.wantLife-time.Minute {
+				t.Errorf("recorded for %v, want about %v", life, tt.wantLife)
+			}
+		})
+	}
+}
+
+func TestSubscriptionAttemptOutlivesItsCaller(t *testing.T) {
+	var g subscriptionGroup
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := g.do(ctx, "k", func(ctx context.Context) error { return ctx.Err() }); err != nil {
+		t.Errorf("the attempt ended with its caller: %v", err)
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_ = g.do(t.Context(), "k", func(context.Context) error { panic("boom") })
+	}()
+	if len(g.running) != 0 {
+		t.Error("an attempt that panicked still holds its key")
+	}
+}
+
+func TestUserCacheIsBounded(t *testing.T) {
+	c := newUserCache(memory.New())
+	for i := range maxUsersInMemory + 10 {
+		c.remember(fmt.Sprint("users/", i), cachedUser{})
+	}
+	if len(c.memory) > maxUsersInMemory {
+		t.Errorf("%d users in memory", len(c.memory))
+	}
+}
+
+func TestUserCacheKeepsAnEmailStoredMeanwhile(t *testing.T) {
+	// The lookup of a user without an email finds nothing, and before its
+	// result is stored another call stores the email.
+	state := &hookedState{StateStore: memory.New()}
+	c := newUserCache(state)
+	state.afterGet = func() {
+		state.afterGet = nil
+		if err := c.set(t.Context(), &User{Name: "users/a", DisplayName: "Ann", Email: "ann@example.com"}); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := c.set(t.Context(), &User{Name: "users/a", DisplayName: "Ann"}); err != nil {
+		t.Fatal(err)
+	}
+	other, err := newUserCache(state).get(t.Context(), "users/a")
+	if err != nil || other == nil || other.Email != "ann@example.com" {
+		t.Errorf("stored user %+v, %v; want the email kept", other, err)
 	}
 }
 
@@ -573,6 +952,11 @@ func message(name, thread, text string, annotations ...map[string]any) map[strin
 	return m
 }
 
+// root is the first message of a thread, as the API lists it.
+func root(id string) string {
+	return `{"name":"spaces/A/messages/` + id + `.` + id + `","thread":{"name":"spaces/A/threads/` + id + `"},"sender":{"name":"users/bob"},"text":"x"}`
+}
+
 // mention is an annotation mentioning the bot at a UTF-16 offset.
 func mention(start, length int) map[string]any {
 	return map[string]any{
@@ -615,6 +999,10 @@ type fakeGoogle struct {
 	key *rsa.PrivateKey
 	// existing is the body of a subscriptions.list response.
 	existing string
+	// answer, if set, answers an API call itself when it returns true.
+	answer func(w http.ResponseWriter, c apiCall) bool
+	// keysDown makes the signing keys unavailable.
+	keysDown bool
 
 	mu    sync.Mutex
 	calls []apiCall
@@ -641,6 +1029,10 @@ func newFakeGoogle(t *testing.T) *fakeGoogle {
 	}}})
 	certs, _ := json.Marshal(map[string]string{"chat-1": selfSigned(t, key)})
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.keysDown && !strings.HasPrefix(r.URL.Path, "/v1/") {
+			http.Error(w, "down", http.StatusBadGateway)
+			return
+		}
 		switch r.URL.Path {
 		case "/oauth2/v3/certs":
 			_, _ = w.Write(jwks)
@@ -656,6 +1048,9 @@ func newFakeGoogle(t *testing.T) *fakeGoogle {
 		f.calls = append(f.calls, call)
 		existing := f.existing
 		f.mu.Unlock()
+		if f.answer != nil && f.answer(w, call) {
+			return
+		}
 		if !strings.HasPrefix(call.Auth, "Bearer ") {
 			http.Error(w, `{"error":{"code":401,"status":"UNAUTHENTICATED","message":"no token"}}`, http.StatusUnauthorized)
 			return
@@ -738,4 +1133,18 @@ func selfSigned(t *testing.T, key *rsa.PrivateKey) string {
 		t.Fatal(err)
 	}
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+// hookedState calls afterGet after each read.
+type hookedState struct {
+	chat.StateStore
+	afterGet func()
+}
+
+func (s *hookedState) Get(ctx context.Context, key string) (json.RawMessage, error) {
+	b, err := s.StateStore.Get(ctx, key)
+	if s.afterGet != nil {
+		s.afterGet()
+	}
+	return b, err
 }
