@@ -64,6 +64,9 @@ func toMarkdown(text string, code []string, quoted bool) string {
 		rest, _, ends := strings.Cut(after, "\n")
 		ends = strings.TrimSpace(rest) == "" && (ends || i == len(code)-1)
 		b.WriteString(fenceLines(code[i], line, ends))
+		if !strings.HasSuffix(b.String(), "`") {
+			after = escapeMoved(rest) + after[len(rest):]
+		}
 		b.WriteString(after)
 	}
 	return b.String()
@@ -155,6 +158,12 @@ func escapeFence(line string) string {
 		return line
 	}
 	return line[:at[2]] + strings.Repeat("\\`", at[3]-at[2]) + line[at[3]:]
+}
+
+// escapeMoved escapes text that fenceLines moved to the start of a line, where
+// Markdown reads markup and Discord, which has it in a line, does not.
+func escapeMoved(text string) string {
+	return lineStart.ReplaceAllString(escapeFence(escapeUnreadLine(text)), `$1$2\$3`)
 }
 
 // codeMark stands for code that cutCode took out of a text.
@@ -395,6 +404,7 @@ var (
 	indented             = regexp.MustCompile(`^(?:> )?(?: {4}| {0,3}\t)`)
 	markerLine           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-+*]|\d{1,9}[.)]|#{1,6}|=+|-+|(?:[-*_][ \t]*){3,}|~{3,}.*)[ \t]*$`)
 	marker               = regexp.MustCompile(`[-+*.)#=_~]`)
+	lineStart            = regexp.MustCompile(`^([ \t]*)(\d{1,9})?([.)][ \t]|(?:#{1,3}|[-*])[ \t]|>)`)
 	otherMarker          = regexp.MustCompile(`^((?:> )?[ \t]*)(\d{1,9})?(\+[ \t]|\)[ \t]|#{4,6}[ \t]|\[[^\]\n]+\]:)`)
 	tagOrReference       = regexp.MustCompile(`<[A-Za-z/!?]|&(?:#\d+|#[xX][0-9a-fA-F]+|\w+);`)
 	autolink             = regexp.MustCompile(`^<(?:[A-Za-z][A-Za-z0-9+.\-]+:[^\s<>]*|[^\s<>@]+@[^\s<>]+)>`)

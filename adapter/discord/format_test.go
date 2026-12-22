@@ -102,6 +102,8 @@ func TestCodeBlocksEndWhereDiscordEndsThem(t *testing.T) {
 		{"look: ```js\nf()\n```", "look: \n```js\nf()\n```"},
 		{"```let a = 1\nlet b = 2```", "```\nlet a = 1\nlet b = 2\n```"},
 		{"```\na\n``` `b`", "```\na\n```\n `b`"},
+		{"```\na``` ``` why?\nb", "```\na\n```\n \\`\\`\\` why?\nb"},
+		{"```\na``` ---\n", "```\na\n```\n \\-\\-\\-\n"},
 		{"> ```js\n> f()``` why?", "> ```js\n> f()\n> ```\n>  why?"},
 		{">>> ```\na\n\nb```\n<@1>", "> ```\n> a\n> \n> b\n> ```\n> @1"},
 		{"- ```\n  a\n  ```", "- ```\n  a\n  ```"},
@@ -131,6 +133,8 @@ func TestMessagesReadAsShown(t *testing.T) {
 		{"#", "#"}, {"#### four", "#### four"}, {"---", "---"}, {"***", "***"}, {"===", "==="}, {"~~~", "~~~"},
 		{"[done]: yes", "[done]: yes"}, {"&amp; and &#35;", "&amp; and &#35;"}, {"https://x.dev/?a=1&b;=2", "https://x.dev/?a=1&b;=2"},
 		{"<div>", "<div>"}, {"<!-- **a** &lt; -->", "<!-- a &lt; -->"}, {"<https://x.dev/?a&lt;>", "https://x.dev/?a&lt;"}, {`\&amp; \<b> \---`, "&amp; <b> ---"}, {"```go\na()\n---```", "a()\n---"}, {"see ```\n2.\n``` ok", "see 2. ok"}, {"> ---", "---"}, {"", ""},
+		{"```\na``` ---", "a ---"}, {"```\na``` > b", "a > b"}, {"```\na``` 1. b", "a 1. b"}, {"```\na```# b", "a # b"},
+		{"```\na``` 1) &amp; <b>", "a 1) &amp; <b>"}, {"```\na``` - b `c`", "a - b c"}, {"> ```\n> a``` - b", "a - b"},
 	}
 	r := rand.New(rand.NewPCG(1, 2))
 	for range 20000 {
