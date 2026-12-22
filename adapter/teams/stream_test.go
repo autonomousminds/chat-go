@@ -50,39 +50,55 @@ func TestStreamShowsProgressUntilTheText(t *testing.T) {
 	}
 }
 
-// A task that starts within a second of the last update may run for long
-// before the next chunk, so it must not wait for that.
-func TestStreamShowsProgressThatCameTooSoon(t *testing.T) {
-	b := newTestBot(t, Config{})
-	var mu sync.Mutex
-	now := time.Unix(1_700_000_000, 0)
-	b.adapter.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
-	b.adapter.sleep = func(ctx context.Context, d time.Duration) error {
-		mu.Lock()
-		defer mu.Unlock()
-		now = now.Add(max(d, 0))
-		return ctx.Err()
+// What comes within a second of the last update may be all there is for a
+// long time, such as while a tool runs, so it must not wait for the next chunk.
+func TestStreamShowsWhatCameTooSoon(t *testing.T) {
+	tests := []struct {
+		name   string
+		chunks []chat.StreamChunk // the last one comes too soon
+		want   string
+	}{
+		{"progress", []chat.StreamChunk{task("1", "First", chat.TaskInProgress), task("2", "Second", chat.TaskInProgress)}, "Second"},
+		{"text", []chat.StreamChunk{chat.TextChunk("Let"), chat.TextChunk(" me check.")}, "Let me check."},
+		{"text before a task", []chat.StreamChunk{chat.TextChunk("Let"), chat.TextChunk(" me check."), task("1", "Searching", chat.TaskInProgress)}, "Let me check."},
+		{"text after progress", []chat.StreamChunk{task("1", "First", chat.TaskInProgress), chat.TextChunk("Hello.")}, "Hello."},
 	}
-	shown := make(chan struct{})
-	b.api.fail = func(_ http.ResponseWriter, c connectorCall) bool {
-		if c.Body["text"] == "Second" {
-			close(shown)
-		}
-		return false
-	}
-	chunks := func(yield func(chat.StreamChunk, error) bool) {
-		if !yield(task("1", "First", chat.TaskInProgress), nil) || !yield(task("2", "Second", chat.TaskInProgress), nil) {
-			return
-		}
-		select {
-		case <-shown:
-		case <-time.After(10 * time.Second):
-			t.Error("the second task was not shown while it ran")
-		}
-		yield(chat.TextChunk("Done."), nil)
-	}
-	if _, err := b.adapter.Stream(t.Context(), b.personalThread(), chunks, chat.StreamOptions{}); err != nil {
-		t.Fatal(err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			var mu sync.Mutex
+			now := time.Unix(1_700_000_000, 0)
+			b.adapter.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+			b.adapter.sleep = func(ctx context.Context, d time.Duration) error {
+				mu.Lock()
+				defer mu.Unlock()
+				now = now.Add(max(d, 0))
+				return ctx.Err()
+			}
+			shown := make(chan struct{})
+			b.api.fail = func(_ http.ResponseWriter, c connectorCall) bool {
+				if c.Body["type"] == "typing" && c.Body["text"] == tt.want {
+					close(shown)
+				}
+				return false
+			}
+			chunks := func(yield func(chat.StreamChunk, error) bool) {
+				for _, c := range tt.chunks {
+					if !yield(c, nil) {
+						return
+					}
+				}
+				select {
+				case <-shown:
+				case <-time.After(5 * time.Second):
+					t.Error("the last chunk was not shown while the stream went on")
+				}
+				yield(chat.TextChunk(" Done."), nil)
+			}
+			if _, err := b.adapter.Stream(t.Context(), b.personalThread(), chunks, chat.StreamOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -90,10 +106,8 @@ func TestStreamEndsWhileProgressWaits(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.adapter.now = func() time.Time { return time.Unix(1_700_000_000, 0) }
 	b.adapter.sleep = func(ctx context.Context, d time.Duration) error {
-		if d <= minStreamInterval && ctx.Done() != nil {
-			if _, limited := ctx.Deadline(); !limited { // progress waiting for its turn
-				<-ctx.Done()
-			}
+		if waitsForChunks(ctx) {
+			<-ctx.Done()
 		}
 		return ctx.Err()
 	}

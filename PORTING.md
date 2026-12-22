@@ -319,6 +319,8 @@ Teams, different on purpose:
   being handled or `teams.StreamOptions.ReplyToID`. Teams no longer has a stop
   button (Microsoft's SDKs dropped it in November 2026), so there is no
   counterpart to Slack's `stopped_by_user`.
+- Text or progress that comes within a second of the last update is shown once
+  Teams takes another, even when no further chunk follows for a while.
 - A streamed reply survives a failed update: updates are skipped while Teams
   refuses them, `Retry-After` is respected and the final message is retried.
   When the producer fails or the context ends, the text so far is sent and
