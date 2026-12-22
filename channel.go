@@ -45,20 +45,21 @@ func (ch *Channel) Post(ctx context.Context, m PostableMessage) (*PostedMessage,
 }
 
 func (ch *Channel) post(ctx context.Context, m PostableMessage) (*PostedMessage, error) {
-	if err := m.validate(); err != nil {
+	t := ch.asThread()
+	m, err := t.prepare(ctx, m)
+	if err != nil {
 		return nil, err
 	}
 	var sent *SentMessage
-	var err error
 	if p, ok := ch.adapter.(ChannelPoster); ok {
 		sent, err = p.PostChannelMessage(ctx, ch.id, m)
 	} else {
 		sent, err = ch.adapter.PostMessage(ctx, ch.id, m)
 	}
-	if err != nil {
+	if sent == nil {
 		return nil, err
 	}
-	return ch.asThread().posted(ctx, sent, m, nil)
+	return t.posted(ctx, sent, m, nil), err
 }
 
 // PostEphemeral posts m so that only the user sees it; see
@@ -108,13 +109,7 @@ func (ch *Channel) Info(ctx context.Context) (*ChannelInfo, error) {
 // FetchMessages returns one page of the channel's top-level messages,
 // oldest first within the page; see Thread.FetchMessages.
 func (ch *Channel) FetchMessages(ctx context.Context, opts FetchOptions) (*MessagePage, error) {
-	var page *MessagePage
-	var err error
-	if f, ok := ch.adapter.(ChannelFetcher); ok {
-		page, err = f.FetchChannelMessages(ctx, ch.id, opts)
-	} else {
-		page, err = ch.adapter.FetchMessages(ctx, ch.id, opts)
-	}
+	page, err := ch.fetcher()(ctx, ch.id, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -134,74 +129,23 @@ func (ch *Channel) ListThreads(ctx context.Context, cursor string, limit int) (*
 
 // Messages iterates over the channel's top-level messages, newest first.
 func (ch *Channel) Messages(ctx context.Context) iter.Seq2[*Message, error] {
-	return func(yield func(*Message, error) bool) {
-		cursor, any := "", false
-		for {
-			opts := FetchOptions{Cursor: cursor, Direction: Backward}
-			var page *MessagePage
-			var err error
-			if f, ok := ch.adapter.(ChannelFetcher); ok {
-				page, err = f.FetchChannelMessages(ctx, ch.id, opts)
-			} else {
-				page, err = ch.adapter.FetchMessages(ctx, ch.id, opts)
-			}
-			if err != nil {
-				yield(nil, err)
-				return
-			}
-			for i := len(page.Messages) - 1; i >= 0; i-- {
-				any = true
-				if !yield(page.Messages[i], nil) {
-					return
-				}
-			}
-			if len(page.Messages) == 0 || page.NextCursor == "" || page.NextCursor == cursor {
-				break
-			}
-			cursor = page.NextCursor
-		}
-		if any || !ch.chat.traits(ch.adapter).PersistThreadHistory {
-			return
-		}
-		cached, err := ch.chat.storedHistory(ctx, ch.adapter, ch.id, 0)
-		if err != nil {
-			yield(nil, err)
-			return
-		}
-		for i := len(cached) - 1; i >= 0; i-- {
-			if !yield(cached[i], nil) {
-				return
-			}
-		}
-	}
+	return ch.chat.messages(ctx, ch.adapter, ch.id, FetchOptions{Direction: Backward}, ch.fetcher())
 }
 
 // Threads iterates over the channel's threads, most recently active first.
 // It yields nothing on platforms without threads.
 func (ch *Channel) Threads(ctx context.Context) iter.Seq2[ThreadSummary, error] {
-	return func(yield func(ThreadSummary, error) bool) {
-		l, ok := ch.adapter.(ThreadLister)
-		if !ok {
-			return
-		}
-		cursor := ""
-		for {
-			page, err := l.ListThreads(ctx, ch.id, cursor, 0)
-			if err != nil {
-				yield(ThreadSummary{}, err)
-				return
-			}
-			for _, t := range page.Threads {
-				if !yield(t, nil) {
-					return
-				}
-			}
-			if len(page.Threads) == 0 || page.NextCursor == "" || page.NextCursor == cursor {
-				return
-			}
-			cursor = page.NextCursor
-		}
+	l, ok := ch.adapter.(ThreadLister)
+	if !ok {
+		return func(func(ThreadSummary, error) bool) {}
 	}
+	return paginate(func(cursor string) ([]ThreadSummary, string, error) {
+		page, err := l.ListThreads(ctx, ch.id, cursor, 0)
+		if err != nil {
+			return nil, "", err
+		}
+		return page.Threads, page.NextCursor, nil
+	})
 }
 
 // MarshalJSON encodes the channel in the TypeScript SDK's SerializedChannel
@@ -235,5 +179,13 @@ type serializedChannel struct {
 // asThread treats the channel as a thread for the posting helpers it shares
 // with Thread.
 func (ch *Channel) asThread() *Thread {
-	return &Thread{chat: ch.chat, adapter: ch.adapter, id: ch.id, channelID: ch.id, isDM: ch.isDM, visibility: VisibilityUnknown}
+	return &Thread{chat: ch.chat, adapter: ch.adapter, id: ch.id, channelID: ch.id, isDM: ch.isDM, visibility: VisibilityUnknown, wholeChannel: true}
+}
+
+// fetcher returns the adapter's method for reading the channel's messages.
+func (ch *Channel) fetcher() fetchFunc {
+	if f, ok := ch.adapter.(ChannelFetcher); ok {
+		return f.FetchChannelMessages
+	}
+	return ch.adapter.FetchMessages
 }
