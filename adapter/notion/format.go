@@ -196,7 +196,7 @@ func splitComment(text string, limit int) []string {
 	var chunks []string
 	var current string
 	flush := func() {
-		if t := strings.TrimSpace(current); t != "" {
+		if t := trimBlank(current); t != "" {
 			chunks = append(chunks, t)
 		}
 		current = ""
@@ -228,7 +228,7 @@ func splitLines(text string, limit int) []string {
 	var out []string
 	var buf string
 	flush := func() {
-		if t := strings.TrimSpace(buf); t != "" {
+		if t := trimBlank(buf); t != "" {
 			out = append(out, t)
 		}
 		buf = ""
@@ -256,7 +256,8 @@ func splitLines(text string, limit int) []string {
 
 // splitLine splits an over-long line between words, and outside links, code
 // and styled text, which end with their comment. Only one of those that is
-// too long itself is cut inside.
+// too long itself is cut inside. The line, which may be code, keeps its
+// indentation.
 func splitLine(line string, limit int) []string {
 	var out []string
 	for utf16.Len(line) > limit {
@@ -273,20 +274,35 @@ func splitLine(line string, limit int) []string {
 			}
 			from = unit[1]
 		}
-		piece := strings.TrimSpace(line[:cut])
+		piece := strings.TrimRightFunc(line[:cut], unicode.IsSpace)
 		if piece == "" {
-			line = strings.TrimSpace(line)
-			piece = textsplit.UTF16(line, limit)[0]
+			text := strings.TrimLeftFunc(line, unicode.IsSpace)
+			indent := line[:len(line)-len(text)]
+			if len(indent) > limit/2 {
+				indent = ""
+			}
+			line = indent + text
+			piece = indent + textsplit.UTF16(text, limit-len(indent))[0]
 			cut = len(piece)
 		}
-		out = append(out, piece)
+		if strings.TrimSpace(piece) != "" {
+			out = append(out, piece)
+		}
 		line = strings.TrimSpace(line[cut:])
 	}
-	if line != "" {
+	if strings.TrimSpace(line) != "" {
 		out = append(out, line)
 	}
 	return out
 }
+
+// trimBlank drops the white space at the end of text and its blank first
+// lines, but not the indentation of the line after them, which may be code.
+func trimBlank(text string) string {
+	return blankStart.ReplaceAllString(strings.TrimRightFunc(text, unicode.IsSpace), "")
+}
+
+var blankStart = regexp.MustCompile(`^(?:[\t ]*\n)+`)
 
 // inlineUnit matches the inline Markdown that works only in one piece, and
 // escaped characters, which start none.

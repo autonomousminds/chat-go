@@ -823,6 +823,25 @@ func TestSplitLineKeepsMarkdownWhole(t *testing.T) {
 	}
 }
 
+func TestSplitKeepsIndentation(t *testing.T) {
+	a := New(Config{})
+	line := "    return " + strings.TrimSpace(strings.Repeat("value ", 50))
+	long := "    " + strings.Repeat("x", 250)
+	for _, tt := range []struct {
+		code string
+		want []string // how the comments start
+	}{
+		{"def f():\n" + line, []string{"def f():", "    return value", "value"}},
+		{"def f():\n" + long, []string{"def f():", "    xxx", "xxx"}},
+		{strings.Repeat("a", 195) + "\n    b = 1\n    c = 2", []string{"aaa", "    b = 1\n    c = 2"}},
+	} {
+		got := splitComment(a.RenderMarkdown(markdown.Parse("```py\n"+tt.code+"\n```")), 200)
+		if !slices.EqualFunc(got, tt.want, strings.HasPrefix) {
+			t.Errorf("%q", got)
+		}
+	}
+}
+
 func TestInlineDiscussionHistory(t *testing.T) {
 	onBlock := map[string]any{"type": "block_id", "block_id": blockID}
 	setup := func(t *testing.T) *testBot {
