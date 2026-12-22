@@ -84,6 +84,14 @@ func TestLabelledLinksAreRead(t *testing.T) {
 			t.Errorf("ParseMessage(%q) = %s, want a link to %s", tt.in, markdown.String(root), tt.url)
 		}
 	}
+	for in, want := range map[string]string{
+		"See this!<https://x.y|Docs>":  "See this\\![Docs](https://x.y)\n",
+		"<https://x.y|Run `make [a]`>": "[Run `make [a]`](https://x.y)\n",
+	} {
+		if got := markdown.String(ParseMessage(in)); got != want {
+			t.Errorf("ParseMessage(%q) = %q, want %q", in, got, want)
+		}
+	}
 	if got := markdown.PlainText(ParseMessage("`<https://x.y|l>`")); got != "<https://x.y|l>" {
 		t.Errorf("a link in code became %q", got)
 	}

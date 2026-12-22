@@ -49,7 +49,8 @@ func doubleMarkers(text string) string {
 	escape := func(s string) string {
 		return entity.ReplaceAllString(codefence.EscapeBackslashes(s), `\$0`)
 	}
-	text = codefence.MapText(text, func(s string) string { return convertLinks(codefence.MapURLs(s, same, escape)) }, same)
+	text = codefence.MapText(text, func(s string) string { return codefence.MapURLs(s, same, escape) }, same)
+	text = convertLinks(text, codefence.MapText(text, same, mask))
 	masked := codefence.MapText(text, func(s string) string { return codefence.MapURLs(s, mask, same) }, mask)
 	markers := map[int]bool{}
 	emphasis.Find(masked, '*', `_*\`, "_*", markers)
@@ -58,15 +59,31 @@ func doubleMarkers(text string) string {
 }
 
 // convertLinks rewrites the <url|label> links of text as Markdown links.
-func convertLinks(text string) string {
-	return labelledLink.ReplaceAllStringFunc(text, func(token string) string {
-		m := labelledLink.FindStringSubmatch(token)
-		return "[" + brackets.Replace(m[2]) + "](<" + entity.ReplaceAllString(m[1], `\$0`) + ">)"
-	})
+// masked is text with its code hidden: a link inside code is text, while one
+// around code is a link.
+func convertLinks(text, masked string) string {
+	same := func(s string) string { return s }
+	var out strings.Builder
+	done := 0
+	for _, m := range labelledLink.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if masked[start] != text[start] || masked[end-1] != '>' {
+			continue
+		}
+		out.WriteString(text[done:start])
+		if text[start] == '!' {
+			out.WriteString(`\!`) // or the link would be an image
+		}
+		url, label := text[m[2]:m[3]], text[m[4]:m[5]]
+		out.WriteString("[" + codefence.MapText(label, brackets.Replace, same) + "](<" + entity.ReplaceAllString(url, `\$0`) + ">)")
+		done = end
+	}
+	out.WriteString(text[done:])
+	return out.String()
 }
 
 var (
-	labelledLink = regexp.MustCompile(`<((?:https?://|mailto:|tel:)[^\s<>|]+)\|([^<>\n]+)>`)
+	labelledLink = regexp.MustCompile(`!?<((?:https?://|mailto:|tel:)[^\s<>|]+)\|([^<>\n]+)>`)
 	brackets     = strings.NewReplacer("[", `\[`, "]", `\]`)
 )
 

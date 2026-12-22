@@ -535,9 +535,11 @@ func itemToHTML(item *markdown.ListItem) string {
 func numberedLines(l *markdown.List) string {
 	lines := make([]string, len(l.Children))
 	for i, child := range l.Children {
-		content := nodeToHTML(child)
+		var content string
 		if item, ok := child.(*markdown.ListItem); ok {
 			content = itemToHTML(item)
+		} else {
+			content = nodeToHTML(child)
 		}
 		lines[i] = strconv.Itoa(l.Start+i) + ". " + content
 	}

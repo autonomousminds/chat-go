@@ -187,3 +187,19 @@ func TestMultiSelectIsNotLimitedToThree(t *testing.T) {
 		}
 	}
 }
+
+// Each level must be rendered once, or the work doubles with every level.
+func TestDeeplyNestedNumberedListIsRenderedOnce(t *testing.T) {
+	list := &markdown.List{Ordered: true, Start: 2}
+	root := markdown.Doc(list)
+	for range 60 {
+		inner := &markdown.List{Ordered: true, Start: 2}
+		item := &markdown.ListItem{}
+		item.Children = []markdown.Node{inner}
+		list.Children = []markdown.Node{item}
+		list = inner
+	}
+	if got, want := cardHTML(root), strings.Repeat("2. ", 60); got != want {
+		t.Errorf("got %q", got)
+	}
+}
