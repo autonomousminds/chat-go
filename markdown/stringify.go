@@ -112,30 +112,27 @@ func (w *Writer) emphasise(nodes []Node, size int) string {
 	marker := string(w.opts.Emphasis)
 	s := w.Inline(nodes)
 	text := strings.TrimSpace(s)
-	if (strings.HasPrefix(text, marker) || strings.HasSuffix(text, marker)) && countRuns(text, marker[0]) > 2 {
+	atEnd := strings.HasSuffix(text, marker) && !escapedAt(text, len(text)-1)
+	if (atEnd || strings.HasPrefix(text, marker)) && countEmphasis(nodes, 3-size) > 1 {
 		marker = string(w.otherEmphasis().opts.Emphasis)
 	}
 	return wrap(s, strings.Repeat(marker, size))
 }
 
-// countRuns returns how many runs of c in s, inline content as written, are
-// markers of emphasis.
-func countRuns(s string, c byte) int {
+// countEmphasis returns how many nodes in the trees under nodes take markers of
+// size characters: 1 for italic, 2 for bold.
+func countEmphasis(nodes []Node, size int) int {
+	kind := "emphasis"
+	if size == 2 {
+		kind = "strong"
+	}
 	count := 0
-	for i := 0; i < len(s); {
-		n := 1
-		switch s[i] {
-		case '\\':
-			n = 2
-		case '`':
-			n = codeSpanLen(s, i)
-		case c:
-			n = runLen(s, i)
-			if f := flank(s, i, n); f.canOpen || f.canClose {
+	for _, root := range nodes {
+		for n := range All(root) {
+			if n.Kind() == kind {
 				count++
 			}
 		}
-		i += n
 	}
 	return count
 }
