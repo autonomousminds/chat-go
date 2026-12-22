@@ -490,6 +490,11 @@ func TestMediaTypes(t *testing.T) {
 		{"a.wav", "audio/wav", "x", "audio/wav", "document"},
 		{"image", "", "\x89PNG\r\n\x1a\n", "image/png", "image"},
 		{"note", "", "hello", "text/plain", "document"},
+		{"a.pdf", "application/octet-stream", "%PDF", "application/pdf", "document"},
+		{"photo.png", "binary/octet-stream", "\x89PNG", "image/png", "image"},
+		{"a", "image/jpg", "x", "image/jpeg", "image"},
+		{"a", "audio/x-m4a", "x", "audio/mp4", "audio"},
+		{"a", "audio/mp3", "x", "audio/mpeg", "audio"},
 	}
 	for _, f := range files {
 		mimeType := inferMIMEType(f.name, f.mimeType, []byte(f.data))
@@ -499,6 +504,7 @@ func TestMediaTypes(t *testing.T) {
 	}
 	for want, att := range map[string]chat.Attachment{
 		"image":    {URL: "https://example.com/a.webp?sig=1"},
+		"audio":    {Name: "a.mp3", MIMEType: "application/octet-stream"},
 		"video":    {Name: "a.mp4", URL: "https://example.com/1"},
 		"document": {Type: chat.AttachmentFile, Name: "a.png"},
 	} {

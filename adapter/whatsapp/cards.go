@@ -216,7 +216,7 @@ func childText(child card.Child) []string {
 		return lines
 	case card.Image:
 		if c.Alt != "" {
-			return []string{c.Alt + ": " + c.URL}
+			return []string{escape(c.Alt) + ": " + c.URL}
 		}
 		return []string{c.URL}
 	case card.Divider:
@@ -260,7 +260,7 @@ func plainText(child card.Child) string {
 	case card.Fields:
 		lines := make([]string, len(c))
 		for i, f := range c {
-			lines[i] = f.Label + ": " + f.Value
+			lines[i] = escape(f.Label) + ": " + escape(f.Value)
 		}
 		return strings.Join(lines, "\n")
 	case card.Section:
@@ -275,8 +275,12 @@ func plainText(child card.Child) string {
 		return monospace(c)
 	case card.Image:
 		return strings.Join(childText(c), "")
+	case card.Link:
+		return escape(c.Label) + " (" + c.URL + ")"
+	case card.TextInput:
+		return escape(c.Label)
 	}
-	return card.ChildFallbackText(child)
+	return "" // buttons and dividers
 }
 
 // bodyText is the body of an interactive message: the image's URL, the
@@ -287,7 +291,7 @@ func bodyText(c *card.Card) string {
 		parts = append(parts, c.ImageURL)
 	}
 	if c.Subtitle != "" {
-		parts = append(parts, c.Subtitle)
+		parts = append(parts, escape(c.Subtitle))
 	}
 	for _, child := range c.Children {
 		if t := plainText(child); t != "" {
@@ -301,7 +305,7 @@ func bodyText(c *card.Card) string {
 // cut there and whole in the body.
 func envelope(c *card.Card, kind, body string) *Interactive {
 	if utf16.Len(c.Title) > maxHeaderText {
-		body = joinNonEmpty("\n", c.Title, body)
+		body = joinNonEmpty("\n", escape(c.Title), body)
 	}
 	in := &Interactive{Type: kind, Body: InteractiveText{Text: cmp.Or(body, emptyBodies[kind])}}
 	if c.Title != "" {
@@ -382,7 +386,7 @@ func linkButtonLines(c *card.Card) []string {
 	for _, actions := range allActions(c.Children) {
 		for _, a := range actions {
 			if l, ok := a.(card.LinkButton); ok {
-				lines = append(lines, l.Label+": "+l.URL)
+				lines = append(lines, escape(l.Label)+": "+l.URL)
 			}
 		}
 	}

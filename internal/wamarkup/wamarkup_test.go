@@ -75,6 +75,27 @@ func TestRenderMakesNoMarkersThatShow(t *testing.T) {
 	}
 }
 
+func TestRenderEscapesMarkersThatWouldPairWithFormatting(t *testing.T) {
+	for in, want := range map[string]string{
+		"*Prices exclude VAT. **Contact us** for more.": `\*Prices exclude VAT. *Contact us* for more.`,
+		"_id is a *required* field":                     `\_id is a _required_ field`,
+		"~5 min, ~~10 min~~":                            `\~5 min, ~10 min~`,
+		"**Total** 5* and *more*":                       "*Total* 5* and _more_",
+		"2 * **3**":                                     "2 * *3*",
+	} {
+		if got := Render(markdown.Parse(in)); got != want {
+			t.Errorf("Render(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestRenderKeepsAFenceInsideACodeBlock(t *testing.T) {
+	got := Render(markdown.Parse("````md\n```go\nx := 1\n```\n````"))
+	if n := strings.Count(got, "```"); n != 2 || !strings.Contains(got, "go\nx := 1\n") {
+		t.Errorf("Render = %q, with %d fences, want 2", got, n)
+	}
+}
+
 func TestRenderTablesBecomeCodeBlocks(t *testing.T) {
 	got := Render(markdown.Parse("| A | B |\n| --- | --- |\n| 1 | 2 |"))
 	if !strings.HasPrefix(got, "```\n") || strings.Contains(got, "| --- |") {
@@ -240,6 +261,20 @@ func TestParse(t *testing.T) {
 	for _, tt := range tests {
 		if got := markdown.String(Parse(tt.in)); got != tt.want {
 			t.Errorf("Parse(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestParseKeepsWhatWhatsAppShowsAsItIs(t *testing.T) {
+	for in, want := range map[string]string{
+		"Order 5\n---\nnext":       "Order 5\n---\nnext",
+		"# 5 pizzas":               "# 5 pizzas",
+		`\\srv\_new_\x`:            `\\srv\new\x`,
+		"`C:\\_a_` in C:\\Users\\": `C:\_a_ in C:\Users\`,
+		"*a*\\":                    `a\`,
+	} {
+		if got := markdown.PlainText(Parse(in)); got != want {
+			t.Errorf("Parse(%q) reads %q, want %q", in, got, want)
 		}
 	}
 }

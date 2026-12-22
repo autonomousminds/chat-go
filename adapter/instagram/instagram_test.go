@@ -269,6 +269,16 @@ func TestQuickReplyLimits(t *testing.T) {
 	}
 }
 
+func TestLabelOfALinkATemplateLeavesOutIsPlain(t *testing.T) {
+	c := &card.Card{Title: "Order", Children: []card.Child{card.Actions{
+		card.LinkButton{Label: "One", URL: "https://x.dev/1"}, card.LinkButton{Label: "Two", URL: "https://x.dev/2"},
+		card.LinkButton{Label: "Three", URL: "https://x.dev/3"}, card.LinkButton{Label: "**Four**", URL: "https://x.dev/4"},
+	}}}
+	if got, want := overflowText(c, CardToMessage(c).Template), "Order\nFour (https://x.dev/4)"; got != want {
+		t.Errorf("text %q, want %q", got, want)
+	}
+}
+
 func TestCardTextATemplateCannotShowIsSentFirst(t *testing.T) {
 	docs := card.Actions{card.LinkButton{Label: "Docs", URL: "https://x.dev"}}
 	long := strings.Repeat("word ", 30) + "end"
@@ -412,6 +422,7 @@ func TestFetchedAttachmentsAreRecognised(t *testing.T) {
 		{"nothing known", chat.Attachment{Name: "chart"}, png, "image", "image/png"},
 		{"unnamed image", chat.Attachment{Type: chat.AttachmentImage}, png, "image", "image/png"},
 		{"unnamed video of an unknown format", chat.Attachment{Type: chat.AttachmentVideo}, "??\x00", "video", "video/mp4"},
+		{"type that says nothing", chat.Attachment{Name: "a.png", MIMEType: "application/octet-stream"}, png, "image", "image/png"},
 		{"type of the URL", chat.Attachment{URL: "https://x.dev/a.mov?s=1"}, "??\x00", "video", "video/quicktime"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -446,7 +457,7 @@ func TestAttachmentKinds(t *testing.T) {
 	for want, att := range map[string]chat.Attachment{
 		"image": {URL: "https://x.dev/a.PNG?sig=1"},
 		"video": {MIMEType: "video/mp4", URL: "https://x.dev/1"},
-		"audio": {Type: chat.AttachmentAudio, Name: "a.png"},
+		"audio": {Name: "a.mp3", MIMEType: "application/octet-stream"},
 		"file":  {URL: "https://x.dev/a"},
 	} {
 		if got := attachmentKind(att); got != want {
@@ -455,6 +466,7 @@ func TestAttachmentKinds(t *testing.T) {
 	}
 	for want, att := range map[string]chat.Attachment{
 		"image": {Name: "Photo", URL: "https://x.dev/a.jpg"},
+		"audio": {Type: chat.AttachmentAudio, Name: "a.png"},
 		"file":  {Name: "a.pdf", URL: "https://x.dev/a.jpg"},
 	} {
 		if got := attachmentKind(att); got != want {
