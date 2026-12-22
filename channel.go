@@ -56,10 +56,7 @@ func (ch *Channel) post(ctx context.Context, m PostableMessage) (*PostedMessage,
 	} else {
 		sent, err = ch.adapter.PostMessage(ctx, ch.id, m)
 	}
-	if sent == nil {
-		return nil, err
-	}
-	return t.posted(ctx, sent, m, nil), err
+	return t.sent(ctx, sent, m, nil, err)
 }
 
 // PostEphemeral posts m so that only the user sees it; see
@@ -132,20 +129,34 @@ func (ch *Channel) Messages(ctx context.Context) iter.Seq2[*Message, error] {
 	return ch.chat.messages(ctx, ch.adapter, ch.id, FetchOptions{Direction: Backward}, ch.fetcher())
 }
 
-// Threads iterates over the channel's threads, most recently active first.
-// It yields nothing on platforms without threads.
+// Threads iterates over the channel's threads, most recently active first,
+// each once. It yields nothing on platforms without threads.
 func (ch *Channel) Threads(ctx context.Context) iter.Seq2[ThreadSummary, error] {
 	l, ok := ch.adapter.(ThreadLister)
 	if !ok {
 		return func(func(ThreadSummary, error) bool) {}
 	}
-	return paginate(func(cursor string) ([]ThreadSummary, string, error) {
+	pages := paginate(func(cursor string) ([]ThreadSummary, string, error) {
 		page, err := l.ListThreads(ctx, ch.id, cursor, 0)
 		if err != nil {
 			return nil, "", err
 		}
 		return page.Threads, page.NextCursor, nil
 	})
+	return func(yield func(ThreadSummary, error) bool) {
+		// Platforms that group threads from a list of messages find one again
+		// on each page that has a message of it.
+		seen := map[string]bool{}
+		for t, err := range pages {
+			if err == nil && seen[t.ID] {
+				continue
+			}
+			seen[t.ID] = true
+			if !yield(t, err) {
+				return
+			}
+		}
+	}
 }
 
 // MarshalJSON encodes the channel in the TypeScript SDK's SerializedChannel

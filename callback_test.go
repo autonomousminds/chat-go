@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -166,6 +167,37 @@ func TestChannelCallbackWorksInTheThreadItStarts(t *testing.T) {
 	}
 }
 
+// OpenDM returns a thread without a message; a press names one.
+func TestCallbackInAnOpenedDM(t *testing.T) {
+	receiver := newReceiver(t)
+	a := newFullAdapter()
+	bot, _ := newFullBot(t, a, chat.Config{})
+	dm, err := bot.OpenDM(t.Context(), "test", "U1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", CallbackURL: receiver.URL}}}}
+	if _, err := dm.Post(t.Context(), chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	a.Host().ProcessAction(t.Context(), chat.ActionEvent{
+		Adapter: a, ThreadID: "test:DU1:T9", MessageID: "secret", Ephemeral: true, ActionID: "ok",
+		Value:       button(a.Posts()[0].Message.Card, 0, 0).Value,
+		MultiValues: map[string][]string{"days": {"mon", "tue"}},
+	})
+	shutdown(t, bot)
+	calls := receiver.received()
+	if len(calls) != 1 {
+		t.Fatalf("callback URL called %d times, want once", len(calls))
+	}
+	if id, ok := calls[0]["messageId"]; ok {
+		t.Errorf("the callback has the ID of an ephemeral message: %v", id)
+	}
+	if got := fmt.Sprint(calls[0]["multiValues"]); got != "map[days:[mon tue]]" {
+		t.Errorf("multiValues = %s", got)
+	}
+}
+
 func TestCallbackFailuresAreReported(t *testing.T) {
 	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "not today", http.StatusTeapot)
@@ -256,6 +288,45 @@ func TestModalCallbackURL(t *testing.T) {
 	want := []map[string]any{{"type": "modal_submit", "callbackId": "form", "values": map[string]any{"name": "Ann"}, "user": map[string]any{"id": "U1"}}}
 	if got := receiver.received(); !reflect.DeepEqual(got, want) {
 		t.Errorf("received %v\nwant %v", got, want)
+	}
+}
+
+func TestFollowUpModalsHaveTheirOwnCallbacks(t *testing.T) {
+	ctx := t.Context()
+	first, second := newReceiver(t), newReceiver(t)
+	a := newFullAdapter()
+	bot, _ := newFullBot(t, a, chat.Config{})
+	bot.OnAction("open", func(_ context.Context, e *chat.ActionEvent) error {
+		_, err := e.OpenModal(&card.Modal{CallbackID: "one", CallbackURL: first.URL})
+		return err
+	})
+	bot.OnModalSubmit("one", func(context.Context, *chat.ModalSubmitEvent) (chat.ModalResponse, error) {
+		return chat.ModalResponse{Action: chat.ModalUpdate, Modal: &card.Modal{CallbackID: "two", CallbackURL: second.URL}}, nil
+	})
+	bot.OnModalSubmit("two", func(_ context.Context, e *chat.ModalSubmitEvent) (chat.ModalResponse, error) {
+		if e.Values["again"] == "" {
+			return chat.ModalResponse{}, nil
+		}
+		return chat.ModalResponse{Action: chat.ModalPush, Modal: &card.Modal{CallbackID: "two", CallbackURL: second.URL}}, nil
+	})
+	host := a.Host()
+	if err := host.HandleAction(ctx, chat.ActionEvent{Adapter: a, ActionID: "open", TriggerID: "tr"}); err != nil {
+		t.Fatal(err)
+	}
+	submit := func(contextID, callbackID, again string) error {
+		_, err := host.ProcessModalSubmit(ctx, chat.ModalSubmitEvent{Adapter: a, CallbackID: callbackID, ContextID: contextID, Values: map[string]string{"again": again}})
+		return err
+	}
+	id := a.modals[0].contextID
+	if err := errors.Join(submit(id, "one", ""), submit(id, "two", "yes"), submit(id, "two", "")); err != nil {
+		t.Fatal(err)
+	}
+	if err := submit("", "one", ""); err == nil {
+		t.Error("a follow-up callback that cannot be made was accepted")
+	}
+	shutdown(t, bot)
+	if a, b := len(first.received()), len(second.received()); a != 1 || b != 2 {
+		t.Errorf("%d calls for the first modal and %d for the next two, want 1 and 2", a, b)
 	}
 }
 

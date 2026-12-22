@@ -368,6 +368,11 @@ Go additions beyond the TypeScript SDK:
   context of the one before it.
 - An adapter can set `DeliveryID` on reactions, actions and slash commands
   to have redelivered ones dropped, as messages are.
+- A button's callback and its receipt have the choices of multi-value inputs
+  (`multiValues`), and no message ID for an ephemeral message, whose ID on
+  Slack holds the URL that changes it. `ActionEvent.Ephemeral` marks those.
+- A modal that a submission is answered with can have its own
+  `CallbackURL`.
 - `MergeState` takes a short lock, so that concurrent calls keep each
   other's fields.
 - `Concurrency.MaxLockLifetime` limits each handler and not the whole time
