@@ -1,6 +1,8 @@
 package teams
 
 import (
+	"math/rand/v2"
+	"strings"
 	"testing"
 
 	"github.com/autonomousminds/chat-go/markdown"
@@ -33,6 +35,7 @@ func TestMessageToMarkdown(t *testing.T) {
 func TestParseMessageKeepsLinesOfDashes(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"Status<br>---", "Status\n---"},
+		{"Status\n---\nok", "Status\n---\nok"},
 		{"Status<br>===<br>ok", "Status\n===\nok"},
 		{"<p>one</p>\n<p>---</p>\n<p>two</p>", "one\n\n---\n\ntwo"},
 		{"<div>a</div><div>* * *</div>", "a\n* * *"},
@@ -41,6 +44,61 @@ func TestParseMessageKeepsLinesOfDashes(t *testing.T) {
 	for _, tt := range tests {
 		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {
 			t.Errorf("ParseMessage(%q) has the text %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestMessageToMarkdownOfRichText(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{"space inside the marker", "<b>hello </b>world", "**hello** world"},
+		{"no-break space inside the marker", "<b>Note:&nbsp;</b>x", "**Note:**&nbsp;x"},
+		{"nested", "<b>foo <i>bar</i></b> baz", "**foo _bar_** baz"},
+		{"inside a word", "a<b>b</b>c<i>d</i>e", "a**b**c*d*e"},
+		{"side by side", "<b>a</b><b>b</b>", "**ab**"},
+		{"not possible in Markdown", "<b>Note:</b>text", "Note:text"},
+		{"over paragraphs", "<b><p>a</p><p>b</p></b>", "a\n\nb"},
+		{"never closed", "<b>a <i>b</i>", "a _b_"},
+		{"code block", `<pre class="go"><code>if x {<br>&nbsp;&nbsp;y &lt; 1<br>}</code></pre>`, "```\nif x {\n  y < 1\n}\n```"},
+		{"code block in a line", "a<pre>b</pre>c", "a\n```\nb\n```\nc"},
+		{"code of two lines", "<code>a<br>b</code>", "```\na\nb\n```"},
+		{"code in a line", "run <code>ls</code> now", "run `ls` now"},
+		{"code next to code", "<code>a</code><code>b</code>", "`a` `b`"},
+		{"code with a backtick", "<code>a`b</code>", "``a`b``"},
+		{"link with a space", `<a href="https://x.y/a b">l</a>`, "[l](<https://x.y/a b>)"},
+		{"link with a bracket", `<a href='https://x.y'>a]b</a>`, `[a\]b](https://x.y)`},
+		{"link after an exclamation mark", `Hi!<a href="https://x.y">l</a>`, `Hi\![l](https://x.y)`},
+	}
+	for _, tt := range tests {
+		if got := MessageToMarkdown(tt.in); got != tt.want {
+			t.Errorf("%s: MessageToMarkdown(%q) =\n%q\nwant\n%q", tt.name, tt.in, got, tt.want)
+		}
+	}
+}
+
+// TestParseMessageKeepsTheText checks that no combination of tags loses
+// text or shows a Markdown marker.
+func TestParseMessageKeepsTheText(t *testing.T) {
+	parts := []string{
+		"<b>", "</b>", "<strong>", "</strong>", "<i>", "</i>", "<s>", "</s>", "<span>", "</span>", "<at>", "</at>",
+		"<code>", "</code>", `<a href="https://x.y">`, "</a>", "<br>", "a", "b", "é", " c", "&nbsp;", ":", "!", ".", ",", "(", `"`,
+	}
+	letters := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if strings.ContainsRune(" \n\u00a0@", r) {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	random := rand.New(rand.NewPCG(1, 2))
+	for range 5_000 {
+		var html strings.Builder
+		for range 2 + random.IntN(12) {
+			html.WriteString(parts[random.IntN(len(parts))])
+		}
+		got, want := markdown.PlainText(ParseMessage(html.String())), MessageToPlainText(html.String())
+		if letters(got) != letters(want) {
+			t.Fatalf("ParseMessage(%q) has the text %q, want %q; Markdown %q", html.String(), got, want, MessageToMarkdown(html.String()))
 		}
 	}
 }

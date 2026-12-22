@@ -51,7 +51,8 @@ var subscriptionEventTypes = []string{
 // one otherwise. Concurrent calls for the same space share one attempt.
 //
 // The adapter calls it itself when it is added to a space, when a thread is
-// subscribed to and when a push arrives. It does nothing when
+// subscribed to and when a push arrives, and renews the subscription when
+// Google reminds it that it is about to expire. It does nothing when
 // Config.PubSubTopic is empty.
 func (a *Adapter) EnsureSpaceSubscription(ctx context.Context, space string) error {
 	if a.cfg.PubSubTopic == "" {
@@ -77,13 +78,54 @@ func (a *Adapter) EnsureSpaceSubscription(ctx context.Context, space string) err
 		if err != nil {
 			return err
 		}
-		raw, err := json.Marshal(sub)
+		return sub.save(ctx, host.State(), key)
+	})
+}
+
+// handleLifecycle acts on what Google says of the subscription called name.
+// It renews one about to expire, which nothing else does in a space where
+// nobody has written for a while. One that is suspended it forgets, so that
+// the next EnsureSpaceSubscription looks at it and reactivates it. The event
+// has only the subscription's name, so its space is asked for.
+func (a *Adapter) handleLifecycle(ctx context.Context, host chat.Host, eventType, name string) error {
+	if a.cfg.PubSubTopic == "" {
+		return nil
+	}
+	if !subscriptionNamePattern.MatchString(name) {
+		return fmt.Errorf("gchat: %s for %q, which is not a subscription name", eventType, name)
+	}
+	var sub struct {
+		TargetResource string `json:"targetResource"`
+	}
+	if err := a.call(ctx, asEvents, "subscriptions.get", http.MethodGet, a.events, resourcePath(name), nil, nil, &sub); err != nil {
+		return err
+	}
+	space := trimTargetResource(sub.TargetResource)
+	if !spaceNamePattern.MatchString(space) {
+		return nil // a subscription to something else, which the adapter did not make
+	}
+	key := spaceSubscriptionKey(space)
+	if eventType == subscriptionSuspended {
+		return host.State().Delete(ctx, key)
+	}
+	return a.subs.do(ctx, space, func(ctx context.Context) error {
+		renewed, err := a.renewSubscription(ctx, name)
 		if err != nil {
 			return err
 		}
-		return host.State().Set(ctx, key, raw, subscriptionCacheTTL)
+		return renewed.save(ctx, host.State(), key)
 	})
 }
+
+// The lifecycle events of a subscription that the adapter acts on. Google
+// sends them to every subscription's topic: a reminder 12 hours and one hour
+// before it expires.
+//
+// See https://developers.google.com/workspace/events/guides/events-lifecycle
+const (
+	subscriptionReminder  = "google.workspace.events.subscription.v1.expirationReminder"
+	subscriptionSuspended = "google.workspace.events.subscription.v1.suspended"
+)
 
 // DeleteSpaceSubscription deletes a Workspace Events subscription by its
 // name, "subscriptions/{id}".
@@ -102,6 +144,14 @@ type spaceSubscription struct {
 }
 
 func (s *spaceSubscription) expires() time.Time { return time.UnixMilli(s.ExpireMS) }
+
+func (s *spaceSubscription) save(ctx context.Context, state chat.StateStore, key string) error {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	return state.Set(ctx, key, raw, subscriptionCacheTTL)
+}
 
 // subscribeSpace returns a subscription of the space that lives for at least
 // another hour. Google allows an app one per space, so one that is there is
@@ -136,7 +186,12 @@ func (a *Adapter) subscribeSpace(ctx context.Context, space string) (*spaceSubsc
 	} else if sub := found.record(); sub.expires().Sub(a.now()) > subscriptionRefresh {
 		return sub, nil
 	}
-	return a.changeSubscription(ctx, "subscriptions.patch", http.MethodPatch, resourcePath(found.Name), url.Values{"updateMask": {"ttl"}}, map[string]any{"ttl": jsonDuration(subscriptionTTL)})
+	return a.renewSubscription(ctx, found.Name)
+}
+
+// renewSubscription makes a subscription live for subscriptionTTL from now.
+func (a *Adapter) renewSubscription(ctx context.Context, name string) (*spaceSubscription, error) {
+	return a.changeSubscription(ctx, "subscriptions.patch", http.MethodPatch, resourcePath(name), url.Values{"updateMask": {"ttl"}}, map[string]any{"ttl": jsonDuration(subscriptionTTL)})
 }
 
 // eventSubscription is a Workspace Events subscription as the API describes

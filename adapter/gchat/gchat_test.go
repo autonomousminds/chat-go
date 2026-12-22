@@ -901,6 +901,65 @@ func TestSubscriptionUpkeep(t *testing.T) {
 	}
 }
 
+func TestSubscriptionLifecycleEvents(t *testing.T) {
+	push := func(event string) map[string]any {
+		body := pushBody("google.workspace.events.subscription.v1."+event, map[string]any{"subscription": map[string]any{"name": "subscriptions/s1"}})
+		body["message"].(map[string]any)["attributes"].(map[string]string)["ce-subject"] = "//workspaceevents.googleapis.com/subscriptions/s1"
+		return body
+	}
+	setup := func(t *testing.T, target string) *testBot {
+		b := newTestBot(t, Config{PubSubTopic: "projects/p/topics/chat"})
+		b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
+			switch c.Method + " " + c.Path {
+			case "GET /v1/subscriptions/s1":
+				_, _ = io.WriteString(w, `{"name":"subscriptions/s1","targetResource":"`+target+`"}`)
+			case "PATCH /v1/subscriptions/s1":
+				_, _ = io.WriteString(w, `{"done":true,"response":{"name":"subscriptions/s1","expireTime":"`+time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339)+`"}}`)
+			default:
+				return false
+			}
+			return true
+		}
+		record := &spaceSubscription{Name: "subscriptions/s1", ExpireMS: time.Now().Add(12 * time.Hour).UnixMilli()}
+		if err := record.save(t.Context(), b.state, spaceSubscriptionKey("spaces/S1")); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	record := func(b *testBot) *spaceSubscription {
+		if err := b.chat.Shutdown(context.Background()); err != nil { // waits for the work the push started
+			t.Fatal(err)
+		}
+		r, err := readSpaceSubscription(context.Background(), b.state, spaceSubscriptionKey("spaces/S1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	t.Run("reminder", func(t *testing.T) {
+		b := setup(t, "//chat.googleapis.com/spaces/S1")
+		b.mustServe(push("expirationReminder"))
+		if r := record(b); r == nil || time.Until(r.expires()) < 23*time.Hour {
+			t.Errorf("the subscription was not renewed: %+v", r)
+		}
+	})
+	t.Run("suspended", func(t *testing.T) {
+		b := setup(t, "//chat.googleapis.com/spaces/S1")
+		b.mustServe(push("suspended"))
+		if r := record(b); r != nil {
+			t.Errorf("a suspended subscription is still on record: %+v", r)
+		}
+	})
+	t.Run("not a space", func(t *testing.T) {
+		b := setup(t, "//cloudidentity.googleapis.com/users/1")
+		b.mustServe(push("expirationReminder"))
+		record(b)
+		if n := len(b.api.callsTo(http.MethodPatch, "/v1/subscriptions/s1")); n != 0 {
+			t.Error("a subscription of something else was renewed")
+		}
+	})
+}
+
 func TestSubscriptionAttemptOutlivesItsCaller(t *testing.T) {
 	var g subscriptionGroup
 	ctx, cancel := context.WithCancel(t.Context())

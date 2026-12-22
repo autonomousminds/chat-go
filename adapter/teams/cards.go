@@ -142,7 +142,7 @@ func (r *cardRenderer) child(child card.Child) ([]Object, error) {
 	case card.Text:
 		return []Object{textBlock(c, r.emoji)}, nil
 	case card.Image:
-		return []Object{{"type": "Image", "url": c.URL, "altText": firstNonEmpty(c.Alt, "Image"), "size": "Auto"}}, nil
+		return []Object{{"type": "Image", "url": c.URL, "altText": firstNonEmpty(r.text(c.Alt), "Image"), "size": "Auto"}}, nil
 	case card.Divider:
 		return []Object{{"type": "Container", "separator": true, "items": []Object{}}}, nil
 	case card.Actions:
@@ -177,7 +177,7 @@ func (r *cardRenderer) child(child card.Child) ([]Object, error) {
 		return []Object{textInput(c, r.emoji)}, nil
 	}
 	if text := card.ChildFallbackText(child); text != "" {
-		return []Object{{"type": "TextBlock", "text": text, "wrap": true}}, nil
+		return []Object{{"type": "TextBlock", "text": r.text(text), "wrap": true}}, nil
 	}
 	return nil, nil
 }
@@ -281,7 +281,7 @@ func (r *cardRenderer) choiceSet(id, label, placeholder string, options []card.O
 		"isRequired": !optional,
 		"choices":    choices,
 	}
-	setIf(o, "placeholder", placeholder)
+	setIf(o, "placeholder", r.text(placeholder))
 	setIf(o, "value", initial)
 	return o
 }
@@ -386,7 +386,7 @@ func textInput(t card.TextInput, emoji *chat.EmojiResolver) Object {
 		"isMultiline": t.Multiline,
 		"isRequired":  !t.Optional,
 	}
-	setIf(o, "placeholder", t.Placeholder)
+	setIf(o, "placeholder", unicodeEmoji(t.Placeholder, emoji))
 	setIf(o, "value", t.InitialValue)
 	if t.MaxLength > 0 {
 		o["maxLength"] = t.MaxLength

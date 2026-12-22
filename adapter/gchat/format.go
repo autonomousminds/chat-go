@@ -3,6 +3,7 @@ package gchat
 import (
 	"strings"
 
+	"github.com/autonomousminds/chat-go/internal/codefence"
 	"github.com/autonomousminds/chat-go/internal/emphasis"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -26,34 +27,29 @@ func ParseMessage(text string) *markdown.Root {
 	return markdown.Parse(ToMarkdown(text))
 }
 
-// ToMarkdown converts Google Chat text to CommonMark by doubling the
-// markers of *bold* and ~strike~. Italic and code are the same in both.
+// ToMarkdown converts Google Chat text to CommonMark: it doubles the markers
+// of *bold* and ~strike~, puts code fences on lines of their own, since
+// Google Chat takes all that is between them as code, and escapes lines of
+// dashes, which are only text there. Italic and inline code are the same in
+// both.
 func ToMarkdown(text string) string {
+	return codefence.EscapeRules(codefence.Normalize(text, doubleMarkers))
+}
+
+// doubleMarkers doubles the markers of *bold* and ~strike~ in text, except
+// in inline code.
+func doubleMarkers(text string) string {
 	masked := []byte(text)
-	for i := 0; i < len(text); {
-		if text[i] != '`' {
-			i++
+	for i := 0; i < len(text); i++ {
+		if text[i] != '`' || strings.HasPrefix(text[i:], codeFence) {
 			continue
 		}
-		fence := strings.HasPrefix(text[i:], codeFence)
-		var end int
-		if fence {
-			end = codeFenceEnd(text, i)
-		} else {
-			end = inlineCodeEnd(text, i)
-		}
-		if end < 0 {
-			if fence {
-				i += len(codeFence)
-			} else {
-				i++
+		if end := codefence.InlineCodeEnd(text, i); end >= 0 {
+			for j := i; j < end; j++ {
+				masked[j] = 'x'
 			}
-			continue
+			i = end - 1
 		}
-		for j := i; j < end; j++ {
-			masked[j] = 'x'
-		}
-		i = end
 	}
 	markers := map[int]bool{}
 	emphasis.Find(string(masked), '*', `_*\`, "_*", markers)
@@ -112,31 +108,10 @@ func renderLink(url, label string) string {
 	if strings.ContainsAny(label, "<>|\n") {
 		return label + " (" + url + ")"
 	}
-	return "<" + url + "|" + label + ">"
+	return "<" + linkURL.Replace(url) + "|" + label + ">"
 }
+
+// linkURL percent-encodes the characters that would end a link's URL.
+var linkURL = strings.NewReplacer("|", "%7C", ">", "%3E", "<", "%3C", " ", "%20")
 
 const codeFence = "```"
-
-// codeFenceEnd returns the index just past the fence that closes the code
-// block opened at i, or -1.
-func codeFenceEnd(s string, i int) int {
-	end := strings.Index(s[i+len(codeFence):], codeFence)
-	if end < 0 {
-		return -1
-	}
-	return i + 2*len(codeFence) + end
-}
-
-// inlineCodeEnd returns the index just past the ` that closes the span
-// opened at i, or -1. Code spans never cross lines.
-func inlineCodeEnd(s string, i int) int {
-	for j := i + 1; j < len(s); j++ {
-		switch s[j] {
-		case '`':
-			return j + 1
-		case '\n', '\r':
-			return -1
-		}
-	}
-	return -1
-}
