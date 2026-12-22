@@ -261,8 +261,10 @@ func splitLine(line string, limit int) []string {
 	var out []string
 	for utf16.Len(line) > limit {
 		end := len(utf16.Prefix(line, limit))
+		// Far enough to see the end of any unit that fits in a comment.
+		window := line[:min(len(line), end+3*limit)]
 		cut, from := 0, 0 // the last good place, and the end of the last unit
-		for _, unit := range append(inlineUnit.FindAllStringIndex(line, -1), []int{len(line), len(line)}) {
+		for _, unit := range append(inlineUnit.FindAllStringIndex(window, -1), []int{len(line), len(line)}) {
 			if from > end {
 				break
 			}
