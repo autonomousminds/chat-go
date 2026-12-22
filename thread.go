@@ -110,7 +110,9 @@ func (t *Thread) post(ctx context.Context, m PostableMessage) (*PostedMessage, e
 // A panic in chunks ends the stream with a *PanicError.
 //
 // When a stream fails after some of it was posted, what arrived stays in the
-// thread and Stream returns that message together with the error.
+// thread and Stream returns that message together with the error. A stream
+// that ends without any text may leave no message in the thread; the one
+// Stream returns then has no ID.
 func (t *Thread) Stream(ctx context.Context, chunks iter.Seq2[StreamChunk, error], opts StreamOptions) (*PostedMessage, error) {
 	return traced(ctx, t.chat, "chat.thread.post", t.adapter, func(ctx context.Context) (*PostedMessage, error) {
 		return t.stream(ctx, chunks, opts)
@@ -502,7 +504,8 @@ func (t *Thread) sent(ctx context.Context, sent *SentMessage, m PostableMessage,
 // invite the caller to post again.
 func (t *Thread) posted(ctx context.Context, sent *SentMessage, m PostableMessage, replyTo *Message) *PostedMessage {
 	msg := t.sentMessage(sent, m, replyTo)
-	if t.chat.traits(t.adapter).PersistThreadHistory {
+	unsent := sent.ID == "" && strings.TrimSpace(msg.Text) == "" // a stream without text
+	if t.chat.traits(t.adapter).PersistThreadHistory && !unsent {
 		// The caller's deadline was for the post, not for this.
 		if err := appendHistory(context.WithoutCancel(ctx), t.chat.state, t.id, msg); err != nil {
 			t.chat.reportError(ctx, err)

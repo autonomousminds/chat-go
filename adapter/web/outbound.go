@@ -342,7 +342,7 @@ func cutPartialEmoji(s string) (whole, partial string) {
 }
 
 // partialEmoji matches the start of "{{emoji:name}}" at the end of a text.
-var partialEmoji = regexp.MustCompile(`(?i)\{(\{(e(m(o(j(i(:([a-z0-9_]{1,64}\}?)?)?)?)?)?)?)?)?$`)
+var partialEmoji = regexp.MustCompile(`(?i)\{(\{(e(m(o(j(i(:([^{}\s]{1,64}\}?)?)?)?)?)?)?)?)?$`)
 
 // cutPartialRune splits s before a character it ends in the middle of.
 func cutPartialRune(s string) (whole, partial string) {

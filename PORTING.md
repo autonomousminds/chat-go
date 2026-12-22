@@ -111,6 +111,12 @@ The core differs from the TypeScript SDK in these ways:
 - When the last edit of a streamed reply fails, other than for a rate limit,
   the reply is posted as a new message and the unfinished one deleted. Slack
   refuses edits longer than one message, which used to lose the reply.
+- When a streamed reply has no text and the platform refuses to blank the
+  placeholder, the placeholder is deleted, and the history does not record a
+  message.
+- A reaction with a skin tone is the emoji without it, and one that lacks the
+  U+FE0F selector is recognised; `RawEmoji` keeps the platform's form. Emoji
+  placeholders may hold any name, such as `party-parrot`.
 - The identity resolver also runs for skipped messages.
 - The context of a modal outlives the modals pushed over it.
 - `Reply` and `PostEphemeral` clear the typing indicator, and a thread knows
