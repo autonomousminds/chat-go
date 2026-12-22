@@ -129,12 +129,28 @@ func TestPlainText(t *testing.T) {
 		{"[a](https://x.dev/a_b_c) &amp;", "[a](https://x.dev/a_b_c) &amp;"},
 		{"run `*go* test` now", "run *go* test now"},
 		{"*Use `*` here*", "Use * here"},
+		{"_see_ https://x.dev/_archive_/a, *https://x.dev/~me~/b*", "see https://x.dev/_archive_/a, https://x.dev/~me~/b"},
 		{"```*a* `b```` ok", "*a* `b` ok"},
 		{"*a* ``` *b*", "a ``` b"},
 	}
 	for _, tt := range tests {
 		if got := PlainText(tt.in); got != tt.want {
 			t.Errorf("PlainText(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestEscape(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"snake_case 5 * 3 * 2", "snake_case 5 * 3 * 2"},
+		{"*bold*", `\*bold\*`},
+		{"https://x.dev/_archive_/a", "https://x.dev/_archive_/a"},
+		{"_soft_ https://x.dev/_archive_/a", `\_soft\_ https://x.dev/_archive_/a`},
+		{"_https://x.dev/a_b_", `\_https://x.dev/a_b\_`},
+	}
+	for _, tt := range tests {
+		if got := Escape(tt.in, "\n", "\n"); got != tt.want {
+			t.Errorf("Escape(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
@@ -171,6 +187,7 @@ func TestParse(t *testing.T) {
 		{"use ``` alone", "use \\`\\`\\` alone\n"},
 		{"2*3*4 and 1~2~3", "2\\*3\\*4 and 1~2~3\n"},
 		{"*Use `*` here*", "**Use `*` here**\n"},
+		{"https://x.dev/_archive_/a", "[https://x.dev/\\_archive\\_/a](https://x.dev/_archive_/a)\n"},
 		{"*2*3*", "**2\\*3**\n"},
 		{"5 * 3 * 2", "5 \\* 3 \\* 2\n"},
 		{"`*a* 2*3`", "`*a* 2*3`\n"},

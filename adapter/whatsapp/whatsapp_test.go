@@ -520,6 +520,30 @@ func TestContactOfAnotherSenderIsNotUsed(t *testing.T) {
 	}
 }
 
+func TestContactIsFoundByParentID(t *testing.T) {
+	first, second := textMessage("wamid.1", "a"), textMessage("wamid.2", "b")
+	delete(second, "from")
+	second["from_parent_user_id"] = "US.ENT.1"
+	b := newTestBot(t, Config{})
+	names := map[string]string{}
+	b.chat.OnDirectMessage(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		names[m.ID] = m.Author.UserID + " " + m.Author.FullName
+		return nil
+	})
+	b.mustServeValue(map[string]any{
+		"messaging_product": "whatsapp",
+		"metadata":          map[string]any{"display_phone_number": "15550000000", "phone_number_id": "1234567890"},
+		"contacts": []any{
+			map[string]any{"profile": map[string]any{"name": "Alice"}, "wa_id": "15551234567"},
+			map[string]any{"profile": map[string]any{"name": "Bob"}, "user_id": "US.2", "parent_user_id": "US.ENT.1"},
+		},
+		"messages": []any{first, second},
+	})
+	if names["wamid.2"] != "US.2 Bob" {
+		t.Errorf("names = %v", names)
+	}
+}
+
 func TestMediaURLMustBeTrusted(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.mediaURL = "https://evil.example.com/steal"

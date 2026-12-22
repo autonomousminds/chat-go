@@ -554,6 +554,9 @@ func findContact(v *webhookValue, in *InboundMessage) *Contact {
 		if (in.FromUserID != "" && c.UserID == in.FromUserID) || (in.From != "" && c.WaID == in.From) {
 			return c
 		}
+		if in.From == "" && in.FromUserID == "" && in.FromParentUserID != "" && c.ParentUserID == in.FromParentUserID {
+			return c // the parent ID is all the message has
+		}
 	}
 	if len(v.Contacts) == 1 && len(v.Messages) == 1 {
 		return &v.Contacts[0]

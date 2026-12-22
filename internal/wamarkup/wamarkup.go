@@ -122,7 +122,7 @@ func Escape(value, before, after string) string {
 		touches := (strings.HasPrefix(value, marker) && isMarker(before)) ||
 			(strings.HasSuffix(value, marker) && isMarker(after))
 		if touches || (strings.Contains(value, marker) && formsPair(ctxBefore+value+ctxAfter, byte(m))) {
-			value = strings.ReplaceAll(value, marker, `\`+marker)
+			value = escapeOutsideURLs(value, byte(m))
 		}
 	}
 	return value
@@ -214,19 +214,43 @@ func escapeText(value, before, after string) string {
 	return escapeBlockStarts(Escape(value, before, after), before)
 }
 
+func escapeOutsideURLs(s string, marker byte) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if end := urlEnd(s, i); end > i {
+			b.WriteString(s[i:end])
+			i = end - 1
+			continue
+		}
+		if s[i] == marker {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // formsPair reports whether s holds marker…marker that WhatsApp would
 // format: an opening marker at the start of a line or after a character that
 // is not a letter or digit, followed by a non-space, and a closing marker on
 // the same line after a non-space and not followed by a letter or digit.
 func formsPair(s string, marker byte) bool {
 	for i := 0; i < len(s); i++ {
+		if end := urlEnd(s, i); end > i {
+			i = end - 1
+			continue
+		}
 		if s[i] != marker || (i > 0 && s[i-1] != '\n' && isWordRuneBefore(s, i)) {
 			continue
 		}
 		if i+1 >= len(s) || isSpaceByte(s[i+1]) {
 			continue
 		}
-		for j := i + 2; j < len(s) && s[j] != '\n'; j++ {
+		for j := max(i+2, urlEnd(s, i+1)); j < len(s) && s[j] != '\n'; j++ {
+			if end := urlEnd(s, j); end > j {
+				j = end - 1
+				continue
+			}
 			if s[j] == marker && !isSpaceByte(s[j-1]) && !isWordRuneAt(s, j+1) {
 				return true
 			}
@@ -283,6 +307,10 @@ func replaceMarkers(s string, marker byte, span, inWord string) string {
 			}
 			continue
 		}
+		if end := urlEnd(s, i); end > i {
+			i = end - 1
+			continue
+		}
 		if !isSingle(s, i, marker) {
 			continue
 		}
@@ -326,6 +354,10 @@ func closingMarker(s string, i int, marker byte) int {
 			}
 			continue
 		}
+		if end := urlEnd(s, j); end > j {
+			j = end - 1
+			continue
+		}
 		if s[j] != marker {
 			continue
 		}
@@ -337,6 +369,24 @@ func closingMarker(s string, i int, marker byte) int {
 		}
 	}
 	return -1
+}
+
+// urlEnd returns the end of the web address that starts at i, or i when none
+// does. Markers in an address are part of it, but those that end it, as in
+// *https://x.dev*, are not.
+func urlEnd(s string, i int) int {
+	if s[i]|0x20 != 'h' || isWordRuneBefore(s, i) {
+		return i
+	}
+	scheme, _, ok := strings.Cut(s[i:min(len(s), i+len("https://"))], "://")
+	if !ok || (!strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https")) {
+		return i
+	}
+	address := s[i:]
+	if end := strings.IndexAny(address, " \t\r\n`<>\""); end != -1 {
+		address = address[:end]
+	}
+	return i + len(strings.TrimRight(address, "*_~.,;:!?'()[]"))
 }
 
 // isSingle reports whether s[i] is a marker that touches no other.
