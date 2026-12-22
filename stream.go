@@ -3,11 +3,13 @@ package chat
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -118,130 +120,168 @@ func TextChunks(text iter.Seq2[string, error]) iter.Seq2[StreamChunk, error] {
 	}
 }
 
-// fallbackStream streams by posting a placeholder and editing it as text
-// arrives, for adapters without native streaming. It returns the sent message
-// and its final content.
+// fallbackStream streams by posting a message and editing it as text
+// arrives, for adapters without native streaming. It returns the message and
+// its final content; the message is nil when nothing was left in the thread.
 func (t *Thread) fallbackStream(ctx context.Context, chunks iter.Seq2[StreamChunk, error], opts StreamOptions) (*SentMessage, PostableMessage, error) {
-	flags := func(m PostableMessage) PostableMessage {
-		m.AIGenerated = opts.AIGenerated
-		return m
-	}
+	s := &editedStream{thread: t, opts: opts}
 	placeholder := "..."
 	if opts.Placeholder != nil {
 		placeholder = *opts.Placeholder
 	}
-
-	var (
-		mu       sync.Mutex // guards msg and lastEdit against the ticker
-		msg      *SentMessage
-		lastEdit string
-		renderer markdown.StreamRenderer
-	)
 	if placeholder != "" {
-		sent, err := t.adapter.PostMessage(ctx, t.id, Text(placeholder))
-		if err != nil {
+		if err := s.post(ctx, Text(placeholder)); err != nil {
 			return nil, PostableMessage{}, err
 		}
-		msg, lastEdit = sent, placeholder
 	}
-	editThread := func() string {
-		if msg.ThreadID != "" {
-			return msg.ThreadID
-		}
-		return t.id
-	}
+	err := s.consume(ctx, chunks)
+	// Write the final text even when the stream failed or was cancelled
+	// part-way, so the reader sees what arrived; the error is still returned.
+	return s.finish(context.WithoutCancel(ctx), err)
+}
 
-	// Edit the message on a timer while chunks arrive.
-	stop := make(chan struct{})
-	edits := make(chan string, 1)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		tick := time.NewTicker(opts.UpdateInterval)
-		defer tick.Stop()
-		pending := ""
-		for {
-			select {
-			case <-stop:
-				return
-			case pending = <-edits:
-				continue
-			case <-tick.C:
-			}
-			mu.Lock()
-			target, last := msg, lastEdit
-			mu.Unlock()
-			if target == nil || strings.TrimSpace(pending) == "" || pending == last {
-				continue
-			}
-			if _, err := t.adapter.EditMessage(ctx, editThread(), target.ID, flags(Markdown(pending))); err != nil {
-				t.chat.log.WarnContext(ctx, "chat: streaming edit failed", "thread", t.id, "error", err)
-				continue
-			}
-			mu.Lock()
-			lastEdit = pending
-			mu.Unlock()
-		}
-	}()
-	publish := func(s string) {
-		select {
-		case edits <- s:
-		default:
-			select {
-			case <-edits:
-			default:
-			}
-			edits <- s
-		}
-	}
+// editedStream is a reply streamed by editing one message.
+type editedStream struct {
+	thread *Thread
+	opts   StreamOptions
 
-	var streamErr error
+	mu       sync.Mutex // guards renderer while the edit loop runs
+	renderer markdown.StreamRenderer
+
+	msg     *SentMessage // nil until something is posted
+	shown   string       // what msg shows; the edit loop's while it runs
+	stop    chan struct{}
+	stopped chan struct{}
+}
+
+// consume reads chunks and posts the first text if there was no
+// placeholder. The edit loop shows the rest, until consume returns.
+func (s *editedStream) consume(ctx context.Context, chunks iter.Seq2[StreamChunk, error]) error {
+	defer s.stopEditing()
 	for c, err := range chunks {
 		if err != nil {
-			streamErr = err
-			break
+			return err
 		}
-		renderer.Push(c.Markdown)
-		content := renderer.Render()
-		mu.Lock()
-		needFirst := msg == nil && strings.TrimSpace(content) != ""
-		mu.Unlock()
-		if needFirst {
-			sent, err := t.adapter.PostMessage(ctx, t.id, flags(Markdown(content)))
-			if err != nil {
-				streamErr = err
-				break
-			}
-			mu.Lock()
-			msg, lastEdit = sent, content
-			mu.Unlock()
+		s.mu.Lock()
+		s.renderer.Push(c.Markdown)
+		s.mu.Unlock()
+		if s.msg != nil {
 			continue
 		}
-		publish(content)
-	}
-	close(stop)
-	wg.Wait()
-
-	// Write the final text even when the stream failed part-way, so the
-	// reader sees what arrived; the error is still returned.
-	ctx = context.WithoutCancel(ctx)
-	text := renderer.Text()
-	final := renderer.Finish()
-	result := PostableMessage{Markdown: text, AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons}
-	if strings.TrimSpace(text) == "" {
-		result.Markdown = " "
-	}
-	if msg == nil {
-		sent, err := t.adapter.PostMessage(ctx, t.id, result)
-		return sent, result, errors.Join(streamErr, err)
-	}
-	if strings.TrimSpace(final) != "" && (final != lastEdit || opts.FeedbackButtons) {
-		if _, err := t.adapter.EditMessage(ctx, editThread(), msg.ID, result); err != nil {
-			return msg, result, errors.Join(streamErr, err)
+		if content := s.render(); strings.TrimSpace(content) != "" {
+			if err := s.post(ctx, s.message(content)); err != nil {
+				return err
+			}
 		}
 	}
-	return msg, result, streamErr
+	return nil
+}
+
+// post sends the message that the edit loop, which it starts, then edits.
+func (s *editedStream) post(ctx context.Context, m PostableMessage) error {
+	sent, err := s.thread.adapter.PostMessage(ctx, s.thread.id, m)
+	if err != nil {
+		return err
+	}
+	s.msg, s.stop, s.stopped = sent, make(chan struct{}), make(chan struct{})
+	s.shown = m.Markdown
+	go s.editLoop(oneshot.Context(ctx))
+	return nil
+}
+
+// editLoop shows the text so far once per update interval. A failed edit is
+// only logged, since the next one makes up for it; a rate limit pauses the
+// edits for as long as the platform asks.
+func (s *editedStream) editLoop(ctx context.Context) {
+	defer close(s.stopped)
+	tick := time.NewTicker(s.opts.UpdateInterval)
+	defer tick.Stop()
+	var resume time.Time
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		if time.Now().Before(resume) {
+			continue
+		}
+		content := s.render()
+		if content == s.shown || strings.TrimSpace(content) == "" {
+			continue
+		}
+		if err := s.edit(ctx, s.message(content)); err != nil {
+			if limited, ok := errors.AsType[*RateLimitError](err); ok {
+				resume = time.Now().Add(limited.RetryAfter)
+			}
+			s.thread.chat.log.WarnContext(ctx, "chat: streaming edit failed", "thread", s.thread.id, "error", err)
+			continue
+		}
+		s.shown = content
+	}
+}
+
+func (s *editedStream) stopEditing() {
+	if s.stop != nil {
+		close(s.stop)
+		<-s.stopped
+	}
+}
+
+// finish leaves the whole reply in the thread. streamErr is what ended the
+// stream early, if anything.
+func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessage, PostableMessage, error) {
+	t := s.thread
+	m := s.message(s.renderer.Text())
+	m.FeedbackButtons = s.opts.FeedbackButtons
+	empty := strings.TrimSpace(m.Markdown) == ""
+	switch {
+	case empty && streamErr != nil:
+		// Nothing arrived. A placeholder left behind would look like a
+		// reply that never comes.
+		if s.msg != nil {
+			if err := t.adapter.DeleteMessage(ctx, s.threadID(), s.msg.ID); err != nil {
+				streamErr = errors.Join(streamErr, fmt.Errorf("chat: deleting the stream placeholder: %w", err))
+			}
+		}
+		return nil, PostableMessage{}, streamErr
+	case empty:
+		m.Markdown = " "
+	}
+	if s.msg == nil {
+		sent, err := t.adapter.PostMessage(ctx, t.id, m)
+		return sent, m, errors.Join(streamErr, err)
+	}
+	if m.Markdown == s.shown && !m.FeedbackButtons {
+		return s.msg, m, streamErr // some platforms refuse an edit that changes nothing
+	}
+	return s.msg, m, errors.Join(streamErr, s.edit(ctx, m))
+}
+
+func (s *editedStream) edit(ctx context.Context, m PostableMessage) error {
+	_, err := s.thread.adapter.EditMessage(ctx, s.threadID(), s.msg.ID, m)
+	return err
+}
+
+// threadID is where the message was posted, which on some platforms is a
+// thread the post opened.
+func (s *editedStream) threadID() string {
+	if s.msg.ThreadID != "" {
+		return s.msg.ThreadID
+	}
+	return s.thread.id
+}
+
+func (s *editedStream) render() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.renderer.Render()
+}
+
+func (s *editedStream) message(content string) PostableMessage {
+	return PostableMessage{Markdown: content, AIGenerated: s.opts.AIGenerated}
 }
 
 // withoutReasoning drops reasoning chunks, for adapters that cannot show

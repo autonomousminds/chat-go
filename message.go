@@ -133,6 +133,17 @@ func (m *Message) Markdown() string {
 	return markdown.String(m.Formatted)
 }
 
+// MessageFrom returns the message whose handlers are running under ctx, or
+// nil when there is none. An adapter uses it to answer the right message:
+// under a queueing strategy, the values of the webhook request that ctx
+// descends from may belong to an earlier message.
+func MessageFrom(ctx context.Context) *Message {
+	m, _ := ctx.Value(messageKey{}).(*Message)
+	return m
+}
+
+type messageKey struct{}
+
 // MarshalJSON encodes m in the TypeScript SDK's SerializedMessage format.
 func (m *Message) MarshalJSON() ([]byte, error) {
 	return json.Marshal(toSerialized(m))
@@ -184,8 +195,10 @@ type serializedMessage struct {
 	Metadata    serializedMetadata     `json:"metadata"`
 	Attachments []serializedAttachment `json:"attachments"`
 	ReplyTo     *serializedMessage     `json:"replyTo,omitempty"`
-	IsMention   bool                   `json:"isMention,omitempty"`
-	Links       []serializedLink       `json:"links,omitempty"`
+	// IsMention is absent when nobody has decided it yet.
+	IsMention *bool            `json:"isMention,omitempty"`
+	UserKey   string           `json:"userKey,omitempty"` // not in the TypeScript SDK
+	Links     []serializedLink `json:"links,omitempty"`
 }
 
 type serializedAuthor struct {
@@ -236,7 +249,10 @@ func toSerialized(m *Message) *serializedMessage {
 		},
 		Metadata:    serializedMetadata{DateSent: m.Metadata.DateSent.UTC(), Edited: m.Metadata.Edited},
 		Attachments: make([]serializedAttachment, 0, len(m.Attachments)),
-		IsMention:   m.IsMention,
+		UserKey:     m.UserKey,
+	}
+	if m.IsMention || m.MentionChecked {
+		s.IsMention = &m.IsMention
 	}
 	if s.Formatted == nil {
 		s.Formatted = markdown.Doc()
@@ -248,8 +264,6 @@ func toSerialized(m *Message) *serializedMessage {
 	switch raw := m.Raw.(type) {
 	case nil:
 		s.Raw = json.RawMessage("null")
-	case json.RawMessage:
-		s.Raw = raw
 	default:
 		// A raw payload that cannot be encoded is dropped rather than failing
 		// the whole message: it is an escape hatch, not part of the model.
@@ -284,8 +298,11 @@ func fromSerialized(s *serializedMessage) *Message {
 			UserID: s.Author.UserID, UserName: s.Author.UserName, FullName: s.Author.FullName,
 			Email: s.Author.Email, IsBot: s.Author.IsBot, IsMe: s.Author.IsMe, IsSystem: s.Author.IsSystem,
 		},
-		Metadata:  MessageMetadata{DateSent: s.Metadata.DateSent, Edited: s.Metadata.Edited},
-		IsMention: s.IsMention,
+		Metadata: MessageMetadata{DateSent: s.Metadata.DateSent, Edited: s.Metadata.Edited},
+		UserKey:  s.UserKey,
+	}
+	if s.IsMention != nil {
+		m.IsMention, m.MentionChecked = *s.IsMention, true
 	}
 	if len(s.Raw) > 0 && string(s.Raw) != "null" {
 		m.Raw = s.Raw

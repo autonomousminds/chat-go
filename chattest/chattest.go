@@ -117,6 +117,13 @@ func (a *Adapter) Edits() []Post {
 	return append([]Post(nil), a.edits...)
 }
 
+// Deletes returns the IDs of the messages the bot deleted, in order.
+func (a *Adapter) Deletes() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.deletes...)
+}
+
 // Reactions returns the reactions the bot added and removed, as "+emoji" and
 // "-emoji".
 func (a *Adapter) Reactions() []string {

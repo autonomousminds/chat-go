@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -52,10 +52,17 @@ type Config struct {
 	// package otel. Nil records nothing.
 	Telemetry Telemetry
 
+	// HTTPClient calls the CallbackURLs of buttons and modals. Nil uses
+	// http.DefaultClient; each call is limited to 30 seconds either way.
+	HTTPClient *http.Client
+
 	// Logger receives the Chat's logs. Nil uses slog.Default().
 	Logger *slog.Logger
-	// OnError receives errors from handlers and background work, which have
-	// no caller to return to. Nil logs them at error level.
+	// OnError receives errors that have no caller to return to: those of
+	// handlers and background work, including a *PanicError when one panics;
+	// ErrLocked for each message the Drop strategy turns away; and failures
+	// that follow a successful post, such as recording it in the history.
+	// Nil logs them.
 	OnError func(ctx context.Context, err error)
 	// Go runs background work, such as handlers started by a webhook. Nil
 	// starts a goroutine that Shutdown waits for. Serverless hosts pass their
@@ -138,7 +145,9 @@ type Chat struct {
 
 	ctx    context.Context // cancelled by Shutdown
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	work   *workload
+	// closeOnce guards closing the adapters.
+	closeOnce sync.Once
 
 	mu       sync.RWMutex
 	handlers handlers
@@ -156,8 +165,14 @@ func New(ctx context.Context, cfg Config) (*Chat, error) {
 	if len(cfg.Adapters) == 0 {
 		return nil, errors.New("chat: Config.Adapters is empty")
 	}
-	if cfg.Concurrency.MaxConcurrent < 0 {
-		return nil, fmt.Errorf("chat: Concurrency.MaxConcurrent must be >= 0, got %d", cfg.Concurrency.MaxConcurrent)
+	if err := cfg.Concurrency.validate(); err != nil {
+		return nil, err
+	}
+	if cfg.DedupeTTL < 0 {
+		return nil, errors.New("chat: Config.DedupeTTL is negative")
+	}
+	if cfg.StreamingUpdateInterval < 0 {
+		return nil, errors.New("chat: Config.StreamingUpdateInterval is negative")
 	}
 	cfg.Concurrency = cfg.Concurrency.withDefaults()
 	if cfg.DedupeTTL == 0 {
@@ -173,6 +188,7 @@ func New(ctx context.Context, cfg Config) (*Chat, error) {
 		adapters: make(map[string]Adapter, len(cfg.Adapters)),
 		turns:    make(map[string]map[*turn]struct{}),
 		slots:    make(map[string]*slot),
+		work:     newWorkload(),
 	}
 	if c.log == nil {
 		c.log = slog.Default()
@@ -186,12 +202,14 @@ func New(ctx context.Context, cfg Config) (*Chat, error) {
 		c.adapters[name] = a
 		c.order = append(c.order, a)
 	}
-	for _, a := range c.order {
+	for i, a := range c.order {
 		if err := a.Initialize(ctx, c); err != nil {
-			return nil, fmt.Errorf("chat: initialising %s: %w", a.Name(), err)
+			err = fmt.Errorf("chat: initialising %s: %w", a.Name(), err)
+			c.cancel()
+			return nil, errors.Join(err, closeAll(ctx, c.order[:i]))
 		}
 		if c.strategy(a) != cfg.Concurrency.Strategy {
-			c.log.Warn("adapter does not support queued messages; using the concurrent strategy for it",
+			c.log.WarnContext(ctx, "chat: adapter does not support queued messages; using the concurrent strategy for it",
 				"adapter", a.Name(), "strategy", cfg.Concurrency.Strategy)
 		}
 	}
@@ -209,9 +227,9 @@ func (c *Chat) Webhook(adapter string) http.Handler {
 		})
 	}
 	if c.cfg.Telemetry != nil {
-		return c.tracedWebhook(a)
+		return c.accepting(c.tracedWebhook(a))
 	}
-	return a
+	return c.accepting(a)
 }
 
 // Adapter returns the adapter with the given name, or nil.
@@ -277,71 +295,11 @@ func (c *Chat) AbortTurn(ctx context.Context, threadID string) error {
 // ErrTurnAborted is the cause of a handler context cancelled by AbortTurn.
 var ErrTurnAborted = errors.New("chat: turn aborted")
 
-// Shutdown stops accepting background work, waits for running handlers to
-// return or ctx to end, and closes adapters that hold connections.
-func (c *Chat) Shutdown(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		c.wg.Wait()
-		close(done)
-	}()
-	var err error
-	select {
-	case <-done:
-	case <-ctx.Done():
-		c.cancel()
-		err = ctx.Err()
-	}
-	c.cancel()
-	for _, a := range c.order {
-		if closer, ok := a.(Closer); ok {
-			err = errors.Join(err, closer.Close(ctx))
-		}
-	}
-	return err
-}
-
 // State implements Host.
 func (c *Chat) State() StateStore { return c.state }
 
-// Go implements Host. It runs task like the Chat's own background work.
-func (c *Chat) Go(ctx context.Context, task func(ctx context.Context) error) {
-	c.background(ctx, task)
-}
-
 // Logger implements Host.
 func (c *Chat) Logger() *slog.Logger { return c.log }
-
-// background runs task outside the caller's request, with a context that
-// keeps the request's values and ends when the Chat shuts down.
-func (c *Chat) background(ctx context.Context, task func(ctx context.Context) error) {
-	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	stop := context.AfterFunc(c.ctx, cancel)
-	run := func() {
-		defer cancel()
-		defer stop()
-		if err := task(ctx); err != nil {
-			c.reportError(ctx, err)
-		}
-	}
-	if c.cfg.Go != nil {
-		c.cfg.Go(run)
-		return
-	}
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		run()
-	}()
-}
-
-func (c *Chat) reportError(ctx context.Context, err error) {
-	if c.cfg.OnError != nil {
-		c.cfg.OnError(ctx, err)
-		return
-	}
-	c.log.ErrorContext(ctx, "chat: handler failed", "error", err)
-}
 
 func (c *Chat) adapterFor(id string) (Adapter, error) {
 	name, _, ok := cutPrefix(id)
@@ -371,6 +329,29 @@ func (c *Chat) strategy(a Adapter) Strategy {
 }
 
 func (s Strategy) queued() bool { return s == Queue || s == Debounce || s == Burst }
+
+func (cc Concurrency) validate() error {
+	switch cc.Strategy {
+	case "", Drop, Queue, Debounce, Burst, Concurrent:
+	default:
+		return fmt.Errorf("chat: unknown Concurrency.Strategy %q", cc.Strategy)
+	}
+	for _, f := range []struct {
+		name     string
+		negative bool
+	}{
+		{"Debounce", cc.Debounce < 0},
+		{"MaxQueueSize", cc.MaxQueueSize < 0},
+		{"QueueEntryTTL", cc.QueueEntryTTL < 0},
+		{"MaxConcurrent", cc.MaxConcurrent < 0},
+		{"MaxLockLifetime", cc.MaxLockLifetime < 0},
+	} {
+		if f.negative {
+			return fmt.Errorf("chat: Concurrency.%s is negative", f.name)
+		}
+	}
+	return nil
+}
 
 func (cc Concurrency) withDefaults() Concurrency {
 	if cc.Strategy == "" {
@@ -413,20 +394,37 @@ func mentions(text, userName, botUserID string) bool {
 	if botUserID == "" {
 		return false
 	}
-	return mentionsName(text, botUserID) ||
-		regexp.MustCompile(`(?i)<@!?`+regexp.QuoteMeta(botUserID)+`>`).MatchString(text)
+	return mentionsName(text, botUserID) || strings.Contains(text, "<@") &&
+		(containsFold(text, "<@"+botUserID+">") || containsFold(text, "<@!"+botUserID+">"))
 }
 
+// mentionsName reports whether text holds "@name", in any case, as a whole
+// handle.
 func mentionsName(text, name string) bool {
-	re := regexp.MustCompile(`(?i)@` + regexp.QuoteMeta(name))
-	for _, loc := range re.FindAllStringIndex(text, -1) {
-		if loc[0] > 0 && isWordByte(text[loc[0]-1]) {
+	for i := 0; ; i++ {
+		at := strings.IndexByte(text[i:], '@')
+		if at < 0 {
+			return false
+		}
+		i += at
+		end := i + 1 + len(name)
+		if end > len(text) {
+			return false
+		}
+		if i > 0 && isWordByte(text[i-1]) || !strings.EqualFold(text[i+1:end], name) {
 			continue
 		}
-		if loc[1] < len(text) && (isWordByte(text[loc[1]]) || text[loc[1]] == '-') {
-			continue
+		if end == len(text) || !isWordByte(text[end]) && text[end] != '-' {
+			return true
 		}
-		return true
+	}
+}
+
+func containsFold(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if strings.EqualFold(s[i:i+len(sub)], sub) {
+			return true
+		}
 	}
 	return false
 }
