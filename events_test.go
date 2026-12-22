@@ -924,18 +924,21 @@ func TestEmoji(t *testing.T) {
 	for _, tt := range []struct{ got, want string }{
 		{string(r.FromSlack(":+1:")), "thumbs_up"}, {string(r.FromSlack("party_parrot")), "parrot"}, {string(r.FromSlack("ours")), "ours"},
 		{string(r.FromUnicode("👍")), "thumbs_up"}, {string(r.FromUnicode("❤")), "heart"}, {string(r.FromUnicode("🫥")), "🫥"},
+		{string(r.FromSlack("+1::skin-tone-3")), "thumbs_up"}, {string(r.FromSlack("ours::skin-tone-3")), "ours::skin-tone-3"},
+		{string(r.FromUnicode("👍🏽")), "thumbs_up"}, {string(r.FromUnicode("⚠")), "warning"}, {string(r.FromUnicode("🫱🏽")), "🫱🏽"},
 		{string(r.FromTeams("like")), "thumbs_up"}, {string(r.FromTeams("heart")), "heart"}, {string(r.FromTeams("custom")), "custom"},
 		{r.Slack(chat.EmojiThumbsUp), "+1"}, {r.Slack(chat.EmojiThumbsDown), "nope"}, {r.Slack("ours"), "ours"},
 		{r.Unicode(chat.EmojiThumbsUp), "👍"}, {r.Unicode("ours"), "ours"},
 		{chat.EmojiPizza.String(), "{{emoji:pizza}}"},
 		{chat.ReplaceEmojiPlaceholders("a {{emoji:thumbs_up}} {{EMOJI:Pizza}} b", r.Slack), "a +1 pizza b"},
+		{chat.ReplaceEmojiPlaceholders(chat.Emoji("party-parrot").String()+" "+chat.Emoji("LGTM").String(), r.Slack), "party-parrot LGTM"},
 		{chat.ReplaceEmojiPlaceholders("no {{emoji: placeholder", r.Slack), "no {{emoji: placeholder"},
 	} {
 		if tt.got != tt.want {
 			t.Errorf("got %q, want %q", tt.got, tt.want)
 		}
 	}
-	for raw, want := range map[string]bool{":THUMBSUP:": true, "👍": true, "👎": false} {
+	for raw, want := range map[string]bool{":THUMBSUP:": true, "👍": true, "👍🏽": true, "+1::skin-tone-3": true, "👎": false} {
 		if r.Matches(raw, chat.EmojiThumbsUp) != want {
 			t.Errorf("Matches(%q) = %v", raw, !want)
 		}

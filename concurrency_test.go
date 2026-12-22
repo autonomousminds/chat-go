@@ -290,6 +290,39 @@ func TestShutdownPutsDequeuedMessagesBack(t *testing.T) {
 	}
 }
 
+// The handler that Shutdown stops has a message waiting behind it. Handling
+// that with a cancelled context would lose it.
+func TestShutdownLeavesTheQueueToOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, state := newBotWith(t, a, chat.Config{OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		var turns callLog
+		bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, m *chat.Message) error {
+			turns.add(m.Text)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		for _, text := range []string{"one", "two", "three"} {
+			a.Receive(t.Context(), "test:C1:T1", text)
+			synctest.Wait()
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := bot.Shutdown(ctx); err == nil {
+			t.Error("Shutdown did not give up")
+		}
+		synctest.Wait()
+		if got := turns.sorted(); !slices.Equal(got, []string{"one"}) {
+			t.Errorf("turns = %q, want only the first message's", got)
+		}
+		for _, want := range []string{"two", "three"} {
+			if e, err := state.Dequeue(t.Context(), "test:C1:T1"); err != nil || e == nil || e.Message.Text != want {
+				t.Errorf("dequeued %+v, %v; want %q", e, err, want)
+			}
+		}
+	})
+}
+
 func TestWaitDoesNotMakeAMessageStale(t *testing.T) {
 	for _, strategy := range []chat.Strategy{chat.Debounce, chat.Burst} {
 		synctest.Test(t, func(t *testing.T) {
