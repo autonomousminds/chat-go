@@ -45,6 +45,8 @@ type Writer struct {
 	opts StringifyOptions
 	// Whether the node being written is, or may be put, in one.
 	strong, emphasis, deleted, link bool
+	// Whether the text around has more than one "~", which could pair up.
+	tildes bool
 }
 
 // Node returns the Markdown for n.
@@ -72,7 +74,7 @@ func (w *Writer) Node(n Node) string {
 	case *HTML:
 		return n.Value
 	case *Text:
-		return escapeText(n.Value, true, w.deleted || strings.Count(n.Value, "~") > 1)
+		return escapeText(n.Value, true, w.deleted || w.tildes || strings.Count(n.Value, "~") > 1)
 	case *Emphasis:
 		defer set(&w.emphasis)()
 		return w.emphasise(n.Children, 1)
@@ -112,21 +114,32 @@ func (w *Writer) emphasise(nodes []Node, size int) string {
 	marker := string(w.opts.Emphasis)
 	s := w.Inline(nodes)
 	text := strings.TrimSpace(s)
-	if (strings.HasPrefix(text, marker) || strings.HasSuffix(text, marker)) && countRuns(text, marker[0]) > 2 {
+	if (strings.HasPrefix(text, marker) || strings.HasSuffix(text, marker)) && countMarkers(text, marker[0]) > 2 {
 		marker = string(w.otherEmphasis().opts.Emphasis)
 	}
 	return wrap(s, strings.Repeat(marker, size))
 }
 
-// countRuns returns how many runs of c are in s.
-func countRuns(s string, c byte) int {
-	n := 0
-	for i := range len(s) {
-		if s[i] == c && (i == 0 || s[i-1] != c) {
-			n++
+// countMarkers returns how many runs of c in s, which is as written, may be
+// emphasis markers: those not escaped, nor a "_" inside a word.
+func countMarkers(s string, c byte) int {
+	count := 0
+	for i := 0; i < len(s); {
+		n := 1
+		switch s[i] {
+		case '\\':
+			n = 2
+		case c:
+			n = runLen(s, i)
+			before, _ := utf8.DecodeLastRuneInString(s[:i])
+			after, _ := utf8.DecodeRuneInString(s[i+n:])
+			if c != '_' || !isWordRune(before) || !isWordRune(after) {
+				count++
+			}
 		}
+		i += n
 	}
-	return n
+	return count
 }
 
 // set sets on, and returns a function that puts back what it was.
@@ -149,22 +162,28 @@ func (w *Writer) blocks(nodes []Node, spread bool) string {
 	var previous Node
 	alternate := false
 	for _, n := range nodes {
+		// Two lists of the same kind in a row need different markers, or
+		// they would read as one.
+		list, isList := n.(*List)
+		last, wasList := previous.(*List)
+		other := isList && wasList && list.Ordered == last.Ordered && !alternate
+		var s string
+		if other && !w.custom(n) {
+			s = w.list(list, true)
+		} else {
+			s = w.Node(n)
+		}
+		if s == "" {
+			continue // blank lines at the start of a list item would end it
+		}
 		if previous != nil {
 			b.WriteString("\n")
 			if spread || !canFollow(previous, n) {
 				b.WriteString("\n")
 			}
 		}
-		// Two lists of the same kind in a row need different markers, or
-		// they would read as one.
-		list, isList := n.(*List)
-		last, wasList := previous.(*List)
-		alternate = isList && wasList && list.Ordered == last.Ordered && !alternate
-		if alternate && !w.custom(n) {
-			b.WriteString(w.list(list, true))
-		} else {
-			b.WriteString(w.Node(n))
-		}
+		b.WriteString(s)
+		alternate = other
 		previous = n
 	}
 	return b.String()
@@ -198,13 +217,10 @@ func canFollow(previous, next Node) bool {
 // block.
 func (w *Writer) inline(nodes []Node, lineStart bool) string {
 	nodes = w.joinAlike(w.linkAddresses(w.breaksOut(w.flatten(nodes))))
-	written := w.writeMarkup(nodes) // text needs to know what is around it
-	tildes := 0
-	for _, n := range nodes {
-		if t, ok := n.(*Text); ok {
-			tildes += strings.Count(t.Value, "~")
-		}
+	if countTildes(nodes) > 1 {
+		defer set(&w.tildes)()
 	}
+	written := w.writeMarkup(nodes) // text needs to know what is around it
 	var b strings.Builder
 	last := ""    // the previous node as written
 	bang := false // whether a "!" is held back
@@ -213,11 +229,7 @@ func (w *Writer) inline(nodes []Node, lineStart bool) string {
 		startsLine := lineStart && b.Len() == 0 || strings.HasSuffix(last, "\n")
 		switch t, isText := n.(*Text); {
 		case isText && !w.custom(n):
-			value := t.Value
-			if strings.HasSuffix(last, "\n") {
-				value = strings.TrimLeft(value, " \t\n") // a blank line would end the paragraph
-			}
-			s = escapeText(value, startsLine, tildes > 1 || w.deleted)
+			s = escapeText(t.Value, startsLine, w.tildes || w.deleted)
 			s = w.besideEmphasis(s, nodes, written, i)
 		case n.Kind() == "break" && isBlank(nodes[i+1:]):
 			s = "" // with nothing after it, a break would read as a backslash
@@ -247,6 +259,18 @@ func (w *Writer) inline(nodes []Node, lineStart bool) string {
 	return b.String()
 }
 
+// countTildes returns how many "~" the text of nodes has.
+func countTildes(nodes []Node) int {
+	count := 0
+	for _, n := range nodes {
+		if t, ok := n.(*Text); ok {
+			count += strings.Count(t.Value, "~")
+		}
+		count += countTildes(Children(n))
+	}
+	return count
+}
+
 // writeMarkup returns nodes as written, with "" for text.
 func (w *Writer) writeMarkup(nodes []Node) []string {
 	written := make([]string, len(nodes))
@@ -267,6 +291,9 @@ func (w *Writer) writeMarkup(nodes []Node) []string {
 func (w *Writer) besideEmphasis(s string, nodes []Node, written []string, i int) string {
 	if i > 0 && w.emphasises(nodes[i-1]) {
 		s = encodeFirst(s, written[i-1])
+		if strings.HasPrefix(s, "~") && strings.HasSuffix(written[i-1], "~") {
+			s = `\` + s // it would make the marker longer
+		}
 	}
 	if i+1 < len(nodes) && w.emphasises(nodes[i+1]) {
 		s = encodeLast(s, written[i+1])
@@ -386,37 +413,74 @@ func codeMeets(a, b Node) bool {
 }
 
 // linkAddresses makes links of the addresses in the text of nodes that cannot
-// be written as text, since a "\\" before a character of an address would
-// become a part of it.
+// be written as text. Bare, an address goes on up to the next space, so an
+// escape in it or right after it, the "\\" of a line break and the markup of
+// what follows would become a part of it.
 func (w *Writer) linkAddresses(nodes []Node) []Node {
-	if _, custom := w.opts.Handlers["link"]; custom || w.link {
+	if _, custom := w.opts.Handlers["link"]; custom || w.link || !hasAddress(nodes) {
 		return nodes
 	}
-	var out []Node
-	for i, n := range nodes {
-		t, ok := n.(*Text)
-		if !ok || !urlStart.MatchString(t.Value) {
-			if out != nil {
-				out = append(out, n)
+	return w.linkRunOn(nodes, false)
+}
+
+// hasAddress reports whether there may be an address in the text of nodes.
+func hasAddress(nodes []Node) bool {
+	return slices.ContainsFunc(nodes, func(n Node) bool {
+		return urlStart.MatchString(Value(n)) || hasAddress(Children(n))
+	})
+}
+
+// linkRunOn is linkAddresses for nodes with something after them. runsOn is
+// whether an address that ends nodes would go on in it.
+func (w *Writer) linkRunOn(nodes []Node, runsOn bool) []Node {
+	var linked []Node
+	for at, n := range slices.Backward(nodes) {
+		switch t := n.(type) {
+		case *Text:
+			// The first letter of an address may be encoded there.
+			afterEmphasis := at > 0 && w.emphasises(nodes[at-1])
+			parts := linkMatches(t.Value, urlStart, urlAt)
+			for i, part := range slices.Backward(parts) {
+				s := PlainText(part)
+				escaped := escapeMarkup(s, true)
+				if !runsOn && escaped == s && (i > 0 || !afterEmphasis) {
+					parts[i] = T(s)
+				}
+				runsOn = addressRunsOn(escaped, runsOn)
 			}
+			parts = mergeText(parts)
+			slices.Reverse(parts)
+			linked = append(linked, parts...)
 			continue
-		}
-		if out == nil {
-			out = append(make([]Node, 0, len(nodes)+2), nodes[:i]...)
-		}
-		var parts []Node
-		for _, part := range linkMatches(t.Value, urlStart, urlAt) {
-			if link, ok := part.(*Link); ok && escapeMarkup(PlainText(link), true) == PlainText(link) {
-				part = link.Children[0]
+		case *Strong, *Emphasis, *Delete:
+			if w.emphasises(n) {
+				n = emphasisLike(n, w.linkRunOn(Children(n), runsOn))
 			}
-			parts = append(parts, part)
+			runsOn = true
+		case *Link:
+			_, runsOn = autolink(t)
+			runsOn = !runsOn // a "<" ends an address
+		case *HTML:
+			runsOn = false
+		default:
+			runsOn = true
 		}
-		out = append(out, mergeText(parts)...)
+		linked = append(linked, n)
 	}
-	if out == nil {
-		return nodes
+	slices.Reverse(linked)
+	return linked
+}
+
+// addressRunsOn reports whether an address right before s, which is text as
+// written, would go on in it. Punctuation does not tell: that depends on
+// whether it would in what comes after s.
+func addressRunsOn(s string, after bool) bool {
+	rest := strings.TrimLeft(s, trailing)
+	if rest == "" {
+		return after
 	}
-	return out
+	r, _ := utf8.DecodeRuneInString(rest)
+	return !unicode.IsSpace(r)
 }
 
 // markersMeet reports whether the markers of a and b, two emphasised nodes as
@@ -428,7 +492,7 @@ func markersMeet(a, b string) bool {
 		return false
 	}
 	run := len(a) - len(strings.TrimRight(a, b[:1])) + runLen(b, 0)
-	if b[0] == '_' || run > 3 {
+	if b[0] == '_' || run > 3 || run == 3 && (countMarkers(a, b[0]) > 2 || countMarkers(b, b[0]) > 2) {
 		return true
 	}
 	before, _ := utf8.DecodeLastRuneInString(strings.TrimRight(a, b[:1]))
@@ -483,7 +547,7 @@ func (w *Writer) custom(n Node) bool {
 
 // heading writes the content of a heading, which must stay on one line.
 func (w *Writer) heading(n *Heading) string {
-	s := oneLine(w.Inline(n.Children))
+	s := strings.TrimSpace(oneLine(w.Inline(n.Children)))
 	// "#"s that end the line would read as the heading's closing sequence.
 	if text := strings.TrimRight(s, "#"); text != s && (text == "" || isSpace(text[len(text)-1])) {
 		s = s[:len(s)-1] + `\#`
@@ -543,7 +607,9 @@ func (w *Writer) table(n *Table) string {
 	for _, row := range n.Children {
 		var cells []string
 		for _, cell := range Children(row) {
-			cells = append(cells, strings.ReplaceAll(oneLine(w.Inline(Children(cell))), "|", `\|`))
+			// Pipes are all escaped here, so not before for starting a line.
+			s := strings.ReplaceAll(w.Inline(Children(cell)), "\n\\|", "\n|")
+			cells = append(cells, strings.ReplaceAll(oneLine(s), "|", `\|`))
 		}
 		cols = max(cols, len(cells))
 		rows = append(rows, cells)
@@ -712,6 +778,10 @@ func codeSpan(value string) string {
 // otherwise read as markup. lineStart is whether the text starts a line,
 // and strikes whether two "~" could pair up.
 func escapeText(s string, lineStart, strikes bool) string {
+	s = unixLines.Replace(s)
+	if lineStart {
+		s = strings.TrimLeft(s, " \t\n") // a blank line would end a paragraph or list item
+	}
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
 		if i < len(lines)-1 {
@@ -732,6 +802,9 @@ func escapeText(s string, lineStart, strikes bool) string {
 	}
 	return strings.Join(lines, "\n")
 }
+
+// unixLines ends lines with "\n" only. Markdown takes a "\r" for a line end too.
+var unixLines = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 
 // blockMarker returns the index of the character to escape to stop line
 // from starting a block, such as the "." of "1. one", or -1. It leaves the

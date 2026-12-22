@@ -844,8 +844,9 @@ the newest version. The differences:
 - `markdown.String` joins neighbours that are formatted alike, as in
   `**ab**`. TypeScript writes `**a****b**`, which shows the asterisks. It also
   leaves out bold inside bold, italic inside italic and blank lines inside
-  formatting, which would break the markup, and writes an address that needs
-  escaping as `<url>`.
+  formatting, which would break the markup. An address is written as `<url>` if
+  it needs escaping or if what follows, such as the `\` of a line break, would
+  become a part of it.
 - `markdown.GridASCII` and `TableASCII` put a cell with line breaks on one line.
   In TypeScript the breaks tear the table apart.
 - `Parse` has no separate mode for incoming text. It always keeps to limits

@@ -154,6 +154,28 @@ func TestString(t *testing.T) {
 			want: "[x](https://a.b \"a\nb\")\n",
 		},
 		{
+			name: "heading that ends in a hash and a space",
+			in:   markdown.Doc(&markdown.Heading{Depth: 2, Container: markdown.Container{Children: []markdown.Node{markdown.T("C # ")}}}),
+			want: "## C \\#\n",
+		},
+		{
+			name: "cell with a line that starts with a pipe",
+			in: markdown.Doc(&markdown.Table{Container: markdown.Container{Children: []markdown.Node{
+				&markdown.TableRow{Container: markdown.Container{Children: []markdown.Node{
+					&markdown.TableCell{Container: markdown.Container{Children: []markdown.Node{markdown.T("a\n|-")}}},
+				}}},
+			}}}),
+			want: "| a \\|- |\n| ----- |\n",
+		},
+		{
+			name: "blank start of a list item",
+			in: markdown.Doc(&markdown.List{Container: markdown.Container{Children: []markdown.Node{
+				&markdown.ListItem{Container: markdown.Container{Children: []markdown.Node{markdown.P(markdown.T(" ")), markdown.P(markdown.T("- a"))}}},
+				&markdown.ListItem{Container: markdown.Container{Children: []markdown.Node{markdown.P(markdown.T("\n\n- b"))}}},
+			}}}),
+			want: "* \\- a\n* \\- b\n",
+		},
+		{
 			name: "GitHub alert",
 			in:   markdown.Parse("> [!NOTE]\n> text"),
 			want: "> [!NOTE]\n> text\n",
@@ -205,6 +227,19 @@ func TestStringKeepsContent(t *testing.T) {
 		{"tab that starts bold", []markdown.Node{B(T("\ta"))}, "**a**"},
 		{"newline that starts bold after a break", []markdown.Node{T("a"), line, B(T("\nb"))}, "a\\\n**b**"},
 		{"newline in code with two backticks", []markdown.Node{C("``\nb")}, "``` `` b ```"},
+		{"address before a break", []markdown.Node{T("see https://a.b"), line, T("next")}, "see <https://a.b>\\\nnext"},
+		{"address in brackets", []markdown.Node{T("[https://a.b], https://a.b/c.")}, `\[<https://a.b>\], https://a.b/c.`},
+		{"address before an asterisk", []markdown.Node{T("https://a.b*")}, `<https://a.b>\*`},
+		{"address before code", []markdown.Node{T("https://a.b"), C("c")}, "<https://a.b>`c`"},
+		{"address before bold", []markdown.Node{T("https://a.b/c_d"), B(T("!"))}, "<https://a.b/c_d>**!**"},
+		{"address in bold before text", []markdown.Node{B(I(T("https://a.b"))), T("-c https://a.b")}, "***<https://a.b>***-c https://a.b"},
+		{"address in bold before punctuation", []markdown.Node{B(T("https://a.b")), T(", c")}, "**https://a.b**, c"},
+		{"address after a bold label", []markdown.Node{B(T("Link:")), T("https://a.b")}, "**Link:**<https://a.b>"},
+		{"tilde after struck text", []markdown.Node{S(T("a")), T("~5")}, `~~a~~\~5`},
+		{"tildes in and around bold", []markdown.Node{T("~-"), B(T("~:"))}, `\~-**\~:**`},
+		{"italic before bold that holds italic", []markdown.Node{I(T("a")), B(T("b c"), I(T("x.")))}, "*a*__b &#x63;_x.___"},
+		{"escaped underscores beside italic in bold", []markdown.Node{I(T("x")), B(T("_ (_ "), I(T("1.")))}, `*x*__\_ (\_ _1.___`},
+		{"old Mac line ends", []markdown.Node{T("a\r- b\r\nc")}, "a\n\\- b\nc"},
 		{"empty formatting", []markdown.Node{T("a"), C(""), B(T("(b)"))}, "&#x61;**(b)**"},
 	}
 	for _, tt := range tests {
