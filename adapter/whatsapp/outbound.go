@@ -67,6 +67,10 @@ func (a *Adapter) SendTemplate(ctx context.Context, threadID string, t Template)
 	if err != nil {
 		return nil, err
 	}
+	to, err := a.recipientOf(ctx, thread)
+	if err != nil {
+		return nil, err
+	}
 	components := make([]TemplateComponent, len(t.Components))
 	for i, c := range t.Components {
 		// Only text is converted: payloads, URLs and media stay literal.
@@ -84,7 +88,7 @@ func (a *Adapter) SendTemplate(ctx context.Context, threadID string, t Template)
 	if len(components) > 0 {
 		body["components"] = components
 	}
-	return a.sendMessage(ctx, thread, a.recipientOf(ctx, thread), "", "template", body, nil)
+	return a.sendMessage(ctx, thread, to, "", "template", body, nil)
 }
 
 // SendInteractive sends an interactive message built by hand, such as a
@@ -95,7 +99,11 @@ func (a *Adapter) SendInteractive(ctx context.Context, threadID string, in *Inte
 	if err != nil {
 		return nil, err
 	}
-	return a.sendMessage(ctx, thread, a.recipientOf(ctx, thread), "", "interactive", in, nil)
+	to, err := a.recipientOf(ctx, thread)
+	if err != nil {
+		return nil, err
+	}
+	return a.sendMessage(ctx, thread, to, "", "interactive", in, nil)
 }
 
 // AddReaction reacts to a message.
@@ -114,7 +122,11 @@ func (a *Adapter) react(ctx context.Context, threadID, messageID, emoji string) 
 	if err != nil {
 		return err
 	}
-	_, err = a.sendMessage(ctx, thread, a.recipientOf(ctx, thread), "", "reaction",
+	to, err := a.recipientOf(ctx, thread)
+	if err != nil {
+		return err
+	}
+	_, err = a.sendMessage(ctx, thread, to, "", "reaction",
 		map[string]string{"message_id": messageID, "emoji": emoji}, nil)
 	return err
 }
@@ -210,7 +222,10 @@ func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMess
 	if err != nil {
 		return nil, err
 	}
-	to := a.recipientOf(ctx, thread)
+	to, err := a.recipientOf(ctx, thread)
+	if err != nil {
+		return nil, err
+	}
 	if len(m.Files) > 0 || len(m.Attachments) > 0 {
 		return a.sendWithMedia(ctx, thread, to, m, replyTo)
 	}

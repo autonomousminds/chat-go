@@ -11,7 +11,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
@@ -394,6 +396,60 @@ func TestChangedNumberIsUnlinked(t *testing.T) {
 	}
 }
 
+// Without the state store the adapter cannot tell whose a number is by now: it
+// sends nothing and asks WhatsApp for the message again.
+func TestChangedNumberDuringAStateOutage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var threads []string
+	b.chat.OnDirectMessage(func(_ context.Context, th *chat.Thread, _ *chat.Message) error {
+		threads = append(threads, th.ID())
+		return nil
+	})
+	changed := webhook(map[string]any{
+		"id": "wamid.2", "from": "15551234567", "timestamp": "1766300000", "type": "system",
+		"system": map[string]any{"wa_id": "15559999999", "type": "user_changed_number"},
+	})
+	const owner = "whatsapp:1234567890:15551234567"
+	b.mustServe(webhook(textMessage("wamid.1", "hi")))
+
+	b.state.down.Store(true)
+	if status := b.serve(changed); status != http.StatusServiceUnavailable {
+		t.Errorf("the change of number is answered %d during the outage", status)
+	}
+	b.state.down.Store(false)
+	b.mustServe(changed)
+
+	b.state.down.Store(true)
+	next := webhook(textMessage("wamid.3", "who is this"))
+	if status := b.serve(next); status != http.StatusServiceUnavailable {
+		t.Errorf("the message of the number's next user is answered %d during the outage", status)
+	}
+	_, postErr := b.adapter.PostMessage(t.Context(), owner, chat.Text("your invoice"))
+	_, templateErr := b.adapter.SendTemplate(t.Context(), owner, Template{Name: "a", Language: "en"})
+	_, interactiveErr := b.adapter.SendInteractive(t.Context(), owner, &Interactive{Type: "list"})
+	reactErr := b.adapter.AddReaction(t.Context(), owner, "wamid.1", chat.EmojiThumbsUp)
+	for i, err := range []error{postErr, templateErr, interactiveErr, reactErr} {
+		if !errors.Is(err, errStateDown) {
+			t.Errorf("send %d during the outage: %v", i, err)
+		}
+	}
+	if sent := b.api.callsTo("/v25.0/1234567890/messages"); len(sent) != 0 {
+		t.Errorf("sent during the outage: %+v", sent)
+	}
+
+	b.state.down.Store(false)
+	b.mustServe(next)
+	if len(threads) != 2 || threads[1] == owner {
+		t.Errorf("messages reached %q, want the second in a thread of its own", threads)
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), owner, chat.Text("your invoice")); err != nil {
+		t.Fatal(err)
+	}
+	if sent := b.api.callsTo("/v25.0/1234567890/messages"); sent[0].Body["to"] != "15559999999" {
+		t.Errorf("the owner's message went to %v", sent[0].Body["to"])
+	}
+}
+
 func TestChangedNumberWithoutUserIDs(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var threadID string
@@ -768,6 +824,7 @@ type testBot struct {
 	chat    *chat.Chat
 	adapter *Adapter
 	api     *fakeGraph
+	state   *flakyStore
 }
 
 func newTestBot(t *testing.T, cfg Config) *testBot {
@@ -779,10 +836,11 @@ func newTestBot(t *testing.T, cfg Config) *testBot {
 	cfg.VerifyToken = "verify-me"
 	cfg.APIURL = api.srv.URL
 	a := New(cfg)
+	state := &flakyStore{StateStore: memory.New()}
 	c, err := chat.New(t.Context(), chat.Config{
 		UserName: "Bot",
 		Adapters: []chat.Adapter{a},
-		State:    memory.New(),
+		State:    state,
 		Go:       func(task func()) { task() },
 		Logger:   slog.New(slog.DiscardHandler),
 		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
@@ -791,19 +849,24 @@ func newTestBot(t *testing.T, cfg Config) *testBot {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Shutdown(context.Background()) })
-	return &testBot{t: t, chat: c, adapter: a, api: api}
+	return &testBot{t: t, chat: c, adapter: a, api: api, state: state}
 }
 
 // mustServe posts a signed webhook body.
 func (b *testBot) mustServe(body string) {
 	b.t.Helper()
+	if status := b.serve(body); status != http.StatusOK {
+		b.t.Fatalf("webhook status %d", status)
+	}
+}
+
+// serve posts a signed webhook body and returns the status of the answer.
+func (b *testBot) serve(body string) int {
 	r := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(body))
 	r.Header.Set("X-Hub-Signature-256", meta.Sign([]byte(body), "app-secret"))
 	w := httptest.NewRecorder()
 	b.chat.Webhook("whatsapp").ServeHTTP(w, r)
-	if w.Code != http.StatusOK {
-		b.t.Fatalf("webhook status %d: %s", w.Code, w.Body.String())
-	}
+	return w.Code
 }
 
 // mustServeValue posts a webhook with one "messages" change of value.
@@ -978,4 +1041,26 @@ func mustJSON(v any) string {
 		panic(err)
 	}
 	return string(data)
+}
+
+// flakyStore fails to read and write user identities while it is down.
+type flakyStore struct {
+	chat.StateStore
+	down atomic.Bool
+}
+
+var errStateDown = errors.New("connection refused")
+
+func (s *flakyStore) Get(ctx context.Context, key string) (json.RawMessage, error) {
+	if s.down.Load() && strings.HasPrefix(key, "whatsapp:identity:") {
+		return nil, errStateDown
+	}
+	return s.StateStore.Get(ctx, key)
+}
+
+func (s *flakyStore) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
+	if s.down.Load() && strings.HasPrefix(key, "whatsapp:identity:") {
+		return errStateDown
+	}
+	return s.StateStore.Set(ctx, key, value, ttl)
 }

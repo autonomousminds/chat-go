@@ -258,6 +258,10 @@ WhatsApp differs from the TypeScript adapter in these ways:
   conversation of their own (keyed by their business-scoped user ID, or the
   number with a suffix) instead of the previous owner's. A message still in
   flight from the old number therefore starts a new conversation.
+- When the state store fails, a message is not delivered under the number it
+  came from, nor sent to that of the thread, which may be someone else's by
+  now: the webhook is answered 503, so WhatsApp sends it again, and sending
+  returns the error. TypeScript logs the failure and carries on.
 - `OpenDM` follows a known identifier to the user's existing conversation,
   and refuses a retired number with `ErrNumberRetired`.
 
