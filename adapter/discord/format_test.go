@@ -108,6 +108,10 @@ func TestCodeBlocksEndWhereDiscordEndsThem(t *testing.T) {
 		{"- ```\n  a\n  ``` ok", "- \n```\n  a\n  ```\n ok"},
 		{"```a```", "```a```"},
 		{"```py\nx\n---\n&amp;", "```py\nx\n---\n&amp;"}, // never closed
+		{"```py\n>>> 2 + 2\n4", "```py\n>>> 2 + 2\n4"},
+		{">>> ```py\n>>> 2 + 2\n4", "> ```py\n> >>> 2 + 2\n> 4"},
+		{"```py\n>>> 2 + 2\n```\n>>> a\nb", "```py\n>>> 2 + 2\n```\n> a\n> b"},
+		{"```go\r\na()\r\n```\r\n>>> b\r\nc", "```go\na()\n```\n> b\n> c"},
 	}
 	for _, tt := range tests {
 		if got := ToMarkdown(tt.in); got != tt.want {

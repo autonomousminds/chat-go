@@ -173,6 +173,19 @@ func TestDiscordTakesACardThatShowsNoText(t *testing.T) {
 	}
 }
 
+func TestDiscordTakesBlankFields(t *testing.T) {
+	button := card.Actions{card.Button{ID: "go", Label: "Go"}}
+	for _, fields := range []card.Fields{{{}}, {{Label: " ", Value: "\n"}}, {{}, {}}} {
+		for _, child := range []card.Child{fields, card.Section{fields, button}} {
+			b := newTestBot(t, Config{ContentFormat: ContentComponentsV2})
+			msg := chat.CardMessage(&card.Card{Title: "Title", Children: []card.Child{child}})
+			if _, err := b.adapter.PostMessage(t.Context(), "discord:111:222", msg); err != nil {
+				t.Errorf("%q: %v", fields, err)
+			}
+		}
+	}
+}
+
 func TestCustomIDRoundTrip(t *testing.T) {
 	id, err := EncodeCustomID("approve", "order\n1")
 	if err != nil {

@@ -418,7 +418,11 @@ func (r *cardRenderer) v2Fields(fields card.Fields) []Component {
 			parts[i] = "**" + label + "**\n" + parts[i]
 		}
 	}
-	return []Component{textDisplay(strings.Join(parts, "\n\n"))}
+	content := strings.Join(parts, "\n\n")
+	if strings.TrimSpace(content) == "" {
+		content = emptyText
+	}
+	return []Component{textDisplay(content)}
 }
 
 // loneButton returns the button of actions that hold exactly one.

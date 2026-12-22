@@ -368,6 +368,22 @@ func TestMessagesWithoutText(t *testing.T) {
 	}
 }
 
+func TestAChecklistKeepsItsFormatting(t *testing.T) {
+	var raw Message
+	if err := json.Unmarshal([]byte(`{"message_id":1,"chat":{"id":1,"type":"private"},"checklist":{
+		"title":"🏝 Trip","title_entities":[{"type":"bold","offset":3,"length":4}],
+		"tasks":[{"id":3,"text":"🎒 pack"},{"id":7,"text":"Read the brief","text_entities":[{"type":"text_link","offset":9,"length":5,"url":"https://x.dev/brief"}]}]}}`), &raw); err != nil {
+		t.Fatal(err)
+	}
+	m := New(Config{}).parseMessage(&raw, "telegram:1", nil)
+	if want := "☑️ 🏝 **Trip**\n\n- [ ] 🎒 pack\n- [ ] Read the [brief](https://x.dev/brief)"; m.Text != want {
+		t.Errorf("text = %q, want %q", m.Text, want)
+	}
+	if id := raw.Checklist.Tasks[1].ID; id != 7 {
+		t.Errorf("task ID = %d, want 7", id)
+	}
+}
+
 func TestIncomingAttachments(t *testing.T) {
 	a := New(Config{})
 	for content, want := range map[string]chat.Attachment{

@@ -197,9 +197,12 @@ type Message struct {
 
 // Checklist is a list of tasks to tick off.
 type Checklist struct {
-	Title string `json:"title"`
-	Tasks []struct {
-		Text string `json:"text"`
+	Title         string          `json:"title"`
+	TitleEntities []MessageEntity `json:"title_entities,omitempty"`
+	Tasks         []struct {
+		ID           int64           `json:"id"`
+		Text         string          `json:"text"`
+		TextEntities []MessageEntity `json:"text_entities,omitempty"`
 		// CompletionDate is when the task was done, or zero.
 		CompletionDate int64 `json:"completion_date,omitempty"`
 	} `json:"tasks"`

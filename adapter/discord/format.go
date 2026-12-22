@@ -35,12 +35,14 @@ func ParseMessage(text string) *markdown.Root {
 // as markup and Discord does not, such as "2." alone, is escaped. The content
 // of code is kept as it is.
 func ToMarkdown(text string) string {
-	return toMarkdown(cutCode(text))
+	return toMarkdown(cutCode(lineEndings.Replace(text)))
 }
 
-// toMarkdown converts text and the code that cutCode took out of it.
+// toMarkdown converts text and the code that cutCode took out of it. What
+// follows a fence that is never closed is code, so ">>> " quotes nothing there.
 func toMarkdown(text string, code []string) string {
-	if at := quoteRest.FindStringIndex(text); at != nil {
+	at, fence := quoteRest.FindStringIndex(text), openFence.FindStringIndex(text)
+	if at != nil && (fence == nil || at[0] < fence[0]) {
 		before := strings.Count(text[:at[0]], codeMark)
 		return toMarkdown(text[:at[0]], code[:before]) + "> " +
 			strings.ReplaceAll(toMarkdown(text[at[1]:], code[before:]), "\n", "\n> ")
@@ -141,6 +143,9 @@ func escapeUnreadLine(line string) string {
 	}
 	return b.String() + line[last:]
 }
+
+// lineEndings turns every line ending into "\n".
+var lineEndings = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 
 // codeMark stands for code that cutCode took out of a text.
 const codeMark = "\x00"
@@ -376,7 +381,7 @@ var (
 	quoteRest            = regexp.MustCompile(`(?m)^>>> `) // quotes the rest of the message
 	listMarker           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-*]|\d+\.)[ \t]+$`)
 	language             = regexp.MustCompile(`^[\w+\-.#]*$`)
-	openFence            = regexp.MustCompile("^(?:> )?[ \t]*```[^`]*$")
+	openFence            = regexp.MustCompile("(?m)^(?:> )?[ \t]*```[^`\x00\n]*$")
 	indented             = regexp.MustCompile(`^(?:> )?(?: {4}| {0,3}\t)`)
 	markerLine           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-+*]|\d{1,9}[.)]|#{1,6}|=+|-+|(?:[-*_][ \t]*){3,}|~{3,}.*)[ \t]*$`)
 	marker               = regexp.MustCompile(`[-+*.)#=_~]`)
