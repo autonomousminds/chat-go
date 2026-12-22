@@ -100,10 +100,14 @@ func New(db *sql.DB, opts Options) *Store {
 	return &Store{db: db, prefix: prefix}
 }
 
-// CreateSchema runs Schema.
+// CreateSchema runs Schema. Instances that start together may all call it.
 func (s *Store) CreateSchema(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, Schema)
-	return err
+	// CREATE TABLE IF NOT EXISTS fails when another session is creating the
+	// same table, so one instance goes at a time.
+	return s.inTx(ctx, "chat_state_schema", func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, Schema)
+		return err
+	})
 }
 
 // Subscribe implements chat.StateStore.
@@ -149,7 +153,7 @@ func (s *Store) AcquireLock(ctx context.Context, id string, ttl time.Duration) (
 		      expires_at = EXCLUDED.expires_at,
 		      updated_at = now()
 		  WHERE chat_state_locks.expires_at <= now()
-		RETURNING token`, s.prefix, id, token, ttl.Milliseconds()).Scan(&token)
+		RETURNING token`, s.prefix, id, token, lockMillis(ttl)).Scan(&token)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -167,7 +171,7 @@ func (s *Store) ExtendLock(ctx context.Context, lock *chat.Lock, ttl time.Durati
 		SET expires_at = now() + $4::double precision * interval '1 millisecond',
 		    updated_at = now()
 		WHERE key_prefix = $1 AND thread_id = $2 AND token = $3
-		  AND expires_at > now()`, s.prefix, lock.ID, lock.Token, ttl.Milliseconds())
+		  AND expires_at > now()`, s.prefix, lock.ID, lock.Token, lockMillis(ttl))
 	if err != nil {
 		return false, err
 	}
@@ -219,7 +223,7 @@ func (s *Store) Set(ctx context.Context, key string, value json.RawMessage, ttl 
 		ON CONFLICT (key_prefix, cache_key) DO UPDATE
 		  SET value = EXCLUDED.value,
 		      expires_at = EXCLUDED.expires_at,
-		      updated_at = now()`, s.prefix, key, string(value), ttl.Milliseconds())
+		      updated_at = now()`, s.prefix, key, string(value), millis(ttl))
 	return err
 }
 
@@ -234,7 +238,7 @@ func (s *Store) SetIfNotExists(ctx context.Context, key string, value json.RawMe
 		      expires_at = EXCLUDED.expires_at,
 		      updated_at = now()
 		  WHERE chat_state_cache.expires_at IS NOT NULL
-		    AND chat_state_cache.expires_at <= now()`, s.prefix, key, string(value), ttl.Milliseconds())
+		    AND chat_state_cache.expires_at <= now()`, s.prefix, key, string(value), millis(ttl))
 	if err != nil {
 		return false, err
 	}
@@ -263,7 +267,7 @@ func (s *Store) SetMax(ctx context.Context, key string, value float64, ttl time.
 		          THEN chat_state_cache.value::double precision < $5::double precision
 		          ELSE true
 		        END`,
-		s.prefix, key, strconv.FormatFloat(value, 'f', -1, 64), ttl.Milliseconds(), value)
+		s.prefix, key, strconv.FormatFloat(value, 'f', -1, 64), millis(ttl), value)
 	return err
 }
 
@@ -277,10 +281,12 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 
 // AppendToList implements chat.StateStore.
 func (s *Store) AppendToList(ctx context.Context, key string, value json.RawMessage, maxLength int, ttl time.Duration) error {
-	return s.inTx(ctx, func(tx *sql.Tx) error {
+	// Without the lock, two appends would each miss the other's entry when
+	// trimming, and could deadlock renewing the same rows.
+	return s.inTx(ctx, s.prefix+":list:"+key, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO chat_state_lists (key_prefix, list_key, value, expires_at)
-			VALUES ($1, $2, $3, `+expiry4+`)`, s.prefix, key, string(value), ttl.Milliseconds()); err != nil {
+			VALUES ($1, $2, $3, `+expiry4+`)`, s.prefix, key, string(value), millis(ttl)); err != nil {
 			return err
 		}
 		if maxLength > 0 {
@@ -295,16 +301,13 @@ func (s *Store) AppendToList(ctx context.Context, key string, value json.RawMess
 				return err
 			}
 		}
-		if ttl <= 0 {
-			return nil
-		}
 		// Renew the entries List still returns. Expired ones stay expired:
 		// Cleanup may already have deleted some of them.
 		_, err := tx.ExecContext(ctx, `
 			UPDATE chat_state_lists
-			SET expires_at = now() + $3::double precision * interval '1 millisecond'
+			SET expires_at = now() + nullif($3::double precision, 0) * interval '1 millisecond'
 			WHERE key_prefix = $1 AND list_key = $2
-			  AND (expires_at IS NULL OR expires_at > now())`, s.prefix, key, ttl.Milliseconds())
+			  AND (expires_at IS NULL OR expires_at > now())`, s.prefix, key, millis(ttl))
 		return err
 	})
 }
@@ -339,7 +342,7 @@ func (s *Store) Enqueue(ctx context.Context, id string, entry chat.QueueEntry, m
 		return 0, err
 	}
 	var depth int
-	err = s.inTx(ctx, func(tx *sql.Tx) error {
+	err = s.inTx(ctx, s.prefix+":queue:"+id, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM chat_state_queues
 			WHERE key_prefix = $1 AND thread_id = $2 AND expires_at <= now()`, s.prefix, id); err != nil {
@@ -369,14 +372,11 @@ func (s *Store) Enqueue(ctx context.Context, id string, entry chat.QueueEntry, m
 
 // Dequeue implements chat.StateStore.
 func (s *Store) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error) {
-	// Both deletes see one snapshot, so their predicates must not overlap:
-	// the second cannot see what the first removed.
+	// FOR UPDATE makes a concurrent Dequeue that chose the same entry move
+	// on to the next one, instead of finding its entry gone and reporting an
+	// empty queue. Expired entries are left to Enqueue and Cleanup.
 	var data []byte
 	err := s.db.QueryRowContext(ctx, `
-		WITH purged AS (
-		  DELETE FROM chat_state_queues
-		  WHERE key_prefix = $1 AND thread_id = $2 AND expires_at <= now()
-		)
 		DELETE FROM chat_state_queues
 		WHERE key_prefix = $1 AND thread_id = $2
 		  AND seq = (
@@ -384,6 +384,7 @@ func (s *Store) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error
 		    WHERE key_prefix = $1 AND thread_id = $2 AND expires_at > now()
 		    ORDER BY seq
 		    LIMIT 1
+		    FOR UPDATE
 		  )
 		RETURNING value`, s.prefix, id).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -420,7 +421,7 @@ func (s *Store) Cleanup(ctx context.Context, limit int) (int, error) {
 	deleted := 0
 	for _, t := range expiringTables {
 		var n int64
-		err := s.inTx(ctx, func(tx *sql.Tx) error {
+		err := s.inTx(ctx, "", func(tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '100ms'`); err != nil {
 				return err
 			}
@@ -440,7 +441,7 @@ func (s *Store) Cleanup(ctx context.Context, limit int) (int, error) {
 			n, err = res.RowsAffected()
 			return err
 		})
-		if isLockTimeout(err) {
+		if isLockContention(err) {
 			continue
 		}
 		if err != nil {
@@ -469,23 +470,45 @@ const queueDepthQuery = `
 	SELECT count(*) FROM chat_state_queues
 	WHERE key_prefix = $1 AND thread_id = $2 AND expires_at > now()`
 
-// inTx runs fn in a transaction, committing when it returns nil.
-func (s *Store) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+// inTx runs fn in a transaction, committing when it returns nil. Unless name
+// is empty, transactions with the same name run one after the other.
+func (s *Store) inTx(ctx context.Context, name string, fn func(*sql.Tx) error) error {
+	// Each statement must see what the previous holder of the name
+	// committed, so the database's default isolation level will not do.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback() // does nothing after Commit
+	if name != "" {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, name); err != nil {
+			return err
+		}
+	}
 	if err := fn(tx); err != nil {
-		return errors.Join(err, tx.Rollback())
+		return err
 	}
 	return tx.Commit()
 }
 
-// isLockTimeout reports whether err is PostgreSQL's lock_not_available,
-// whichever driver returned it.
-func isLockTimeout(err error) bool {
+// millis returns ttl in whole milliseconds. Anything but zero stays at least
+// one, so that a short or already past ttl is not taken for zero, which
+// keeps a row until it is deleted.
+func millis(ttl time.Duration) int64 {
+	if ttl == 0 {
+		return 0
+	}
+	return max(ttl.Milliseconds(), 1)
+}
+
+// lockMillis is millis for a lock, which always expires.
+func lockMillis(ttl time.Duration) int64 { return max(millis(ttl), 1) }
+
+// isLockContention reports whether err is PostgreSQL's lock_not_available
+// or deadlock_detected, whichever driver returned it.
+func isLockContention(err error) bool {
 	var e interface{ SQLState() string }
-	return errors.As(err, &e) && e.SQLState() == "55P03"
+	return errors.As(err, &e) && (e.SQLState() == "55P03" || e.SQLState() == "40P01")
 }
 
 // asJSON returns v, or v as a JSON string when it is not JSON. The

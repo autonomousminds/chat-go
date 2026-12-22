@@ -9,6 +9,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
+	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -89,6 +92,7 @@ func (s *Store) AcquireLock(_ context.Context, id string, ttl time.Duration) (*c
 	}
 	lock := chat.Lock{ID: id, Token: newToken(), ExpiresAt: now.Add(ttl)}
 	s.locks[id] = lock
+	s.maybeSweep()
 	return &lock, nil
 }
 
@@ -155,8 +159,12 @@ func (s *Store) SetIfNotExists(_ context.Context, key string, value json.RawMess
 	return true, nil
 }
 
-// SetMax implements chat.StateStore.
+// SetMax implements chat.StateStore. It returns an error for NaN and
+// infinities, which JSON cannot hold.
 func (s *Store) SetMax(_ context.Context, key string, value float64, ttl time.Duration) error {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return fmt.Errorf("memory: SetMax of %v: value must be finite", value)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e, ok := s.live(key); ok {
@@ -189,11 +197,10 @@ func (s *Store) AppendToList(_ context.Context, key string, value json.RawMessag
 	}
 	l.values = append(l.values, clone(value))
 	if maxLength > 0 && len(l.values) > maxLength {
-		l.values = l.values[len(l.values)-maxLength:]
+		// Delete, unlike reslicing, frees the dropped entries.
+		l.values = slices.Delete(l.values, 0, len(l.values)-maxLength)
 	}
-	if ttl > 0 {
-		l.expires = s.now().Add(ttl)
-	}
+	l.expires = s.expiry(ttl)
 	s.lists[key] = l
 	s.maybeSweep()
 	return nil
@@ -227,7 +234,7 @@ func (s *Store) Enqueue(_ context.Context, id string, entry chat.QueueEntry, max
 	}
 	q := append(s.queues[id], entry)
 	if maxSize > 0 && len(q) > maxSize {
-		q = q[len(q)-maxSize:]
+		q = slices.Delete(q, 0, len(q)-maxSize)
 	}
 	s.queues[id] = q
 	return len(q), nil
@@ -245,7 +252,7 @@ func (s *Store) Dequeue(_ context.Context, id string) (*chat.QueueEntry, error) 
 	if len(q) == 1 {
 		delete(s.queues, id)
 	} else {
-		s.queues[id] = q[1:]
+		s.queues[id] = slices.Delete(q, 0, 1)
 	}
 	return &e, nil
 }
@@ -276,15 +283,11 @@ func (s *Store) put(key string, value json.RawMessage, ttl time.Duration) {
 	if s.values == nil {
 		s.values = make(map[string]entry)
 	}
-	e := entry{value: clone(value)}
-	if ttl > 0 {
-		e.expires = s.now().Add(ttl)
-	}
-	s.values[key] = e
+	s.values[key] = entry{value: clone(value), expires: s.expiry(ttl)}
 	s.maybeSweep()
 }
 
-// maybeSweep drops every expired value and list once the writes since the
+// maybeSweep drops every expired value, list and lock once the writes since the
 // last sweep reach the number of keys that sweep kept, so a key that is
 // never read again does not stay in memory, at an amortised constant cost
 // per write. s.mu must be held.
@@ -305,7 +308,21 @@ func (s *Store) maybeSweep() {
 			delete(s.lists, k)
 		}
 	}
-	s.kept = len(s.values) + len(s.lists)
+	for id, l := range s.locks {
+		if !l.ExpiresAt.After(now) {
+			delete(s.locks, id)
+		}
+	}
+	s.kept = len(s.values) + len(s.lists) + len(s.locks)
+}
+
+// expiry returns when a value stored now with ttl expires: never, the zero
+// time, when ttl is zero.
+func (s *Store) expiry(ttl time.Duration) time.Time {
+	if ttl == 0 {
+		return time.Time{}
+	}
+	return s.now().Add(ttl)
 }
 
 // sweepMin is the fewest writes between two sweeps.
