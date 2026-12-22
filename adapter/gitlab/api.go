@@ -144,11 +144,7 @@ func (a *Adapter) send(ctx context.Context, method, path string, body []byte, co
 	if resp.StatusCode >= 300 {
 		apiErr := &APIError{Method: method, Path: opPath(path), StatusCode: resp.StatusCode, Message: errorMessage(data)}
 		if resp.StatusCode == http.StatusTooManyRequests {
-			var wait time.Duration
-			if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
-				wait = time.Duration(s) * time.Second
-			}
-			return resp.Header, &chat.RateLimitError{RetryAfter: wait, Err: apiErr}
+			return resp.Header, &chat.RateLimitError{RetryAfter: retry.After(resp.Header.Get("Retry-After"), time.Now()), Err: apiErr}
 		}
 		return resp.Header, apiErr
 	}

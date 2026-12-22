@@ -13,7 +13,6 @@ import (
 	"net/textproto"
 	"net/url"
 	"slices"
-	"strconv"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -138,8 +137,8 @@ func (a *Adapter) doOnce(ctx context.Context, client *http.Client, method string
 		}
 		if e.Code == http.StatusTooManyRequests {
 			after := time.Duration(envelope.Parameters.RetryAfter) * time.Second
-			if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); after == 0 && err == nil {
-				after = time.Duration(s) * time.Second
+			if after == 0 {
+				after = retry.After(resp.Header.Get("Retry-After"), time.Now())
 			}
 			return &chat.RateLimitError{RetryAfter: after, Err: e}
 		}
