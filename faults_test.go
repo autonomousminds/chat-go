@@ -40,10 +40,11 @@ func TestStoreFailuresAreReported(t *testing.T) {
 				return receive(t, bot, a)
 			}},
 		"events": {chat.Config{}, func(t *testing.T, bot *chat.Chat, a *fullAdapter) error {
-			a.Host().ProcessReaction(t.Context(), chat.ReactionEvent{Adapter: a, DeliveryID: "1"})
-			a.Host().ProcessSlashCommand(t.Context(), chat.SlashCommandEvent{Adapter: a, DeliveryID: "1"})
-			a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, DeliveryID: "1"})
-			return nil
+			return errors.Join(
+				a.Host().ProcessReaction(t.Context(), chat.ReactionEvent{Adapter: a, DeliveryID: "1"}),
+				a.Host().ProcessSlashCommand(t.Context(), chat.SlashCommandEvent{Adapter: a, DeliveryID: "1"}),
+				a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, DeliveryID: "1"}),
+			)
 		}},
 		"callback": {chat.Config{}, func(t *testing.T, bot *chat.Chat, a *fullAdapter) error {
 			c := &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", CallbackURL: a.receiver}}}}

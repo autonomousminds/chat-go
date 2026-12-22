@@ -71,8 +71,8 @@ non-test TypeScript at the time the port started (December 2026).
   context, attributes are `slog.Attr`, and there is no `runDetached`
   (background work already runs on its own context).
 - `new StreamingPlan(stream, opts)` → `Thread.Stream(ctx, chunks,
-  StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` is
-  `EndWith`, `sessionStatus` is `SessionStatus`.
+  StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` and
+  `sessionStatus` are in `slack.StreamOptions`, set as `StreamOptions.Platform`.
 - Events only Slack has (assistant threads, agent sessions, App Home) are
   types of `adapter/slack`, handled with `chat.On` instead of a method each.
 - What only adapters call (`processMessage`, `getState`, …) is `chat.Host`,
@@ -717,6 +717,12 @@ Go additions beyond the TypeScript SDK:
   `processMessage` returns a promise the web adapter awaits.
 - A panic in a handler is recovered and reported as a `*PanicError`; it ends
   that turn only. The TypeScript SDK gets this from promises.
+- `Host.ProcessMessage`, `ProcessReaction`, `ProcessAction` and
+  `ProcessSlashCommand` record the event in the state store before they return,
+  and return an error when that fails or the Chat was shut down. The adapter
+  answers 503, or fetches the event again, so a message that arrives while the
+  store is down is delivered later. TypeScript's adapters acknowledge it, and
+  it is lost.
 - `Shutdown` refuses new webhooks with a 503, and new events with
   `ErrShutdown`, while it waits for the work already accepted.
 - `Thread.Post`, `Reply` and `Stream` return the message together with the

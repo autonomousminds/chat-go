@@ -615,6 +615,23 @@ func TestFetchThreadUsesTheProfile(t *testing.T) {
 	}
 }
 
+func TestOpenDM(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	id, err := b.adapter.OpenDM(t.Context(), "USER1")
+	if err != nil || id != "instagram:ACCT:USER1" {
+		t.Errorf("OpenDM = %q, %v", id, err)
+	}
+	if _, err := b.adapter.OpenDM(t.Context(), ""); err == nil {
+		t.Error("a DM with nobody was opened")
+	}
+	if page, err := b.adapter.FetchMessages(t.Context(), id, chat.FetchOptions{}); err != nil || len(page.Messages) != 0 {
+		t.Errorf("FetchMessages = %+v, %v, want an empty page", page, err)
+	}
+	if _, err := b.adapter.FetchMessages(t.Context(), "slack:C1:1", chat.FetchOptions{}); err == nil {
+		t.Error("another platform's thread was read")
+	}
+}
+
 func TestAttachmentsAndStories(t *testing.T) {
 	b := newTestBot(t, Config{UserName: "bot"})
 	var got *chat.Message

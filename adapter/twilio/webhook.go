@@ -18,6 +18,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/callback"
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 )
 
 // maxRequestSize caps the size of a webhook body.
@@ -39,9 +40,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestSize))
-	if err != nil {
-		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+	body, ok := httpbody.Read(w, r, maxRequestSize)
+	if !ok {
 		return
 	}
 	ctx := r.Context()
@@ -51,7 +51,10 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
 		return
 	}
-	a.dispatch(ctx, host, params)
+	if err := a.dispatch(ctx, host, params); err != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "application/xml")
 	_, _ = io.WriteString(w, "<Response></Response>") // the status is sent; a failed write has no one to tell
 }
@@ -158,18 +161,18 @@ func togglePort(u string) string {
 // dispatch hands a webhook to the Chat: a delivery status is only logged, a
 // button tap becomes an action, and a message with text, media or a
 // location becomes a message.
-func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
+func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) error {
 	from, to := p.Get("From"), p.Get("To")
 	sid := cmp.Or(p.Get("MessageSid"), p.Get("SmsMessageSid"))
 	// Inbound messages carry SmsStatus=received: the status's value, not its
 	// presence, tells a delivery status from a message.
 	if status := cmp.Or(p.Get("MessageStatus"), p.Get("SmsStatus")); status != "" && status != "received" && status != "receiving" {
 		host.Logger().DebugContext(ctx, "twilio: status callback", "messageSid", sid, "status", status, "eventType", p.Get("EventType"))
-		return
+		return nil
 	}
 	if from == "" || to == "" {
 		host.Logger().DebugContext(ctx, "twilio: ignoring webhook without addresses", "messageSid", sid)
-		return
+		return nil
 	}
 	t := ThreadID{
 		Sender:    a.inboundSender(to, p.Get("MessagingServiceSid"), channelMetadataType(p.Get("ChannelMetadata"))),
@@ -191,7 +194,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 		if !ok {
 			value = p.Get("ButtonText")
 		}
-		host.ProcessAction(ctx, chat.ActionEvent{
+		return host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter:    a,
 			ThreadID:   threadID,
 			MessageID:  cmp.Or(sid, "action:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
@@ -201,15 +204,14 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 			Raw:        p,
 			DeliveryID: sid,
 		})
-		return
 	}
 
 	attachments := a.webhookAttachments(p)
 	if body == "" && len(attachments) == 0 {
 		host.Logger().DebugContext(ctx, "twilio: ignoring webhook without content", "messageSid", sid)
-		return
+		return nil
 	}
-	host.ProcessMessage(ctx, a, threadID, &chat.Message{
+	return host.ProcessMessage(ctx, a, threadID, &chat.Message{
 		ID:          cmp.Or(sid, "twilio:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
 		ThreadID:    threadID,
 		Text:        plainBody(t, body),

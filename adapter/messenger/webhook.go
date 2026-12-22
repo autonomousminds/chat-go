@@ -3,6 +3,7 @@ package messenger
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/callback"
+	"github.com/autonomousminds/chat-go/internal/httpbody"
 	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -51,9 +53,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestSize))
-	if err != nil {
-		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+	body, ok := httpbody.Read(w, r, maxRequestSize)
+	if !ok {
 		return
 	}
 	if !meta.VerifySignature(body, r.Header.Get("X-Hub-Signature-256"), a.cfg.AppSecret) {
@@ -70,32 +71,37 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not a page subscription", http.StatusNotFound)
 		return
 	}
+	var failed error
 	for _, entry := range payload.Entry {
 		for i := range entry.Messaging {
-			a.dispatch(ctx, host, &entry.Messaging[i])
+			failed = errors.Join(failed, a.dispatch(ctx, host, &entry.Messaging[i]))
 		}
+	}
+	if failed != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
 	}
 	_, _ = io.WriteString(w, "EVENT_RECEIVED") // the status is sent; a failed write has no one to tell
 }
 
 // dispatch hands one messaging event to the Chat.
-func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) {
+func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) error {
 	threadID := ThreadID{PSID: e.Sender.ID}
 	if threadID.validate() != nil {
 		host.Logger().WarnContext(ctx, "messenger: event without a valid sender", "sender", e.Sender.ID)
-		return
+		return nil //nolint:nilerr // sent again, it would be the same
 	}
 	user := chat.Author{UserID: e.Sender.ID, UserName: e.Sender.ID, FullName: e.Sender.ID}
 	switch {
 	case e.Message != nil && !e.Message.IsEcho:
-		host.ProcessMessage(ctx, a, threadID.String(), a.parseMessage(e, threadID.String()))
+		return host.ProcessMessage(ctx, a, threadID.String(), a.parseMessage(e, threadID.String()))
 	case e.Postback != nil:
 		actionID, value, _ := callback.Decode(e.Postback.Payload, "messenger_callback")
 		messageID := e.Postback.MID
 		if messageID == "" {
 			messageID = "postback:" + strconv.FormatInt(e.Timestamp, 10)
 		}
-		host.ProcessAction(ctx, chat.ActionEvent{
+		return host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID.String(), MessageID: messageID,
 			ActionID: actionID, Value: value, User: user, Raw: e, DeliveryID: deliveryID(e, messageID, actionID, value),
 		})
@@ -104,7 +110,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) {
 		if raw == "" {
 			raw = e.Reaction.Reaction
 		}
-		host.ProcessReaction(ctx, chat.ReactionEvent{
+		return host.ProcessReaction(ctx, chat.ReactionEvent{
 			Adapter:    a,
 			ThreadID:   threadID.String(),
 			MessageID:  e.Reaction.MID,
@@ -116,6 +122,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) {
 			DeliveryID: deliveryID(e, e.Reaction.MID, e.Reaction.Action, raw),
 		})
 	}
+	return nil
 }
 
 // deliveryID identifies an event in Meta's redeliveries of it. Events have no

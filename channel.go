@@ -61,8 +61,8 @@ func (ch *Channel) post(ctx context.Context, m PostableMessage) (*PostedMessage,
 
 // PostEphemeral posts m so that only the user sees it; see
 // Thread.PostEphemeral.
-func (ch *Channel) PostEphemeral(ctx context.Context, userID string, m PostableMessage, fallbackToDM bool) (*SentMessage, bool, error) {
-	return ch.asThread().PostEphemeral(ctx, userID, m, fallbackToDM)
+func (ch *Channel) PostEphemeral(ctx context.Context, userID string, m PostableMessage, opts EphemeralOptions) (*EphemeralMessage, error) {
+	return ch.asThread().PostEphemeral(ctx, userID, m, opts)
 }
 
 // Schedule delivers m to the channel at the given time.
