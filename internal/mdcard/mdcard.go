@@ -275,10 +275,10 @@ func isBlock(child card.Child) bool {
 }
 
 // blockText matches Markdown that may be more than a line of text: several
-// lines, a list item, a quote, a rule, the underline of a heading or of a
+// lines, indented code, a list item, a quote, a rule, the underline of a heading or of a
 // table's header, a footnote or link definition, or an HTML block, which
 // ends at a blank line.
-var blockText = regexp.MustCompile(`\n|^ {0,3}(?:>|(?:[-*+]|\d+[.)])\s|[-=:|][-=:| \t]*$|\[[^\]]+\]:|<(?:[/!?]|[A-Za-z][\w-]*[\s/>]))`)
+var blockText = regexp.MustCompile(`\n|^ {4}|^ {0,3}(?:\t|>|(?:[-*+]|\d+[.)])\s|[-=:|][-=:| \t]*$|\[[^\]]+\]:|<(?:[/!?]|[A-Za-z][\w-]*[\s/>]))`)
 
 // actionLabel is how an action reads in a comment: a link for a link
 // button, the bold label of anything else.
@@ -384,27 +384,32 @@ func escapeCells(c card.Chart) card.Chart {
 // escaping only before a pipe.
 func tableCell(s string) string {
 	s = cellLines.Replace(s)
-	var b strings.Builder
-	done, from := 0, 0
-	for {
-		at := cellToken.FindStringIndex(s[from:])
-		if at == nil {
-			break
+	if !strings.Contains(s, "`") {
+		return cellText.Replace(s)
+	}
+	// The parser tells code from backticks in a URL or in an HTML tag.
+	var codes []string
+	for n := range markdown.All(markdown.Parse("x " + cellText.Replace(s))) {
+		if code, ok := n.(*markdown.InlineCode); ok {
+			codes = append(codes, code.Value)
 		}
-		start, end := from+at[0], from+at[1]
-		from = end
-		if s[start] != '`' {
+	}
+	ticks := backticks.FindAllStringIndex(s, -1)
+	var b strings.Builder
+	done := 0
+	for i := 0; i < len(ticks) && len(codes) > 0; i++ {
+		opening := ticks[i]
+		n := slices.IndexFunc(ticks[i+1:], func(t []int) bool { return t[1]-t[0] == opening[1]-opening[0] })
+		if n < 0 {
 			continue
 		}
-		for _, closing := range backticks.FindAllStringIndex(s[end:], -1) {
-			if closing[1]-closing[0] == end-start {
-				from = end + closing[1]
-				b.WriteString(cellText.Replace(s[done:start]))
-				b.WriteString(cellCode.ReplaceAllString(s[start:from], `$1$1\|`))
-				done = from
-				break
-			}
+		closing := ticks[i+1+n]
+		if cellText.Replace(strings.TrimSpace(s[opening[1]:closing[0]])) != strings.TrimSpace(codes[0]) {
+			continue
 		}
+		b.WriteString(cellText.Replace(s[done:opening[0]]))
+		b.WriteString(cellCode.ReplaceAllString(s[opening[0]:closing[1]], `$1$1\|`))
+		done, i, codes = closing[1], i+1+n, codes[1:]
 	}
 	b.WriteString(cellText.Replace(s[done:]))
 	return b.String()
@@ -416,9 +421,6 @@ var (
 	// cellCode matches a pipe and the backslashes before it.
 	cellCode  = regexp.MustCompile(`(\\*)\|`)
 	backticks = regexp.MustCompile("`+")
-	// cellToken matches backticks that can start code, and what to pass over: a
-	// link's URL or an HTML tag, where they are only characters.
-	cellToken = regexp.MustCompile("`+|\\]\\([^\\s()]*\\)|<[A-Za-z/][^<>]*>")
 )
 
 // escapeLinkURL escapes the characters that end a link's URL: spaces, angle

@@ -261,6 +261,11 @@ func TestRender(t *testing.T) {
 			"| [a](https://a.b/`c) C:\\\\* `\\d` |\n| --- |",
 		},
 		{
+			"code in what is no link or tag in a cell",
+			&card.Card{Children: []card.Child{card.Table{Headers: []string{"<a=`C:\\d`>", "](`C:\\d`)", "<a b='`'> \\* `\\d`"}}}},
+			"| <a=`C:\\d`> | ](`C:\\d`) | <a b='`'> \\\\* `\\d` |\n| --- | --- | --- |",
+		},
+		{
 			"indented code at the start of styled text",
 			&card.Card{Children: []card.Child{
 				card.Text{Content: "\n    a\n\n    b\n", Style: card.Bold},
@@ -312,6 +317,7 @@ func TestRenderKeepsBlocksApart(t *testing.T) {
 		{"one bullet", card.Section{card.Text{Content: "- a"}, card.Text{Content: "after"}}, "list paragraph"},
 		{"quote", card.Section{card.Text{Content: "> a"}, card.Text{Content: "after"}}, "blockquote paragraph"},
 		{"table in text", card.Section{card.Text{Content: "| H |\n| --- |\n| r |"}, card.Text{Content: "after"}}, "table paragraph"},
+		{"indented code", card.Section{card.Text{Content: "Above"}, card.Text{Content: "    a", Style: card.Muted}, card.Text{Content: "Mid"}, card.Text{Content: "\ta"}}, "paragraph code paragraph code"},
 		{"numbered list after text", card.Section{card.Text{Content: "Steps"}, card.Text{Content: "2. b"}}, "paragraph list"},
 		{"rule in text", card.Section{card.Text{Content: "Above"}, card.Text{Content: "---"}, card.Text{Content: "after"}}, "paragraph rule paragraph"},
 		{"HTML in text", card.Section{card.Text{Content: "<details>"}, card.Text{Content: "after"}}, "html paragraph"},
@@ -425,6 +431,8 @@ func kind(n markdown.Node) string {
 		return "rule"
 	case *markdown.HTML:
 		return "html"
+	case *markdown.Code:
+		return "code"
 	}
 	return "other"
 }
