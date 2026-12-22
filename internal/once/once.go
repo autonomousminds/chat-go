@@ -45,7 +45,7 @@ func Record(ctx context.Context, s Store, key string, ttl time.Duration, retryin
 		}
 		// When the read fails nobody can tell whose the key is, as an earlier
 		// try may have written it.
-		written, readErr := s.Get(ctx, key)
+		written, readErr := look(ctx, s, key)
 		if readErr == nil && bytes.Equal(written, own) {
 			return true, nil
 		}
@@ -84,6 +84,14 @@ func confirm(ctx context.Context, s Store, key string, own json.RawMessage, err 
 	return false, cmp.Or(err, readErr)
 }
 
-// ConfirmTimeout is how long Record looks for what it wrote, once ctx is done or
-// it has no try left.
+// look reads key, for no longer than ConfirmTimeout: a read that hangs must not
+// take the time for the next try.
+func look(ctx context.Context, s Store, key string) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(ctx, ConfirmTimeout)
+	defer cancel()
+	return s.Get(ctx, key)
+}
+
+// ConfirmTimeout is how long Record looks for what it wrote after a try, and
+// again once ctx is done or it has no try left.
 const ConfirmTimeout = 5 * time.Second

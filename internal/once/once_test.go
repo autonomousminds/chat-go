@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,7 +19,7 @@ func TestRecordTriesAgain(t *testing.T) {
 	tests := []struct {
 		name   string
 		writes bool   // the store makes the writes that fail
-		calls  string // to the store, in turn: x fails
+		calls  string // to the store, in turn: x fails, h hangs
 		first  bool
 	}{
 		{"written, no answer", true, "x", true},
@@ -85,6 +86,18 @@ func TestRecordStopsWithItsContext(t *testing.T) {
 	}
 }
 
+// A read that hangs does not take the time for the next try.
+func TestRecordTriesAgainAfterAReadThatHangs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		s := &failingStore{Store: memory.New(), calls: "xh"}
+		if first, err := once.Record(ctx, s, "k", time.Hour, func(error) {}); !first || err != nil {
+			t.Errorf("Record = %v, %v; want true", first, err)
+		}
+	})
+}
+
 func TestRecordTellsTheFirst(t *testing.T) {
 	s := memory.New()
 	for i, want := range []bool{true, false} {
@@ -112,6 +125,11 @@ func (s *failingStore) SetIfNotExists(ctx context.Context, key string, value jso
 }
 
 func (s *failingStore) Get(ctx context.Context, key string) (json.RawMessage, error) {
+	if strings.HasPrefix(s.calls, "h") {
+		s.calls = s.calls[1:]
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if !s.fails() {
 		return s.Store.Get(ctx, key)
 	}
