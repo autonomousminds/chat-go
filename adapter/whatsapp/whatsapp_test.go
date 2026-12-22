@@ -18,6 +18,7 @@ import (
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -500,6 +501,20 @@ func TestMediaTypes(t *testing.T) {
 	}
 }
 
+func TestTextFilesAreUploadedAsPlainText(t *testing.T) {
+	b := newTestBot(t, Config{})
+	m := chat.PostableMessage{Files: []chat.FileUpload{
+		{Filename: "a.csv", MIMEType: "text/csv; charset=utf-8", Data: []byte("a,b")},
+		{Filename: "a.json", MIMEType: "application/json", Data: []byte("{}")},
+	}}
+	if _, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", m); err != nil {
+		t.Fatal(err)
+	}
+	if sends := b.api.callsTo("/v25.0/1234567890/messages"); len(sends) != 2 || sends[0].Body["document"].(map[string]any)["filename"] != "a.csv" {
+		t.Errorf("sends %+v", sends)
+	}
+}
+
 func TestContactOfAnotherSenderIsNotUsed(t *testing.T) {
 	first, second := textMessage("wamid.1", "a"), textMessage("wamid.2", "b")
 	second["from"] = "15557654321"
@@ -708,6 +723,10 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 				http.Error(w, "bad upload", http.StatusBadRequest)
 				return
 			}
+			if t := r.MultipartForm.File["file"][0].Header.Get("Content-Type"); t != "text/plain" && (strings.HasPrefix(t, "text/") || t == "application/json") {
+				http.Error(w, `{"error":{"message":"(#100) Param file must be a file with one of the following types","code":100}}`, http.StatusBadRequest)
+				return
+			}
 			f.calls = append(f.calls, call)
 			_, _ = io.WriteString(w, `{"id":"uploaded-1"}`)
 			return
@@ -722,6 +741,10 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 			_, _ = io.WriteString(w, `{"success":true}`)
 			return
 		}
+		if msg := messageProblem(call.Body); msg != "" {
+			http.Error(w, mustJSON(map[string]any{"error": map[string]any{"message": "(#131009) " + msg, "code": 131009}}), http.StatusBadRequest)
+			return
+		}
 		f.next++
 		if f.failFrom != 0 && f.next >= f.failFrom {
 			http.Error(w, `{"error":{"message":"refused","code":100}}`, http.StatusBadRequest)
@@ -734,6 +757,53 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// messageProblem returns why the Cloud API would refuse a message, or "".
+//
+// See https://developers.facebook.com/docs/whatsapp/cloud-api/reference/messages
+func messageProblem(body map[string]any) string {
+	field := func(path ...string) string {
+		var v any = body
+		for _, p := range path {
+			m, _ := v.(map[string]any)
+			v = m[p]
+		}
+		s, _ := v.(string)
+		return s
+	}
+	switch kind := field("type"); kind {
+	case "text":
+		if n := utf16.Len(field("text", "body")); n == 0 || n > 4096 {
+			return "text body length"
+		}
+	case "image", "video", "document", "audio":
+		if utf16.Len(field(kind, "caption")) > 1024 || kind == "audio" && field(kind, "caption") != "" {
+			return "caption"
+		}
+	case "interactive":
+		if n := utf16.Len(field("interactive", "body", "text")); n == 0 || n > 1024 {
+			return "interactive body length"
+		}
+		if utf16.Len(field("interactive", "header", "text")) > 60 {
+			return "header text length"
+		}
+		action, _ := body["interactive"].(map[string]any)["action"].(map[string]any)
+		buttons, _ := action["buttons"].([]any)
+		seen := map[string]bool{}
+		for _, b := range buttons {
+			reply := b.(map[string]any)["reply"].(map[string]any)
+			title, id := reply["title"].(string), reply["id"].(string)
+			if n := utf16.Len(title); n == 0 || n > 20 || seen["title "+title] || seen["id "+id] || utf16.Len(id) > 256 {
+				return "button " + title
+			}
+			seen["title "+title], seen["id "+id] = true, true
+		}
+		if len(buttons) > 3 {
+			return "too many buttons"
+		}
+	}
+	return ""
 }
 
 func (f *fakeGraph) callsTo(path string) []graphCall {

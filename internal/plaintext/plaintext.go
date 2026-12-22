@@ -1,7 +1,7 @@
 // Package plaintext reads and writes the plain text of platforms with no
 // markup, such as X and Twitch: incoming text becomes paragraphs with its
 // URLs as links, and a Markdown tree is flattened with its links written
-// out.
+// out, or written as Markdown that reads well as it is.
 package plaintext
 
 import (
@@ -28,6 +28,29 @@ func Parse(blocks ...string) *markdown.Root {
 // each as a paragraph.
 func ToMarkdown(blocks ...string) string {
 	return strings.TrimSpace(markdown.String(Parse(blocks...), markdown.StringifyOptions{}))
+}
+
+// Markdown writes a tree as Markdown for platforms that show it as it is,
+// such as SMS and Messenger: without the backslashes and angle brackets that
+// only a Markdown reader would hide, and with tables as monospace blocks.
+func Markdown(root *markdown.Root) string {
+	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{Handlers: shownMarkdown}))
+}
+
+var shownMarkdown = map[string]func(*markdown.Writer, markdown.Node) string{
+	"text":  func(_ *markdown.Writer, n markdown.Node) string { return n.(*markdown.Text).Value },
+	"break": func(*markdown.Writer, markdown.Node) string { return "\n" },
+	"link": func(w *markdown.Writer, n markdown.Node) string {
+		link := n.(*markdown.Link)
+		label := w.Inline(link.Children)
+		if label == link.URL || "mailto:"+label == link.URL {
+			return label
+		}
+		return "[" + label + "](" + link.URL + ")"
+	},
+	"table": func(w *markdown.Writer, n markdown.Node) string {
+		return w.Node(markdown.CodeBlock(markdown.TableASCII(n.(*markdown.Table)), ""))
+	},
 }
 
 // Renderer flattens a Markdown tree to plain text: formatting is dropped,

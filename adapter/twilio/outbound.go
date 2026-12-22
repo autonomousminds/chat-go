@@ -32,8 +32,9 @@ const (
 
 // PostMessage sends m. Text longer than MaxTextLength is sent as several
 // messages, split at paragraph breaks, line breaks or spaces where possible.
-// A card from a sender that can send RCS becomes a rich card, and text
-// otherwise.
+// A card from a sender that can send RCS becomes a rich card, after a
+// message with its text when that is too long to go with it. To WhatsApp, and
+// from other senders, a card is sent as text.
 //
 // Attachments are sent as media by their public URLs; Twilio cannot upload
 // files. They go with the text, up to ten in a message, except on WhatsApp,
@@ -59,14 +60,14 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	if err != nil {
 		return nil, err
 	}
-	if m.Card != nil && canSendRCS(t.Sender) {
-		if content := RenderRichCard(cardmap.Text(m.Card, a.replaceEmoji)); content != nil {
+	if m.Card != nil && canSendRCS(t.Sender) && !t.isWhatsApp() {
+		if content, intro := richCard(cardmap.Text(m.Card, a.replaceEmoji)); content != nil {
 			// Only finding the template falls back to text. Once sending
 			// starts, an error is returned: a failed response does not prove
 			// the message was not delivered, and resending could duplicate it.
 			sid, err := a.contentSID(ctx, content)
 			if err == nil {
-				return a.sendRichCard(ctx, t, content, sid, m.Attachments)
+				return a.sendRichCard(ctx, t, content, sid, intro, m.Attachments)
 			}
 			if host, hostErr := a.hostOf(); hostErr == nil {
 				host.Logger().WarnContext(ctx, "twilio: RCS template unavailable, sending the card as text", "error", err)
@@ -124,15 +125,13 @@ func (a *Adapter) sendContent(ctx context.Context, t ThreadID, contentSID, varia
 	return a.send(ctx, t, form)
 }
 
-// sendRichCard sends the template sid, made from content, after any media:
-// a message with a template cannot carry other media.
-func (a *Adapter) sendRichCard(ctx context.Context, t ThreadID, content *Content, sid string, atts []chat.Attachment) (*chat.SentMessage, error) {
-	var media *chat.SentMessage
-	if len(atts) > 0 {
-		var err error
-		if media, err = a.sendAll(ctx, t, a.messageForms(t, "", atts)); err != nil {
-			return media, err
-		}
+// sendRichCard sends the template sid, made from content, after intro and
+// any media: a message with a template can carry neither.
+func (a *Adapter) sendRichCard(ctx context.Context, t ThreadID, content *Content, sid, intro string, atts []chat.Attachment) (*chat.SentMessage, error) {
+	before := a.messageForms(t, intro, atts)
+	first, err := a.sendAll(ctx, t, before)
+	if err != nil {
+		return first, err
 	}
 	sent, err := a.sendContent(ctx, t, sid, "")
 	var apiErr *APIError
@@ -145,7 +144,10 @@ func (a *Adapter) sendRichCard(ctx context.Context, t ThreadID, content *Content
 		}
 	}
 	if err != nil {
-		return media, err
+		if first != nil {
+			first.Delivered = deliveredMarkdown(t, before)
+		}
+		return first, err
 	}
 	return sent, nil
 }
@@ -388,7 +390,11 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	if err != nil {
 		return nil, err
 	}
-	all := slices.Concat(outbound, inbound)
+	// Twilio lists the newest first and gives times in whole seconds, so each
+	// list is turned around to keep the parts of a long reply in order.
+	slices.Reverse(inbound)
+	slices.Reverse(outbound)
+	all := slices.Concat(inbound, outbound)
 	slices.SortStableFunc(all, func(x, y Message) int { return x.sent().Compare(y.sent()) })
 	all = all[max(0, len(all)-limit):]
 
@@ -476,19 +482,23 @@ func isMessageSID(id string) bool {
 	return strings.HasPrefix(id, "SM") || strings.HasPrefix(id, "MM")
 }
 
-// isImage reports whether an attachment is known to be an image, by its
-// type or else the extension of its URL.
+// isImage reports whether WhatsApp shows an attachment as an image, by its
+// MIME type or else the extension of its URL. It takes only JPEG and PNG: a
+// WebP becomes a sticker, which has no caption.
 func isImage(att chat.Attachment) bool {
-	if att.Type != "" || att.MIMEType != "" {
-		return att.Type == chat.AttachmentImage || strings.HasPrefix(att.MIMEType, "image/")
+	if att.MIMEType != "" {
+		t, _, _ := strings.Cut(strings.ToLower(att.MIMEType), ";")
+		return t == "image/jpeg" || t == "image/png"
 	}
-	u, err := url.Parse(att.URL)
-	if err != nil {
+	ext := ""
+	if u, err := url.Parse(att.URL); err == nil {
+		ext = strings.ToLower(path.Ext(u.Path))
+	}
+	switch ext {
+	case ".jpg", ".jpeg", ".png":
+		return att.Type == "" || att.Type == chat.AttachmentImage
+	case ".webp", ".gif":
 		return false
 	}
-	switch strings.ToLower(path.Ext(u.Path)) {
-	case ".jpg", ".jpeg", ".png":
-		return true
-	}
-	return false
+	return att.Type == chat.AttachmentImage
 }

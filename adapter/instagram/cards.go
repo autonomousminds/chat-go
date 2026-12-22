@@ -74,7 +74,8 @@ type TemplateButton struct {
 // most 13, they become quick replies under the card's text and the URLs of
 // its link buttons. Otherwise its first three buttons and link buttons go on a
 // template: a generic template when the card has a title or image, else a
-// button template. A card with no buttons becomes text.
+// button template. A card with no buttons becomes text. A link button that is
+// not to a web page is not a button but text, since Instagram refuses it.
 //
 // Titles and texts of templates are cut to Instagram's limits; PostMessage
 // sends the card's text first when that would lose some.
@@ -89,12 +90,7 @@ func CardToMessage(c *card.Card) CardMessage {
 		}
 	}
 	if n := len(replies); n > 0 && n <= maxQuickReplies && (n == len(actions) || n > fit) {
-		for _, a := range actions {
-			if l, ok := a.(card.LinkButton); ok {
-				text = joinNonEmpty([]string{text, markdown.LinkText(plain(l.Label), l.URL)})
-			}
-		}
-		return CardMessage{Text: cmp.Or(text, emptyCardText), QuickReplies: replies}
+		return CardMessage{Text: cmp.Or(withLinks(text, actions), emptyCardText), QuickReplies: replies}
 	}
 	switch {
 	case len(buttons) == 0:
@@ -119,7 +115,17 @@ func CardToMessage(c *card.Card) CardMessage {
 			Buttons:      buttons,
 		}}
 	}
-	return CardMessage{Text: text}
+	return CardMessage{Text: withLinks(text, actions)}
+}
+
+// withLinks adds the link buttons of actions to text, a line each.
+func withLinks(text string, actions card.Actions) string {
+	for _, a := range actions {
+		if l, ok := a.(card.LinkButton); ok {
+			text = joinNonEmpty([]string{text, markdown.LinkText(plain(l.Label), l.URL)})
+		}
+	}
+	return text
 }
 
 // emptyCardText is the text of a card with buttons and no text: Instagram
@@ -219,6 +225,9 @@ func templateButtons(actions card.Actions) []TemplateButton {
 			}
 			buttons = append(buttons, TemplateButton{Type: "postback", Title: utf16.Truncate(b.Label, maxButtonTitle), Payload: callback.Encode(b.ID, b.Value)})
 		case card.LinkButton:
+			if !meta.IsWebURL(b.URL) {
+				continue // Instagram refuses it; it goes into the text
+			}
 			buttons = append(buttons, TemplateButton{Type: "web_url", Title: utf16.Truncate(b.Label, maxButtonTitle), URL: b.URL})
 		}
 		if len(buttons) == maxTemplateButtons {

@@ -286,7 +286,7 @@ func (a *Adapter) resolveAttachment(ctx context.Context, att chat.Attachment) (m
 	}
 	mimeType := att.MIMEType
 	if mimeType == "" {
-		mimeType = mimeTypeOf(name)
+		mimeType = inferMIMEType(name, data)
 	}
 	id, err := a.upload(ctx, kind, name, mimeType, data)
 	return media{kind: kind, attachmentID: id}, err
@@ -295,7 +295,7 @@ func (a *Adapter) resolveAttachment(ctx context.Context, att chat.Attachment) (m
 // uploadFile uploads a file to send, its kind taken from its MIME type.
 func (a *Adapter) uploadFile(ctx context.Context, filename, mimeType string, data []byte) (media, error) {
 	if mimeType == "" {
-		mimeType = mimeTypeOf(filename)
+		mimeType = inferMIMEType(filename, data)
 	}
 	kind := kindOfMIMEType(mimeType)
 	id, err := a.upload(ctx, kind, filename, mimeType, data)
@@ -336,7 +336,7 @@ func (a *Adapter) upload(ctx context.Context, kind, filename, mimeType string, d
 	var res struct {
 		AttachmentID string `json:"attachment_id"`
 	}
-	if err := a.graph.Do(ctx, "upload attachment", http.MethodPost, "/"+a.cfg.AccountID+"/message_attachments", &body, w.FormDataContentType(), &res); err != nil {
+	if err := a.graph.Upload(ctx, "upload attachment", "/"+a.cfg.AccountID+"/message_attachments", w.FormDataContentType(), body.Bytes(), &res); err != nil {
 		return "", err
 	}
 	if res.AttachmentID == "" {
@@ -396,6 +396,16 @@ var mimeTypes = map[string]string{
 	".m4a": "audio/mp4", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".mp4": "video/mp4",
 	".ogg": "audio/ogg", ".pdf": "application/pdf", ".png": "image/png", ".wav": "audio/wav",
 	".webm": "video/webm",
+}
+
+// inferMIMEType returns the type of the file's extension, or else what its
+// first bytes show.
+func inferMIMEType(filename string, data []byte) string {
+	if t, ok := mimeTypes[strings.ToLower(path.Ext(filename))]; ok {
+		return t
+	}
+	t, _, _ := strings.Cut(http.DetectContentType(data), ";")
+	return t
 }
 
 func mimeTypeOf(filename string) string {

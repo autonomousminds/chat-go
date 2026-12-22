@@ -127,3 +127,19 @@ func TestRenderCardConvertsEmojiBeforeCutting(t *testing.T) {
 		t.Errorf("title = %q", got)
 	}
 }
+
+func TestCutButtonTitlesStayDifferent(t *testing.T) {
+	in, _ := RenderCard(&card.Card{Title: "Export", Children: []card.Child{card.Actions{
+		card.Button{ID: "pdf", Label: "Download the full report as PDF"},
+		card.Button{ID: "csv", Label: "Download the full report as CSV"},
+		card.Button{ID: "xls", Label: "Download the full report as Excel"},
+	}}}, CardOptions{})
+	var got []string
+	for _, b := range in.Action.Buttons {
+		got = append(got, b.Reply.Title)
+	}
+	// WhatsApp refuses a message with two buttons of the same title.
+	if want := "Download the full r…|Download the full… 2|Download the full… 3"; strings.Join(got, "|") != want {
+		t.Errorf("titles %q, want %q", strings.Join(got, "|"), want)
+	}
+}
