@@ -533,6 +533,8 @@ func TestSMSHasNoBackslashes(t *testing.T) {
 func TestSMSShowsNoMarkup(t *testing.T) {
 	for md, want := range map[string]string{
 		"see https://x.dev/a_b?c=1&d=2 now":       "see https://x.dev/a_b?c=1&d=2 now",
+		"[a](<https://x.dev/a b)c>)":              "[a](https://x.dev/a%20b%29c)",
+		"[a](https://x.dev/Go_(game))":            "[a](https://x.dev/Go_(game))",
 		"mail <a@x.dev>":                          "mail a@x.dev",
 		"one  \ntwo\\\nthree":                     "one\ntwo\nthree",
 		"[**the** docs](https://x.dev \"title\")": "[**the** docs](https://x.dev)",
@@ -853,6 +855,7 @@ func TestRichCardsFitTwilioLimits(t *testing.T) {
 		many = append(many, card.Button{ID: strconv.Itoa(i), Label: "A label of 25 characters!"})
 	}
 	link := card.LinkButton{Label: "Docs", URL: "https://x.dev"}
+	signed := card.LinkButton{Label: "File", URL: "https://x.dev/" + strings.Repeat("s", 1100)}
 	tests := []struct {
 		name  string
 		card  *card.Card
@@ -862,6 +865,7 @@ func TestRichCardsFitTwilioLimits(t *testing.T) {
 		{"long quick reply", &card.Card{Children: []card.Child{card.Text{Content: long[:1100]}, many[:2]}}, long[:1100]},
 		{"long card", &card.Card{Title: "T", Children: []card.Child{card.Text{Content: long[:1605]}, many[:2]}}, long[:1605]},
 		{"long call to action", &card.Card{Title: "T", Children: []card.Child{card.Text{Content: long[:1100]}, card.Actions{link}}}, long[:1100]},
+		{"long third link", &card.Card{Children: []card.Child{card.Actions{link, link, signed}}}, "File: " + signed.URL},
 		{"long fallback", &card.Card{Title: "T", Children: []card.Child{card.Text{Content: long[:1590]}, card.Actions{many[0], link}}}, long[:1590]},
 	}
 	for _, tt := range tests {
@@ -879,6 +883,19 @@ func TestRichCardsFitTwilioLimits(t *testing.T) {
 				t.Errorf("sent %d messages, the text %q, want %q before the rich card", len(sends), got, tt.intro)
 			}
 		})
+	}
+}
+
+func TestCardWithTooLongButtonsIsText(t *testing.T) {
+	b := newTestBot(t, Config{})
+	long := card.LinkButton{Label: "File", URL: "https://x.dev/" + strings.Repeat("s", 900)}
+	c := &card.Card{Children: []card.Child{card.Actions{long, long}}}
+	if _, err := b.adapter.PostMessage(t.Context(), "twilio:MG1:%2B15550000002", chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	sends := b.api.sends()
+	if len(sends) != 2 || sends[0].Get("ContentSid")+sends[1].Get("ContentSid") != "" {
+		t.Errorf("sent %v, want both links as text", sends)
 	}
 }
 

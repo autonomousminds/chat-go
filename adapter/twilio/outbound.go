@@ -391,7 +391,9 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 		return nil, err
 	}
 	// Twilio lists the newest first and gives times in whole seconds, so each
-	// list is turned around to keep the parts of a long reply in order.
+	// list is turned around to keep the parts of a long reply in order. Which
+	// of a received and a sent message of the same second came first is
+	// unknown; the received one goes first, as the question before its answer.
 	slices.Reverse(inbound)
 	slices.Reverse(outbound)
 	all := slices.Concat(inbound, outbound)

@@ -195,6 +195,8 @@ Twilio, not yet ported or different on purpose:
 - Quick replies are cut to 20 characters and 10 buttons, Twilio's documented
   limits, and a text too long for a template is sent before it.
 - Fetched messages of the same second keep the order they were sent in.
+  Twilio does not tell which of a received and a sent one came first, so the
+  received one goes first.
 - Each WhatsApp message holds one media file, and text goes with it only
   when it is a JPEG or PNG, since WhatsApp drops the text of other media.
 - Rich cards keep their title, attachments, images, tables, links and every

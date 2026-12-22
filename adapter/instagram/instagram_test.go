@@ -359,6 +359,33 @@ func TestFilesWithoutAnExtensionAreRecognised(t *testing.T) {
 	}
 }
 
+func TestFetchedAttachmentsAreRecognised(t *testing.T) {
+	png := "\x89PNG\r\n\x1a\n"
+	for _, tt := range []struct {
+		name           string
+		att            chat.Attachment
+		data           string
+		kind, mimeType string
+	}{
+		{"nothing known", chat.Attachment{Name: "chart"}, png, "image", "image/png"},
+		{"unnamed image", chat.Attachment{Type: chat.AttachmentImage}, png, "image", "image/png"},
+		{"unnamed video of an unknown format", chat.Attachment{Type: chat.AttachmentVideo}, "??\x00", "video", "video/mp4"},
+		{"type of the URL", chat.Attachment{URL: "https://x.dev/a.mov?s=1"}, "??\x00", "video", "video/quicktime"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{UserName: "bot"})
+			tt.att.Fetch = func(context.Context) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(tt.data)), nil }
+			if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{Attachments: []chat.Attachment{tt.att}}); err != nil {
+				t.Fatal(err)
+			}
+			u := b.api.callsTo("/v26.0/ACCT/message_attachments")[0]
+			if u.FileType != tt.mimeType || !strings.Contains(u.Form["message"], `"type":"`+tt.kind+`"`) {
+				t.Errorf("uploaded as %s %s", u.FileType, u.Form["message"])
+			}
+		})
+	}
+}
+
 func TestNumericMediaID(t *testing.T) {
 	b := newTestBot(t, Config{UserName: "bot"})
 	var got *chat.Message

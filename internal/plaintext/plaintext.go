@@ -46,11 +46,33 @@ var shownMarkdown = map[string]func(*markdown.Writer, markdown.Node) string{
 		if label == link.URL || "mailto:"+label == link.URL {
 			return label
 		}
-		return "[" + label + "](" + link.URL + ")"
+		return "[" + label + "](" + shownURL(link.URL) + ")"
 	},
 	"table": func(w *markdown.Writer, n markdown.Node) string {
 		return w.Node(markdown.CodeBlock(markdown.TableASCII(n.(*markdown.Table)), ""))
 	},
+}
+
+// shownURL encodes the characters of u that would end the link written with
+// it: white space, and parentheses unless each has its partner.
+func shownURL(u string) string {
+	u = strings.NewReplacer(" ", "%20", "\t", "%09", "\n", "%0A", "\r", "%0D").Replace(u)
+	depth := 0
+	for _, r := range u {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+		if depth < 0 {
+			break
+		}
+	}
+	if depth != 0 {
+		u = strings.NewReplacer("(", "%28", ")", "%29").Replace(u)
+	}
+	return u
 }
 
 // Renderer flattens a Markdown tree to plain text: formatting is dropped,

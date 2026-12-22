@@ -281,13 +281,25 @@ func (a *Adapter) resolveAttachment(ctx context.Context, att chat.Attachment) (m
 	if err != nil {
 		return media{}, fmt.Errorf("instagram: fetching attachment %q: %w", att.Name, err)
 	}
+	mimeType := att.MIMEType
+	if mimeType == "" {
+		name := att.Name
+		if u, err := url.Parse(att.URL); name == "" && err == nil {
+			name = u.Path
+		}
+		mimeType = inferMIMEType(name, data)
+		if att.Type == "" {
+			kind = kindOfMIMEType(mimeType)
+		} else if kind != "file" && kindOfMIMEType(mimeType) != kind {
+			mimeType = mimeTypes["."+extension(kind)] // the bytes say less than att.Type
+		}
+	}
 	name := att.Name
 	if name == "" {
 		name = "attachment." + extension(kind)
-	}
-	mimeType := att.MIMEType
-	if mimeType == "" {
-		mimeType = inferMIMEType(name, data)
+		if _, sub, _ := strings.Cut(mimeType, "/"); mimeTypes["."+sub] == mimeType {
+			name = "attachment." + sub
+		}
 	}
 	id, err := a.upload(ctx, kind, name, mimeType, data)
 	return media{kind: kind, attachmentID: id}, err
