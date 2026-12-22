@@ -13,17 +13,19 @@ import (
 	"github.com/autonomousminds/chat-go/internal/pause"
 )
 
-func (c *Chat) processMessage(ctx context.Context, a Adapter, threadID string, m *Message, dedupe bool) error {
-	var d delivery
-	attrs := append(platformAttrs(a), slog.String(AttrEvent, "message"), slog.String(AttrConcurrency, string(c.strategy(a))))
-	return c.trace(ctx, "chat.processMessage", attrs,
-		func(ctx context.Context) error { return c.route(ctx, a, threadID, m, dedupe, &d) },
-		func(err error) []slog.Attr {
+// messageSpan is the span of handling one incoming message, of which d
+// tells what became.
+func (c *Chat) messageSpan(a Adapter, d *delivery) spanOf {
+	return spanOf{
+		name:  "chat.processMessage",
+		attrs: append(platformAttrs(a), slog.String(AttrEvent, "message"), slog.String(AttrConcurrency, string(c.strategy(a)))),
+		describe: func(err error) []slog.Attr {
 			if d.dropped || errors.Is(err, ErrLocked) {
 				return []slog.Attr{slog.String(AttrOutcome, "dropped")}
 			}
 			return nil
-		})
+		},
+	}
 }
 
 // delivery is what became of one incoming message.
@@ -32,16 +34,9 @@ type delivery struct {
 	dropped bool
 }
 
-// route handles one incoming message synchronously.
-func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message, dedupe bool, d *delivery) error {
-	if m.Author.IsMe {
-		return nil
-	}
-	if dedupe && m.ID != "" { // without an ID nothing tells it from the next
-		if seen, err := c.seen(ctx, a, threadID, m); err != nil || seen {
-			return err
-		}
-	}
+// route handles one incoming message, which is not the bot's own and not a
+// duplicate, synchronously.
+func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message, d *delivery) error {
 	traits := c.traits(a)
 	if traits.PersistThreadHistory {
 		if err := c.recordHistory(ctx, a, threadID, m); err != nil {
@@ -62,24 +57,23 @@ func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message
 	}
 }
 
-// eventSeen records the delivery of an event other than a message and
-// reports whether it had been delivered before. An event without an ID is
-// always new.
-func (c *Chat) eventSeen(ctx context.Context, a Adapter, kind, deliveryID string) (bool, error) {
+// isNewEvent records the delivery of an event other than a message and
+// reports whether it is the first. An event without an ID is always new.
+func (c *Chat) isNewEvent(ctx context.Context, a Adapter, kind, deliveryID string) (bool, error) {
 	if deliveryID == "" {
-		return false, nil
+		return true, nil
 	}
 	first, err := c.state.SetIfNotExists(ctx, "dedupe:"+adapterName(a)+":"+kind+":"+deliveryID, json.RawMessage("true"), c.cfg.DedupeTTL)
 	if err != nil {
 		return false, fmt.Errorf("chat: deduplicating %s %s: %w", kind, deliveryID, err)
 	}
-	return !first, nil
+	return first, nil
 }
 
-// seen records m as delivered and reports whether it had been already. On
-// some platforms (Slack, Teams) an ID is unique in its channel only; the
-// thread does not count, as two events of one message may name it differently.
-func (c *Chat) seen(ctx context.Context, a Adapter, threadID string, m *Message) (bool, error) {
+// isNewMessage records m as delivered and reports whether this is the first
+// time. On some platforms (Slack, Teams) an ID is unique in its channel only;
+// the thread does not count, as two events of one message may name it differently.
+func (c *Chat) isNewMessage(ctx context.Context, a Adapter, threadID string, m *Message) (bool, error) {
 	channelID, err := a.ChannelID(threadID)
 	if err != nil {
 		return false, err
@@ -101,7 +95,7 @@ func (c *Chat) seen(ctx context.Context, a Adapter, threadID string, m *Message)
 	if !first {
 		c.log.DebugContext(ctx, "chat: skipping duplicate message", "adapter", a.Name(), "message", m.ID)
 	}
-	return !first, nil
+	return first, nil
 }
 
 func (c *Chat) lockKey(ctx context.Context, a Adapter, threadID string, traits Traits) (string, error) {

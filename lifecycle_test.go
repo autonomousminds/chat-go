@@ -399,6 +399,52 @@ func TestMessagesWithoutAnIDAreNotDuplicates(t *testing.T) {
 	}
 }
 
+// The adapter must learn that an event was not taken, to have it sent again.
+func TestEventsThatCannotBeRecordedAreRefused(t *testing.T) {
+	ctx := t.Context()
+	a := chattest.New("test")
+	errs := &errorLog{}
+	state := &outageStore{StateStore: memory.New()}
+	bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: errs.add})
+	var handled atomic.Int32
+	bot.OnMessage(nil, func(context.Context, *chat.Thread, *chat.Message) error { handled.Add(1); return nil })
+	bot.OnReaction("", func(context.Context, *chat.ReactionEvent) error { handled.Add(1); return nil })
+	bot.OnAction("", func(context.Context, *chat.ActionEvent) error { handled.Add(1); return nil })
+	bot.OnSlashCommand("", func(context.Context, *chat.SlashCommandEvent) error { handled.Add(1); return nil })
+	host := a.Host()
+	deliver := func() []error {
+		return []error{
+			host.ProcessMessage(ctx, a, "test:C1:T1", &chat.Message{ID: "1", ThreadID: "test:C1:T1", Text: "hi"}),
+			host.ProcessReaction(ctx, chat.ReactionEvent{Adapter: a, ThreadID: "test:C1:T1", DeliveryID: "1"}),
+			host.ProcessAction(ctx, chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", DeliveryID: "1"}),
+			host.ProcessSlashCommand(ctx, chat.SlashCommandEvent{Adapter: a, ChannelID: "test:C1", DeliveryID: "1"}),
+		}
+	}
+
+	state.down.Store(true)
+	for i, err := range deliver() {
+		if !errors.Is(err, errStoreDown) {
+			t.Errorf("event %d during the outage: %v", i, err)
+		}
+	}
+	state.down.Store(false)
+	if err := errors.Join(deliver()...); err != nil {
+		t.Errorf("after the outage: %v", err)
+	}
+	shutdown(t, bot)
+	if n := handled.Load(); n != 4 {
+		t.Errorf("%d events handled, want each of the 4 once", n)
+	}
+	for i, err := range deliver() {
+		if !errors.Is(err, chat.ErrShutdown) {
+			t.Errorf("event %d after Shutdown: %v", i, err)
+		}
+	}
+	if n := len(errs.all()); n != 8 {
+		t.Errorf("OnError got %d errors, want all 8", n)
+	}
+}
+
 func TestMessageKeepsDecisionsOverJSON(t *testing.T) {
 	roundTrip := func(t *testing.T, m chat.Message) chat.Message {
 		t.Helper()
@@ -566,4 +612,19 @@ func (s *panickyState) Get(ctx context.Context, key string) (json.RawMessage, er
 		panic("Get")
 	}
 	return s.StateStore.Get(ctx, key)
+}
+
+var errStoreDown = errors.New("store down")
+
+// outageStore is a store that can go down for writes.
+type outageStore struct {
+	chat.StateStore
+	down atomic.Bool
+}
+
+func (s *outageStore) SetIfNotExists(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) (bool, error) {
+	if s.down.Load() {
+		return false, errStoreDown
+	}
+	return s.StateStore.SetIfNotExists(ctx, key, value, ttl)
 }

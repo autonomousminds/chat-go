@@ -18,19 +18,26 @@ import (
 //
 // The Process methods return quickly: handlers run in the background, so the
 // adapter can acknowledge the webhook within the platform's deadline.
+//
+// Those that return an error first record the event in the state store, which
+// is how the Chat tells a redelivery. An error means that the Chat did not take
+// the event, because the store failed or Shutdown was called. The adapter then
+// has the platform send the event again: it answers the webhook with 503
+// Service Unavailable, or does not confirm the event. The error has gone to
+// Config.OnError already. What handlers return goes there only.
 type Host interface {
 	// ProcessMessage delivers a new message. The Chat owns m from then on:
 	// the adapter must not read or change it.
-	ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message)
+	ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message) error
 	// ProcessMessageUpdated delivers an edited message. previous is nil when
 	// the platform does not send the old version.
 	ProcessMessageUpdated(ctx context.Context, a Adapter, threadID string, m, previous *Message)
 	// ProcessMessageDeleted delivers a deletion.
 	ProcessMessageDeleted(ctx context.Context, e MessageDeletedEvent)
 	// ProcessReaction delivers a reaction added or removed.
-	ProcessReaction(ctx context.Context, e ReactionEvent)
+	ProcessReaction(ctx context.Context, e ReactionEvent) error
 	// ProcessAction delivers a button press or select change.
-	ProcessAction(ctx context.Context, e ActionEvent)
+	ProcessAction(ctx context.Context, e ActionEvent) error
 	// AbortTurn cancels the handler running in a thread, as Chat.AbortTurn
 	// does, for platforms where the user can stop a reply.
 	AbortTurn(ctx context.Context, threadID string) error
@@ -42,7 +49,7 @@ type Host interface {
 	HandleMessage(ctx context.Context, a Adapter, threadID string, m *Message) error
 	HandleAction(ctx context.Context, e ActionEvent) error
 	// ProcessSlashCommand delivers a slash command.
-	ProcessSlashCommand(ctx context.Context, e SlashCommandEvent)
+	ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) error
 	// ProcessModalSubmit delivers a modal submission and waits for the
 	// handlers' response, which the adapter returns to the platform.
 	ProcessModalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalResponse, error)
@@ -79,12 +86,22 @@ type Host interface {
 // which are for adapters, are not part of Chat.
 type host struct{ *Chat }
 
-// ProcessMessage implements Host. It deduplicates the message, applies the
-// concurrency strategy and runs the matching handlers in the background.
-func (h host) ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message) {
-	h.background(ctx, func(ctx context.Context) error {
-		return h.processMessage(ctx, a, threadID, m, true)
-	})
+// ProcessMessage implements Host. It deduplicates the message, then applies
+// the concurrency strategy and runs the matching handlers in the background.
+func (h host) ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message) error {
+	var d delivery
+	return h.accept(ctx, h.messageSpan(a, &d),
+		func(ctx context.Context) (bool, error) {
+			if m.Author.IsMe {
+				return false, nil
+			}
+			if m.ID == "" { // nothing tells it from the next
+				return true, nil
+			}
+			return h.isNewMessage(ctx, a, threadID, m)
+		},
+		func(ctx context.Context) error { return h.route(ctx, a, threadID, m, &d) },
+	)
 }
 
 // HandleMessage implements Host. Unlike ProcessMessage it runs the handlers
@@ -92,8 +109,15 @@ func (h host) ProcessMessage(ctx context.Context, a Adapter, threadID string, m 
 // not deduplicate: a request-response platform never redelivers, so a
 // message sent again is the user asking again.
 func (h host) HandleMessage(ctx context.Context, a Adapter, threadID string, m *Message) error {
+	var d delivery
+	span := h.messageSpan(a, &d)
 	return h.foreground(ctx, func(ctx context.Context) error {
-		return h.processMessage(ctx, a, threadID, m, false)
+		return h.trace(ctx, span.name, span.attrs, func(ctx context.Context) error {
+			if m.Author.IsMe {
+				return nil
+			}
+			return h.route(ctx, a, threadID, m, &d)
+		}, span.describe)
 	})
 }
 
@@ -127,14 +151,12 @@ func (h host) ProcessMessageDeleted(ctx context.Context, e MessageDeletedEvent) 
 }
 
 // ProcessReaction implements Host.
-func (h host) ProcessReaction(ctx context.Context, e ReactionEvent) {
+func (h host) ProcessReaction(ctx context.Context, e ReactionEvent) error {
 	if e.User.IsMe {
-		return
+		return nil
 	}
-	h.background(ctx, h.traceEvent("chat.processReaction", "reaction", e.Adapter, func(ctx context.Context) error {
-		if seen, err := h.eventSeen(ctx, e.Adapter, "reaction", e.DeliveryID); err != nil || seen {
-			return err
-		}
+	isNew := func(ctx context.Context) (bool, error) { return h.isNewEvent(ctx, e.Adapter, "reaction", e.DeliveryID) }
+	return h.accept(ctx, eventSpan("chat.processReaction", "reaction", e.Adapter), isNew, func(ctx context.Context) error {
 		e.Thread = h.newThread(ctx, e.Adapter, e.ThreadID, e.Message)
 		hs := matching(h.Chat, &h.handlers.reaction, func(key string) bool {
 			return Emoji(key) == e.Emoji || key == e.RawEmoji
@@ -145,20 +167,18 @@ func (h host) ProcessReaction(ctx context.Context, e ReactionEvent) {
 			}
 		}
 		return nil
-	}))
+	})
 }
 
 // ProcessAction implements Host.
-func (h host) ProcessAction(ctx context.Context, e ActionEvent) {
+func (h host) ProcessAction(ctx context.Context, e ActionEvent) error {
 	if e.User.IsMe {
-		return
+		return nil
 	}
-	h.background(ctx, h.traceEvent("chat.processAction", "action", e.Adapter, func(ctx context.Context) error {
-		if seen, err := h.eventSeen(ctx, e.Adapter, "action", e.DeliveryID); err != nil || seen {
-			return err
-		}
+	isNew := func(ctx context.Context) (bool, error) { return h.isNewEvent(ctx, e.Adapter, "action", e.DeliveryID) }
+	return h.accept(ctx, eventSpan("chat.processAction", "action", e.Adapter), isNew, func(ctx context.Context) error {
 		return h.processAction(ctx, e)
-	}))
+	})
 }
 
 // HandleAction implements Host. Like HandleMessage, it runs the handlers
@@ -210,14 +230,12 @@ func (e *ActionEvent) OpenModal(m *card.Modal) (viewID string, err error) {
 }
 
 // ProcessSlashCommand implements Host.
-func (h host) ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) {
+func (h host) ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) error {
 	if e.User.IsMe {
-		return
+		return nil
 	}
-	h.background(ctx, h.traceEvent("chat.processSlashCommand", "slash_command", e.Adapter, func(ctx context.Context) error {
-		if seen, err := h.eventSeen(ctx, e.Adapter, "command", e.DeliveryID); err != nil || seen {
-			return err
-		}
+	isNew := func(ctx context.Context) (bool, error) { return h.isNewEvent(ctx, e.Adapter, "command", e.DeliveryID) }
+	return h.accept(ctx, eventSpan("chat.processSlashCommand", "slash_command", e.Adapter), isNew, func(ctx context.Context) error {
 		e.Channel = h.newChannel(e.Adapter, e.ChannelID)
 		e.openModal = func(modal *card.Modal) (string, error) {
 			return h.openModal(ctx, e.Adapter, e.TriggerID, modal, nil, "", e.Channel)
@@ -235,7 +253,7 @@ func (h host) ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) {
 			}
 		}
 		return nil
-	}))
+	})
 }
 
 // OpenModal opens a modal in response to the command.

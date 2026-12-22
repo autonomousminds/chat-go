@@ -64,6 +64,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	var key string
 	if id.UpdateID != nil {
 		if a.webhookScope() == "" {
 			if err := a.ensureIdentity(ctx); err != nil {
@@ -72,7 +73,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		key := "telegram:webhook-update:" + a.webhookScope() + ":" + strconv.FormatInt(*id.UpdateID, 10)
+		key = "telegram:webhook-update:" + a.webhookScope() + ":" + strconv.FormatInt(*id.UpdateID, 10)
 		claimed, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), updateTTL)
 		if err != nil {
 			host.Logger().Warn("telegram: could not record webhook update", "update_id", *id.UpdateID, "error", err)
@@ -84,6 +85,15 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	a.dispatch(ctx, host, &u)
+	if err := a.dispatch(ctx, host, &u); err != nil {
+		if key != "" {
+			// Else Telegram's next delivery would be taken for a duplicate.
+			if err := host.State().Delete(ctx, key); err != nil {
+				host.Logger().WarnContext(ctx, "telegram: could not forget a webhook update", "update_id", *id.UpdateID, "error", err)
+			}
+		}
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }

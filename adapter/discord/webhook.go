@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -53,7 +54,11 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := a.handleForwarded(ctx, host, &ev); err != nil {
 			host.Logger().ErrorContext(ctx, "discord: handling a forwarded Gateway event", "type", ev.Type, "error", err)
-			http.Error(w, "invalid event", http.StatusBadRequest)
+			if errors.Is(err, errMalformedEvent) {
+				http.Error(w, "invalid event", http.StatusBadRequest)
+			} else {
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			}
 			return
 		}
 		writeJSON(w, map[string]bool{"ok": true})
@@ -74,7 +79,11 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case InteractionPing:
 		writeJSON(w, map[string]int{"type": responsePong})
 	case InteractionMessageComponent:
-		a.handleComponent(ctx, host, &in)
+		if err := a.handleComponent(ctx, host, &in); err != nil {
+			// Discord tells the user that the interaction failed.
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		writeJSON(w, map[string]int{"type": responseDeferredUpdateMessage})
 	case InteractionApplicationCommand:
 		ev, reply, ok := a.commandEvent(ctx, host, &in)
@@ -86,7 +95,8 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// deferred response would find no response to fill in.
 		writeJSON(w, deferredResponse(reply.flags))
 		_ = http.NewResponseController(w).Flush() // best effort: not every writer flushes
-		host.ProcessSlashCommand(context.WithValue(ctx, commandKey{}, reply), ev)
+		// Too late to tell Discord of a failure, which went to Config.OnError.
+		_ = host.ProcessSlashCommand(context.WithValue(ctx, commandKey{}, reply), ev)
 	default:
 		http.Error(w, "unknown interaction type", http.StatusBadRequest)
 	}
@@ -117,16 +127,16 @@ func (a *Adapter) verify(r *http.Request, body []byte) error {
 // handleComponent delivers a button press or select change as an action.
 // The interaction is acknowledged by the caller with a deferred update, so
 // handlers may edit the message or post.
-func (a *Adapter) handleComponent(ctx context.Context, host chat.Host, in *Interaction) {
+func (a *Adapter) handleComponent(ctx context.Context, host chat.Host, in *Interaction) error {
 	var data ComponentData
 	if err := json.Unmarshal(in.Data, &data); err != nil || data.CustomID == "" {
 		host.Logger().WarnContext(ctx, "discord: component interaction without a custom_id")
-		return
+		return nil //nolint:nilerr // sent again, it would be the same
 	}
 	user := in.user()
 	if user == nil || in.ChannelID == "" || in.Message == nil || in.Message.ID == "" {
 		host.Logger().WarnContext(ctx, "discord: component interaction without a user, channel or message")
-		return
+		return nil
 	}
 	actionID, value := DecodeCustomID(data.CustomID)
 	if len(data.Values) > 0 {
@@ -146,7 +156,7 @@ func (a *Adapter) handleComponent(ctx context.Context, host chat.Host, in *Inter
 		ev.Values = map[string]string{actionID: data.Values[0]}
 		ev.MultiValues = map[string][]string{actionID: data.Values}
 	}
-	host.ProcessAction(ctx, ev)
+	return host.ProcessAction(ctx, ev)
 }
 
 // commandEvent decodes a slash command, or a user or message context menu

@@ -126,7 +126,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvel
 		if err := json.Unmarshal(body, &e); err != nil {
 			return fmt.Errorf("decoding comment event: %w", err)
 		}
-		a.onComment(ctx, host, &e, json.RawMessage(body))
+		return a.onComment(ctx, host, &e, json.RawMessage(body))
 	case "AgentSessionEvent":
 		if a.mode != ModeAgentSessions {
 			host.Logger().WarnContext(ctx, "linear: ignoring an agent session event; set Mode to ModeAgentSessions to take part in agent sessions")
@@ -136,7 +136,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvel
 		if err := json.Unmarshal(body, &e); err != nil {
 			return fmt.Errorf("decoding agent session event: %w", err)
 		}
-		a.onSession(ctx, host, &e)
+		return a.onSession(ctx, host, &e)
 	case "Reaction":
 		var e reactionEvent
 		if err := json.Unmarshal(body, &e); err != nil {
@@ -175,24 +175,24 @@ func (a *Adapter) webhookTenant(ctx context.Context, host chat.Host, orgID strin
 }
 
 // onComment delivers a comment's creation, edit or deletion.
-func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent, raw json.RawMessage) {
+func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent, raw json.RawMessage) error {
 	switch e.Action {
 	case "create":
 		if e.Data.User == nil {
-			return
+			return nil
 		}
 		if m := a.commentEventMessage(ctx, e); m != nil {
-			host.ProcessMessage(ctx, a, m.ThreadID, m)
+			return host.ProcessMessage(ctx, a, m.ThreadID, m)
 		}
 	case "update":
 		var before *string
 		if json.Unmarshal(e.UpdatedFrom["body"], &before) != nil || before == nil || e.Data.Body == nil || *before == *e.Data.Body {
 			// Resolving or reacting to a comment also updates it.
-			return
+			return nil //nolint:nilerr // no text before means no edit
 		}
 		m := a.commentEventMessage(ctx, e)
 		if m == nil {
-			return
+			return nil
 		}
 		old := *m.Raw.(*RawMessage)
 		old.Comment.Body = *before
@@ -200,7 +200,7 @@ func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent
 		host.ProcessMessageUpdated(ctx, a, m.ThreadID, m, a.message(ctx, &old))
 	case "remove":
 		if e.Data.IssueID == "" || e.Data.ID == "" {
-			return
+			return nil
 		}
 		t := ThreadID{IssueID: e.Data.IssueID, CommentID: cmp.Or(e.Data.ParentID, e.Data.ID)}
 		host.ProcessMessageDeleted(ctx, chat.MessageDeletedEvent{
@@ -213,6 +213,7 @@ func (a *Adapter) onComment(ctx context.Context, host chat.Host, e *commentEvent
 			Raw:             raw,
 		})
 	}
+	return nil
 }
 
 // previousEdit is when the text an update replaced was last edited.
@@ -262,11 +263,11 @@ func (a *Adapter) commentEventMessage(ctx context.Context, e *commentEvent) *cha
 
 // onSession delivers the prompt that opened an agent session, or a later
 // one.
-func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent) {
+func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent) error {
 	s := &e.AgentSession
 	issueID := cmp.Or(s.IssueID, s.Issue.id())
 	if issueID == "" {
-		return
+		return nil
 	}
 	raw := &RawMessage{
 		Kind:                      kindSessionEntry,
@@ -278,7 +279,7 @@ func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent
 	case "created":
 		if bot := a.identityOf(ctx).botUserID; s.AppUserID != bot {
 			host.Logger().WarnContext(ctx, "linear: ignoring an agent session of another app", "session", s.ID, "app_user", s.AppUserID)
-			return
+			return nil
 		}
 		c := CommentData{ID: "agent-session-" + s.ID, Body: e.PromptContext}
 		if s.Comment != nil {
@@ -294,11 +295,11 @@ func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent
 		act := e.AgentActivity
 		if act == nil {
 			host.Logger().WarnContext(ctx, "linear: prompted agent session event has no activity", "session", s.ID)
-			return
+			return nil
 		}
 		if act.Signal == "stop" {
 			host.Go(ctx, func(ctx context.Context) error { return a.stopSession(ctx, host, issueID, s.ID) })
-			return
+			return nil
 		}
 		raw.Comment = CommentData{
 			ID: cmp.Or(act.SourceCommentID, act.ID), Body: act.Content.Body, IssueID: issueID,
@@ -308,10 +309,10 @@ func (a *Adapter) onSession(ctx context.Context, host chat.Host, e *sessionEvent
 			raw.Comment.ParentID = s.Comment.ID
 		}
 	default:
-		return
+		return nil
 	}
 	m := a.message(ctx, raw)
-	host.ProcessMessage(ctx, a, m.ThreadID, m)
+	return host.ProcessMessage(ctx, a, m.ThreadID, m)
 }
 
 // stopSession cancels the reply running in an agent session and confirms
@@ -354,7 +355,7 @@ func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEve
 			return nil
 		}
 		t := ThreadID{IssueID: c.issueID(), CommentID: cmp.Or(c.parentID(), c.ID)}
-		host.ProcessReaction(ctx, chat.ReactionEvent{
+		_ = host.ProcessReaction(ctx, chat.ReactionEvent{
 			Adapter:    a,
 			ThreadID:   t.String(),
 			MessageID:  c.ID,
@@ -364,7 +365,7 @@ func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEve
 			User:       user,
 			Raw:        raw,
 			DeliveryID: deliveryID,
-		})
+		}) // a failure went to Config.OnError
 		return nil
 	})
 }

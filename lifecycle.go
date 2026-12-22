@@ -72,6 +72,42 @@ func (c *Chat) background(ctx context.Context, task func(ctx context.Context) er
 	go run()
 }
 
+// accept takes an event in one span and two steps. First, before the adapter
+// answers the platform, record notes the event in the state store and reports
+// whether it is new. Then handle runs in the background, if it is.
+//
+// An error means that the Chat has not taken the event. It goes to
+// Config.OnError too: the application should know that its state store is
+// down, whatever the adapter does with the error.
+func (c *Chat) accept(ctx context.Context, span spanOf, record func(ctx context.Context) (bool, error), handle func(ctx context.Context) error) error {
+	// Not cancelled with the request: the platform could hang up when the
+	// event was just recorded, and its redelivery would be a duplicate.
+	ctx = context.WithoutCancel(ctx)
+	err := c.foreground(ctx, func(ctx context.Context) error {
+		ctx, end := c.startSpan(ctx, span)
+		var isNew bool
+		err := guard(ctx, func(ctx context.Context) error {
+			var err error
+			isNew, err = record(ctx)
+			return err
+		})
+		if err != nil || !isNew {
+			end(err)
+			return err
+		}
+		c.background(ctx, func(ctx context.Context) error {
+			err := guard(ctx, handle)
+			end(err)
+			return err
+		})
+		return nil
+	})
+	if err != nil {
+		c.reportError(ctx, err)
+	}
+	return err
+}
+
 // foreground runs task in the caller's goroutine, under ctx, as work that
 // Shutdown waits for.
 func (c *Chat) foreground(ctx context.Context, task func(ctx context.Context) error) error {
