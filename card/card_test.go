@@ -150,3 +150,39 @@ func TestChartFallbackText(t *testing.T) {
 		t.Errorf("got\n%s\nwant\n%s", area, want)
 	}
 }
+
+func TestJSONHasNoNullArrays(t *testing.T) {
+	c := card.Card{Children: []card.Child{
+		card.Table{Rows: [][]string{nil}},
+		card.Chart{Kind: card.Pie},
+		card.Chart{Kind: card.Line, Series: []card.Series{{Name: "s"}}},
+		card.Actions{card.Select{ID: "s", Label: "S"}},
+	}}
+	got, err := json.Marshal(c) // by value: the encoding must not depend on it
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"type":"card","children":[` +
+		`{"type":"table","headers":[],"rows":[[]]},` +
+		`{"type":"chart","title":"","chart":{"type":"pie","segments":[]}},` +
+		`{"type":"chart","title":"","chart":{"type":"line","categories":[],"series":[{"name":"s","data":[]}]}},` +
+		`{"type":"actions","children":[{"type":"select","id":"s","label":"S","options":[]}]}]}`
+	if string(got) != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestInvalidElements(t *testing.T) {
+	if _, err := json.Marshal(&card.Card{Children: []card.Child{nil}}); err == nil {
+		t.Error("a nil element was encoded")
+	}
+	var m card.Modal
+	for _, data := range []string{
+		`{"type":"card","children":[]}`,
+		`{"type":"modal","children":[{"type":"number_input","initialValue":"three"}]}`,
+	} {
+		if err := json.Unmarshal([]byte(data), &m); err == nil {
+			t.Errorf("%s was decoded", data)
+		}
+	}
+}

@@ -1,0 +1,229 @@
+package markdown_test
+
+import (
+	"encoding/json"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// testdata/mdast.json holds Markdown with the tree the TypeScript SDK's
+// parseMarkdown returns for it, without positions. Apps in both languages
+// can share a state store, so the trees must agree.
+func TestParseMatchesTypeScript(t *testing.T) {
+	for _, tt := range mdastCases(t) {
+		// References are resolved while parsing; decoding does the same.
+		var want markdown.Root
+		if err := json.Unmarshal(tt.MDAST, &want); err != nil {
+			t.Fatal(err)
+		}
+		got := mdast(t, markdown.Parse(tt.Markdown))
+		if want := mdast(t, &want); !reflect.DeepEqual(got, want) {
+			t.Errorf("Parse(%q)\n got: %v\nwant: %v", tt.Markdown, got, want)
+		}
+	}
+}
+
+func TestDecodeKeepsTypeScriptTrees(t *testing.T) {
+	for _, tt := range mdastCases(t) {
+		if strings.Contains(tt.Markdown, "]:") {
+			continue // references are not kept
+		}
+		var root markdown.Root
+		if err := json.Unmarshal(tt.MDAST, &root); err != nil {
+			t.Fatal(err)
+		}
+		var want any
+		if err := json.Unmarshal(tt.MDAST, &want); err != nil {
+			t.Fatal(err)
+		}
+		if got := mdast(t, &root); !reflect.DeepEqual(got, dropNulls(want)) {
+			t.Errorf("tree of %q changed\n got: %v\nwant: %v", tt.Markdown, got, want)
+		}
+	}
+}
+
+func TestStringKeepsTrees(t *testing.T) {
+	inputs := []string{
+		"a **b** *c **d*** e",
+		"&#42;not emphasis&#42; &amp;amp;",
+		"wow!\\[x](y) \\![x](https://a.b)",
+		"* a\n\n  b\n* c",
+		"- * a\n  * b\n- 1. c",
+		"- - -",
+		"> - a\n>\n> b",
+		"```a`b\nx\n```",
+		"~~~a`b\n```\n~~~",
+		"# a \\#",
+		"+1 is fine, 1986\\. was not, \\- nor this",
+		"[a\\]b](<c d> \"e\\\"f\")",
+	}
+	for _, tt := range mdastCases(t) {
+		inputs = append(inputs, tt.Markdown)
+	}
+	inputs = append(inputs, "a[^1]\n\n[^1]: note", "\\[^1](x)", "> [!NOTE]\n> text")
+	for _, in := range inputs {
+		before := markdown.Parse(in)
+		written := markdown.String(before)
+		if got, want := mdast(t, markdown.Parse(written)), mdast(t, before); !reflect.DeepEqual(got, want) {
+			t.Errorf("%q was written as %q\n got: %v\nwant: %v", in, written, got, want)
+		}
+	}
+}
+
+func TestString(t *testing.T) {
+	tests := []struct {
+		name string
+		in   *markdown.Root
+		want string
+	}{
+		{
+			name: "spaces inside bold",
+			in:   markdown.Doc(markdown.P(markdown.T("a"), markdown.B(markdown.T(" b ")), markdown.T("c"))),
+			want: "a **b** c\n",
+		},
+		{
+			name: "newline in a heading",
+			in:   markdown.Doc(&markdown.Heading{Depth: 2, Container: markdown.Container{Children: []markdown.Node{markdown.T("a\nb")}}}),
+			want: "## a b\n",
+		},
+		{
+			name: "exclamation mark before a link",
+			in:   markdown.Doc(markdown.P(markdown.T("wow!"), markdown.A("https://a.b", markdown.T("x")))),
+			want: "wow\\![x](https://a.b)\n",
+		},
+		{
+			name: "email address",
+			in:   markdown.Parse("mail a@b.co"),
+			want: "mail <a@b.co>\n",
+		},
+		{
+			name: "footnote",
+			in:   markdown.Parse("a[^1]\n\n[^1]: note"),
+			want: "a[^1]\n\n[^1]: note\n",
+		},
+		{
+			name: "GitHub alert",
+			in:   markdown.Parse("> [!NOTE]\n> text"),
+			want: "> [!NOTE]\n> text\n",
+		},
+	}
+	for _, tt := range tests {
+		if got := markdown.String(tt.in); got != tt.want {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+// Webhooks deliver text that anyone may have written.
+func TestHostileTextIsFast(t *testing.T) {
+	for _, s := range []string{
+		"[](", "([]", "[a](<", "[a](b \"", "](", "*\n_", "*a ", "**a *b_ ", "~a ", "a\n@",
+		"awww.", "www._", "www.\n!", "http://a(", "> ", "- ", "`", "<", "<!--", "|", "&",
+	} {
+		text := strings.Repeat(s, 64<<10/len(s))
+		start := time.Now()
+		tree := markdown.Parse(text)
+		_ = markdown.String(tree)
+		_ = markdown.PlainText(tree)
+		_ = markdown.Heal(text)
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("64 KB of %q took %v", s, took)
+		}
+	}
+}
+
+func TestDeepNestingSurvivesJSON(t *testing.T) {
+	data, err := json.Marshal(markdown.Parse(strings.Repeat("> ", 20_000) + "deep"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tree markdown.Root
+	if err := json.Unmarshal(data, &tree); err != nil {
+		t.Fatal(err)
+	}
+	if got := markdown.PlainText(&tree); got != "deep" {
+		t.Errorf("plain text = %q", got)
+	}
+}
+
+func FuzzMarkdown(f *testing.F) {
+	for _, tt := range mdastCases(f) {
+		f.Add(tt.Markdown)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		tree := markdown.Parse(s)
+		data, err := json.Marshal(tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded markdown.Root
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if again, _ := json.Marshal(&decoded); string(again) != string(data) {
+			t.Errorf("tree changed in JSON\nbefore: %s\nafter:  %s", data, again)
+		}
+		markdown.Parse(markdown.String(tree))
+		for i := range s {
+			if i < 64 {
+				markdown.Heal(s[:i])
+			}
+		}
+	})
+}
+
+type mdastCase struct {
+	Markdown string          `json:"markdown"`
+	MDAST    json.RawMessage `json:"mdast"`
+}
+
+func mdastCases(t testing.TB) []mdastCase {
+	t.Helper()
+	data, err := os.ReadFile("testdata/mdast.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []mdastCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	return cases
+}
+
+// mdast returns the JSON form of tree, decoded.
+func mdast(t testing.TB, tree *markdown.Root) any {
+	t.Helper()
+	data, err := json.Marshal(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v any
+	if err := json.Unmarshal(data, &v); err != nil {
+		t.Fatal(err)
+	}
+	return dropNulls(v)
+}
+
+// dropNulls removes the null fields of objects, which mean the same as
+// missing ones.
+func dropNulls(v any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, field := range v {
+			if field == nil {
+				delete(v, k)
+			}
+			dropNulls(field)
+		}
+	case []any:
+		for _, item := range v {
+			dropNulls(item)
+		}
+	}
+	return v
+}

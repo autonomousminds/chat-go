@@ -7,7 +7,8 @@
 // falls back to text where the platform has no cards. A Modal is a form the
 // platform shows in a dialog.
 //
-// Elements are plain structs, built with composite literals:
+// Elements are plain structs, built with composite literals. They are used
+// by value: adapters do not look for pointers to them.
 //
 //	c := &card.Card{
 //		Title: "Deploy finished",

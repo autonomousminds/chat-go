@@ -1,0 +1,502 @@
+package markdown
+
+import (
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Heal closes the Markdown constructs left open at the end of a partial
+// document, so that it can be shown before the rest arrives: code fences,
+// inline code, bold, italic and strikethrough. A link whose URL is not
+// complete yet is shown as its label, and an incomplete image not at all.
+//
+// Only the end of the last block is touched, because inline Markdown does not
+// reach from one block into the next.
+func Heal(s string) string { return heal(s, true) }
+
+// closeMarkers is Heal for a document that is complete. It closes code fences
+// and emphasis, but keeps an unfinished link as it was written: no more of
+// it will come, and dropping its URL would lose text.
+func closeMarkers(s string) string { return heal(s, false) }
+
+func heal(s string, partial bool) string {
+	end := scanBlocks(s)
+	if end.fence.marker != "" {
+		return end.fence.close(s)
+	}
+	head, tail := s[:end.start], s[end.start:]
+	if partial {
+		tail = closeLinks(tail)
+	}
+	if closers := openMarkers(tail); closers != "" {
+		text := strings.TrimRight(tail, " \t\r\n")
+		_, lines, broken := strings.Cut(tail[len(text):], "\n")
+		tail = text + closers
+		if broken {
+			tail += "\n" + lines
+		}
+	}
+	if partial && end.underline {
+		// A paragraph followed by "-" would show as a heading for as long as
+		// it takes the rest of the list item to arrive. A zero-width space
+		// makes the line text.
+		tail = strings.TrimRight(tail, " \t") + "\u200b"
+	}
+	return head + tail
+}
+
+// blockEnd describes where a partial document stops.
+type blockEnd struct {
+	start     int       // where the inline text of the last block begins
+	fence     openFence // the open code fence, if any
+	underline bool      // the last line could turn the paragraph into a heading
+}
+
+// scanBlocks finds the last block of s.
+func scanBlocks(s string) blockEnd {
+	var (
+		end    blockEnd
+		quotes int  // block quotes around the last line
+		para   bool // whether the last line is paragraph text
+		item   bool // whether that paragraph is in a list item
+	)
+	for pos := 0; pos < len(s); {
+		next := len(s)
+		if i := strings.IndexByte(s[pos:], '\n'); i >= 0 {
+			next = pos + i + 1
+		}
+		line := s[pos:next]
+		c := scanContainers(line)
+		text := strings.TrimRight(line[c.width:], " \t\r\n")
+
+		if end.fence.marker != "" && c.quotes >= end.fence.quotes {
+			if end.fence.closedBy(line) {
+				end.fence, para = openFence{}, false
+				end.start = next
+			}
+			pos = next
+			continue
+		}
+		end.fence = openFence{}
+		if f, ok := fenceIn(line, c); ok {
+			end.fence = f
+			pos = next
+			continue
+		}
+
+		cutOff := !strings.HasSuffix(line, "\n")
+		end.underline = cutOff && para && !item && c.quotes == quotes && startsUnderline(line)
+		switch {
+		case end.underline:
+		case text == "":
+			end.start, para = next, false
+		case isHeadingLine(text):
+			end.start, para = pos+c.width, false
+		case text[0] == '|':
+			end.start, para = pos+c.width+lastCell(text), false
+		case !para || c.item || c.quotes != quotes:
+			end.start, para, item = pos+c.width, true, c.item
+		}
+		quotes = c.quotes
+		pos = next
+	}
+	return end
+}
+
+// containers is what stands before the text of a line.
+type containers struct {
+	width  int  // in bytes
+	quotes int  // the number of block quotes
+	item   bool // whether the line starts a list item
+}
+
+func scanContainers(line string) containers {
+	var c containers
+	for {
+		c.width += len(line[c.width:]) - len(strings.TrimLeft(line[c.width:], " \t"))
+		rest := line[c.width:]
+		if strings.HasPrefix(rest, ">") {
+			c.width++
+			c.quotes++
+			continue
+		}
+		n := listMarkerLen(rest)
+		if n == 0 {
+			return c
+		}
+		c.width += n
+		c.item = true
+	}
+}
+
+// listMarkerLen returns the length of the bullet or number that starts s, or
+// 0 if there is none.
+func listMarkerLen(s string) int {
+	n := 0
+	for n < len(s) && n < 9 && '0' <= s[n] && s[n] <= '9' {
+		n++
+	}
+	if n == len(s) {
+		return 0
+	}
+	if marks := "-*+"; n > 0 {
+		marks = ".)"
+		if !strings.Contains(marks, s[n:n+1]) {
+			return 0
+		}
+	} else if !strings.Contains(marks, s[:1]) {
+		return 0
+	}
+	if n++; n < len(s) && !isSpaceByte(s[n]) {
+		return 0
+	}
+	return n
+}
+
+// startsUnderline reports whether line could be the start of a heading's
+// underline as well as that of a list item or a rule.
+func startsUnderline(line string) bool {
+	switch strings.Trim(line, "> \t") {
+	case "-", "--", "=", "==":
+		return true
+	}
+	return false
+}
+
+func isHeadingLine(text string) bool {
+	rest := strings.TrimLeft(text, "#")
+	n := len(text) - len(rest)
+	return 1 <= n && n <= 6 && (rest == "" || isSpaceByte(rest[0]))
+}
+
+// lastCell returns where the last cell of a table row begins.
+func lastCell(row string) int {
+	for i := len(row) - 1; i > 0; i-- {
+		if row[i] == '|' && row[i-1] != '\\' {
+			return i + 1
+		}
+	}
+	return 1
+}
+
+// An openFence is an open code fence.
+type openFence struct {
+	marker string // the characters that opened it
+	prefix string // what its closing line needs in front to stay in its containers
+	quotes int    // the block quotes around it
+}
+
+func fenceIn(line string, c containers) (openFence, bool) {
+	text := line[c.width:]
+	if text == "" || text[0] != '`' && text[0] != '~' {
+		return openFence{}, false
+	}
+	n := runLen(text, 0)
+	if n < 3 || text[0] == '`' && strings.Contains(text[n:], "`") {
+		return openFence{}, false
+	}
+	prefix := strings.Map(func(r rune) rune {
+		if r == '>' || r == '\t' {
+			return r
+		}
+		return ' '
+	}, line[:c.width])
+	return openFence{marker: text[:n], prefix: prefix, quotes: c.quotes}, true
+}
+
+func (f openFence) closedBy(line string) bool {
+	text := strings.Trim(line, "> \t\r\n")
+	return len(text) >= len(f.marker) && strings.Trim(text, f.marker[:1]) == ""
+}
+
+// close returns s, which ends inside f, with f closed.
+func (f openFence) close(s string) string {
+	line := strings.LastIndexByte(s, '\n') + 1
+	if last := strings.Trim(s[line:], "> \t"); last != "" && len(last) < len(f.marker) && strings.Trim(last, f.marker[:1]) == "" {
+		s = s[:line] // the closing fence is arriving
+	}
+	if !strings.HasSuffix(s, "\n") {
+		s += "\n"
+	}
+	return s + f.prefix + f.marker
+}
+
+// closeLinks replaces a link that is cut off at the end of s with its label,
+// and drops an image that is.
+func closeLinks(s string) string {
+	if !strings.Contains(s, "[") {
+		return s
+	}
+	closing := matchBrackets(s)
+	lastLine := strings.LastIndexByte(s, '\n') + 1
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		n := 1
+		switch s[i] {
+		case '\\':
+			n = 2
+		case '`':
+			n = codeSpanLen(s, i)
+		case ']':
+			if closing[i] >= 0 {
+				size, _ := destinationLen(s[i+1:])
+				n += size
+			}
+		case '!', '[':
+			open := i
+			if s[i] == '!' {
+				open++
+			}
+			if open == len(s) || s[open] != '[' {
+				break
+			}
+			end := closing[open]
+			if end < 0 && open < lastLine {
+				break // a bracket that is just a bracket
+			}
+			if end >= 0 {
+				if _, cut := destinationLen(s[end+1:]); !cut {
+					break
+				}
+			}
+			switch {
+			case open > i:
+				return b.String()
+			case end >= 0:
+				return b.String() + closeLinks(s[open+1:end])
+			}
+			i++
+			continue
+		}
+		n = min(n, len(s)-i)
+		b.WriteString(s[i : i+n])
+		i += n
+	}
+	return b.String()
+}
+
+// matchBrackets returns, for each bracket in s, the index of its partner, or
+// -1 if it has none.
+func matchBrackets(s string) []int {
+	pairs := make([]int, len(s))
+	for i := range pairs {
+		pairs[i] = -1
+	}
+	var open []int
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '`':
+			i += codeSpanLen(s, i) - 1
+		case '[':
+			open = append(open, i)
+		case ']':
+			if n := len(open); n > 0 {
+				pairs[i], pairs[open[n-1]] = open[n-1], i
+				open = open[:n-1]
+			}
+		}
+	}
+	return pairs
+}
+
+// destinationLen returns the length of the "(url)" that starts s, or 0 if
+// there is none, and whether it is cut off by the end of s.
+func destinationLen(s string) (n int, cut bool) {
+	if !strings.HasPrefix(s, "(") {
+		return 0, false
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '(':
+			if depth++; depth > maxParens {
+				return 0, false
+			}
+		case ')':
+			if depth--; depth == 0 {
+				return i + 1, false
+			}
+		case ' ', '\t', '\n':
+			// Only a title may follow.
+			rest := strings.TrimLeft(s[i:], " \t\n")
+			if rest == "" {
+				return 0, true
+			}
+			quote := rest[0]
+			if quote == ')' {
+				return len(s) - len(rest) + 1, false
+			}
+			if quote != '"' && quote != '\'' {
+				return 0, false
+			}
+			end := strings.IndexByte(rest[1:], quote)
+			if end < 0 {
+				return 0, true
+			}
+			rest = strings.TrimLeft(rest[end+2:], " \t\n")
+			if rest == "" {
+				return 0, true
+			}
+			if rest[0] != ')' {
+				return 0, false
+			}
+			return len(s) - len(rest) + 1, false
+		}
+	}
+	return 0, true
+}
+
+// maxParens is how deep parentheses may nest in a URL. Like the limit in
+// CommonMark's reference implementation, it keeps hostile text from taking
+// quadratic time.
+const maxParens = 32
+
+// openMarkers returns what closes the emphasis, strikethrough and inline code
+// that s leaves open.
+func openMarkers(s string) string {
+	s = strings.TrimRight(s, " \t\r\n")
+	var (
+		open []marker
+		code string
+	)
+	for i := 0; i < len(s); {
+		n := 1
+		switch s[i] {
+		case '\\':
+			n = 2
+		case '`':
+			if n = codeSpanLen(s, i); i+n == len(s) {
+				code = openCode(s[i:])
+			}
+		case ']':
+			size, _ := destinationLen(s[i+1:])
+			n += size
+		case '*', '_', '~':
+			n = runLen(s, i)
+			open = delimit(open, s, i, n)
+		case 'h', 'H', 'w', 'W':
+			if startsURL(s[i:]) && (i == 0 || !isWordRune(rune(s[i-1]))) {
+				// Underscores and tildes are part of a URL.
+				if j := strings.IndexAny(s[i:], " \t\n<>*)]"); j >= 0 {
+					n = j
+				} else {
+					n = len(s) - i
+				}
+			}
+		}
+		i += n
+	}
+	var b strings.Builder
+	b.WriteString(code)
+	for _, m := range slices.Backward(open) {
+		if strings.Trim(s[m.end:], " \t\n*_~`") == "" {
+			continue // nothing to emphasise yet
+		}
+		b.WriteString(strings.Repeat(string(m.char), m.n))
+	}
+	return b.String()
+}
+
+// openCode returns what closes the inline code that starts s, if it is open.
+func openCode(s string) string {
+	n := runLen(s, 0)
+	if strings.Trim(s, " \t\n*_~`") == "" {
+		return ""
+	}
+	have := 0 // of the closing run
+	for have < len(s) && s[len(s)-1-have] == '`' {
+		have++
+	}
+	if have >= n {
+		return ""
+	}
+	return strings.Repeat("`", n-have)
+}
+
+// A marker is a run of emphasis characters that has not been closed.
+type marker struct {
+	char byte
+	n    int // the characters not used yet
+	end  int // where the text after it begins
+}
+
+// delimit handles the run of n emphasis characters at s[i], following
+// CommonMark: it closes markers in open, or is added to them.
+func delimit(open []marker, s string, i, n int) []marker {
+	char := s[i]
+	before, _ := utf8.DecodeLastRuneInString(s[:i])
+	after, _ := utf8.DecodeRuneInString(s[i+n:])
+	if i == 0 {
+		before = ' '
+	}
+	if i+n == len(s) {
+		after = ' '
+	}
+	left := !unicode.IsSpace(after) && (!isPunct(after) || unicode.IsSpace(before) || isPunct(before))
+	right := !unicode.IsSpace(before) && (!isPunct(before) || unicode.IsSpace(after) || isPunct(after))
+	canOpen, canClose := left, right
+	if char == '_' {
+		canOpen = left && (!right || isPunct(before))
+		canClose = right && (!left || isPunct(after))
+	}
+
+	for j := len(open) - 1; j >= 0 && canClose && n > 0; j-- {
+		m := &open[j]
+		if m.char != char {
+			continue
+		}
+		used := min(m.n, n)
+		m.n -= used
+		n -= used
+		if m.n > 0 {
+			open = open[:j+1]
+		} else {
+			open = open[:j]
+		}
+	}
+	switch {
+	case !canOpen || n == 0 || len(open) == maxBlockEmphasis:
+	case char == '~' && n != 2:
+	case char == '*' && n == 1 && isWordRune(before) && isWordRune(after):
+		// More often a multiplication than emphasis.
+	default:
+		open = append(open, marker{char: char, n: n, end: i + runLen(s, i)})
+	}
+	return open
+}
+
+// codeSpanLen returns the length of the inline code that starts at s[i]. Code
+// that is not closed takes the rest of s.
+func codeSpanLen(s string, i int) int {
+	n := runLen(s, i)
+	for j := i + n; j < len(s); {
+		k := strings.IndexByte(s[j:], '`')
+		if k < 0 {
+			break
+		}
+		j += k
+		run := runLen(s, j)
+		j += run
+		if run == n {
+			return j - i
+		}
+	}
+	return len(s) - i
+}
+
+// runLen returns how often the byte at s[i] is repeated from there.
+func runLen(s string, i int) int {
+	n := 1
+	for i+n < len(s) && s[i+n] == s[i] {
+		n++
+	}
+	return n
+}
+
+func isSpaceByte(b byte) bool { return b == ' ' || b == '\t' || b == '\r' || b == '\n' }

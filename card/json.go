@@ -9,7 +9,7 @@ import (
 // element is an object with a "type" tag, such as {"type":"button",...}.
 
 // MarshalJSON encodes c as the TypeScript SDK's CardElement.
-func (c *Card) MarshalJSON() ([]byte, error) {
+func (c Card) MarshalJSON() ([]byte, error) {
 	children, err := marshalAll(c.Children)
 	if err != nil {
 		return nil, err
@@ -50,7 +50,7 @@ func (c *Card) UnmarshalJSON(data []byte) error {
 }
 
 // MarshalJSON encodes m as the TypeScript SDK's ModalElement.
-func (m *Modal) MarshalJSON() ([]byte, error) {
+func (m Modal) MarshalJSON() ([]byte, error) {
 	children, err := marshalAll(m.Children)
 	if err != nil {
 		return nil, err
@@ -68,9 +68,11 @@ func (m *Modal) MarshalJSON() ([]byte, error) {
 	}{"modal", m.CallbackID, m.CallbackURL, m.Title, m.SubmitLabel, m.CloseLabel, m.NotifyOnClose, m.PrivateMetadata, children})
 }
 
-// UnmarshalJSON decodes the TypeScript SDK's ModalElement.
+// UnmarshalJSON decodes the TypeScript SDK's ModalElement. Elements of types
+// this package does not know are dropped.
 func (m *Modal) UnmarshalJSON(data []byte) error {
 	var w struct {
+		Type            string            `json:"type"`
 		CallbackID      string            `json:"callbackId"`
 		CallbackURL     string            `json:"callbackUrl"`
 		Title           string            `json:"title"`
@@ -82,6 +84,9 @@ func (m *Modal) UnmarshalJSON(data []byte) error {
 	}
 	if err := json.Unmarshal(data, &w); err != nil {
 		return err
+	}
+	if w.Type != "modal" {
+		return fmt.Errorf("card: decoding modal: want type %q, got %q", "modal", w.Type)
 	}
 	children, err := decodeAll[ModalChild](w.Children)
 	if err != nil {
@@ -162,9 +167,9 @@ type (
 	}
 	wireChartShape struct {
 		Type       ChartKind    `json:"type"`
-		Segments   []wirePoint  `json:"segments,omitempty"`
-		Categories []string     `json:"categories,omitempty"`
-		Series     []wireSeries `json:"series,omitempty"`
+		Segments   []wirePoint  `json:"segments,omitzero"`
+		Categories []string     `json:"categories,omitzero"`
+		Series     []wireSeries `json:"series,omitzero"`
 		XLabel     string       `json:"xLabel,omitempty"`
 		YLabel     string       `json:"yLabel,omitempty"`
 	}
@@ -188,7 +193,7 @@ type (
 		Min              *float64 `json:"min,omitempty"`
 		Max              *float64 `json:"max,omitempty"`
 		Decimal          bool     `json:"decimal,omitempty"`
-		Options          []Option `json:"options,omitempty"`
+		Options          []Option `json:"options,omitzero"`
 		InitialOption    any      `json:"initialOption,omitempty"`
 		InitialOptions   []string `json:"initialOptions,omitempty"`
 		MinQueryLength   int      `json:"minQueryLength,omitempty"`
@@ -222,7 +227,10 @@ func (o *Option) UnmarshalJSON(data []byte) error {
 
 func marshalAll[E element](elems []E) ([]json.RawMessage, error) {
 	out := make([]json.RawMessage, 0, len(elems))
-	for _, e := range elems {
+	for i, e := range elems {
+		if any(e) == nil {
+			return nil, fmt.Errorf("card: element %d is nil", i)
+		}
 		b, err := marshalElement(e)
 		if err != nil {
 			return nil, err
@@ -277,7 +285,7 @@ func marshalElement(e element) (json.RawMessage, error) {
 	case LinkButton:
 		w = wireLinkButton{t, e.ID, e.Label, e.URL, e.Style, e.Tooltip, e.VisibleTo}
 	case Table:
-		w = wireTable{t, e.Headers, e.Rows, e.Align, e.Caption, e.PageSize, e.Widths, e.VerticalAlign, gridLines(e.HideGridLines), e.GridStyle}
+		w = wireTable{t, orEmpty(e.Headers), tableRows(e.Rows), e.Align, e.Caption, e.PageSize, e.Widths, e.VerticalAlign, gridLines(e.HideGridLines), e.GridStyle}
 	case Chart:
 		w = wireChart{t, e.Title, chartShape(e)}
 	case TextInput:
@@ -291,7 +299,7 @@ func marshalElement(e element) (json.RawMessage, error) {
 		}
 		w = wireInput{Type: t, ID: e.ID, Label: e.Label, Placeholder: e.Placeholder, InitialValue: initial, Min: e.Min, Max: e.Max, Decimal: e.Decimal, Optional: e.Optional}
 	case Select:
-		w = wireInput{Type: t, ID: e.ID, Label: e.Label, Placeholder: e.Placeholder, Options: e.Options, InitialOption: omitEmpty(e.InitialOption), Optional: e.Optional, DispatchAction: e.DispatchAction}
+		w = wireInput{Type: t, ID: e.ID, Label: e.Label, Placeholder: e.Placeholder, Options: orEmpty(e.Options), InitialOption: omitEmpty(e.InitialOption), Optional: e.Optional, DispatchAction: e.DispatchAction}
 	case ExternalSelect:
 		var initial any
 		if e.InitialOption != nil {
@@ -299,11 +307,11 @@ func marshalElement(e element) (json.RawMessage, error) {
 		}
 		w = wireInput{Type: t, ID: e.ID, Label: e.Label, Placeholder: e.Placeholder, InitialOption: initial, MinQueryLength: e.MinQueryLength, Optional: e.Optional}
 	case RadioSelect:
-		w = wireInput{Type: t, ID: e.ID, Label: e.Label, Options: e.Options, InitialOption: omitEmpty(e.InitialOption), Optional: e.Optional, DispatchAction: e.DispatchAction}
+		w = wireInput{Type: t, ID: e.ID, Label: e.Label, Options: orEmpty(e.Options), InitialOption: omitEmpty(e.InitialOption), Optional: e.Optional, DispatchAction: e.DispatchAction}
 	case Checkboxes:
-		w = wireInput{Type: t, ID: e.ID, Label: e.Label, Options: e.Options, InitialOptions: e.InitialOptions, Optional: e.Optional, DispatchAction: e.DispatchAction}
+		w = wireInput{Type: t, ID: e.ID, Label: e.Label, Options: orEmpty(e.Options), InitialOptions: e.InitialOptions, Optional: e.Optional, DispatchAction: e.DispatchAction}
 	case MultiSelect:
-		w = wireInput{Type: t, ID: e.ID, Label: e.Label, Placeholder: e.Placeholder, Options: e.Options, InitialOptions: e.InitialOptions, MaxSelectedItems: e.MaxSelectedItems, Optional: e.Optional, DispatchAction: e.DispatchAction}
+		w = wireInput{Type: t, ID: e.ID, Label: e.Label, Placeholder: e.Placeholder, Options: orEmpty(e.Options), InitialOptions: e.InitialOptions, MaxSelectedItems: e.MaxSelectedItems, Optional: e.Optional, DispatchAction: e.DispatchAction}
 	default:
 		return nil, fmt.Errorf("card: cannot encode element %T", e)
 	}
@@ -402,33 +410,25 @@ func decodeInput(kind string, raw json.RawMessage) (element, error) {
 	if err := json.Unmarshal(raw, &w); err != nil {
 		return nil, err
 	}
-	var str string
-	_ = json.Unmarshal(w.InitialValue, &str)
-	var initialOption string
-	_ = json.Unmarshal(w.InitialOption, &initialOption)
 	switch kind {
 	case "text_input":
-		return TextInput{w.ID, w.Label, w.Placeholder, str, w.Multiline, w.Optional, w.MaxLength}, nil
+		initial, err := decodeInitial[string](w.InitialValue)
+		return TextInput{w.ID, w.Label, w.Placeholder, initial, w.Multiline, w.Optional, w.MaxLength}, err
 	case "date_input":
-		return DateInput{w.ID, w.Label, w.Placeholder, str, w.Optional}, nil
+		initial, err := decodeInitial[string](w.InitialValue)
+		return DateInput{w.ID, w.Label, w.Placeholder, initial, w.Optional}, err
 	case "number_input":
-		var n *float64
-		var v float64
-		if json.Unmarshal(w.InitialValue, &v) == nil && len(w.InitialValue) > 0 && string(w.InitialValue) != "null" {
-			n = &v
-		}
-		return NumberInput{w.ID, w.Label, w.Placeholder, n, w.Min, w.Max, w.Decimal, w.Optional}, nil
+		initial, err := decodeInitial[*float64](w.InitialValue)
+		return NumberInput{w.ID, w.Label, w.Placeholder, initial, w.Min, w.Max, w.Decimal, w.Optional}, err
 	case "select":
-		return Select{w.ID, w.Label, w.Placeholder, w.Options, initialOption, w.Optional, w.DispatchAction}, nil
+		initial, err := decodeInitial[string](w.InitialOption)
+		return Select{w.ID, w.Label, w.Placeholder, w.Options, initial, w.Optional, w.DispatchAction}, err
 	case "external_select":
-		var o *Option
-		var opt Option
-		if len(w.InitialOption) > 0 && string(w.InitialOption) != "null" && json.Unmarshal(w.InitialOption, &opt) == nil {
-			o = &opt
-		}
-		return ExternalSelect{w.ID, w.Label, w.Placeholder, o, w.MinQueryLength, w.Optional}, nil
+		initial, err := decodeInitial[*Option](w.InitialOption)
+		return ExternalSelect{w.ID, w.Label, w.Placeholder, initial, w.MinQueryLength, w.Optional}, err
 	case "radio_select":
-		return RadioSelect{w.ID, w.Label, w.Options, initialOption, w.Optional, w.DispatchAction}, nil
+		initial, err := decodeInitial[string](w.InitialOption)
+		return RadioSelect{w.ID, w.Label, w.Options, initial, w.Optional, w.DispatchAction}, err
 	case "checkboxes":
 		return Checkboxes{w.ID, w.Label, w.Options, w.InitialOptions, w.Optional, w.DispatchAction}, nil
 	case "multi_select":
@@ -437,19 +437,34 @@ func decodeInput(kind string, raw json.RawMessage) (element, error) {
 	return nil, nil // unknown element: dropped by decodeAll
 }
 
-func chartShape(c Chart) wireChartShape {
-	s := wireChartShape{Type: c.Kind, Categories: c.Categories, XLabel: c.XLabel, YLabel: c.YLabel}
-	for _, p := range c.Segments {
-		s.Segments = append(s.Segments, wirePoint(p))
+// decodeInitial decodes an input's initial value, or returns zero when it is
+// missing or null.
+func decodeInitial[T any](raw json.RawMessage) (T, error) {
+	var v T
+	if len(raw) == 0 {
+		return v, nil
 	}
+	err := json.Unmarshal(raw, &v)
+	return v, err
+}
+
+func chartShape(c Chart) wireChartShape {
+	if c.Kind == Pie {
+		return wireChartShape{Type: Pie, Segments: wirePoints(c.Segments)}
+	}
+	s := wireChartShape{Type: c.Kind, Categories: orEmpty(c.Categories), Series: []wireSeries{}, XLabel: c.XLabel, YLabel: c.YLabel}
 	for _, ser := range c.Series {
-		ws := wireSeries{Name: ser.Name}
-		for _, p := range ser.Data {
-			ws.Data = append(ws.Data, wirePoint(p))
-		}
-		s.Series = append(s.Series, ws)
+		s.Series = append(s.Series, wireSeries{ser.Name, wirePoints(ser.Data)})
 	}
 	return s
+}
+
+func wirePoints(ps []Point) []wirePoint {
+	out := make([]wirePoint, len(ps))
+	for i, p := range ps {
+		out[i] = wirePoint(p)
+	}
+	return out
 }
 
 func chartFromShape(title string, s wireChartShape) Chart {
@@ -467,7 +482,24 @@ func chartFromShape(title string, s wireChartShape) Chart {
 	return c
 }
 
-// omitEmpty turns "" into nil so that omitempty drops it from an any field.
+// tableRows returns rows without nil ones. The TypeScript SDK takes no null
+// where it wants an array.
+func tableRows(rows [][]string) [][]string {
+	out := make([][]string, len(rows))
+	for i, r := range rows {
+		out[i] = orEmpty(r)
+	}
+	return out
+}
+
+// orEmpty returns s, or an empty slice when s is nil.
+func orEmpty[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
 // gridLines is a table's gridLines field, which is true when absent.
 func gridLines(hide bool) *bool {
 	if !hide {
@@ -476,6 +508,7 @@ func gridLines(hide bool) *bool {
 	return new(false)
 }
 
+// omitEmpty turns "" into nil so that omitempty drops it from an any field.
 func omitEmpty(s string) any {
 	if s == "" {
 		return nil

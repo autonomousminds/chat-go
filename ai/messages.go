@@ -12,7 +12,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -57,6 +56,10 @@ type MessagesOptions struct {
 	// OnUnsupportedAttachment is called for each video or audio attachment,
 	// which models are not given. Nil ignores them.
 	OnUnsupportedAttachment func(a chat.Attachment, m *chat.Message)
+	// OnAttachmentError is called for each image or text file that cannot be
+	// downloaded, such as one deleted since, and the message is converted
+	// without it. Nil makes Messages return the error.
+	OnAttachmentError func(err error, a chat.Attachment, m *chat.Message)
 	// Transform is called with each converted message and its source. It
 	// returns the message to use, or false to leave the message out.
 	Transform func(converted Message, source *chat.Message) (Message, bool)
@@ -68,7 +71,8 @@ type MessagesOptions struct {
 // details from the platform are added to the text inside a fence that marks
 // them as untrusted. Messages with no text, links or files are left out.
 //
-// It returns an error when an attachment cannot be downloaded.
+// It returns an error when an attachment cannot be downloaded, unless
+// OnAttachmentError is set.
 func Messages(ctx context.Context, msgs []*chat.Message, opts MessagesOptions) ([]Message, error) {
 	sorted := slices.Clone(msgs)
 	slices.SortStableFunc(sorted, func(a, b *chat.Message) int {
@@ -84,10 +88,11 @@ func Messages(ctx context.Context, msgs []*chat.Message, opts MessagesOptions) (
 		if converted.Role == User {
 			for _, a := range m.Attachments {
 				f, ok, err := attachmentFile(ctx, a)
-				if err != nil {
-					return nil, fmt.Errorf("ai: message %s: %w", m.ID, err)
-				}
 				switch {
+				case err != nil && (opts.OnAttachmentError == nil || ctx.Err() != nil):
+					return nil, fmt.Errorf("ai: message %s: %w", m.ID, err)
+				case err != nil:
+					opts.OnAttachmentError(err, a, m)
 				case ok:
 					converted.Files = append(converted.Files, f)
 				case unsupported(a) && opts.OnUnsupportedAttachment != nil:
@@ -201,12 +206,10 @@ func isText(mediaType string) bool {
 	return mediaType != "" && slices.ContainsFunc(textTypes, func(p string) bool { return strings.HasPrefix(mediaType, p) })
 }
 
-var whitespace = regexp.MustCompile(`\s+`)
-
-// normalize collapses whitespace and keeps the first limit UTF-16 units,
-// as the TypeScript SDK counts them.
+// normalize collapses white space, line separators included, and keeps the
+// first limit UTF-16 units, as the TypeScript SDK counts them.
 func normalize(s string, limit int) string {
-	return utf16.Prefix(strings.TrimSpace(whitespace.ReplaceAllString(s, " ")), limit)
+	return utf16.Prefix(strings.Join(strings.Fields(s), " "), limit)
 }
 
 var escaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")

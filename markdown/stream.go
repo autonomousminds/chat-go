@@ -54,49 +54,9 @@ func (r *StreamRenderer) Finish() string {
 	return r.Render()
 }
 
-// Heal closes the Markdown constructs left open at the end of a partial
-// document: code fences, inline code, bold, italic and strikethrough. A link
-// whose URL has not arrived yet is shown as its label.
-func Heal(s string) string {
-	if insideFence(s) {
-		if !strings.HasSuffix(s, "\n") {
-			s += "\n"
-		}
-		return s + "```"
-	}
-	s = healLink(s)
-	var closers []string
-	// Inline code first: markers inside it don't count.
-	if strings.Count(stripFencedBlocks(s), "`")%2 == 1 {
-		closers = append(closers, "`")
-	}
-	plain := stripCode(s)
-	for _, m := range []string{"**", "__", "~~"} {
-		if strings.Count(plain, m)%2 == 1 && !strings.HasSuffix(strings.TrimRight(s, " "), m) {
-			closers = append(closers, m)
-		}
-		plain = strings.ReplaceAll(plain, m, "")
-	}
-	for _, m := range []string{"*", "_"} {
-		if countEmphasis(plain, m[0])%2 == 1 {
-			closers = append(closers, m)
-		}
-	}
-	if len(closers) == 0 {
-		return s
-	}
-	s = strings.TrimRight(s, " ")
-	for i := len(closers) - 1; i >= 0; i-- {
-		s += closers[i]
-	}
-	return s
-}
-
 var (
 	tableRow       = regexp.MustCompile(`^\|.*\|$`)
 	tableSeparator = regexp.MustCompile(`^\|[\s:]*-+[\s:]*(\|[\s:]*-+[\s:]*)*\|$`)
-	openLink       = regexp.MustCompile(`\[([^\]\n]*)\]\([^)\s]*$|\[([^\]\n]*)$`)
-	inlineCode     = regexp.MustCompile("`[^`\n]*`")
 )
 
 // committablePrefix drops the trailing incomplete line, and holds back table
@@ -144,64 +104,4 @@ func insideFence(text string) bool {
 		}
 	}
 	return inside
-}
-
-func healLink(s string) string {
-	loc := openLink.FindStringSubmatchIndex(s)
-	if loc == nil {
-		return s
-	}
-	label := ""
-	switch {
-	case loc[2] >= 0:
-		label = s[loc[2]:loc[3]]
-	case loc[4] >= 0:
-		label = s[loc[4]:loc[5]]
-	}
-	return s[:loc[0]] + label
-}
-
-func stripFencedBlocks(s string) string {
-	var b strings.Builder
-	inside := false
-	for _, line := range strings.SplitAfter(s, "\n") {
-		t := strings.TrimLeft(line, " \t")
-		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-			inside = !inside
-			continue
-		}
-		if !inside {
-			b.WriteString(line)
-		}
-	}
-	return b.String()
-}
-
-func stripCode(s string) string {
-	s = stripFencedBlocks(s)
-	s = inlineCode.ReplaceAllString(s, "")
-	if i := strings.LastIndexByte(s, '`'); i >= 0 {
-		s = s[:i]
-	}
-	return s
-}
-
-// countEmphasis counts single emphasis markers, ignoring list bullets and
-// markers inside words such as snake_case.
-func countEmphasis(s string, marker byte) int {
-	n := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] != marker {
-			continue
-		}
-		atLineStart := i == 0 || s[i-1] == '\n'
-		if marker == '*' && atLineStart && i+1 < len(s) && s[i+1] == ' ' {
-			continue // list bullet
-		}
-		if marker == '_' && i > 0 && i+1 < len(s) && isWordRune(rune(s[i-1])) && isWordRune(rune(s[i+1])) {
-			continue
-		}
-		n++
-	}
-	return n
 }

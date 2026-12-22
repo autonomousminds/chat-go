@@ -168,6 +168,61 @@ func TestHeal(t *testing.T) {
 		{"snake_case is fine", "snake_case is fine"},
 		{"* a list item", "* a list item"},
 		{"complete **bold** text", "complete **bold** text"},
+
+		// Markers close from the inside out, wherever they were opened.
+		{"_a **b", "_a **b**_"},
+		{"**a _b", "**a _b_**"},
+		{"***both", "***both***"},
+		{"~~a *b `c", "~~a *b `c`*~~"},
+		{"**bold*", "**bold**"},
+		{"__bold_", "__bold__"},
+		{"~~gone~", "~~gone~~"},
+		{"``a ` b`", "``a ` b``"},
+		{"**bold ", "**bold**"},
+		{"**bold\n", "**bold**\n"},
+		{"what **", "what **"},
+		{"what `", "what `"},
+
+		// Characters that are not markers are left alone.
+		{"2 * 3 and 4*5 is", "2 * 3 and 4*5 is"},
+		{"a \\*star", "a \\*star"},
+		{"in ~5 minutes", "in ~5 minutes"},
+		{"https://a.b/_c and", "https://a.b/_c and"},
+		{"[x](https://a.b/_c) and", "[x](https://a.b/_c) and"},
+		{"`a_b *` and", "`a_b *` and"},
+		{"arr[0 is\nfine", "arr[0 is\nfine"},
+		{"f[a](b c", "f[a](b c"},
+
+		// Only the last block is open.
+		{"5 *stars\n\nnext *one", "5 *stars\n\nnext *one*"},
+		{"# *Title\ntext", "# *Title\ntext"},
+		{"- *a\n- b", "- *a\n- b"},
+		{"- a\n- **b", "- a\n- **b**"},
+		{"> **a\n> b", "> **a\n> b**"},
+		{"| **a | b", "| **a | b"},
+		{"| a | **b", "| a | **b**"},
+
+		{"see ![a cat](https://exa", "see "},
+		{"see ![a c", "see "},
+		{"see [the **do", "see the **do**"},
+		{"see [**docs**](https://exa", "see **docs**"},
+		{"[a](https://x.y \"tit", "a"},
+		{"[a](https://x.y) and [b](h", "[a](https://x.y) and b"},
+		{"[![a](https://x.y)](h", "![a](https://x.y)"},
+
+		{"~~~\ncode", "~~~\ncode\n~~~"},
+		{"````md\n```go\n```\nx", "````md\n```go\n```\nx\n````"},
+		{"```\ncode\n``", "```\ncode\n```"},
+		{"- a\n  ```go\n  x", "- a\n  ```go\n  x\n  ```"},
+		{"- ```go\n  x", "- ```go\n  x\n  ```"},
+		{"> ```\n> x", "> ```\n> x\n> ```"},
+		{"> ```\n> x\n\nafter *it", "> ```\n> x\n\nafter *it*"},
+		{"```x``` and *it", "```x``` and *it*"},
+
+		{"Intro:\n-", "Intro:\n-\u200b"},
+		{"Intro:\n- ", "Intro:\n-\u200b"},
+		{"Intro:\n- a", "Intro:\n- a"},
+		{"- a\n-", "- a\n-"},
 	}
 	for _, tt := range tests {
 		if got := markdown.Heal(tt.in); got != tt.want {

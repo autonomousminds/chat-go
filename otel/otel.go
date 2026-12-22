@@ -12,6 +12,7 @@ package otel
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
@@ -173,12 +174,7 @@ func newInstruments(m metric.Meter) (instruments, error) {
 		metric.WithDescription("Depth of the queue a message joined, right after each enqueue."),
 		metric.WithExplicitBucketBoundaries(1, 2, 3, 5, 10, 25, 50, 100))
 	errs = append(errs, err)
-	for _, err := range errs {
-		if err != nil {
-			return instruments{}, err
-		}
-	}
-	return in, nil
+	return in, errors.Join(errs...)
 }
 
 // finished records the metrics of a finished span.
