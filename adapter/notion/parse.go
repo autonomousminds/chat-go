@@ -224,30 +224,45 @@ func lineMarkdown(line []RichText) string {
 // text, the outermost first.
 var emphasisStyles = []struct {
 	marker string
-	on     func(Annotations) bool
+	flag   func(*Annotations) *bool
 }{
-	{"**", func(a Annotations) bool { return a.Bold }},
-	{"*", func(a Annotations) bool { return a.Italic }},
-	{"~~", func(a Annotations) bool { return a.Strikethrough }},
+	{"**", func(a *Annotations) *bool { return &a.Bold }},
+	{"*", func(a *Annotations) *bool { return &a.Italic }},
+	{"~~", func(a *Annotations) *bool { return &a.Strikethrough }},
 }
 
 // styledMarkdown writes spans with the emphasis styles from the one at index
 // style on. Neighbouring spans that share a style share its markers, since
 // "**a****`b`**" is not bold. The spans stand between the characters before
 // and after, 0 for none.
+//
+// Spans that cannot have the style beside their neighbours lose it, and are
+// written again, together with neighbours that now look the same.
 func styledMarkdown(spans []RichText, style int, before, after rune) string {
-	var b strings.Builder
 	if style == len(emphasisStyles) {
+		var b strings.Builder
 		for _, s := range spans {
 			b.WriteString(s.markdown())
 		}
 		return b.String()
 	}
-	marker, on := emphasisStyles[style].marker, emphasisStyles[style].on
+	for {
+		if text, ok := styleRuns(spans, style, before, after); ok {
+			return text
+		}
+	}
+}
+
+// styleRuns is styledMarkdown for a style that is not past the last. It
+// reports false when it took the style off some of spans.
+func styleRuns(spans []RichText, style int, before, after rune) (text string, ok bool) {
+	var b strings.Builder
+	ok = true
+	marker, flag := emphasisStyles[style].marker, emphasisStyles[style].flag
 	for len(spans) > 0 {
-		styled := on(spans[0].Annotations)
+		styled := *flag(&spans[0].Annotations)
 		n := 1
-		for n < len(spans) && on(spans[n].Annotations) == styled {
+		for n < len(spans) && *flag(&spans[n].Annotations) == styled {
 			n++
 		}
 		prev, next := before, after
@@ -257,7 +272,8 @@ func styledMarkdown(spans []RichText, style int, before, after rune) string {
 		if n < len(spans) {
 			next = spans[n].firstRune(style)
 		}
-		lead, core, trail := spans[:n], []RichText(nil), []RichText(nil)
+		run := spans[:n]
+		lead, core, trail := run, []RichText(nil), []RichText(nil)
 		if styled {
 			lead, core, trail = splitEdges(lead, prev, next)
 		}
@@ -280,12 +296,16 @@ func styledMarkdown(spans []RichText, style int, before, after rune) string {
 		}
 		text := styledMarkdown(core, style+1, prev, inside)
 		if isLetter(prev) && strings.HasPrefix(text, "~") || isLetter(inside) && strings.HasSuffix(text, "~") {
-			m = "" // "a**~~b~~**" is not bold, and would show the markers
+			// "a**~~b~~**" is not bold, and would show the markers.
+			for i := range run {
+				*flag(&run[i].Annotations) = false
+			}
+			ok = false
 		}
 		b.WriteString(m + text + m)
 		b.WriteString(styledMarkdown(trail, style+1, '*', next))
 	}
-	return b.String()
+	return b.String(), ok
 }
 
 // splitEdges splits spans, which share a style and stand between the
@@ -384,15 +404,18 @@ func (s *RichText) isText() bool {
 func (s *RichText) markdown() string {
 	if !s.isText() {
 		if s.Type == "equation" {
-			return "$" + s.Equation.Expression + "$"
+			return "$" + literalEscaper.Replace(s.Equation.Expression) + "$"
 		}
-		return s.PlainText
+		if strings.Contains(s.PlainText, "://") {
+			return s.PlainText // a bare URL has no escapes
+		}
+		return literalEscaper.Replace(s.PlainText)
 	}
 	text, url := s.PlainText, s.url()
 	if s.Annotations.Code {
 		text = codeSpan(text)
 	} else if url != "" {
-		text = labelEscaper.Replace(text)
+		text = literalEscaper.Replace(text)
 	}
 	if url != "" {
 		text = link(text, url)
@@ -405,7 +428,7 @@ func (s *RichText) markdown() string {
 func (s *RichText) firstRune(style int) rune {
 	r, _ := utf8.DecodeRuneInString(s.markdown())
 	for _, e := range emphasisStyles[style:] {
-		if s.isText() && isLetter(r) && e.on(s.Annotations) {
+		if s.isText() && isLetter(r) && *e.flag(&s.Annotations) {
 			return '*'
 		}
 	}
@@ -452,9 +475,9 @@ func isPunctuation(r rune) bool { return unicode.IsPunct(r) || unicode.IsSymbol(
 // isLetter reports whether r is neither missing, space nor punctuation.
 func isLetter(r rune) bool { return r != 0 && !unicode.IsSpace(r) && !isPunctuation(r) }
 
-// labelEscaper escapes what Markdown would read as formatting in the label
-// of a link, or as its end.
-var labelEscaper = strings.NewReplacer(`\`, `\\`, "`", "\\`", "*", `\*`, "_", `\_`, "~", `\~`, "[", `\[`, "]", `\]`, "<", `\<`, "&", `\&`)
+// literalEscaper escapes what Markdown would read as formatting in an
+// equation, a mention or the label of a link, or as the label's end.
+var literalEscaper = strings.NewReplacer(`\`, `\\`, "`", "\\`", "*", `\*`, "_", `\_`, "~", `\~`, "[", `\[`, "]", `\]`, "<", `\<`, "&", `\&`)
 
 // link writes a Markdown link, with the URL between angle brackets when it
 // could end the link early.
