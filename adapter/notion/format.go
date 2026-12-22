@@ -2,12 +2,14 @@ package notion
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/markdown"
 )
 
 // maxCommentLength is the longest Markdown body sent in one comment, in
@@ -22,7 +24,7 @@ var (
 	headingLine  = regexp.MustCompile(`^#{1,6}\s+(.+)$`)
 	// boldOrCode matches bold text, which may hold italic, and what its
 	// markers have no meaning in: an escape and inline code.
-	boldOrCode     = regexp.MustCompile("\\\\.|`[^`]*`|\\*\\*(?:\\\\.|`[^`]*`|\\*[^*`]+\\*|[^*`\\\\])+\\*\\*")
+	boldOrCode     = regexp.MustCompile(literal + `|\*\*(?:` + literal + "|\\*[^*`]+\\*|[^*`\\\\])+\\*\\*")
 	thematicBreak  = regexp.MustCompile(`^[\t ]*(?:(?:-[\t ]*){3,}|(?:\*[\t ]*){3,}|(?:_[\t ]*){3,})$`)
 	listMarker     = regexp.MustCompile(`^(?:[-*+]|\d+\.)\s+`)
 	tableSeparator = regexp.MustCompile(`^\|[-:| ]+$`)
@@ -31,6 +33,10 @@ var (
 	// quotes and list items it is in.
 	fenceOpen = regexp.MustCompile("^((?:[\\t >]|(?:[-*+]|\\d+[.)])[\\t ]+)*)(?:(`{3,})[^`]*|(~{3,}).*)$")
 )
+
+// literal matches what holds no formatting: an escaped character, and inline
+// code between one, two or three backticks, which may hold other runs of them.
+const literal = "\\\\.|```(?:`{0,2}[^`])+```|``(?:`?[^`])+``|`(?:[^`]|``+)+`"
 
 // flattenMarkdown reduces Markdown to the inline Markdown Notion comments
 // take: headings become bold, quote and list markers and
@@ -163,11 +169,67 @@ func escapeCode(code string) string { return codeEscaper.Replace(code) }
 
 var codeEscaper = strings.NewReplacer(`\`, `\\`, "*", `\*`, "~", `\~`, "`", "\\`", "$", `\$`, "[", `\[`, "]", `\]`, "<", `\<`)
 
+// renderSource is RenderMarkdown for Markdown text. Parsing it would take
+// the backslashes of its equations, as in "$\\{a\\}$", for escapes, so marks
+// stand in for them and for the other dollar signs until it is rendered.
+func (a *Adapter) renderSource(md string) string {
+	if strings.ContainsAny(md, "\uE000\uE001") {
+		return a.RenderMarkdown(markdown.Parse(md)) // its own would be taken for marks
+	}
+	var sources, rendered []string
+	md = replaceDollars(md, func(source string, equation bool) string {
+		sources = append(sources, source)
+		rendered = append(rendered, dollarText(source, equation))
+		return "\uE000" + strconv.Itoa(len(sources)-1) + "\uE001"
+	})
+	index := func(mark string) int {
+		i, _ := strconv.Atoi(strings.Trim(mark, "\uE000\uE001")) // md has no marks but these
+		return i
+	}
+	unmark := func(s string, with []string) string {
+		return dollarMark.ReplaceAllStringFunc(s, func(mark string) string { return with[index(mark)] })
+	}
+	root := markdown.Parse(md)
+	for n := range markdown.All(root) { // what is not text is as written
+		switch n := n.(type) {
+		case *markdown.TableCell: // where "\|" is a "|", also in an equation
+			for _, mark := range dollarMark.FindAllString(markdown.PlainText(n), -1) {
+				rendered[index(mark)] = strings.ReplaceAll(rendered[index(mark)], `\|`, "|")
+			}
+		case *markdown.Code:
+			n.Value = unmark(n.Value, sources)
+		case *markdown.InlineCode:
+			n.Value = unmark(n.Value, sources)
+		case *markdown.HTML:
+			n.Value = unmark(n.Value, sources)
+		case *markdown.Link:
+			n.URL, n.Title = unmark(n.URL, sources), unmark(n.Title, sources)
+		case *markdown.Image:
+			n.URL, n.Title, n.Alt = unmark(n.URL, sources), unmark(n.Title, sources), unmark(n.Alt, sources)
+		}
+	}
+	return unmark(a.RenderMarkdown(root), rendered)
+}
+
+var dollarMark = regexp.MustCompile("\uE000[0-9]+\uE001")
+
 // escapeDollars escapes the dollar signs of inline Markdown that do not
-// enclose an equation, so that "$5 to $10" stays two prices. An equation
-// has no space inside its dollar signs, does not end in "(" or "{",
-// and has no letter or digit after it.
-func escapeDollars(md string) string {
+// enclose an equation, so that "$5 to $10" stays two prices.
+func escapeDollars(md string) string { return replaceDollars(md, dollarText) }
+
+// dollarText writes an equation, or another dollar sign, for a comment.
+func dollarText(source string, equation bool) string {
+	if equation {
+		return inlineEquation(source)
+	}
+	return `\$`
+}
+
+// replaceDollars replaces each equation in md, and each other dollar sign
+// with its escape. An equation has no space inside its dollar signs, does not
+// end in "(" or "{", and has no letter or digit after it. Between "$$" it
+// may also have lines of its own.
+func replaceDollars(md string, replace func(source string, equation bool) string) string {
 	var b strings.Builder
 	for {
 		loc := dollars.FindStringIndex(md)
@@ -177,19 +239,35 @@ func escapeDollars(md string) string {
 		b.WriteString(md[:loc[0]])
 		match, rest := md[loc[0]:loc[1]], md[loc[1]:]
 		next, _ := utf8.DecodeRuneInString(rest)
-		if match == "$" || match[0] == '$' && (unicode.IsLetter(next) || unicode.IsDigit(next)) {
-			b.WriteString(`\$`)
-			md = md[loc[0]+1:]
-			continue
+		switch {
+		case match == "$" || match[0] == '$' && (unicode.IsLetter(next) || unicode.IsDigit(next)):
+			b.WriteString(replace("$", false))
+			rest = md[loc[0]+1:]
+		case match == `\$`:
+			b.WriteString(replace(match, false))
+		case match[0] == '$':
+			b.WriteString(replace(match, true))
+		default:
+			b.WriteString(match)
 		}
-		b.WriteString(match)
 		md = rest
 	}
 }
 
+// inlineEquation writes an equation in the only form comments have, on one
+// line between single dollar signs.
+func inlineEquation(source string) string {
+	expression := strings.TrimSuffix(strings.TrimPrefix(source, "$"), "$")
+	if strings.HasPrefix(expression, "$") {
+		expression = strings.TrimSuffix(expression[1:], "$")
+	}
+	return "$" + strings.Join(strings.Fields(expression), " ") + "$"
+}
+
 // dollars matches an equation or a lone dollar sign, and what a dollar sign
 // needs no escape in: another escape, inline code and URLs.
-var dollars = regexp.MustCompile("\\\\.|`+[^`]*`+|\\]\\([^)\\s]*\\)|https?://[^\\s)]+" +
+var dollars = regexp.MustCompile(literal + `|\]\([^)\s]*\)|https?://[^\s)]+` +
+	`|\$\$[\t ]*\n(?:[^$\n]*[^$\s][^$\n]*\n)+[\t ]*\$\$` +
 	`|\$\$(?:\\.|[^$\\\n])+\$\$|\$(?:\\.|[^\s$\\])(?:(?:\\.|[^$\\\n])*(?:\\.|[^\s$\\({]))?\$|\$`)
 
 var paragraphBreak = regexp.MustCompile(`\n{2,}`)
@@ -317,6 +395,13 @@ var blankStart = regexp.MustCompile(`^(?:[\t ]*\n)+`)
 
 // inlineUnit matches the inline Markdown that works only in one piece, and
 // escaped characters, which start none.
-var inlineUnit = regexp.MustCompile("\\\\.|`+[^`]*`+" +
-	`|\[(?:\\.|[^\]\\])*\]\((?:<[^>]*>|\([^()\s]*\)|[^()\s])*(?:\s+"[^"]*")?\)|<[^>]+>` +
-	`|\*\*(?:\\.|\*[^*]+\*|[^*\\])+\*\*|\*(?:\\.|[^*\s\\])(?:\\.|[^*\\])*\*|~~(?:\\.|[^~\\])+~~|\$(?:\\.|[^$\\])+\$`)
+var inlineUnit = func() *regexp.Regexp {
+	const (
+		link   = `\[(?:` + literal + `|[^\]\\])*\]\((?:<[^>]*>|\([^()\s]*\)|[^()\s])*(?:\s+"[^"]*")?\)`
+		piece  = literal + "|" + link
+		bold   = `\*\*(?:` + piece + `|\*(?:` + piece + `|[^*\\])+\*|[^*\\])+\*\*`
+		italic = `\*(?:` + piece + `|[^*\s\\])(?:` + piece + `|\*\*(?:` + piece + `|[^*\\])+\*\*|[^*\\])*\*`
+		strike = `~~(?:` + piece + `|[^~\\])+~~`
+	)
+	return regexp.MustCompile(piece + `|<[^>]+>|` + bold + "|" + italic + "|" + strike + `|\$(?:\\.|[^$\\])+\$`)
+}()
