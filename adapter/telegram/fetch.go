@@ -11,17 +11,22 @@ import (
 // so it pages through the messages this process has seen and sent; the
 // Chat falls back to the history it records when there are none.
 func (a *Adapter) FetchMessages(_ context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
-	return paginate(a.cache.thread(threadID), opts), nil
+	t, err := resolveThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	return paginate(a.cache.thread(t.String()), opts), nil
 }
 
 // FetchChannelMessages implements chat.ChannelFetcher, from the messages
-// this process has seen in every thread of the chat.
+// this process has seen in every thread of the chat. A business chat is
+// kept apart from the customer's own chat with the bot.
 func (a *Adapter) FetchChannelMessages(_ context.Context, channelID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := resolveThreadID(channelID)
 	if err != nil {
 		return nil, err
 	}
-	return paginate(a.cache.channel(t.ChatID), opts), nil
+	return paginate(a.cache.channel(t), opts), nil
 }
 
 // FetchMessage implements chat.MessageFetcher, from the messages this

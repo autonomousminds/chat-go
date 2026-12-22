@@ -505,7 +505,12 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 		for k, v := range fields {
 			p[k] = v
 		}
-		return a.call(ctx, "editMessageText", p, &result)
+		err := a.call(ctx, "editMessageText", p, &result)
+		if notModified(err) {
+			result = json.RawMessage("true") // as good as edited
+			return nil
+		}
+		return err
 	}
 	regular := func() ([]*Message, error) {
 		return nil, withMarkdownFallback(mode, b, func(mode parseMode, text string) error {
@@ -536,7 +541,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 		composite := messageID(thread.ChatID, id)
 		existing := a.cache.get(thread.String(), composite)
 		if existing == nil {
-			return nil, fmt.Errorf("%w: %s", ErrNoCachedMessage, composite)
+			return &chat.SentMessage{ID: composite, ThreadID: thread.String()}, nil
 		}
 		if content == nil {
 			content = &sentContent{text: b.text, formatted: markdown.Parse(b.text)}

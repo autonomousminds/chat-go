@@ -100,8 +100,13 @@ func (a *Adapter) incoming(ctx context.Context, host chat.Host, m *Message, thre
 		host.Go(ctx, func(ctx context.Context) error { return a.collectMediaGroup(ctx, host, m, threadID) })
 		return
 	}
-	a.typeInPrivate(ctx, host, m, threadID)
 	parsed := a.parseMessage(m, threadID, nil)
+	if parsed.Text == "" && len(parsed.Attachments) == 0 && m.RichMessage == nil {
+		// Telegram's own notice, such as that someone joined or pinned a
+		// message. Nobody wrote it, so it needs no answer.
+		return
+	}
+	a.typeInPrivate(ctx, host, m, threadID)
 	a.cache.put(parsed)
 	host.ProcessMessage(ctx, a, threadID, parsed)
 }
@@ -199,12 +204,19 @@ func (a *Adapter) callbackQuery(ctx context.Context, host chat.Host, q *Callback
 // message.
 func (a *Adapter) reaction(ctx context.Context, host chat.Host, r *MessageReactionUpdated) {
 	chatID := strconv.FormatInt(r.Chat.ID, 10)
-	// The update does not say whether the message is in a topic, so it
-	// goes to the chat's thread.
+	msgID := messageID(chatID, r.MessageID)
+	// The update does not say whether the message is in a topic: it goes to
+	// the message's thread when the adapter has seen it, else the chat's.
 	threadID := ThreadID{ChatID: chatID}.String()
+	if m := a.cache.get(threadID, msgID); m != nil {
+		threadID = m.ThreadID
+	}
 	user := chatAuthor(&r.Chat)
-	if r.User != nil {
+	switch {
+	case r.User != nil:
 		user = a.author(r.User)
+	case r.ActorChat != nil:
+		user = chatAuthor(r.ActorChat)
 	}
 	deliver := func(from, against []ReactionType, added bool) {
 		for _, rt := range from {
@@ -215,7 +227,7 @@ func (a *Adapter) reaction(ctx context.Context, host chat.Host, r *MessageReacti
 			host.ProcessReaction(ctx, chat.ReactionEvent{
 				Adapter:   a,
 				ThreadID:  threadID,
-				MessageID: messageID(chatID, r.MessageID),
+				MessageID: msgID,
 				Emoji:     a.reactionEmoji(rt),
 				RawEmoji:  key,
 				Added:     added,

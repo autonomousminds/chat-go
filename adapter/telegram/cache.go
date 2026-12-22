@@ -130,14 +130,14 @@ func (c *messageCache) thread(id string) []*chat.Message {
 	return copies(c.threads[id])
 }
 
-// channel returns the messages of every thread whose chat is chatID,
-// oldest first.
-func (c *messageCache) channel(chatID string) []*chat.Message {
+// channel returns the messages of every thread in the chat of ch, oldest
+// first.
+func (c *messageCache) channel(ch ThreadID) []*chat.Message {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []*chat.Message
 	for id, msgs := range c.threads {
-		if t, err := DecodeThreadID(id); err == nil && t.ChatID == chatID {
+		if t, err := DecodeThreadID(id); err == nil && t.ChatID == ch.ChatID && t.BusinessConnectionID == ch.BusinessConnectionID {
 			out = append(out, copies(msgs)...)
 		}
 	}

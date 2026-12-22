@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"iter"
@@ -52,7 +53,8 @@ func (a *Adapter) editInterval(threadID string, opts chat.StreamOptions) time.Du
 // fails mid-stream is skipped, as the next one carries its text; one that
 // is rate limited holds edits back until Telegram's wait is over. The last
 // edit waits for the pacing interval and, once, for a rate limit of up to
-// five seconds, and its failure is returned.
+// five seconds, and its failure is returned. When chunks end in an error,
+// the text that did arrive is still written.
 func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
 	interval := a.editInterval(threadID, opts)
 	placeholder := streamPlaceholder
@@ -94,9 +96,12 @@ func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.S
 		return posted != nil && strings.TrimSpace(content) != "" && content != lastContent
 	}
 
+	var streamErr error
 	for chunk, err := range chunks {
 		if err != nil {
-			return posted, err
+			streamErr = err
+			ctx = context.WithoutCancel(ctx)
+			break
 		}
 		if chunk.Markdown == "" {
 			continue
@@ -123,31 +128,38 @@ func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.S
 	final := r.Finish()
 	if posted == nil {
 		if strings.TrimSpace(accumulated.String()) == "" {
-			return nil, ErrEmptyMessage
+			return nil, cmp.Or(streamErr, ErrEmptyMessage)
 		}
-		return a.PostMessage(ctx, threadID, chat.Markdown(accumulated.String()))
+		sent, err := a.PostMessage(ctx, threadID, chat.Markdown(accumulated.String()))
+		return sent, errors.Join(streamErr, err)
 	}
 	if !changed(final) {
-		return posted, nil
+		return posted, streamErr
 	}
-	blocked := blockedUntil.Sub(a.now())
-	if blocked > finalEditRetryCap && rateErr != nil {
-		return posted, rateErr
+	lastEdit := func() error {
+		blocked := blockedUntil.Sub(a.now())
+		if blocked > finalEditRetryCap && rateErr != nil {
+			return rateErr
+		}
+		if err := a.sleep(ctx, max(blocked, interval-a.now().Sub(lastAt))); err != nil {
+			return err
+		}
+		err := apply(final)
+		var rl *chat.RateLimitError
+		if !errors.As(err, &rl) {
+			return err
+		}
+		wait := max(rl.RetryAfter, time.Second)
+		if wait > finalEditRetryCap {
+			return err
+		}
+		if err := a.sleep(ctx, wait); err != nil {
+			return err
+		}
+		return apply(final)
 	}
-	if err := a.sleep(ctx, max(blocked, interval-a.now().Sub(lastAt))); err != nil {
-		return posted, err
-	}
-	err := apply(final)
-	var rl *chat.RateLimitError
-	if err == nil || !errors.As(err, &rl) {
-		return posted, err
-	}
-	if wait := max(rl.RetryAfter, time.Second); wait > finalEditRetryCap {
-		return posted, err
-	} else if err := a.sleep(ctx, wait); err != nil {
-		return posted, err
-	}
-	return posted, apply(final)
+	err := lastEdit()
+	return posted, errors.Join(streamErr, err)
 }
 
 func laterOf(a, b time.Time) time.Time {
@@ -161,7 +173,8 @@ func laterOf(a, b time.Time) time.Time {
 // then sends it as a message. It uses rich drafts while the Bot API offers
 // them, then MarkdownV2, then plain text, falling back a step whenever
 // Telegram refuses one. A draft update that fails otherwise stops the
-// drafts; the final message is still sent.
+// drafts; the final message is still sent. So is the text that arrived when
+// chunks end in an error, as the draft would vanish.
 func (a *Adapter) draftStream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
 	thread, err := resolveThreadID(threadID)
 	if err != nil {
@@ -183,9 +196,13 @@ func (a *Adapter) draftStream(ctx context.Context, threadID string, chunks iter.
 		d.mode = draftMarkdown
 	}
 
+	var streamErr error
 	for chunk, err := range chunks {
 		if err != nil {
-			return nil, err
+			streamErr = err
+			ctx = context.WithoutCancel(ctx)
+			d.enabled = false
+			break
 		}
 		if chunk.Markdown == "" {
 			continue
@@ -198,14 +215,20 @@ func (a *Adapter) draftStream(ctx context.Context, threadID string, chunks iter.
 	}
 	text := d.accumulated.String()
 	if strings.TrimSpace(text) == "" {
-		return nil, ErrEmptyMessage
+		return nil, cmp.Or(streamErr, ErrEmptyMessage)
 	}
-	final := d.r.Finish()
 	d.flush()
+	sent, err := d.send(ctx)
+	return sent, errors.Join(streamErr, err)
+}
 
+// send sends the finished reply as a message.
+func (d *draft) send(ctx context.Context) (*chat.SentMessage, error) {
+	a, thread, text := d.a, d.thread, d.accumulated.String()
+	final := d.r.Finish()
 	if d.mode == draftRich {
 		p := thread.target()
-		p["rich_message"] = map[string]any{"markdown": truncateRich(final)}
+		p["rich_message"] = map[string]any{"markdown": truncateRich(a.unicode(final))}
 		var raw Message
 		err := a.call(ctx, "sendRichMessage", p, &raw)
 		if err == nil {
@@ -286,7 +309,7 @@ func (d *draft) flush() {
 		p["draft_id"] = d.id
 		switch d.mode {
 		case draftRich:
-			text, method = truncateRich(d.r.Render()), "sendRichMessageDraft"
+			text, method = truncateRich(d.a.unicode(d.r.Render())), "sendRichMessageDraft"
 			p["rich_message"] = map[string]any{"markdown": text}
 		case draftMarkdown:
 			text, method = d.markdownV2(d.r.Render()), "sendMessageDraft"

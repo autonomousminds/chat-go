@@ -90,6 +90,10 @@ func TestApplyEntities(t *testing.T) {
 		// Offsets count UTF-16 code units: the emoji is two.
 		{"👋 hi there", []MessageEntity{{Type: "italic", Offset: 3, Length: 2}}, "👋 *hi* there"},
 		{"ab", []MessageEntity{{Type: "strikethrough", Offset: 0, Length: 2}}, "~~ab~~"},
+		// Entities nest: the outer one still covers all of its text.
+		{"hello big world", []MessageEntity{{Type: "bold", Offset: 0, Length: 15}, {Type: "italic", Offset: 6, Length: 3}}, "**hello *big* world**"},
+		{"a b c d", []MessageEntity{{Type: "italic", Offset: 0, Length: 5}, {Type: "bold", Offset: 2, Length: 1}, {Type: "code", Offset: 6, Length: 1}}, "*a **b** c* `d`"},
+		{"x [y]", []MessageEntity{{Type: "text_link", Offset: 0, Length: 5, URL: "https://d.io"}, {Type: "bold", Offset: 2, Length: 3}}, `[x **\[y\]**](https://d.io)`},
 	}
 	for _, tt := range tests {
 		if got := ApplyEntities(tt.text, tt.entities); got != tt.want {

@@ -338,7 +338,7 @@ func (a *Adapter) DownloadFile(ctx context.Context, fileID string) (io.ReadClose
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.api+"/file/bot"+token+"/"+f.FilePath, nil)
 	if err != nil {
-		return nil, fmt.Errorf("telegram: downloading file %s: %w", fileID, err)
+		return nil, fmt.Errorf("telegram: downloading file %s: %w", fileID, unwrapURLError(err))
 	}
 	resp, err := a.http.Do(req)
 	if err != nil {

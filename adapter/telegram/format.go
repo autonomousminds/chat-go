@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"cmp"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,46 +61,84 @@ func parseIncoming(md string) *markdown.Root {
 // strikethrough and text links) into Markdown markup. Mentions, URLs and
 // commands are already in the text and stay as they are.
 func ApplyEntities(text string, entities []MessageEntity) string {
-	if len(entities) == 0 {
+	units := utf16.Encode([]rune(text))
+	var spans []entitySpan
+	for _, e := range entities {
+		open, end, ok := entityMarkup(e)
+		from := min(max(e.Offset, 0), len(units))
+		to := min(max(e.Offset+e.Length, from), len(units))
+		if ok && from < to {
+			spans = append(spans, entitySpan{from, to, open, end, e.Type == "text_link"})
+		}
+	}
+	if len(spans) == 0 {
 		return text
 	}
-	// Apply from the end so earlier offsets stay valid; at one offset, the
-	// shorter (inner) entity first.
-	sorted := slices.Clone(entities)
-	slices.SortStableFunc(sorted, func(a, b MessageEntity) int {
-		if a.Offset != b.Offset {
-			return b.Offset - a.Offset
-		}
-		return a.Length - b.Length
+	// Outer spans go before those they contain. Of two that cover the same
+	// text, the later one is the outer.
+	slices.Reverse(spans)
+	slices.SortStableFunc(spans, func(a, b entitySpan) int {
+		return cmp.Or(cmp.Compare(a.from, b.from), cmp.Compare(b.to, a.to))
 	})
-	units := utf16.Encode([]rune(text))
-	for _, e := range sorted {
-		start := min(max(e.Offset, 0), len(units))
-		end := min(max(e.Offset+e.Length, start), len(units))
-		inner := string(utf16.Decode(units[start:end]))
-		var replacement string
-		switch e.Type {
-		case "text_link":
-			if e.URL == "" {
-				continue
-			}
-			replacement = "[" + escapeEntityLabel(inner) + "](" + e.URL + ")"
-		case "bold":
-			replacement = "**" + inner + "**"
-		case "italic":
-			replacement = "*" + inner + "*"
-		case "code":
-			replacement = "`" + inner + "`"
-		case "pre":
-			replacement = "```" + e.Language + "\n" + inner + "\n```"
-		case "strikethrough":
-			replacement = "~~" + inner + "~~"
-		default:
-			continue
-		}
-		units = slices.Concat(units[:start:start], utf16.Encode([]rune(replacement)), units[end:])
+	var b strings.Builder
+	writeSpans(&b, units, 0, len(units), spans, false)
+	return b.String()
+}
+
+// entitySpan is the text an entity covers, in UTF-16 code units, and the
+// markup that goes around it.
+type entitySpan struct {
+	from, to   int
+	open, end  string
+	isLinkText bool
+}
+
+// entityMarkup returns the Markdown that goes before and after the text of
+// an entity, or false for one that needs none.
+func entityMarkup(e MessageEntity) (open, end string, ok bool) {
+	switch e.Type {
+	case "text_link":
+		return "[", "](" + e.URL + ")", e.URL != ""
+	case "bold":
+		return "**", "**", true
+	case "italic":
+		return "*", "*", true
+	case "code":
+		return "`", "`", true
+	case "pre":
+		return "```" + e.Language + "\n", "\n```", true
+	case "strikethrough":
+		return "~~", "~~", true
 	}
-	return string(utf16.Decode(units))
+	return "", "", false
+}
+
+// writeSpans writes the text from one offset to another, with the markup of
+// spans, which are sorted, around their parts of it. In a link's label, the
+// characters that would end it are escaped.
+func writeSpans(b *strings.Builder, units []uint16, from, to int, spans []entitySpan, label bool) {
+	write := func(from, to int) {
+		s := string(utf16.Decode(units[from:to]))
+		if label {
+			s = escapeEntityLabel(s)
+		}
+		b.WriteString(s)
+	}
+	for len(spans) > 0 {
+		outer := spans[0]
+		inside := 1
+		for inside < len(spans) && spans[inside].from < outer.to {
+			// Telegram nests entities and never crosses them.
+			spans[inside].to = min(spans[inside].to, outer.to)
+			inside++
+		}
+		write(from, outer.from)
+		b.WriteString(outer.open)
+		writeSpans(b, units, outer.from, outer.to, spans[1:inside], label || outer.isLinkText)
+		b.WriteString(outer.end)
+		from, spans = outer.to, spans[inside:]
+	}
+	write(from, to)
 }
 
 // escapeEntityLabel escapes the characters that would end a Markdown link

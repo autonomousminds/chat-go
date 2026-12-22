@@ -2,16 +2,21 @@ package telegram
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"slices"
 	"time"
+
+	chat "github.com/autonomousminds/chat-go"
 )
 
 // PollingConfig configures RunPolling. The zero value polls with
 // Telegram's defaults.
 type PollingConfig struct {
-	// Timeout is how long one getUpdates call waits for updates. Zero means
-	// 30 seconds; at most 300.
+	// Timeout is how long one getUpdates call waits for updates, in whole
+	// seconds from 1 to 300. Zero means 30 seconds.
 	Timeout time.Duration
 	// Limit is the most updates per call, 1 to 100. Zero means 100.
 	Limit int
@@ -45,8 +50,8 @@ const maxPollingBackoff = 30 * time.Second
 // backoff; it returns early only when Telegram refuses the bot token.
 //
 // Telegram keeps the position in the update queue: each call confirms the
-// updates before it, so a restarted bot continues where it stopped. Run it
-// in one process only.
+// updates before it, and so does RunPolling as it returns, so a restarted
+// bot continues where it stopped. Run it in one process only.
 //
 // See https://core.telegram.org/bots/api#getupdates
 func (a *Adapter) RunPolling(ctx context.Context, cfg PollingConfig) error {
@@ -54,23 +59,51 @@ func (a *Adapter) RunPolling(ctx context.Context, cfg PollingConfig) error {
 	if host == nil {
 		return errNoHost
 	}
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
+	p := &poller{a: a, host: host, cfg: a.pollingDefaults(cfg), webhookSet: !cfg.KeepWebhook}
+	defer p.confirm(ctx)
+	failures := 0
+	for {
+		err := p.poll(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			failures = 0
+			continue
+		}
+		if tokenRefused(err) {
+			return err
+		}
+		failures++
+		wait := min(p.cfg.RetryDelay<<min(failures-1, 16), maxPollingBackoff)
+		if limited, ok := errors.AsType[*chat.RateLimitError](err); ok {
+			wait = max(wait, limited.RetryAfter)
+		}
+		host.Logger().WarnContext(ctx, "telegram: polling failed; retrying", "error", err, "retry_in", wait)
+		if err := a.sleep(ctx, wait); err != nil {
+			return err
+		}
 	}
-	timeout = min(timeout, 300*time.Second)
-	limit := cfg.Limit
-	if limit <= 0 || limit > 100 {
-		limit = 100
+}
+
+// pollingDefaults fills in cfg's zero values and keeps the others within
+// Telegram's limits.
+func (a *Adapter) pollingDefaults(cfg PollingConfig) PollingConfig {
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 30 * time.Second
 	}
-	retry := cfg.RetryDelay
-	if retry <= 0 {
-		retry = time.Second
+	// Telegram counts whole seconds, and zero would poll without a pause.
+	cfg.Timeout = min(max(cfg.Timeout.Round(time.Second), time.Second), 300*time.Second)
+	if cfg.Limit <= 0 || cfg.Limit > 100 {
+		cfg.Limit = 100
 	}
-	allowed := slices.Clone(cfg.AllowedUpdates)
+	if cfg.RetryDelay <= 0 {
+		cfg.RetryDelay = time.Second
+	}
 	if a.cfg.BusinessMode {
 		// Without a list Telegram reuses the last one set, which may leave
 		// out the business types.
+		allowed := slices.Clone(cfg.AllowedUpdates)
 		if len(allowed) == 0 {
 			allowed = slices.Clone(defaultUpdates)
 		}
@@ -79,56 +112,100 @@ func (a *Adapter) RunPolling(ctx context.Context, cfg PollingConfig) error {
 				allowed = append(allowed, t)
 			}
 		}
+		cfg.AllowedUpdates = allowed
 	}
-	if !cfg.KeepWebhook {
-		if err := a.DeleteWebhook(ctx, cfg.DropPendingUpdates); err != nil {
+	return cfg
+}
+
+// tokenRefused reports whether err is Telegram refusing the bot token:
+// 401 for a revoked one, 404 for one it cannot read.
+func tokenRefused(err error) bool {
+	e, ok := errors.AsType[*APIError](err)
+	return ok && (e.Code == http.StatusUnauthorized || e.Code == http.StatusNotFound)
+}
+
+// poller is the state of one RunPolling call.
+type poller struct {
+	a    *Adapter
+	host chat.Host
+	cfg  PollingConfig
+	// webhookSet is true until the webhook is deleted.
+	webhookSet bool
+	// offset is the first update still to fetch, and confirmed the one
+	// Telegram was last told.
+	offset, confirmed int64
+}
+
+// poll makes one getUpdates call and delivers its updates.
+func (p *poller) poll(ctx context.Context) error {
+	if p.webhookSet {
+		if err := p.a.DeleteWebhook(ctx, p.cfg.DropPendingUpdates); err != nil {
 			return err
 		}
+		p.webhookSet = false
 	}
-
-	var offset int64
-	failures := 0
-	for {
-		updates, err := a.getUpdates(ctx, offset, limit, timeout, allowed)
-		if ctx.Err() != nil {
-			return ctx.Err()
+	// The identity tells mentions apart.
+	if err := p.a.ensureIdentity(ctx); err != nil {
+		return err
+	}
+	// Each update is decoded on its own, so that one the adapter cannot
+	// read does not hold up those after it.
+	var updates []json.RawMessage
+	if err := p.getUpdates(ctx, p.cfg.Limit, p.cfg.Timeout, &updates); err != nil {
+		return err
+	}
+	for _, raw := range updates {
+		var id struct {
+			UpdateID int64 `json:"update_id"`
 		}
-		if err != nil {
-			var api *APIError
-			if errors.As(err, &api) && api.Code == 401 {
-				return err
-			}
-			failures++
-			wait := min(retry<<min(failures-1, 16), maxPollingBackoff)
-			host.Logger().WarnContext(ctx, "telegram: getUpdates failed; retrying", "error", err, "retry_in", wait)
-			if err := a.sleep(ctx, wait); err != nil {
-				return err
-			}
+		if err := json.Unmarshal(raw, &id); err != nil {
+			return fmt.Errorf("telegram: getUpdates returned an update without an ID: %w", err)
+		}
+		p.offset = id.UpdateID + 1
+		var u Update
+		if err := json.Unmarshal(raw, &u); err != nil {
+			p.host.Logger().ErrorContext(ctx, "telegram: skipped an undecodable update", "update_id", id.UpdateID, "error", err)
 			continue
 		}
-		failures = 0
-		for i := range updates {
-			a.dispatch(ctx, host, &updates[i])
-			offset = updates[i].UpdateID + 1
-		}
+		p.a.dispatch(ctx, p.host, &u)
+	}
+	return nil
+}
+
+// confirmTimeout bounds the last call of RunPolling.
+const confirmTimeout = 5 * time.Second
+
+// confirm tells Telegram which updates were delivered since the last call,
+// which would otherwise be sent again to the next process. ctx has usually
+// ended.
+func (p *poller) confirm(ctx context.Context) {
+	if p.offset == p.confirmed {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), confirmTimeout)
+	defer cancel()
+	if err := p.getUpdates(ctx, 1, 0, nil); err != nil {
+		p.host.Logger().WarnContext(ctx, "telegram: could not confirm the last updates; they will be delivered again", "error", err)
 	}
 }
 
-func (a *Adapter) getUpdates(ctx context.Context, offset int64, limit int, timeout time.Duration, allowed []string) ([]Update, error) {
-	// The call itself waits up to timeout, so its deadline goes beyond it.
+func (p *poller) getUpdates(ctx context.Context, limit int, timeout time.Duration, out any) error {
+	// The call itself waits up to timeout, so its deadline goes beyond it,
+	// and beyond the HTTP client's.
 	ctx, cancel := context.WithTimeout(ctx, timeout+30*time.Second)
 	defer cancel()
-	// The identity tells mentions apart; a failure here is retried with the
-	// call.
-	if err := a.ensureIdentity(ctx); err != nil {
-		return nil, err
+	client := *p.a.http
+	client.Timeout = 0
+	params := map[string]any{"offset": p.offset, "limit": limit, "timeout": int(timeout / time.Second)}
+	if len(p.cfg.AllowedUpdates) > 0 {
+		params["allowed_updates"] = p.cfg.AllowedUpdates
 	}
-	p := map[string]any{"offset": offset, "limit": limit, "timeout": int(timeout / time.Second)}
-	if len(allowed) > 0 {
-		p["allowed_updates"] = allowed
+	offset := p.offset
+	if err := p.a.callWith(ctx, &client, "getUpdates", params, out); err != nil {
+		return err
 	}
-	var updates []Update
-	return updates, a.call(ctx, "getUpdates", p, &updates)
+	p.confirmed = offset
+	return nil
 }
 
 // DeleteWebhook removes the bot's webhook, as polling needs.
