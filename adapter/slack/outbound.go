@@ -596,7 +596,7 @@ type mdSplitter struct {
 func (s *mdSplitter) add(line string) {
 	if s.fences.open != nil {
 		if _, ok := s.fences.open.inside(line); !ok {
-			s.fences.open = nil // the quote around the code block ended
+			s.fences.open = nil // the quote or list item around the code block ended
 		}
 	}
 	next := s.fences

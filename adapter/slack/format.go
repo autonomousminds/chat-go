@@ -272,7 +272,9 @@ func convertSpecialMentions(s string) string {
 		token = specialMentionPattern.ReplaceAllString(token, "@$1")
 		token = labeledGroupPattern.ReplaceAllString(token, "@$2")
 		token = groupPattern.ReplaceAllString(token, "@$1")
-		token = datePattern.ReplaceAllString(token, "$1")
+		if m := datePattern.FindStringSubmatch(token); m != nil {
+			token = escapeLeadingBlockMarker(escapeChars(m[1], `\[]*_~`+"`"))
+		}
 		b.WriteString(s[start:i])
 		b.WriteString(token)
 		start, i = end, end

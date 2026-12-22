@@ -324,6 +324,9 @@ func TestNamesInCodeAreNoMentions(t *testing.T) {
 		"````md\n```java\n@Override\n```\n````\nThanks @bob",
 		"~~~\n@Override\n~~~\nThanks @bob",
 		"Thanks @bob\n\n```java\n@Override",
+		"- ```java\n  @Override\n\nThanks @bob",
+		"- a\n\n  1. ```java\n     @Override\n  - thanks @bob",
+		"  ```java\n    ```\n@Override\n```\nThanks @bob",
 	} {
 		b := newTestBot(t, Config{})
 		if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.Markdown(md)); err != nil {

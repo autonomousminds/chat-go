@@ -551,8 +551,15 @@ func boldMrkdwn(text string, maxLen int) string {
 		}
 		return strings.Join(lines, "\n")
 	}
-	markers := textLen(bolder(text)) - textLen(text)
-	return bolder(truncateMrkdwn(text, maxLen-markers))
+	// The markers depend on which lines are left.
+	for budget := maxLen; ; {
+		out := bolder(truncateMrkdwn(text, budget))
+		over := textLen(out) - maxLen
+		if over <= 0 {
+			return out
+		}
+		budget -= (over + 2) / 3 // a character takes at most two markers along
+	}
 }
 
 // stripMarkdownBold removes the ** of Markdown bold, for text that is bold

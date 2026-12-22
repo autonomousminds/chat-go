@@ -71,6 +71,7 @@ func TestMrkdwnToMarkdown(t *testing.T) {
 		{"run `curl <https://api.x.com/v1|api.x.com/v1>` or `<https://x.com>`", "run `curl api.x.com/v1` or `https://x.com`"},
 		{"```mail <mailto:a@b.com|a@b.com> <mailto:c@d.com>```", "```\nmail a@b.com c@d.com\n```"},
 		{"due <!date^1392734382^{date_short}|Feb 18, 2014>", "due Feb 18, 2014"},
+		{"<!date^1^{date}|2026. December *22*>", `2026\. December \*22\*`},
 		{"nope <javascript:alert(1)|x>", "nope <javascript:alert(1)|x>"},
 	}
 	for _, tt := range tests {

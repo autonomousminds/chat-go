@@ -200,6 +200,12 @@ func TestCardToBlocksLimits(t *testing.T) {
 			t.Errorf("%s:\n got %q\nwant %q", tt.name, tt.got, tt.want)
 		}
 	}
+	for _, content := range []string{strings.Repeat("b", 2996) + "\n\n\n\n\n", strings.Repeat("b\n", 5000)} {
+		got := sectionText(card.Card{Children: []card.Child{card.Text{Content: content, Style: card.Bold}}})
+		if n := textLen(got); n > sectionTextMax || n < sectionTextMax-10 {
+			t.Errorf("bold lines have %d characters, want about %d", n, sectionTextMax)
+		}
+	}
 }
 
 func TestCardToBlocksRejectsTooManyVisibleUsers(t *testing.T) {

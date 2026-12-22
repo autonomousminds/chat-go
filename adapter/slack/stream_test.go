@@ -544,6 +544,7 @@ func TestStreamKeepsCodeInListsLiteral(t *testing.T) {
 		"> > ```\n> > @Override\n> Thanks @bob.",
 		"> ```\n> > ```\n> @Override\n> ```\n\nThanks @bob.",
 		"```a``` for @bob",
+		"- ```java\n  @Override\n\nThanks @bob.",
 	} {
 		b := newTestBot(t, Config{})
 		if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(text), chat.StreamOptions{}); err != nil {
@@ -691,6 +692,21 @@ func TestStreamIsAddressedToTheSendersWorkspace(t *testing.T) {
 		if got := calls[len(calls)-1].Args.Get("recipient_team_id"); got != tt.want {
 			t.Errorf("recipient_team_id = %q, want %q", got, tt.want)
 		}
+	}
+}
+
+// A line of code that only looks like the end of its block must survive a cut
+// right before it.
+func TestCutKeepsABacktickLineOfCode(t *testing.T) {
+	line := strings.Repeat("x", 23) + "\n"
+	text := "  ```md\n" + strings.Repeat(line, 458) + "    ```\nlast\n  ```\n"
+	b := newTestBot(t, Config{})
+	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(text), chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	segments := b.api.streamedSegments()
+	if len(segments) != 2 || !strings.HasSuffix(segments[1], "    ```\nlast\n  ```\n") {
+		t.Errorf("%d messages, the last is %q", len(segments), segments[len(segments)-1])
 	}
 }
 
