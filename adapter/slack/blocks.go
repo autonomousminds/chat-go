@@ -320,24 +320,15 @@ func (r *blockRenderer) fields(f card.Fields) []Block {
 // Slack's limits or after the message's first table. A table without cells
 // renders as nothing.
 func (r *blockRenderer) table(t card.Table) []Block {
-	chars, columns := 0, len(t.Headers)
-	for _, h := range t.Headers {
-		chars += textLen(h)
-	}
+	columns := len(t.Headers)
 	for _, row := range t.Rows {
 		columns = max(columns, len(row))
-		for _, cell := range row {
-			chars += textLen(cell)
-		}
 	}
 	if columns == 0 {
 		return nil
 	}
-	if r.usedTable || len(t.Rows) > tableRowsMax || columns > tableColumnsMax || chars > tableCharsMax {
-		return []Block{asciiBlock(r.convertEmoji(markdown.GridASCII(t.Headers, t.Rows)))}
-	}
-	r.usedTable = true
 	// Slack wants as many cells in every row, and text in each of them.
+	chars := 0
 	cells := func(texts []string) []Block {
 		row := make([]Block, columns)
 		for i := range row {
@@ -345,18 +336,24 @@ func (r *blockRenderer) table(t card.Table) []Block {
 			if i < len(texts) {
 				text = r.convertEmoji(texts[i])
 			}
-			row[i] = Block{"type": "raw_text", "text": cmp.Or(text, " ")}
+			text = cmp.Or(text, " ")
+			chars += textLen(text)
+			row[i] = Block{"type": "raw_text", "text": text}
 		}
 		return row
 	}
 	header := cells(t.Headers)
-	if len(t.Rows) == 0 {
-		// A data table needs a header row and at least one data row.
-		return []Block{{"type": "table", "rows": [][]Block{header}}}
-	}
 	rows := [][]Block{header}
 	for _, row := range t.Rows {
 		rows = append(rows, cells(row))
+	}
+	if r.usedTable || len(t.Rows) > tableRowsMax || columns > tableColumnsMax || chars > tableCharsMax {
+		return []Block{asciiBlock(r.convertEmoji(markdown.GridASCII(t.Headers, t.Rows)))}
+	}
+	r.usedTable = true
+	if len(t.Rows) == 0 {
+		// A data table needs a header row and at least one data row.
+		return []Block{{"type": "table", "rows": [][]Block{header}}}
 	}
 	caption := t.Caption
 	if caption == "" {

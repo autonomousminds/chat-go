@@ -226,7 +226,13 @@ func (s *nativeStream) run(ctx context.Context, chunks iter.Seq2[chat.StreamChun
 		blocks = append(blocks, end...)
 	}
 	if len(blocks) == 0 && !s.rendered && len(s.fallbackMsgs) == 0 && strings.TrimSpace(s.renderer.Text()) == "" {
-		return &chat.SentMessage{ThreadID: s.threadID}, nil // nothing to show
+		// There is nothing to show, but the session still ends its turn.
+		if s.a.cfg.AgentView {
+			if err := s.a.SetSessionStatus(ctx, s.threadID, s.finalStatus(), ""); err != nil {
+				return nil, err
+			}
+		}
+		return &chat.SentMessage{ThreadID: s.threadID}, nil
 	}
 	if s.opts.FeedbackButtons {
 		blocks = append(blocks, feedbackButtons())

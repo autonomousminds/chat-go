@@ -482,6 +482,20 @@ func TestStreamPostsNoEmptyMessageAtItsEnd(t *testing.T) {
 	}
 }
 
+func TestStreamWithoutTextSetsTheSessionStatus(t *testing.T) {
+	b := newTestBot(t, Config{AgentView: true})
+	opts := chat.StreamOptions{SessionStatus: chat.SessionSuspended}
+	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(""), opts); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.api.messages) != 0 {
+		t.Errorf("%d messages, want none", len(b.api.messages))
+	}
+	if calls := b.api.callsTo("agents.sessions.setStatus"); len(calls) != 1 || calls[0].Args.Get("status") != "suspended" {
+		t.Errorf("status calls %v, want the session suspended", calls)
+	}
+}
+
 // Slack shows at most 50 tasks in a message.
 func TestStreamWithManyTasksGoesOnInANewMessage(t *testing.T) {
 	for _, status := range []chat.TaskStatus{chat.TaskComplete, chat.TaskInProgress} {

@@ -560,8 +560,12 @@ func splitArgs(args Args) []Args {
 		return []Args{args}
 	}
 	key, limit := messageText(args)
+	split := splitMarkdown
+	if key == "text" {
+		split = splitText
+	}
 	var pieces []Args
-	for _, piece := range splitMarkdown(args[key].(string), limit) {
+	for _, piece := range split(args[key].(string), limit) {
 		pieces = append(pieces, Args{key: piece})
 	}
 	return pieces
@@ -589,24 +593,35 @@ func messageText(args Args) (key string, limit int) {
 // table cut in two repeats its header. A single line too long for a piece is
 // cut at the limit.
 func splitMarkdown(md string, limit int) []string {
-	if utf16.Len(md) <= limit {
-		return []string{md}
-	}
-	s := &mdSplitter{limit: limit}
-	for line := range strings.Lines(md) {
-		s.add(line)
-	}
-	s.cut()
-	return s.pieces
+	return (&mdSplitter{limit: limit}).split(md)
 }
 
-// mdSplitter builds the pieces of splitMarkdown, one line at a time.
+// splitText is splitMarkdown for plain text, in which Slack knows code blocks
+// but no lists or tables: those lines stay as they are.
+func splitText(text string, limit int) []string {
+	return (&mdSplitter{limit: limit, plain: true}).split(text)
+}
+
+// mdSplitter builds the pieces of splitMarkdown and splitText, one line at a time.
 type mdSplitter struct {
 	limit  int
+	plain  bool // no lists or tables
 	pieces []string
 	cur    strings.Builder
 	n      int          // length of cur in UTF-16 code units
 	fences fenceTracker // the code block open at the end of cur
+}
+
+// split returns the pieces of text.
+func (s *mdSplitter) split(text string) []string {
+	if utf16.Len(text) <= s.limit {
+		return []string{text}
+	}
+	for line := range strings.Lines(text) {
+		s.add(line)
+	}
+	s.cut()
+	return s.pieces
 }
 
 // add appends line, starting a new piece first if it does not fit.
@@ -620,7 +635,7 @@ func (s *mdSplitter) add(line string) {
 	next.feed(strings.TrimRight(line, "\r\n"))
 	if s.n > 0 && !s.fits(line, next.open) {
 		header, cur := "", s.cur.String()
-		if s.fences.open == nil && tableRowPattern.MatchString(strings.TrimSpace(line)) {
+		if !s.plain && s.fences.open == nil && tableRowPattern.MatchString(strings.TrimSpace(line)) {
 			header = tableContinuation(cur)
 			if start := headerBefore(cur+line, len(cur)); start > 0 && start < len(cur) && utf16.Len(cur[start:]) <= s.limit/repeatedPart {
 				// The header row moves on with its separator.
@@ -637,7 +652,7 @@ func (s *mdSplitter) add(line string) {
 	if s.n == 0 && s.fences.open == nil && strings.TrimSpace(line) == "" {
 		return // no piece starts with a blank line
 	}
-	if s.n == 0 && s.fences.open == nil && len(s.pieces) > 0 {
+	if !s.plain && s.n == 0 && s.fences.open == nil && len(s.pieces) > 0 {
 		line = s.fences.startMessage(line)
 	}
 	for !s.fits(line, next.open) {

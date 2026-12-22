@@ -345,6 +345,25 @@ func TestLongTableIsShownWhole(t *testing.T) {
 	}
 }
 
+// The blanks that fill short rows count towards Slack's limit.
+func TestTableTooLongOnceFilledIsText(t *testing.T) {
+	headers := make([]string, 20)
+	for i := range headers {
+		headers[i] = "H"
+	}
+	rows := make([][]string, 150)
+	for i := range rows {
+		rows[i] = []string{strings.Repeat("x", 130)}
+	}
+	blocks, err := CardToBlocks(&card.Card{Children: []card.Child{card.Table{Headers: headers, Rows: rows}}}, emoji())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocks[0]["type"] != "section" {
+		t.Errorf("a %v block, want text", blocks[0]["type"])
+	}
+}
+
 func TestActionIDsAreUniqueInABlock(t *testing.T) {
 	long := "https://x.com/" + strings.Repeat("a", 300)
 	c := &card.Card{Children: []card.Child{card.Actions{

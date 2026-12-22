@@ -395,31 +395,43 @@ const (
 )
 
 // aliasMention decides how to deliver a message that may mention the bot by an
-// ID the adapter does not know, as Enterprise Grid organisations have. Slack
-// sends a mention as a message event and as an app_mention, in either order,
-// and only the second tells that such an ID is the bot's. So it must not be
-// dropped as a repeat of the first.
+// ID other than the one the adapter knows, as Enterprise Grid organisations
+// have. Slack sends a mention as a message event and as an app_mention, in
+// either order, and only the second tells that such an ID is the bot's. So the
+// first app_mention with an ID must not be dropped as a repeat, although a
+// handler for ordinary messages may have seen the message by then. From then
+// on parseMessage knows the ID, and both events are the same mention.
 func (a *Adapter) aliasMention(ctx context.Context, host chat.Host, ev *event, threadID string) (aliasDelivery, error) {
 	botUserID, _ := a.botIdentity(ctx)
-	if botUserID == "" {
-		return deliverOnce, nil
-	}
-	asMessage, asMention := *ev, *ev
-	asMessage.Type, asMention.Type = "message", "app_mention"
-	if mentioned, _ := mentionsBot(&asMessage, botUserID); mentioned {
-		return deliverOnce, nil
-	}
-	if mentioned, _ := mentionsBot(&asMention, botUserID); !mentioned {
+	found := mentionsIn(ev)
+	if botUserID == "" || len(found.shown) == 0 || found.all[strings.ToUpper(botUserID)] {
 		return deliverOnce, nil
 	}
 	key := "slack:alias-mention:" + cacheScope(ctx) + ev.Channel + ":" + ev.TS
-	if ev.Type != "app_mention" {
-		seen, err := host.State().Get(ctx, key)
-		if err != nil || seen == nil {
-			return deliverOnce, err
-		}
+	if seen, err := host.State().Get(ctx, key); err != nil {
+		return deliverOnce, err
+	} else if seen != nil {
 		return deliverNever, nil
 	}
+	if ev.Type != "app_mention" {
+		return deliverOnce, nil
+	}
+	known, err := a.showsAlias(ctx, host, found)
+	if err != nil {
+		return deliverOnce, err
+	}
+	delivery := deliverOnce
+	if !known {
+		if delivery, err = a.firstAliasMention(ctx, host, key, threadID); err != nil {
+			return deliverOnce, err
+		}
+	}
+	return delivery, a.learnAlias(ctx, host, found)
+}
+
+// firstAliasMention decides how to deliver an app_mention with an ID that was
+// not known to be the bot's, and records under key that it was delivered.
+func (a *Adapter) firstAliasMention(ctx context.Context, host chat.Host, key, threadID string) (aliasDelivery, error) {
 	// In a subscribed thread either event reaches the same handlers.
 	if subscribed, err := host.State().IsSubscribed(ctx, threadID); err != nil || subscribed {
 		return deliverOnce, err
@@ -429,6 +441,36 @@ func (a *Adapter) aliasMention(ctx context.Context, host chat.Host, ev *event, t
 		return deliverAgain, err
 	}
 	return deliverNever, nil
+}
+
+// learnAlias records the ID by which an app_mention names the bot, if there is
+// no doubt which it is: the only one in the message, and a bot's.
+func (a *Adapter) learnAlias(ctx context.Context, host chat.Host, found userMentions) error {
+	if len(found.all) != 1 {
+		return nil
+	}
+	for id := range found.shown {
+		if u := a.lookupUser(ctx, host, id); u != nil && u.IsBot {
+			return host.State().Set(ctx, aliasKey(ctx, id), json.RawMessage("true"), userCacheTTL)
+		}
+	}
+	return nil
+}
+
+// showsAlias reports whether one of the users mentioned is the bot under
+// another ID, as learnAlias recorded.
+func (a *Adapter) showsAlias(ctx context.Context, host chat.Host, found userMentions) (bool, error) {
+	for id := range found.shown {
+		if alias, err := host.State().Get(ctx, aliasKey(ctx, id)); err != nil || alias != nil {
+			return alias != nil, err
+		}
+	}
+	return false, nil
+}
+
+// aliasKey is the state key that marks userID as another ID of the bot's.
+func aliasKey(ctx context.Context, userID string) string {
+	return "slack:bot-alias:" + cacheScope(ctx) + userID
 }
 
 // parseMessage builds a chat message from a message event, looking up the
@@ -441,7 +483,14 @@ func (a *Adapter) parseMessage(ctx context.Context, host chat.Host, ev *event, t
 	if ev.User != "" {
 		a.trackParticipant(ctx, host, threadID, ev.User)
 	}
-	return a.messageFromEvent(ctx, ev, threadID, u, a.mentionNamer(ctx, host)), nil
+	m := a.messageFromEvent(ctx, ev, threadID, u, a.mentionNamer(ctx, host))
+	if m.MentionChecked && !m.IsMention {
+		var err error
+		if m.IsMention, err = a.showsAlias(ctx, host, mentionsIn(ev)); err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
 }
 
 // trackParticipant records that userID wrote in the thread, so an @name

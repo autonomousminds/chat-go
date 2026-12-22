@@ -494,6 +494,26 @@ func TestLongPostThatFailsHalfwayReturnsWhatWasSent(t *testing.T) {
 	}
 }
 
+func TestLongPlainTextStaysAsTyped(t *testing.T) {
+	tests := map[string]string{
+		"list":  strings.Repeat("x", maxPlainText-10) + "\n- a\n    tail of the item",
+		"table": "| A | B |\n|---|---|\n" + strings.Repeat("| 1 | 2 |\n", 4500) + "| 3 | 4 |",
+	}
+	for name, text := range tests {
+		b := newTestBot(t, Config{})
+		if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.Text(text)); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, c := range b.api.callsTo("chat.postMessage") {
+			got = append(got, c.Args.Get("text"))
+		}
+		if len(got) != 2 || strings.Join(got, "\n") != text {
+			t.Errorf("%s: %d messages, the last starting %.40q, want the text cut in two", name, len(got), got[len(got)-1])
+		}
+	}
+}
+
 func TestSplitMarkdownReadsLikeTheWhole(t *testing.T) {
 	blocks := []string{
 		"alpha beta gamma\n", "p1 @bob\nq2 r3\n", "- item one\n- item two\n  more\n",

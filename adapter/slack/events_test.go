@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -365,7 +367,6 @@ func TestReactionIsDeliveredOnce(t *testing.T) {
 	}
 }
 
-// eventJSON wraps an event in an Events API request from workspace T0.
 func TestMentionByAnotherIDIsDeliveredOnce(t *testing.T) {
 	event := func(typ string) string {
 		return eventJSON("Ev-"+typ, `{"type":"`+typ+`","user":"U1","channel":"C1","ts":"1.1","text":"<@WBOT> hi"}`)
@@ -382,6 +383,39 @@ func TestMentionByAnotherIDIsDeliveredOnce(t *testing.T) {
 		}
 		if mentions != 1 {
 			t.Errorf("%v: %d mentions, want 1", order, mentions)
+		}
+	}
+}
+
+// Once an app_mention has told whose ID it is, a message event with it is a
+// mention too, so that it does not go to the handlers for ordinary messages.
+func TestMentionByAKnownOtherIDHasOneTurn(t *testing.T) {
+	for _, order := range [][]string{{"message", "app_mention"}, {"app_mention", "message"}} {
+		b := newTestBot(t, Config{})
+		b.api.respond("users.info", func(args url.Values) any {
+			return map[string]any{"ok": true, "user": map[string]any{"name": "x", "is_bot": args.Get("user") == "WBOT"}}
+		})
+		var turns []string
+		b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+			turns = append(turns, "mention "+m.ID)
+			return nil
+		})
+		b.chat.OnMessage(regexp.MustCompile("status"), func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+			turns = append(turns, "message "+m.ID)
+			return nil
+		})
+		send := func(typ, ts, text string) {
+			b.mustServe(b.signedJSON(eventJSON("Ev-"+typ+ts, `{"type":"`+typ+`","user":"U1","channel":"C1","ts":"`+ts+`","text":"`+text+`"}`)))
+		}
+		send("app_mention", "1.1", "<@WBOT> hi")
+		for _, typ := range order {
+			send(typ, "2.1", "<@WBOT> status")
+		}
+		// Somebody else's ID beside the bot's is not taken for the bot's.
+		send("app_mention", "3.1", "<@WBOT> ask <@U2>")
+		send("message", "4.1", "<@U2> status")
+		if want := []string{"mention 1.1", "mention 2.1", "mention 3.1", "message 4.1"}; !slices.Equal(turns, want) {
+			t.Errorf("%v: turns %v, want %v", order, turns, want)
 		}
 	}
 }
@@ -443,6 +477,7 @@ func TestNameWithAngleBracketsIsRead(t *testing.T) {
 	}
 }
 
+// eventJSON wraps an event in an Events API request from workspace T0.
 func eventJSON(eventID, event string) string {
 	return `{"type":"event_callback","team_id":"T0","event_id":"` + eventID + `","event":` + event + `}`
 }
