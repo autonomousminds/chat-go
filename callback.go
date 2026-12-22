@@ -108,7 +108,6 @@ var receiptID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 
 func callbackKey(token string) string { return "chat:callback:" + token }
 func pressedKey(token string) string  { return "chat:callback-pressed:" + token }
-func claimKey(token string) string    { return "chat:callback-claim:" + token }
 func receiptKey(id string) string     { return "chat:callback-receipt:" + id }
 
 // withCallbacks returns m with a token in each button that has a
@@ -214,18 +213,17 @@ func (c *Chat) takeCallback(ctx context.Context, e *ActionEvent) (*storedCallbac
 		return nil, nil
 	}
 	// Of two presses at the same time only one gets to write this.
-	first, err := once.Record(ctx, c.state, claimKey(token), callbackTTL, c.reporting(ctx))
+	press := struct {
+		storedCallback
+		Press string `json:"press"` // tells this press from the others
+	}{stored, rand.Text()}
+	first, err := once.RecordValue(ctx, c.state, pressedKey(token), mustJSON(press), callbackTTL, c.reporting(ctx))
 	if err != nil || !first {
 		return nil, err
 	}
-	// The press is claimed, so it calls back whatever becomes of this. Until
-	// the value is under its new key, it stays under the old one.
-	err = insistOn(ctx, c, func() error { return c.state.Set(ctx, pressedKey(token), mustJSON(stored), callbackTTL) })
-	if err == nil {
-		err = c.state.Delete(ctx, callbackKey(token))
-	}
-	if err != nil {
-		c.reportError(ctx, fmt.Errorf("chat: moving the callback of button %q: %w", stored.ActionID, err))
+	// The press is claimed, so it calls back whatever becomes of this.
+	if err := c.state.Delete(ctx, callbackKey(token)); err != nil {
+		c.reportError(ctx, fmt.Errorf("chat: deleting the callback token of button %q: %w", stored.ActionID, err))
 	}
 	return &stored, nil
 }
@@ -250,8 +248,7 @@ func (c *Chat) callBack(ctx context.Context, e ActionEvent, cb *storedCallback) 
 		defer cancel()
 		return errors.Join(fmt.Errorf("chat: storing the callback receipt of button %q: %w", cb.ActionID, err),
 			c.state.Set(ctx, callbackKey(cb.token), mustJSON(cb), callbackTTL),
-			c.state.Delete(ctx, pressedKey(cb.token)),
-			c.state.Delete(ctx, claimKey(cb.token)))
+			c.state.Delete(ctx, pressedKey(cb.token)))
 	}
 	return c.postCallback(ctx, cb.URL, struct {
 		Type string `json:"type"`

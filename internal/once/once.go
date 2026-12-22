@@ -35,6 +35,12 @@ func Record(ctx context.Context, s Store, key string, ttl time.Duration, retryin
 	if err != nil {
 		return false, err
 	}
+	return RecordValue(ctx, s, key, own, ttl, retrying)
+}
+
+// RecordValue is Record for a key with a value that is of use to others. No
+// other call may write the same value, or both would count as the first.
+func RecordValue(ctx context.Context, s Store, key string, own json.RawMessage, ttl time.Duration, retrying func(err error)) (bool, error) {
 	for _, d := range []time.Duration{200 * time.Millisecond, time.Second} {
 		first, err := s.SetIfNotExists(ctx, key, own, ttl)
 		if first && err == nil {

@@ -124,6 +124,13 @@ The core differs from the TypeScript SDK in these ways:
   before the message counts as failed. If the store queued a message but its
   answer got lost, and another handler takes the message before the second try,
   it is handled twice.
+- With `Drop`, a message whose first try to lock the thread failed, and that then
+  finds it locked, cannot tell another handler's lock from its own. It waits for
+  up to 30 seconds, so it may be answered after the handler before it instead of
+  being dropped.
+- The stop that `AbortTurn` leaves for other processes tells when it was asked
+  for if storing it took a second try. A TypeScript process does not know that
+  form, and keeps its turn going.
 - Messages wait in the queue for whoever has the lock. Every 5 seconds the
   process that queued them checks that somebody has it, so they are also
   answered when the holder crashed or the store was down for a while, unless

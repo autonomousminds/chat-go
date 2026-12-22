@@ -795,6 +795,63 @@ func TestAbortTurnSparesTheNextTurn(t *testing.T) {
 	})
 }
 
+// Nor is that reply stopped when the state store fails, so that the stop is
+// stored only once the reply has begun.
+func TestAbortTurnTriedAgainSparesTheNextTurn(t *testing.T) {
+	tests := []struct {
+		name     string
+		failures int
+		from     time.Duration // the first reply ends this long after the stop
+	}{
+		{"the first reply ends by itself", 1, 100 * time.Millisecond},
+		{"the first reply is stopped", 2, time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				a.TraitsValue.TurnCancellation = true
+				state := &refusedAborts{StateStore: memory.New(), left: tt.failures}
+				bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+				causes := make(chan error, 2)
+				bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, m *chat.Message) error {
+					wait := time.Minute
+					if m.Text == "first" {
+						wait = 2*time.Second + tt.from
+					}
+					select {
+					case <-ctx.Done():
+					case <-time.After(wait):
+					}
+					causes <- context.Cause(ctx)
+					return nil
+				})
+				a.Receive(t.Context(), "test:C1:T1", "first")
+				time.Sleep(time.Second)
+				a.Receive(t.Context(), "test:C1:T1", "second")
+				time.Sleep(time.Second)
+				// The stop comes from another process, unless the first reply
+				// has to be stopped here.
+				stopper := bot
+				if tt.failures == 1 {
+					b := chattest.New("test")
+					b.TraitsValue.TurnCancellation = true
+					stopper, _ = newBotWith(t, b, chat.Config{State: state, OnError: (&errorLog{}).add})
+				}
+				if err := stopper.AbortTurn(t.Context(), "test:C1:T1"); err != nil {
+					t.Fatal(err)
+				}
+				first, second := <-causes, <-causes
+				if stopped := errors.Is(first, chat.ErrTurnAborted); stopped != (tt.failures == 2) || second != nil {
+					t.Errorf("first ended with %v, second with %v", first, second)
+				}
+				shutdown(t, bot)
+				shutdown(t, stopper)
+			})
+		})
+	}
+}
+
 // A state store that hangs does not keep a reply going.
 func TestAbortTurnDoesNotWaitForTheStateStore(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -1056,6 +1113,20 @@ type slowState struct {
 func (s *slowState) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
 	if strings.HasPrefix(key, "abort-turn:") {
 		time.Sleep(s.delay)
+	}
+	return s.StateStore.Set(ctx, key, value, ttl)
+}
+
+// refusedAborts does not store the first left abort markers.
+type refusedAborts struct {
+	chat.StateStore
+	left int
+}
+
+func (s *refusedAborts) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
+	if strings.HasPrefix(key, "abort-turn:") && s.left > 0 {
+		s.left--
+		return errStore
 	}
 	return s.StateStore.Set(ctx, key, value, ttl)
 }
