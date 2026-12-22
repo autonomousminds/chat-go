@@ -468,7 +468,7 @@ func TestCardCaptionKeepsItsImages(t *testing.T) {
 		"id": "wamid.1", "from": "15551234567", "timestamp": "1766300000", "type": "text", "text": map[string]any{"body": "hi"},
 	}))
 	sent := b.api.callsTo("/v25.0/1234567890/messages")[0].Body
-	want := "*Report*\n\nhttps://x.dev/a.png\n\nsales_total \\*final\\*\n\nChart: https://x.dev/b.png"
+	want := "*Report*\n\nhttps://x.dev/a.png\n\nsales_total _final_\n\nChart: https://x.dev/b.png"
 	if got := sent["document"].(map[string]any)["caption"]; got != want {
 		t.Errorf("caption = %q, want %q", got, want)
 	}
@@ -498,6 +498,38 @@ func TestMediaTypes(t *testing.T) {
 		if got := attachmentMediaType(att); got != want {
 			t.Errorf("attachment %+v is sent as %s, want %s", att, got, want)
 		}
+	}
+	for _, att := range []chat.Attachment{
+		{Type: chat.AttachmentImage, URL: "https://example.com/a.webp"},
+		{Type: chat.AttachmentImage, Name: "a.GIF", URL: "https://example.com/1"},
+		{Type: chat.AttachmentVideo, URL: "https://example.com/a.mov"},
+		{Type: chat.AttachmentAudio, URL: "https://example.com/a.wav"},
+	} {
+		if got := attachmentMediaType(att); got != "document" {
+			t.Errorf("attachment %+v is sent as %s, which WhatsApp cannot show", att, got)
+		}
+	}
+}
+
+func TestAttachmentsWithoutANameOrType(t *testing.T) {
+	bytesOf := func(s string) func(context.Context) (io.ReadCloser, error) {
+		return func(context.Context) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(s)), nil }
+	}
+	b := newTestBot(t, Config{})
+	m := chat.PostableMessage{Attachments: []chat.Attachment{
+		{Type: chat.AttachmentFile, URL: "https://example.com/files/report.pdf?sig=1"},
+		{Type: chat.AttachmentImage, Fetch: bytesOf("GIF89a")},
+		{Type: chat.AttachmentImage, Fetch: bytesOf("\x89PNG\r\n\x1a\n")},
+	}}
+	if _, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", m); err != nil {
+		t.Fatal(err)
+	}
+	sends := b.api.callsTo("/v25.0/1234567890/messages")
+	if len(sends) != 3 || sends[1].Body["type"] != "document" || sends[2].Body["type"] != "image" {
+		t.Fatalf("sends %+v", sends)
+	}
+	if name := sends[0].Body["document"].(map[string]any)["filename"]; name != "report.pdf" {
+		t.Errorf("document is named %q", name)
 	}
 }
 

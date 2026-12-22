@@ -1,7 +1,6 @@
 package whatsapp
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -462,14 +461,21 @@ func (a *Adapter) resolveMedia(ctx context.Context, phoneNumberID string, m chat
 		out = append(out, media{kind: kind, id: id, filename: f.Filename})
 	}
 	for _, att := range m.Attachments {
-		name := cmp.Or(att.Name, "attachment")
+		name := attachmentName(att)
 		kind := attachmentMediaType(att)
 		if att.Fetch != nil {
 			data, err := readAll(ctx, att, kind)
 			if err != nil {
 				return nil, err
 			}
-			id, err := a.uploadMedia(ctx, phoneNumberID, name, inferMIMEType(name, att.MIMEType, data), data)
+			mimeType := inferMIMEType(name, att.MIMEType, data)
+			switch {
+			case kind == "image" && strings.HasPrefix(mimeType, "image/"):
+				kind = MediaType(mimeType) // the bytes may show a GIF or a WebP
+			case kind == "audio" && mimeType == "application/ogg":
+				mimeType = "audio/ogg" // what the bytes of any Ogg file show
+			}
+			id, err := a.uploadMedia(ctx, phoneNumberID, name, mimeType, data)
 			if err != nil {
 				return nil, err
 			}
@@ -505,9 +511,29 @@ func readAll(ctx context.Context, att chat.Attachment, kind string) ([]byte, err
 	return data, checkSize(kind, int64(len(data)))
 }
 
+// attachmentName returns the file name to send an attachment with: its own,
+// or that in its URL. A phone needs the extension to open a document.
+func attachmentName(att chat.Attachment) string {
+	if att.Name != "" {
+		return att.Name
+	}
+	if u, err := url.Parse(att.URL); err == nil && path.Ext(u.Path) != "" {
+		return path.Base(u.Path)
+	}
+	return "attachment"
+}
+
+// attachmentMediaType returns the WhatsApp message type of an attachment. One
+// whose extension shows a format WhatsApp has no image, video or audio message
+// for, such as a GIF, is a document whatever its Type: WhatsApp accepts the
+// message and then fails to deliver it.
 func attachmentMediaType(att chat.Attachment) string {
 	if att.MIMEType != "" {
 		return MediaType(att.MIMEType)
+	}
+	byExtension, known := extensionTypes[strings.ToLower(path.Ext(attachmentName(att)))]
+	if known && MediaType(byExtension) == "document" {
+		return "document"
 	}
 	switch att.Type {
 	case chat.AttachmentImage:
@@ -517,11 +543,7 @@ func attachmentMediaType(att chat.Attachment) string {
 	case chat.AttachmentAudio:
 		return "audio"
 	case "":
-		name := att.Name
-		if u, err := url.Parse(att.URL); name == "" && err == nil {
-			name = u.Path
-		}
-		return MediaType(inferMIMEType(name, "", nil))
+		return MediaType(byExtension)
 	}
 	return "document"
 }
@@ -556,6 +578,7 @@ var extensionTypes = map[string]string{
 	".jpeg": "image/jpeg",
 	".jpg":  "image/jpeg",
 	".m4a":  "audio/mp4",
+	".mov":  "video/quicktime",
 	".mp3":  "audio/mpeg",
 	".mp4":  "video/mp4",
 	".ogg":  "audio/ogg",
@@ -565,6 +588,8 @@ var extensionTypes = map[string]string{
 	".ppt":  "application/vnd.ms-powerpoint",
 	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 	".txt":  "text/plain",
+	".wav":  "audio/wav",
+	".webm": "video/webm",
 	".webp": "image/webp",
 	".xls":  "application/vnd.ms-excel",
 	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

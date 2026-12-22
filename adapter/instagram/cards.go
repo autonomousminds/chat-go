@@ -237,13 +237,18 @@ func templateButtons(actions card.Actions) []TemplateButton {
 	return buttons
 }
 
-// allActions returns the actions of every row, looking into sections.
+// allActions returns the actions of every row, looking into sections. Disabled
+// buttons are left out: Instagram would let the person press them.
 func allActions(children []card.Child) card.Actions {
 	var all card.Actions
 	for _, child := range children {
 		switch c := child.(type) {
 		case card.Actions:
-			all = append(all, c...)
+			for _, a := range c {
+				if b, ok := a.(card.Button); !ok || !b.Disabled {
+					all = append(all, a)
+				}
+			}
 		case card.Section:
 			all = append(all, allActions(c)...)
 		}

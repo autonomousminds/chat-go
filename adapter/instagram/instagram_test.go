@@ -223,6 +223,13 @@ func TestLinksDoNotPushOutReplies(t *testing.T) {
 	}
 }
 
+func TestDisabledButtonsCannotBePressed(t *testing.T) {
+	c := &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "off", Label: "Off", Disabled: true}, card.Button{ID: "on", Label: "On"}}}}
+	if cm := CardToMessage(c); len(cm.QuickReplies) != 1 || cm.QuickReplies[0].Title != "On" {
+		t.Errorf("CardToMessage = %+v", cm)
+	}
+}
+
 func TestQuickReplyLimits(t *testing.T) {
 	var many card.Actions
 	for range 14 {

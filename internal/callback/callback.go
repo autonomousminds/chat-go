@@ -20,8 +20,14 @@ func Encode(actionID, value string) string {
 		A string `json:"a"`
 		V string `json:"v,omitempty"`
 	}{actionID, value}
-	data, _ := json.Marshal(payload) // two strings always marshal
-	return prefix + string(data)
+	// "&", "<" and ">" stay as they are, as in JSON.stringify: escaped, each
+	// takes six bytes of the platform's limit.
+	var b strings.Builder
+	b.WriteString(prefix)
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(payload) // two strings always encode
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 // IsChat reports whether data was made by Encode.
