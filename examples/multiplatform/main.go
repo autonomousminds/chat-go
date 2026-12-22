@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -32,7 +33,7 @@ import (
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
@@ -88,8 +89,13 @@ func run(ctx context.Context) error {
 		return err
 	})
 	bot.OnSubscribedMessage(func(ctx context.Context, t *chat.Thread, m *chat.Message) error {
-		_, err := t.Post(ctx, chat.Markdown("You said: "+m.Text))
-		return err
+		// Skipped holds the earlier messages that queued up during a reply.
+		for _, m := range append(t.Skipped(), m) {
+			if _, err := t.Post(ctx, chat.Markdown("You said: "+m.Text)); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 
 	mux := http.NewServeMux()

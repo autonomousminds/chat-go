@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -28,7 +29,7 @@ import (
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx); err != nil {
 		log.Fatal(err)
@@ -43,7 +44,7 @@ func run(ctx context.Context) error {
 			SigningSecret: os.Getenv("SLACK_SIGNING_SECRET"),
 		})},
 		State: memory.New(),
-		// Answer messages that arrive during a reply, instead of dropping them.
+		// Keep messages that arrive during a reply, instead of dropping them.
 		Concurrency: chat.Concurrency{Strategy: chat.Queue},
 	})
 	if err != nil {
@@ -86,10 +87,16 @@ func register(bot *chat.Chat) {
 	})
 
 	bot.OnSubscribedMessage(func(ctx context.Context, t *chat.Thread, m *chat.Message) error {
-		_, err := t.Stream(ctx, chat.TextChunks(answer(ctx, m.Text)), chat.StreamOptions{
-			RecipientUserID: m.Author.UserID, // Slack streams in channels only to a named user
-		})
-		return err
+		// Skipped holds the earlier messages that queued up during a reply.
+		for _, m := range append(t.Skipped(), m) {
+			_, err := t.Stream(ctx, chat.TextChunks(answer(ctx, m.Text)), chat.StreamOptions{
+				RecipientUserID: m.Author.UserID, // Slack streams in channels only to a named user
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 
 	bot.OnAction("feedback", func(_ context.Context, e *chat.ActionEvent) error {
