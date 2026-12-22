@@ -154,8 +154,10 @@ func TestPrivateAndOwnCommentsAreNotDelivered(t *testing.T) {
 		"confidential": func(p map[string]any) { p["event_type"] = "confidential_note" },
 		"system":       func(p map[string]any) { attrs(p)["system"] = true },
 		"update":       func(p map[string]any) { attrs(p)["action"] = "update" },
-		"by the bot":   func(p map[string]any) { p["user"] = map[string]any{"id": 99, "username": "review-bot", "name": "Review Bot"} },
-		"on a commit":  func(p map[string]any) { attrs(p)["noteable_type"] = "Commit" },
+		"by the bot": func(p map[string]any) {
+			p["user"] = map[string]any{"id": 99, "username": "review-bot", "name": "Review Bot"}
+		},
+		"on a commit": func(p map[string]any) { attrs(p)["noteable_type"] = "Commit" },
 	} {
 		var p map[string]any
 		_ = json.Unmarshal(noteHook(10, "@review-bot hi", "MergeRequest"), &p)
