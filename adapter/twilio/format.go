@@ -1,8 +1,7 @@
 package twilio
 
 import (
-	"strings"
-
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/internal/wamarkup"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -25,18 +24,9 @@ func ParseMessage(text string) *markdown.Root {
 }
 
 // RenderMarkdown renders a Markdown tree as message text: standard
-// Markdown, which reads well as plain text, with tables as monospace blocks
-// and no backslashes before literal characters, which a phone would show.
-func RenderMarkdown(root *markdown.Root) string {
-	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{
-		Handlers: map[string]func(*markdown.Writer, markdown.Node) string{
-			"text": func(_ *markdown.Writer, n markdown.Node) string { return n.(*markdown.Text).Value },
-			"table": func(w *markdown.Writer, n markdown.Node) string {
-				return w.Node(markdown.CodeBlock(markdown.TableASCII(n.(*markdown.Table)), ""))
-			},
-		},
-	}))
-}
+// Markdown, which reads well as plain text, with tables as monospace blocks,
+// bare URLs, and no backslashes, which a phone would show.
+func RenderMarkdown(root *markdown.Root) string { return plaintext.Markdown(root) }
 
 // parseBody reads the body of a message of thread t, which on WhatsApp has
 // WhatsApp's own markup.

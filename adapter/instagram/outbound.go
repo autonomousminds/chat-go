@@ -19,8 +19,8 @@ import (
 	"github.com/autonomousminds/chat-go/internal/cardmap"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/plaintext"
+	"github.com/autonomousminds/chat-go/internal/poststream"
 	"github.com/autonomousminds/chat-go/internal/retry"
-	"github.com/autonomousminds/chat-go/internal/streambuf"
 	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -114,10 +114,11 @@ type SendResponse struct {
 }
 
 // Stream sends a streamed reply once it is complete: Instagram messages
-// cannot be edited as text arrives. When the stream fails, the text that had
-// arrived is sent and the SentMessage is returned with the error.
+// cannot be edited as text arrives. When the stream fails or the turn is
+// stopped, the text that had arrived is sent and the SentMessage is returned
+// with the error.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
-	return streambuf.Post(ctx, threadID, chunks, a.PostMessage)
+	return poststream.Post(ctx, threadID, chunks, a.PostMessage)
 }
 
 // EditMessage returns an error wrapping chat.ErrNotSupported: Instagram
@@ -280,13 +281,25 @@ func (a *Adapter) resolveAttachment(ctx context.Context, att chat.Attachment) (m
 	if err != nil {
 		return media{}, fmt.Errorf("instagram: fetching attachment %q: %w", att.Name, err)
 	}
+	mimeType := att.MIMEType
+	if mimeType == "" {
+		name := att.Name
+		if u, err := url.Parse(att.URL); name == "" && err == nil {
+			name = u.Path
+		}
+		mimeType = inferMIMEType(name, data)
+		if att.Type == "" {
+			kind = kindOfMIMEType(mimeType)
+		} else if kind != "file" && kindOfMIMEType(mimeType) != kind {
+			mimeType = mimeTypes["."+extension(kind)] // the bytes say less than att.Type
+		}
+	}
 	name := att.Name
 	if name == "" {
 		name = "attachment." + extension(kind)
-	}
-	mimeType := att.MIMEType
-	if mimeType == "" {
-		mimeType = mimeTypeOf(name)
+		if _, sub, _ := strings.Cut(mimeType, "/"); mimeTypes["."+sub] == mimeType {
+			name = "attachment." + sub
+		}
 	}
 	id, err := a.upload(ctx, kind, name, mimeType, data)
 	return media{kind: kind, attachmentID: id}, err
@@ -295,7 +308,7 @@ func (a *Adapter) resolveAttachment(ctx context.Context, att chat.Attachment) (m
 // uploadFile uploads a file to send, its kind taken from its MIME type.
 func (a *Adapter) uploadFile(ctx context.Context, filename, mimeType string, data []byte) (media, error) {
 	if mimeType == "" {
-		mimeType = mimeTypeOf(filename)
+		mimeType = inferMIMEType(filename, data)
 	}
 	kind := kindOfMIMEType(mimeType)
 	id, err := a.upload(ctx, kind, filename, mimeType, data)
@@ -336,7 +349,7 @@ func (a *Adapter) upload(ctx context.Context, kind, filename, mimeType string, d
 	var res struct {
 		AttachmentID string `json:"attachment_id"`
 	}
-	if err := a.graph.Do(ctx, "upload attachment", http.MethodPost, "/"+a.cfg.AccountID+"/message_attachments", &body, w.FormDataContentType(), &res); err != nil {
+	if err := a.graph.Upload(ctx, "upload attachment", "/"+a.cfg.AccountID+"/message_attachments", w.FormDataContentType(), body.Bytes(), &res); err != nil {
 		return "", err
 	}
 	if res.AttachmentID == "" {
@@ -396,6 +409,16 @@ var mimeTypes = map[string]string{
 	".m4a": "audio/mp4", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".mp4": "video/mp4",
 	".ogg": "audio/ogg", ".pdf": "application/pdf", ".png": "image/png", ".wav": "audio/wav",
 	".webm": "video/webm",
+}
+
+// inferMIMEType returns the type of the file's extension, or else what its
+// first bytes show.
+func inferMIMEType(filename string, data []byte) string {
+	if t, ok := mimeTypes[strings.ToLower(path.Ext(filename))]; ok {
+		return t
+	}
+	t, _, _ := strings.Cut(http.DetectContentType(data), ";")
+	return t
 }
 
 func mimeTypeOf(filename string) string {

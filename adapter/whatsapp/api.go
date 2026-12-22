@@ -49,7 +49,7 @@ func (a *Adapter) uploadMedia(ctx context.Context, phoneNumberID, filename, mime
 	}
 	h := make(textproto.MIMEHeader)
 	h.Set("Content-Disposition", multipart.FileContentDisposition("file", filename))
-	h.Set("Content-Type", mimeType)
+	h.Set("Content-Type", uploadType(mimeType))
 	part, err := w.CreatePart(h)
 	if err != nil {
 		return "", err
@@ -63,13 +63,24 @@ func (a *Adapter) uploadMedia(ctx context.Context, phoneNumberID, filename, mime
 	var res struct {
 		ID string `json:"id"`
 	}
-	if err := a.do(ctx, "upload media", http.MethodPost, "/"+phoneNumberID+"/media", &body, w.FormDataContentType(), &res); err != nil {
+	if err := a.graph.Upload(ctx, "upload media", "/"+phoneNumberID+"/media", w.FormDataContentType(), body.Bytes(), &res); err != nil {
 		return "", err
 	}
 	if res.ID == "" {
 		return "", errors.New("whatsapp: upload media: the API returned no media ID")
 	}
 	return res.ID, nil
+}
+
+// uploadType returns the MIME type to upload a file as: WhatsApp takes text,
+// such as CSV or JSON, only as text/plain. The file keeps its name.
+func uploadType(mimeType string) string {
+	t, _, _ := strings.Cut(strings.ToLower(mimeType), ";")
+	switch t = strings.TrimSpace(t); {
+	case strings.HasPrefix(t, "text/"), t == "application/json", t == "application/xml":
+		return "text/plain"
+	}
+	return mimeType
 }
 
 // post sends body as JSON to the Graph API path and decodes the response

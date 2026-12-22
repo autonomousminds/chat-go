@@ -13,11 +13,19 @@ import (
 )
 
 // Limits of Twilio's rich content types.
+//
+// See https://www.twilio.com/docs/content/twiliocard and
+// https://www.twilio.com/docs/content/twilio-quick-reply
 const (
-	maxQuickReplies = 11
-	maxButtonTitle  = 25
-	maxCardTitle    = 200
-	maxCTAButtons   = 2
+	maxQuickReplies  = 10
+	maxCardButtons   = 11
+	maxCTAButtons    = 2
+	maxReplyTitle    = 20
+	maxLinkTitle     = 25
+	maxCardTitle     = 200
+	maxCardBody      = 1600
+	maxQuickBody     = 1024 // of quick replies and calls to action
+	maxFallbackChars = MaxTextLength
 )
 
 // emptyCardText is the text of a card that has none, such as one with only
@@ -96,32 +104,73 @@ type (
 	}
 )
 
+// fits reports whether every text of c is within Twilio's limits, which
+// refuses the template otherwise.
+func (c *Content) fits() bool {
+	for _, v := range c.Types {
+		body, limit := "", 0
+		switch v := v.(type) {
+		case quickReplyContent:
+			body, limit = v.Body, maxQuickBody
+		case callToActionContent:
+			body, limit = v.Body, maxQuickBody
+		case cardContent:
+			body, limit = v.Body, maxCardBody
+		case textContent:
+			body, limit = v.Body, maxFallbackChars
+		}
+		if utf16.Len(body) > limit {
+			return false
+		}
+	}
+	return true
+}
+
+// richCard renders a card as RenderRichCard does. When its text is too long
+// for a template, the text and the links without a button are returned as
+// intro, to send first, and the template holds the rest. A card whose title or
+// buttons alone are too long has no template either.
+func richCard(c *card.Card) (content *Content, intro string) {
+	content = RenderRichCard(c)
+	if content == nil || content.fits() {
+		return content, ""
+	}
+	buttons, links := splitActions(c)
+	shown := min(len(links), maxLinks(len(buttons)))
+	var row card.Actions
+	for _, b := range buttons {
+		row = append(row, b)
+	}
+	for _, l := range links[:shown] {
+		row = append(row, l)
+	}
+	rest := *c
+	rest.Subtitle, rest.Children = "", []card.Child{row}
+	if content = RenderRichCard(&rest); !content.fits() {
+		return nil, ""
+	}
+	return content, joinNonEmpty(bodyText(c), linkLines(links[shown:]))
+}
+
 // RenderRichCard converts a card to an RCS content template, or returns nil
 // when the card has no buttons and is better sent as text.
 //
 // Buttons become quick replies ("twilio/quick-reply"), or a rich card
-// ("twilio/card") when the card has a title or image or mixes in link
-// buttons; link buttons alone become a call-to-action ("twilio/call-to-
-// action") with at most two links. Links there is no room for are listed in
-// the body.
+// ("twilio/card") when the card has a title or image, mixes in link buttons
+// or has more than ten buttons; link buttons alone become a call-to-action
+// ("twilio/call-to-action") with at most two links. Links there is no room for
+// are listed in the body.
 func RenderRichCard(c *card.Card) *Content {
-	all := actions(c.Children)
-	links := links(all)
-	var buttons []card.Button
-	for _, a := range all {
-		if b, ok := a.(card.Button); ok && b.ID != "" {
-			buttons = append(buttons, b)
-		}
-	}
-	buttons = buttons[:min(len(buttons), maxQuickReplies)]
+	buttons, links := splitActions(c)
 	fallback := textContent{Body: smsText(c)}
 	content := func(kind string, v any) *Content {
 		return &Content{Language: "en", Types: map[string]any{kind: v, "twilio/text": fallback}}
 	}
 
 	switch {
-	case len(buttons) > 0 && (c.ImageURL != "" || c.Title != "" || len(links) > 0):
-		shown := links[:min(len(links), maxQuickReplies-len(buttons))]
+	case len(buttons) > 0 && (c.ImageURL != "" || c.Title != "" || len(links) > 0 || len(buttons) > maxQuickReplies):
+		buttons = buttons[:min(len(buttons), maxCardButtons)]
+		shown := links[:min(len(links), maxLinks(len(buttons)))]
 		var acts []contentAction
 		for _, b := range buttons {
 			acts = append(acts, quickReply(b))
@@ -143,6 +192,7 @@ func RenderRichCard(c *card.Card) *Content {
 		}
 		return content("twilio/card", rc)
 	case len(buttons) > 0:
+		buttons = buttons[:min(len(buttons), maxQuickReplies)]
 		acts := make([]contentAction, len(buttons))
 		for i, b := range buttons {
 			acts[i] = quickReply(b)
@@ -152,7 +202,7 @@ func RenderRichCard(c *card.Card) *Content {
 			Actions: acts,
 		})
 	case len(links) > 0:
-		shown := links[:min(len(links), maxCTAButtons)]
+		shown := links[:min(len(links), maxLinks(0))]
 		text := cmp.Or(joinNonEmpty(c.Title, c.ImageURL, bodyText(c)), "See link")
 		acts := make([]contentAction, len(shown))
 		for i, l := range shown {
@@ -163,12 +213,36 @@ func RenderRichCard(c *card.Card) *Content {
 	return nil
 }
 
+// splitActions returns the buttons that can be pressed and the link buttons
+// of a card.
+func splitActions(c *card.Card) (buttons []card.Button, links []card.LinkButton) {
+	for _, a := range actions(c.Children) {
+		switch a := a.(type) {
+		case card.Button:
+			if a.ID != "" {
+				buttons = append(buttons, a)
+			}
+		case card.LinkButton:
+			links = append(links, a)
+		}
+	}
+	return buttons, links
+}
+
+// maxLinks returns how many link buttons a template with n buttons can show.
+func maxLinks(n int) int {
+	if n == 0 {
+		return maxCTAButtons
+	}
+	return max(0, maxCardButtons-n)
+}
+
 func quickReply(b card.Button) contentAction {
-	return contentAction{ID: callback.Encode(b.ID, b.Value), Title: utf16.Truncate(b.Label, maxButtonTitle), Type: "quick_reply"}
+	return contentAction{ID: callback.Encode(b.ID, b.Value), Title: utf16.Truncate(b.Label, maxReplyTitle), Type: "quick_reply"}
 }
 
 func urlAction(l card.LinkButton) contentAction {
-	return contentAction{Title: utf16.Truncate(l.Label, maxButtonTitle), Type: "URL", URL: l.URL}
+	return contentAction{Title: utf16.Truncate(l.Label, maxLinkTitle), Type: "URL", URL: l.URL}
 }
 
 // smsText is a card's text, never empty.
