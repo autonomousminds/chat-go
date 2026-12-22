@@ -46,10 +46,11 @@ func plainBody(t ThreadID, body string) string {
 	return body
 }
 
-// renderBody renders a Markdown tree for thread t.
-func renderBody(t ThreadID, root *markdown.Root) string {
+// renderBody renders a Markdown tree for thread t. The emoji placeholders of
+// tables on WhatsApp are converted with emoji.
+func renderBody(t ThreadID, root *markdown.Root, emoji func(string) string) string {
 	if t.isWhatsApp() {
-		return wamarkup.Render(root)
+		return wamarkup.RenderEmoji(root, emoji)
 	}
 	return RenderMarkdown(root)
 }

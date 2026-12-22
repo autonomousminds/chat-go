@@ -242,9 +242,10 @@ WhatsApp differs from the TypeScript adapter in these ways:
   WebP is sent as an image, which Meta now takes. A MIME type that says
   nothing, `application/octet-stream`, counts as none.
 - Incoming text that is markup only to Markdown, such as "# 1", a line of
-  dashes or a backslash, stays text in `Message.Formatted`.
+  dashes or tildes, or a backslash, stays text in `Message.Formatted`.
 - A fence inside a code block has a zero-width space between its backticks,
-  since it would end the block.
+  since it would end the block. Inline code that holds a backtick is sent as
+  text.
 - A code block that is split over two messages is closed and opened again.
 - Links are written "label (url)", since WhatsApp shows `[label](url)` as it
   is.
@@ -260,6 +261,10 @@ WhatsApp differs from the TypeScript adapter in these ways:
   conversation of their own (keyed by their business-scoped user ID, or the
   number with a suffix) instead of the previous owner's. A message still in
   flight from the old number therefore starts a new conversation.
+- When the state store fails, a message is not delivered under the number it
+  came from, nor sent to that of the thread, which may be someone else's by
+  now: the webhook is answered 503, so WhatsApp sends it again, and sending
+  returns the error. TypeScript logs the failure and carries on.
 - `OpenDM` follows a known identifier to the user's existing conversation,
   and refuses a retired number with `ErrNumberRetired`.
 

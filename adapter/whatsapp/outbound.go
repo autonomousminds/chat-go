@@ -67,6 +67,10 @@ func (a *Adapter) SendTemplate(ctx context.Context, threadID string, t Template)
 	if err != nil {
 		return nil, err
 	}
+	to, err := a.recipientOf(ctx, thread)
+	if err != nil {
+		return nil, err
+	}
 	components := make([]TemplateComponent, len(t.Components))
 	for i, c := range t.Components {
 		// Only text is converted: payloads, URLs and media stay literal.
@@ -84,7 +88,7 @@ func (a *Adapter) SendTemplate(ctx context.Context, threadID string, t Template)
 	if len(components) > 0 {
 		body["components"] = components
 	}
-	return a.sendMessage(ctx, thread, a.recipientOf(ctx, thread), "", "template", body, nil)
+	return a.sendMessage(ctx, thread, to, "", "template", body, nil)
 }
 
 // SendInteractive sends an interactive message built by hand, such as a
@@ -95,7 +99,11 @@ func (a *Adapter) SendInteractive(ctx context.Context, threadID string, in *Inte
 	if err != nil {
 		return nil, err
 	}
-	return a.sendMessage(ctx, thread, a.recipientOf(ctx, thread), "", "interactive", in, nil)
+	to, err := a.recipientOf(ctx, thread)
+	if err != nil {
+		return nil, err
+	}
+	return a.sendMessage(ctx, thread, to, "", "interactive", in, nil)
 }
 
 // AddReaction reacts to a message.
@@ -114,7 +122,11 @@ func (a *Adapter) react(ctx context.Context, threadID, messageID, emoji string) 
 	if err != nil {
 		return err
 	}
-	_, err = a.sendMessage(ctx, thread, a.recipientOf(ctx, thread), "", "reaction",
+	to, err := a.recipientOf(ctx, thread)
+	if err != nil {
+		return err
+	}
+	_, err = a.sendMessage(ctx, thread, to, "", "reaction",
 		map[string]string{"message_id": messageID, "emoji": emoji}, nil)
 	return err
 }
@@ -210,7 +222,10 @@ func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMess
 	if err != nil {
 		return nil, err
 	}
-	to := a.recipientOf(ctx, thread)
+	to, err := a.recipientOf(ctx, thread)
+	if err != nil {
+		return nil, err
+	}
 	if len(m.Files) > 0 || len(m.Attachments) > 0 {
 		return a.sendWithMedia(ctx, thread, to, m, replyTo)
 	}
@@ -397,7 +412,7 @@ func (a *Adapter) renderText(m chat.PostableMessage) string {
 		// Converted first, as a table is drawn to the width of its text.
 		return RenderMarkdown(markdown.Parse(a.unicodeEmoji(string(b))))
 	case chat.ASTBody:
-		return RenderMarkdown(b.Root)
+		return wamarkup.RenderEmoji(b.Root, a.unicodeEmoji)
 	default: // not text
 		return ""
 	}
@@ -516,9 +531,7 @@ func fetchedMediaType(kind, mimeType string) (string, string) {
 	switch {
 	case strings.HasPrefix(mimeType, kind+"/"):
 		return MediaType(mimeType), mimeType // such as a GIF or WebM, a document
-	case kind == "audio" && mimeType == "application/ogg":
-		return kind, "audio/ogg" // what the bytes of any Ogg file show
-	case kind == "audio" && mimeType == "video/mp4":
+	case kind == "audio" && strings.EqualFold(mimeType, "video/mp4"):
 		return kind, "audio/mp4" // the container is the same
 	case kind == "audio" && mimeType == "application/octet-stream":
 		return kind, "audio/mpeg" // an MP3 without tags shows nothing
@@ -595,6 +608,9 @@ func hasExtension(name string) bool {
 // MIME type.
 func attachmentMediaType(att chat.Attachment) string {
 	if t := canonicalMIMEType(att.MIMEType); t != "" {
+		if att.Type == chat.AttachmentAudio && strings.EqualFold(t, "video/mp4") {
+			return "audio" // the bytes of an M4A file show the type of its container
+		}
 		return MediaType(t)
 	}
 	byExtension, known := extensionTypes[strings.ToLower(path.Ext(attachmentName(att)))]
@@ -626,6 +642,8 @@ func canonicalMIMEType(mimeType string) string {
 		return "audio/mpeg"
 	case "audio/m4a", "audio/x-m4a":
 		return "audio/mp4"
+	case "application/ogg": // what http.DetectContentType says
+		return "audio/ogg"
 	}
 	return mimeType
 }
@@ -643,7 +661,7 @@ func inferMIMEType(filename, mimeType string, data []byte) string {
 		return "application/octet-stream"
 	}
 	t, _, _ := strings.Cut(http.DetectContentType(data), ";")
-	return t
+	return cmp.Or(canonicalMIMEType(t), t)
 }
 
 // extensionTypes are the MIME types of the file extensions WhatsApp sends
