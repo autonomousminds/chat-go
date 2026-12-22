@@ -142,7 +142,7 @@ func (a *Adapter) mentionNamer(ctx context.Context, host chat.Host) func(text st
 	names := map[string]string{}
 	return func(text string) string {
 		return bareUserMention.ReplaceAllStringFunc(text, func(m string) string {
-			id := m[2 : len(m)-1]
+			id := strings.TrimSuffix(m[2:len(m)-1], "|")
 			name, ok := names[id]
 			if !ok {
 				if u := a.lookupUser(ctx, host, id); u != nil {
@@ -163,7 +163,7 @@ func (a *Adapter) mentionNamer(ctx context.Context, host chat.Host) func(text st
 var angleEscaper = strings.NewReplacer("<", "&lt;", ">", "&gt;")
 
 // bareUserMention matches a user mention without a label, such as <@U123>.
-var bareUserMention = regexp.MustCompile(`<@[UW][A-Z0-9]+>`)
+var bareUserMention = regexp.MustCompile(`<@[UW][A-Z0-9]+\|?>`)
 
 // cacheScope separates cached data of different workspaces of one app:
 // by installation for events and ForWorkspace, by a hash of the token for a
