@@ -536,7 +536,7 @@ var (
 	codeBlockSyntax  = regexp.MustCompile("(?i)^```(?:([a-z0-9_+\\-.#]+)\n)?\n*([^\n](?s:.*?))\n*```")
 	bracketedLink    = regexp.MustCompile(`(?i)^<((?:https?|discord|steam)://[^\s<>]+|(?:mailto|tel|sms):[^\s<>]+|[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+)>`)
 	linkTarget       = regexp.MustCompile(`(?i)^\([ \t]*(?:<(https?://[^\s<>]+)>|(https?://(?:[^\s()\\]|\\.|\([^\s()]*\))+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*\)`)
-	webAddress       = regexp.MustCompile(`(?i)^https?://[^\s<]+`)
+	webAddress       = regexp.MustCompile(`(?i)^https?://[^\s\p{Z}<]+`) // Discord's \s is that of JavaScript
 	token            = regexp.MustCompile(`^<(?:(@[!&]?|#)(\w+)|a?:(\w+):\d+)>`)
 	blankLines       = regexp.MustCompile(`\n[ \t]*\n\s*`)
 	trailingSpace    = regexp.MustCompile(`[ \t]+\n`)
