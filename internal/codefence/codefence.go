@@ -166,31 +166,113 @@ func EscapeBackslashes(text string) string {
 	return out.String()
 }
 
-// EscapeRules escapes the lines of Markdown text, outside code fences, that
-// hold nothing but dashes, equals signs, asterisks or underscores, and those
-// that start with number signs and a blank, also in a quote. Markdown reads
-// one as a rule or a heading, or as making a heading of the line above, and
-// its characters are then gone from the text.
+// EscapeRules escapes the lines of text, outside code fences, that Markdown
+// would not show as they are, also in a quote:
+//
+//   - those that hold nothing but dashes, equals signs, asterisks or
+//     underscores, and those that start with number signs and a blank, which
+//     make a rule or a heading;
+//   - those that hold nothing but the marker of a list item, such as "2.";
+//   - those that start with a label and a colon, such as "[note]: x", which
+//     define a link;
+//   - those that open a code fence that nothing closes.
+//
+// The characters Markdown takes for markup are gone from the text otherwise.
 func EscapeRules(text string) string {
 	lines := strings.Split(text, "\n")
-	open := "" // the marker of the fence the line is in
-	for i, line := range lines {
-		rest := strings.TrimLeft(line, " ")
-		indent := len(line) - len(rest)
-		for strings.HasPrefix(rest, ">") {
-			rest = strings.TrimLeft(rest[1:], " ")
+	var open openFence // the fence the line is in
+	for i := 0; i < len(lines) || open.marker != ""; i++ {
+		if i == len(lines) {
+			// Nothing closes the fence, so it is text, and so is what follows.
+			// Indented far enough, it may be code that shows its backticks.
+			if !strings.HasPrefix(lines[open.line], "    ") {
+				lines[open.line] = escapeFence(lines[open.line], open.marker)
+			}
+			i, open = open.line, openFence{}
+			continue
 		}
-		if open != "" {
-			if end, ok := strings.CutPrefix(strings.TrimSpace(line), open); ok && strings.Trim(end, open[:1]) == "" {
-				open = ""
+		rest, quoted := cutQuote(lines[i])
+		if open.quoted && !quoted {
+			open = openFence{} // the fence ends with its quote
+		}
+		if open.marker != "" {
+			if open.closedBy(lines[i], rest) {
+				open = openFence{}
 			}
 			continue
 		}
-		if open = opensFence(rest); open == "" && indent < 4 && (isRule(rest) || isHeading(rest)) {
-			lines[i] = line[:len(line)-len(rest)] + `\` + rest
+		if marker := opensFence(rest); marker != "" {
+			open = openFence{marker, i, quoted}
+			continue
 		}
+		lines[i] = escapeLine(lines[i], rest)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// openFence is a code fence that has not been closed yet.
+type openFence struct {
+	marker string // "" when there is none
+	line   int
+	quoted bool // it is in a quote
+}
+
+// closedBy reports whether line, which is rest without its quote markers,
+// closes the fence.
+func (f openFence) closedBy(line, rest string) bool {
+	if f.quoted {
+		line = rest
+	}
+	end, ok := strings.CutPrefix(strings.TrimSpace(line), f.marker)
+	return ok && strings.Trim(end, f.marker[:1]) == ""
+}
+
+// cutQuote returns line without its indent and quote markers, and whether it
+// had any of the latter.
+func cutQuote(line string) (rest string, quoted bool) {
+	rest = strings.TrimLeft(line, " ")
+	for strings.HasPrefix(rest, ">") {
+		rest, quoted = strings.TrimLeft(rest[1:], " "), true
+	}
+	return rest, quoted
+}
+
+// escapeLine escapes a line outside code fences for EscapeRules. rest is the
+// line without its indent and quote markers.
+func escapeLine(line, rest string) string {
+	if strings.HasPrefix(line, "    ") {
+		return line // code
+	}
+	at := len(line) - len(rest)
+	if isRule(rest) || isHeading(rest) {
+		return line[:at] + `\` + rest
+	}
+	content := strings.TrimRight(rest, " \t\r")
+	n := len(listMarkers.FindString(content))
+	content, at = content[n:], at+n
+	switch {
+	case definition.MatchString(content):
+	case loneMarker.MatchString(content):
+		at += max(strings.IndexAny(content, ".)"), 0) // after the number, if any
+	default:
+		return line
+	}
+	return line[:at] + `\` + line[at:]
+}
+
+var (
+	// listMarkers matches the markers of the list items a line starts.
+	listMarkers = regexp.MustCompile(`^(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*`)
+	// loneMarker matches a list item's marker with nothing after it.
+	loneMarker = regexp.MustCompile(`^(?:[-+*]|[0-9]{1,9}[.)])$`)
+	// definition matches the start of a link definition.
+	definition = regexp.MustCompile(`^\[(?:[^\[\]\\]|\\.)+\]:`)
+)
+
+// escapeFence escapes the code fence that marker opens on line.
+func escapeFence(line, marker string) string {
+	at := strings.Index(line, marker)
+	return line[:at] + strings.Repeat(`\`+marker[:1], len(marker)) + line[at+len(marker):]
 }
 
 // opensFence returns the marker of the code fence that line opens, also in a

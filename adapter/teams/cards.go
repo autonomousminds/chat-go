@@ -3,6 +3,7 @@ package teams
 import (
 	"cmp"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,10 +54,10 @@ func CardToAdaptiveCard(c *card.Card, emoji *chat.EmojiResolver) (Object, error)
 	r := &cardRenderer{emoji: emoji, inline: hasContentAfterButtons(c.Children), submits: submitsInputs(c.Children), hasValue: submitsValue(c.Children)}
 	var body []Object
 	if c.Title != "" {
-		body = append(body, Object{"type": "TextBlock", "text": r.text(c.Title), "weight": "Bolder", "size": "Large", "wrap": true})
+		body = append(body, Object{"type": "TextBlock", "text": r.block(c.Title), "weight": "Bolder", "size": "Large", "wrap": true})
 	}
 	if c.Subtitle != "" {
-		body = append(body, Object{"type": "TextBlock", "text": r.text(c.Subtitle), "isSubtle": true, "wrap": true})
+		body = append(body, Object{"type": "TextBlock", "text": r.block(c.Subtitle), "isSubtle": true, "wrap": true})
 	}
 	if c.ImageURL != "" {
 		body = append(body, Object{"type": "Image", "url": c.ImageURL, "size": "Stretch"})
@@ -171,7 +172,7 @@ func (r *cardRenderer) child(child card.Child) ([]Object, error) {
 	case card.Fields:
 		facts := make([]Object, len(c))
 		for i, f := range c {
-			facts[i] = Object{"title": r.text(f.Label), "value": r.text(f.Value)}
+			facts[i] = Object{"title": r.block(f.Label), "value": r.block(f.Value)}
 		}
 		return []Object{{"type": "FactSet", "facts": facts}}, nil
 	case card.Link:
@@ -185,7 +186,7 @@ func (r *cardRenderer) child(child card.Child) ([]Object, error) {
 		return []Object{textInput(c, r.emoji)}, nil
 	}
 	if text := card.ChildFallbackText(child); text != "" {
-		return []Object{{"type": "TextBlock", "text": r.text(text), "wrap": true}}, nil
+		return []Object{{"type": "TextBlock", "text": r.block(text), "wrap": true}}, nil
 	}
 	return nil, nil
 }
@@ -334,7 +335,7 @@ func (r *cardRenderer) table(t card.Table) []Object {
 			if i < len(cells) {
 				text = cells[i]
 			}
-			block := Object{"type": "TextBlock", "text": r.text(text), "wrap": true}
+			block := Object{"type": "TextBlock", "text": r.block(text), "wrap": true}
 			if bold {
 				block["weight"] = "Bolder"
 			}
@@ -367,10 +368,12 @@ func (r *cardRenderer) table(t card.Table) []Object {
 
 func (r *cardRenderer) text(s string) string { return unicodeEmoji(s, r.emoji) }
 
+func (r *cardRenderer) block(s string) string { return blockText(s, r.emoji) }
+
 // textBlock converts card text to a TextBlock. Cards and dialogs share it,
 // so text looks the same in both.
 func textBlock(t card.Text, emoji *chat.EmojiResolver) Object {
-	o := Object{"type": "TextBlock", "text": unicodeEmoji(t.Content, emoji), "wrap": true}
+	o := Object{"type": "TextBlock", "text": blockText(t.Content, emoji), "wrap": true}
 	switch t.Style {
 	case card.Bold:
 		o["weight"] = "Bolder"
@@ -632,6 +635,37 @@ var (
 func unicodeEmoji(s string, emoji *chat.EmojiResolver) string {
 	return chat.ReplaceEmojiPlaceholders(s, emoji.Unicode)
 }
+
+// blockText converts the text of a TextBlock or a fact, which Teams reads as
+// Markdown. Teams shows a line break as such only between the items of a
+// list, so elsewhere it becomes an empty line.
+//
+// See https://learn.microsoft.com/microsoftteams/platform/task-modules-and-cards/cards/cards-format
+func blockText(s string, emoji *chat.EmojiResolver) string {
+	lines := strings.Split(strings.ReplaceAll(unicodeEmoji(s, emoji), "\r\n", "\n"), "\n")
+	var b strings.Builder
+	inList := false
+	for i, line := range lines {
+		blank := strings.TrimSpace(line) == ""
+		item := listItem.MatchString(line)
+		// An indented line goes on with the item above it.
+		continues := inList && (item || strings.HasPrefix(line, "  "))
+		if i > 0 {
+			b.WriteByte('\n')
+			if !blank && !continues && strings.TrimSpace(lines[i-1]) != "" {
+				b.WriteByte('\n')
+			}
+		}
+		b.WriteString(line)
+		if !blank {
+			inList = item || continues
+		}
+	}
+	return b.String()
+}
+
+// listItem matches the start of a line that is an item of a Markdown list.
+var listItem = regexp.MustCompile(`^\s*(?:[-+*]|[0-9]{1,9}[.)])\s`)
 
 func setIf(o Object, key, value string) {
 	if value != "" {

@@ -92,37 +92,60 @@ var entity = regexp.MustCompile(`&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-
 
 // RenderMarkdown renders a Markdown tree as Google Chat text.
 func RenderMarkdown(root *markdown.Root) string {
-	return markdown.RenderBlocks(root, nodeToText)
+	return renderMarkdown(root, func(s string) string { return s })
 }
 
-func nodeToText(n markdown.Node) string {
+// renderMarkdown is RenderMarkdown with cell applied to the text of table
+// cells before their columns are lined up.
+func renderMarkdown(root *markdown.Root, cell func(string) string) string {
+	r := textRenderer{cell}
+	return markdown.RenderBlocks(root, r.node)
+}
+
+type textRenderer struct{ cell func(string) string }
+
+func (r textRenderer) node(n markdown.Node) string {
 	switch n := n.(type) {
 	case *markdown.Strong:
-		return mark(markdown.RenderChildren(n, nodeToText), "*")
+		return mark(markdown.RenderChildren(n, r.node), "*")
 	case *markdown.Emphasis:
-		return mark(markdown.RenderChildren(n, nodeToText), "_")
+		return mark(markdown.RenderChildren(n, r.node), "_")
 	case *markdown.Delete:
-		return mark(markdown.RenderChildren(n, nodeToText), "~")
+		return mark(markdown.RenderChildren(n, r.node), "~")
 	case *markdown.InlineCode:
 		return "`" + n.Value + "`"
 	case *markdown.Code:
 		return codeFence + "\n" + n.Value + "\n" + codeFence
 	case *markdown.Link:
-		return renderLink(n.URL, markdown.RenderChildren(n, nodeToText))
+		return renderLink(n.URL, markdown.RenderChildren(n, r.node))
 	case *markdown.Image:
 		return renderLink(n.URL, n.Alt)
 	case *markdown.Blockquote:
-		return markdown.RenderBlockquote(n, nodeToText, ">")
+		return markdown.RenderBlockquote(n, r.node, ">")
 	case *markdown.List:
-		return markdown.RenderList(n, nodeToText, markdown.ListStyle{Bullet: "•"})
+		return markdown.RenderList(n, r.node, markdown.ListStyle{Bullet: "•"})
 	case *markdown.Break:
 		return "\n"
 	case *markdown.ThematicBreak:
 		return "---"
 	case *markdown.Table:
-		return codeFence + "\n" + markdown.TableASCII(n) + "\n" + codeFence
+		return codeFence + "\n" + r.grid(n) + "\n" + codeFence
 	}
-	return markdown.RenderChildren(n, nodeToText)
+	return markdown.RenderChildren(n, r.node)
+}
+
+// grid draws a table with its columns lined up.
+func (r textRenderer) grid(t *markdown.Table) string {
+	rows := make([][]string, len(t.Children))
+	for i, row := range t.Children {
+		for _, c := range markdown.Children(row) {
+			rows[i] = append(rows[i], r.cell(markdown.PlainText(c)))
+		}
+	}
+	if len(rows) == 0 {
+		return ""
+	}
+	return markdown.GridASCII(rows[0], rows[1:])
 }
 
 // mark puts marker around each line of text, since Google Chat formats
