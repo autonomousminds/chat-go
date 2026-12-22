@@ -441,6 +441,41 @@ func TestClocksThatDifferKeepTheOrder(t *testing.T) {
 	}
 }
 
+// The order of messages is not worth losing one over.
+func TestMessageIsHandledWhenTheQueueCannotBeCounted(t *testing.T) {
+	for _, strategy := range queueing {
+		t.Run(string(strategy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				errs := &errorLog{}
+				bot, _ := newBotWith(t, a, chat.Config{State: &failFirstDepth{StateStore: memory.New()}, OnError: errs.add, Concurrency: chat.Concurrency{Strategy: strategy}})
+				turns := recordTurns(bot)
+				a.Receive(t.Context(), "test:C1:T1", "one")
+				shutdown(t, bot)
+				if got := turns.all(); !slices.Equal(got, []string{"T1: one"}) {
+					t.Errorf("turns = %q", got)
+				}
+				if err := errors.Join(errs.all()...); !errors.Is(err, errStore) {
+					t.Errorf("reported %v, want the store's failure", err)
+				}
+			})
+		})
+	}
+}
+
+// failFirstDepth is a state store that fails to count the queue once.
+type failFirstDepth struct {
+	chat.StateStore
+	failed atomic.Bool
+}
+
+func (s *failFirstDepth) QueueDepth(ctx context.Context, id string) (int, error) {
+	if !s.failed.Swap(true) {
+		return 0, errStore
+	}
+	return s.StateStore.QueueDepth(ctx, id)
+}
+
 // otherClock is a state store as a machine whose clock is ahead writes to it.
 type otherClock struct {
 	chat.StateStore

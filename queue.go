@@ -30,7 +30,9 @@ func (q *threadQueue) handle(ctx context.Context, m *Message, d *delivery) error
 	// The time in an entry can't tell, as another machine's clock wrote it.
 	left, err := q.c.state.QueueDepth(ctx, q.key)
 	if err != nil {
-		return fmt.Errorf("chat: looking at the queue of %s: %w", q.key, err)
+		// Better in the wrong order than not handled: the platform does not
+		// send m again.
+		q.c.reportError(ctx, fmt.Errorf("chat: looking at the queue of %s: %w", q.key, err))
 	}
 	lock, err := q.c.acquireLock(ctx, q.a, q.key)
 	if err != nil {
