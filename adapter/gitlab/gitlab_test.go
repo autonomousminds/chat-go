@@ -395,6 +395,13 @@ func TestPostCardsAndFiles(t *testing.T) {
 	}
 }
 
+// A backslash at the end of an address would escape the link's ")".
+func TestEscapeURL(t *testing.T) {
+	if got, want := escapeURL(`https://a.b/c d\`), "https://a.b/c%20d%5C"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestRefusedPostUploadsNothing(t *testing.T) {
 	b := newTestBot(t, Config{})
 	_, err := b.adapter.PostMessage(t.Context(), "gitlab:42:mr:7", chat.PostableMessage{
