@@ -51,6 +51,66 @@ func Run(t *testing.T, newStore func(t *testing.T) chat.StateStore) {
 	}
 }
 
+// Benchmark measures the operations a Chat does most. newStore must return
+// an empty store for each call.
+func Benchmark(b *testing.B, newStore func(b *testing.B) chat.StateStore) {
+	for _, bm := range []struct {
+		name string
+		fn   func(ctx context.Context, s chat.StateStore, i int) error
+	}{
+		{"Turn", benchTurn},
+		{"Queue", benchQueue},
+		{"History", benchHistory},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			s := newStore(b)
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				if err := bm.fn(b.Context(), s, i); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// benchTurn is what handling one message in a quiet thread asks of the store.
+func benchTurn(ctx context.Context, s chat.StateStore, i int) error {
+	if _, err := s.SetIfNotExists(ctx, fmt.Sprint("dedupe:", i), json.RawMessage("true"), time.Minute); err != nil {
+		return err
+	}
+	lock, err := s.AcquireLock(ctx, "slack:C1:1", time.Minute)
+	if err != nil {
+		return err
+	}
+	if _, err := s.IsSubscribed(ctx, "slack:C1:1"); err != nil {
+		return err
+	}
+	if _, err := s.QueueDepth(ctx, "slack:C1:1"); err != nil {
+		return err
+	}
+	return s.ReleaseLock(ctx, lock)
+}
+
+// benchQueue puts a message in a busy thread's queue and takes it out.
+func benchQueue(ctx context.Context, s chat.StateStore, _ int) error {
+	now := time.Now()
+	if _, err := s.Enqueue(ctx, "slack:C1:1", chat.QueueEntry{Message: &chat.Message{ID: "1", Text: "hello"}, EnqueuedAt: now, ExpiresAt: now.Add(time.Minute)}, 10); err != nil {
+		return err
+	}
+	_, err := s.Dequeue(ctx, "slack:C1:1")
+	return err
+}
+
+// benchHistory adds a message to a list of 50 and reads the list.
+func benchHistory(ctx context.Context, s chat.StateStore, _ int) error {
+	if err := s.AppendToList(ctx, "history", json.RawMessage(`{"text":"hello"}`), 50, time.Hour); err != nil {
+		return err
+	}
+	_, err := s.List(ctx, "history")
+	return err
+}
+
 func testSubscriptions(t *testing.T, s chat.StateStore) {
 	ctx := context.Background()
 	must(t, s.Subscribe(ctx, "slack:C1:1"))

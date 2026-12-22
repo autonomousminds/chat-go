@@ -114,6 +114,10 @@ type OAuthResult struct {
 // in r's query for a bot token and saves the installation with
 // SetInstallation. redirectURI must match the one the flow started with, if
 // any; empty means r's redirect_uri query parameter.
+//
+// It does not check the state parameter. The caller must compare it with the
+// one it gave the person who started the flow, or someone else could have
+// their workspace installed in that person's name. The example shows how.
 func (a *Adapter) HandleOAuthCallback(ctx context.Context, r *http.Request, redirectURI string) (*OAuthResult, error) {
 	if a.cfg.ClientID == "" || a.cfg.ClientSecret == "" {
 		return nil, errors.New("slack: ClientID and ClientSecret are required for OAuth")

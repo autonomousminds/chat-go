@@ -3,7 +3,6 @@ package chat
 import (
 	"context"
 	"iter"
-	"log/slog"
 	"net/http"
 	"time"
 
@@ -67,62 +66,6 @@ type Adapter interface {
 
 	// RenderMarkdown renders a Markdown tree in the platform's own markup.
 	RenderMarkdown(root *markdown.Root) string
-}
-
-// A Host receives the events an adapter decodes from its webhooks. *Chat is
-// the Host of every adapter it is configured with; tests can supply their
-// own.
-//
-// The Process methods return quickly: handlers run in the background, so the
-// adapter can acknowledge the webhook within the platform's deadline.
-type Host interface {
-	// ProcessMessage delivers a new message. The Chat owns m from then on:
-	// the adapter must not read or change it.
-	ProcessMessage(ctx context.Context, a Adapter, threadID string, m *Message)
-	// ProcessMessageUpdated delivers an edited message. previous is nil when
-	// the platform does not send the old version.
-	ProcessMessageUpdated(ctx context.Context, a Adapter, threadID string, m, previous *Message)
-	// ProcessMessageDeleted delivers a deletion.
-	ProcessMessageDeleted(ctx context.Context, e MessageDeletedEvent)
-	// ProcessReaction delivers a reaction added or removed.
-	ProcessReaction(ctx context.Context, e ReactionEvent)
-	// ProcessAction delivers a button press or select change.
-	ProcessAction(ctx context.Context, e ActionEvent)
-	// AbortTurn cancels the handler running in a thread, as Chat.AbortTurn
-	// does, for platforms where the user can stop a reply.
-	AbortTurn(ctx context.Context, threadID string) error
-	// HandleMessage and HandleAction are ProcessMessage and ProcessAction
-	// for platforms whose reply is the response to the request that
-	// delivered the message, such as a browser chat. They run the handlers
-	// before returning, under ctx with its values and cancellation, and
-	// return the handlers' error. HandleMessage does not deduplicate.
-	HandleMessage(ctx context.Context, a Adapter, threadID string, m *Message) error
-	HandleAction(ctx context.Context, e ActionEvent) error
-	// ProcessSlashCommand delivers a slash command.
-	ProcessSlashCommand(ctx context.Context, e SlashCommandEvent)
-	// ProcessModalSubmit delivers a modal submission and waits for the
-	// handlers' response, which the adapter returns to the platform.
-	ProcessModalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalResponse, error)
-	// ProcessModalClose delivers a dismissed modal.
-	ProcessModalClose(ctx context.Context, e ModalCloseEvent)
-	// ProcessOptionsLoad asks the handlers for the options of an external
-	// select and waits for them.
-	ProcessOptionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGroup, error)
-	// ProcessEvent delivers any other platform event, such as an assistant
-	// thread starting or the app being installed.
-	ProcessEvent(ctx context.Context, e Event)
-
-	// Go runs task in the background, tied to the Chat's lifetime: Shutdown
-	// waits for it, and its error goes to Config.OnError. ctx's values carry
-	// over but its cancellation does not, so the task outlives the webhook
-	// request that started it.
-	Go(ctx context.Context, task func(ctx context.Context) error)
-
-	// State is the Chat's state store, for adapters that keep their own
-	// records such as installation tokens.
-	State() StateStore
-	// Logger is the Chat's logger.
-	Logger() *slog.Logger
 }
 
 // PostableMessage is what a bot posts: exactly one of Text, Markdown, AST or
@@ -200,8 +143,9 @@ type SentMessage struct {
 	Raw any
 	// Delivered is the Markdown that reached the thread, when an adapter
 	// returns the message together with an error because only part of it was
-	// sent. It is "" when the adapter cannot tell.
-	Delivered string
+	// sent. It points to "" when none of the text did, such as when only an
+	// attachment was sent, and is nil when the adapter cannot tell.
+	Delivered *string
 }
 
 // FetchDirection orders a page of messages.

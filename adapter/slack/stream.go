@@ -291,7 +291,7 @@ func (s *nativeStream) shown() *chat.SentMessage {
 			for i, m := range s.fallbackMsgs {
 				texts[i] = m.text
 			}
-			sent.Delivered = strings.Join(texts, "\n")
+			sent.Delivered = new(strings.Join(texts, "\n"))
 		}
 		return sent
 	case s.seg.ts != "":
@@ -302,7 +302,7 @@ func (s *nativeStream) shown() *chat.SentMessage {
 		return nil
 	}
 	if s.flushed < len(s.resolved) {
-		sent.Delivered = strings.Join(append([]string{s.resolved[:s.flushed]}, s.posted...), "\n")
+		sent.Delivered = new(strings.Join(append([]string{s.resolved[:s.flushed]}, s.posted...), "\n"))
 	}
 	return sent
 }

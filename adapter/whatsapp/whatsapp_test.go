@@ -139,14 +139,14 @@ func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
 	const thread = "whatsapp:1234567890:15551234567"
 	sent, err := b.adapter.PostMessage(t.Context(), thread, chat.Text(strings.Repeat("word ", 1000)))
 	if err == nil || !strings.Contains(err.Error(), "message 2 of 2") || sent == nil || sent.ID != "wamid.sent1" ||
-		sent.Delivered != strings.TrimSpace(strings.Repeat("word ", 819)) {
+		sent.Delivered == nil || *sent.Delivered != strings.TrimSpace(strings.Repeat("word ", 819)) {
 		t.Errorf("text: sent %+v, error %v", sent, err)
 	}
 	b.api.next = 0
 	sent, err = b.adapter.PostMessage(t.Context(), thread, chat.PostableMessage{Text: "both", Files: []chat.FileUpload{
 		{Filename: "a.pdf", Data: []byte("%PDF")}, {Filename: "b.pdf", Data: []byte("%PDF")},
 	}})
-	if err == nil || !strings.Contains(err.Error(), "file 2 of 2") || sent == nil || sent.ID != "wamid.sent1" || sent.Delivered != "both" {
+	if err == nil || !strings.Contains(err.Error(), "file 2 of 2") || sent == nil || sent.ID != "wamid.sent1" || sent.Delivered == nil || *sent.Delivered != "both" {
 		t.Errorf("files: sent %+v, error %v", sent, err)
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), thread, chat.Text(" \n")); !errors.Is(err, ErrEmptyMessage) {

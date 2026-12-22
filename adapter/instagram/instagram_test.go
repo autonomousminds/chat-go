@@ -285,8 +285,22 @@ func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "message 2 of 2") || sent == nil {
 		t.Fatalf("sent %+v, error %v", sent, err)
 	}
-	if got, want := markdown.FromMarkdownToPlainText(sent.Delivered), text[:MessageLimit-10]; got != want {
+	if got, want := markdown.FromMarkdownToPlainText(*sent.Delivered), text[:MessageLimit-10]; got != want {
 		t.Errorf("Delivered = %q, want %q", got, want)
+	}
+}
+
+// The text comes last, so none of it arrives when a file before it fails.
+func TestFailedAttachmentLeavesNoTextDelivered(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	m := chat.Text("Your receipts")
+	m.Attachments = []chat.Attachment{
+		{Type: chat.AttachmentImage, URL: "https://cdn.example/1.png"},
+		{Type: chat.AttachmentImage, URL: "http://cdn.example/2.png"},
+	}
+	sent, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", m)
+	if err == nil || sent == nil || sent.Delivered == nil || *sent.Delivered != "" {
+		t.Errorf("sent %+v, error %v; want the first image's message without text", sent, err)
 	}
 }
 

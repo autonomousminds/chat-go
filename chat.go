@@ -206,7 +206,7 @@ func New(ctx context.Context, cfg Config) (*Chat, error) {
 		c.order = append(c.order, a)
 	}
 	for i, a := range c.order {
-		if err := a.Initialize(ctx, c); err != nil {
+		if err := a.Initialize(ctx, host{c}); err != nil {
 			err = fmt.Errorf("chat: initialising %s: %w", a.Name(), err)
 			c.cancel()
 			return nil, errors.Join(err, closeAll(ctx, c.order[:i]))
@@ -303,12 +303,6 @@ func (c *Chat) AbortTurn(ctx context.Context, threadID string) error {
 // ErrTurnAborted is the cause of a handler context cancelled by AbortTurn.
 // The error of a handler that returns the cancellation wraps it.
 var ErrTurnAborted = errors.New("chat: turn aborted")
-
-// State implements Host.
-func (c *Chat) State() StateStore { return c.state }
-
-// Logger implements Host.
-func (c *Chat) Logger() *slog.Logger { return c.log }
 
 func (c *Chat) adapterFor(id string) (Adapter, error) {
 	name, _, ok := cutPrefix(id)

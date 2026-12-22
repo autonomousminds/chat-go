@@ -13,6 +13,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -432,24 +433,35 @@ func TestUploadIsNotAnErrorOnceTheFileIsShared(t *testing.T) {
 }
 
 func TestLongPostThatFailsHalfwayReturnsWhatWasSent(t *testing.T) {
-	b := newTestBot(t, Config{})
-	n := 0
-	b.api.respond("chat.postMessage", func(url.Values) any {
-		if n++; n == 2 {
-			return map[string]any{"ok": false, "error": "is_archived"}
-		}
-		return map[string]any{"ok": true, "ts": "1.1"}
-	})
-	m := chat.PostableMessage{Markdown: strings.Repeat("line\n", 3000)}
-	sent, err := b.adapter.PostChannelMessage(t.Context(), "slack:C1", m)
-	if sent == nil || sent.ID != "1.1" || sent.ThreadID != "slack:C1:1.1" {
-		t.Fatalf("sent = %+v, want the first message", sent)
-	}
-	if first := b.api.callsTo("chat.postMessage")[0].Args.Get("markdown_text"); sent.Delivered != first {
-		t.Errorf("Delivered has %d bytes, want the first message's %d", len(sent.Delivered), len(first))
-	}
-	if perr, ok := errors.AsType[*chat.PlatformError](err); !ok || perr.Code != "is_archived" {
-		t.Errorf("err = %v, want is_archived", err)
+	for _, tt := range []struct {
+		name string
+		m    chat.PostableMessage
+		arg  string // holds the message's text
+	}{
+		{"Markdown", chat.Markdown(strings.Repeat("line\n", 3000)), "markdown_text"},
+		{"text", chat.Text(strings.Repeat("# a *b*\n", 8000)), "text"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			n := 0
+			b.api.respond("chat.postMessage", func(url.Values) any {
+				if n++; n == 2 {
+					return map[string]any{"ok": false, "error": "is_archived"}
+				}
+				return map[string]any{"ok": true, "ts": "1.1"}
+			})
+			sent, err := b.adapter.PostChannelMessage(t.Context(), "slack:C1", tt.m)
+			if sent == nil || sent.ID != "1.1" || sent.ThreadID != "slack:C1:1.1" || sent.Delivered == nil {
+				t.Fatalf("sent = %+v, want the first message", sent)
+			}
+			want := strings.TrimSpace(b.api.callsTo("chat.postMessage")[0].Args.Get(tt.arg))
+			if got := strings.TrimSpace(markdown.FromMarkdownToPlainText(*sent.Delivered)); want == "" || got != want {
+				t.Errorf("Delivered %.60q (%d bytes), want the first message's %.60q (%d)", got, len(got), want, len(want))
+			}
+			if perr, ok := errors.AsType[*chat.PlatformError](err); !ok || perr.Code != "is_archived" {
+				t.Errorf("err = %v, want is_archived", err)
+			}
+		})
 	}
 }
 

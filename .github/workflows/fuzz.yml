@@ -1,0 +1,31 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Run every fuzz test for five minutes
+        run: |
+          failed=0
+          for file in $(grep -rl '^func Fuzz' --include='*_test.go' .); do
+            for name in $(sed -n 's/^func \(Fuzz[A-Za-z0-9_]*\).*/\1/p' "$file"); do
+              echo "::group::$file $name"
+              go test -run '^$' -fuzz "^$name\$" -fuzztime 5m "$(dirname "$file")" || failed=1
+              echo "::endgroup::"
+            done
+          done
+          # The input that failed is in the log, as a file to add to testdata.
+          git ls-files --others '*/testdata/fuzz/*' | while read -r f; do echo "== $f"; cat "$f"; done
+          exit $failed
