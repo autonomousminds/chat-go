@@ -2,9 +2,8 @@ package chat
 
 import (
 	"bytes"
-	"crypto/rand"
-
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"

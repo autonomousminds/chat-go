@@ -1,14 +1,13 @@
 package chat
 
 import (
-	"time"
-
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"runtime/debug"
 	"sync"
+	"time"
 )
 
 // Shutdown stops the Chat. From the moment it is called, webhooks mounted
