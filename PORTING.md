@@ -171,6 +171,7 @@ Slack differs from the TypeScript adapter in these ways:
 - A code block in a list or a quote is closed and opened again when a reply is
   cut inside it. Where it is indented by four columns or more, the next message
   opens it in a list item.
+- A disabled button is left out, as Slack would let it be pressed.
 - Attachments by URL, and files in edits and in ephemeral messages, are
   `ErrNotSupported` instead of being left out.
 

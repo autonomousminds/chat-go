@@ -800,11 +800,12 @@ func (s *nativeStream) resolveCommitted(ctx context.Context, committed string, a
 		}
 		piece := committed[s.sourceDone:lineEnd]
 		line := strings.TrimSuffix(committed[lineStart:lineEnd], "\n")
-		if s.code.holds(line) {
+		switch {
+		case s.code.holds(line):
 			s.resolved += piece
-		} else if !complete && !atEnd {
+		case !complete && !atEnd:
 			return nil
-		} else {
+		default:
 			m, err := s.a.resolveMentions(ctx, s.threadID, chat.PostableMessage{Markdown: piece})
 			if err != nil {
 				return err

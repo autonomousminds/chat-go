@@ -135,6 +135,9 @@ func (r *blockRenderer) actions(a card.Actions) ([]Block, error) {
 		var err error
 		switch c := action.(type) {
 		case card.Button:
+			if c.Disabled {
+				continue // Slack has no such buttons, and a press would count
+			}
 			el, err = r.button(c)
 		case card.LinkButton:
 			el, err = r.linkButton(c)

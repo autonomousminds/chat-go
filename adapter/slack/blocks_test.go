@@ -255,7 +255,7 @@ func TestCardToBlocksSplitsWhatIsTooMuchForABlock(t *testing.T) {
 }
 
 func TestCardToBlocksLeavesOutEmptyBlocks(t *testing.T) {
-	c := card.Card{Children: []card.Child{card.Text{}, card.Text{Content: " \n", Style: card.Bold}, card.Actions{}, card.Fields{}, card.Text{Content: "x"}}}
+	c := card.Card{Children: []card.Child{card.Text{}, card.Text{Content: " \n", Style: card.Bold}, card.Actions{}, card.Actions{card.Button{ID: "b", Label: "B", Disabled: true}}, card.Fields{}, card.Text{Content: "x"}}}
 	if got, want := blocksJSON(t, &c), `[{"text":{"text":"x","type":"mrkdwn"},"type":"section"}]`; got != want {
 		t.Errorf("blocks = %s, want %s", got, want)
 	}
