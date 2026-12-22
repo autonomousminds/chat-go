@@ -38,11 +38,13 @@ func Parse(text string) *markdown.Root {
 	if len(text) > maxParseLength {
 		return markdown.Doc(markdown.P(markdown.T(text)))
 	}
-	if strings.Contains(text, backslash) {
+	if strings.Contains(text, backslash) || strings.Contains(text, tilde) {
 		return markdown.Parse(ToMarkdown(text)) // no stand-in to tell apart
 	}
-	root := markdown.Parse(ToMarkdown(strings.ReplaceAll(text, `\`, backslash)))
-	restoreBackslashes(root)
+	text = strings.ReplaceAll(text, `\`, backslash)
+	text = tildeRun.ReplaceAllStringFunc(text, func(run string) string { return strings.Repeat(tilde, len(run)) })
+	root := markdown.Parse(ToMarkdown(text))
+	restoreStandIns(root)
 	return root
 }
 
@@ -50,8 +52,7 @@ func Parse(text string) *markdown.Root {
 func ToMarkdown(text string) string {
 	return codefence.EscapeRules(codefence.Normalize(text, func(s string) string {
 		s = replaceMarkers(s, '*', "**", `\*`)
-		s = replaceMarkers(s, '~', "~~", `\~`)
-		return tildeFence.ReplaceAllString(s, `$1\~\~\~`)
+		return replaceMarkers(s, '~', "~~", `\~`)
 	}))
 }
 
@@ -203,10 +204,6 @@ func Wrap(s, marker string) string {
 
 const fence = "```"
 
-// tildeFence matches the start of a line, after the blanks and the markers of
-// quotes and list items, where three tildes open a code block in Markdown.
-var tildeFence = regexp.MustCompile(`(?m)^((?:[ \t>]|[-+*][ \t]|\d{1,9}[.)][ \t])*)~~~`)
-
 func render(root *markdown.Root, handlers map[string]func(*markdown.Writer, markdown.Node) string) string {
 	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{Bullet: '-', Emphasis: '_', Handlers: handlers}))
 }
@@ -335,8 +332,21 @@ func escapeStrayMarkers(nodes []markdown.Node, out []string) {
 	if len(nodes) < 2 {
 		return
 	}
+	escapeStrayBackticks(nodes, out)
 	for _, marker := range []byte("*_~") {
 		for escapeFirstStray(nodes, out, marker) { // which changes what pairs
+		}
+	}
+}
+
+// escapeStrayBackticks escapes the backticks of each text beside another node
+// with one, which would make code of what is between them.
+func escapeStrayBackticks(nodes []markdown.Node, out []string) {
+	total := strings.Count(strings.Join(out, ""), "`")
+	for i, n := range nodes {
+		count := strings.Count(out[i], "`")
+		if n.Kind() == "text" && count > 0 && count < total {
+			out[i] = escapeOutsideURLs(strings.ReplaceAll(out[i], "\\`", "`"), '`')
 		}
 	}
 }
@@ -542,16 +552,22 @@ func escapeBlockStarts(value, before string) string {
 	}
 }
 
-// backslash stands for a backslash while text is read as Markdown, where a real
-// one could escape what follows it. It is a symbol too, so that formatting
-// beside it reads the same.
-const backslash = "\u29f9" // ⧹
+// Characters that stand for others while text is read as Markdown. They are
+// symbols or punctuation too, so that formatting beside them reads the same.
+const (
+	backslash = "\u29f9" // ⧹, as a real one could escape what follows it
+	tilde     = "\u2053" // ⁓, as three or more real ones could open a code block
+)
 
-// restoreBackslashes puts the backslashes back into the nodes under root.
-func restoreBackslashes(root *markdown.Root) {
+var tildeRun = regexp.MustCompile(`~{3,}`)
+
+// restoreStandIns puts the backslashes and tildes back into the nodes under
+// root.
+func restoreStandIns(root *markdown.Root) {
+	standIns := strings.NewReplacer(backslash, `\`, tilde, "~")
 	restore := func(fields ...*string) {
 		for _, f := range fields {
-			*f = strings.ReplaceAll(*f, backslash, `\`)
+			*f = standIns.Replace(*f)
 		}
 	}
 	for n := range markdown.All(root) {

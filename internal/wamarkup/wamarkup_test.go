@@ -106,9 +106,22 @@ func TestRenderKeepsAFenceInsideACodeBlock(t *testing.T) {
 }
 
 func TestRenderWritesCodeWithBackticksAsText(t *testing.T) {
-	in, want := "Use `` ``` `` to open, `` ``` `` to close, ``a`b`` or `c`", "Use \\`\\`\\` to open, \\`\\`\\` to close, a`b or `c`"
+	in, want := "Use `` ``` `` to open, `` ``` `` to close, ``a`b`` or `c`", "Use \\`\\`\\` to open, \\`\\`\\` to close, a\\`b or `c`"
 	if got := Render(markdown.Parse(in)); got != want {
 		t.Errorf("Render(%q) = %q, want %q", in, got, want)
+	}
+}
+
+func TestRenderKeepsALiteralBacktickApartFromCode(t *testing.T) {
+	for in, want := range map[string]string{
+		"```a``b`c``` or `d`": "a\\`\\`b\\`c or `d`",
+		"the \\` key, `x`":    "the \\` key, `x`",
+		"the \\` key, **x**":  "the ` key, *x*",
+	} {
+		got := Render(markdown.Parse(in))
+		if got != want {
+			t.Errorf("Render(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -295,11 +308,14 @@ func TestParseKeepsWhatWhatsAppShowsAsItIs(t *testing.T) {
 		"- a\n\nb\n\n    C:\\.cache": "a\n\nb\n\nC:\\.cache",
 		"`config`    C:\\.cache":     `config    C:\.cache`,
 		"> Use ``` to start.\n\nOpen C:\\.cache.\n\n> Use ``` to end.": "Use ``` to start.\n\nOpen C:\\.cache.\n\nUse ``` to end.",
-		"    `a` C:\\.b":           "`a` C:\\.b",
-		"~~~ party\nsee you":       "~~~ party\nsee you",
-		"- a\n  ~~~~":              "a\n~~~~",
-		"- a\n\n      C:\\.b":      "a\nC:\\.b",
-		`https://x.dev/a\_b \*c\*`: `https://x.dev/a\_b \c\`,
+		"    `a` C:\\.b":            "`a` C:\\.b",
+		"~~~ party\nsee you":        "~~~ party\nsee you",
+		"> ```\n> ~~~ party\n> ```": "~~~ party",
+		"\n\n    ~~~ x\n":           "~~~ x",
+		"~~~a~~~ *b* ~c~":           "~~~a~~~ b c",
+		"- a\n  ~~~~":               "a\n~~~~",
+		"- a\n\n      C:\\.b":       "a\nC:\\.b",
+		`https://x.dev/a\_b \*c\*`:  `https://x.dev/a\_b \c\`,
 	} {
 		if got := markdown.PlainText(Parse(in)); got != want {
 			t.Errorf("Parse(%q) reads %q, want %q", in, got, want)
