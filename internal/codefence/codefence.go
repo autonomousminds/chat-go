@@ -248,7 +248,7 @@ func cutQuote(line string, limit int) (rest string, depth int) {
 type position struct {
 	depth   int  // of the quotes the last line was in
 	padding int  // that the text of the list item has
-	indent  int  // of the last line with text, in its quote
+	indent  int  // of the last line's text, in its quote and after list markers
 	blank   bool // the last line was
 }
 
@@ -281,7 +281,7 @@ func (p *position) next(line string) (code bool) {
 		return true
 	}
 	if n := len(blockMarkers.FindString(content)); n > 0 {
-		p.padding = indent + n
+		p.padding, p.indent = indent+n, indent+n
 	}
 	return false
 }
