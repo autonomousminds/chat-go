@@ -941,6 +941,7 @@ func TestEmoji(t *testing.T) {
 		{chat.ReplaceEmojiPlaceholders("{{emoji:Rocket}} {{emoji:rocket}} {{emoji:Parrot}}", r.Slack), "company-launch rocket Party_Parrot"},
 		{string(r.FromUnicode("\U0001F3F3\u200D\U0001F308")), "pride"},
 		{string(r.FromUnicode("👌🏿")), "dark-ok"}, {string(r.FromUnicode("👌🏽")), "ok_hand"},
+		{chat.ReplaceEmojiPlaceholders("{{Emoji:pizza}}", r.Slack), "pizza"},
 		{chat.ReplaceEmojiPlaceholders("no {{emoji: placeholder", r.Slack), "no {{emoji: placeholder"},
 	} {
 		if tt.got != tt.want {

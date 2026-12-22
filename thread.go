@@ -69,7 +69,10 @@ func (t *Thread) Adapter() Adapter { return t.adapter }
 func (t *Thread) IsDM() bool { return t.isDM }
 
 // Channel returns the channel holding the thread.
-func (t *Thread) Channel() *Channel { return t.chat.newChannel(t.adapter, t.channelID) }
+func (t *Thread) Channel() *Channel {
+	// The channel's ID alone may not say that it is a direct conversation.
+	return &Channel{chat: t.chat, adapter: t.adapter, id: t.channelID, isDM: t.isDM}
+}
 
 // Skipped returns the messages that arrived while the previous handler ran
 // and were folded into this turn by the Queue, Debounce or Burst strategy,
@@ -500,7 +503,10 @@ func (t *Thread) prepare(ctx context.Context, m PostableMessage) (PostableMessag
 }
 
 func (t *Thread) callbackScope() callbackScope {
-	if t.wholeChannel || t.isDM {
+	// Chat.Thread also takes the ID of a channel, to post at its top level.
+	// Slack's may end with the colon that a thread's timestamp follows.
+	topLevel := strings.TrimSuffix(t.id, ":") == t.channelID
+	if t.wholeChannel || t.isDM || topLevel {
 		// Pressing the button names the thread the message is in or starts,
 		// which the ID of a channel or an opened direct conversation lacks.
 		return callbackScope{ID: t.channelID, Type: "channel"}
@@ -526,7 +532,8 @@ func (t *Thread) sent(ctx context.Context, sent *SentMessage, m PostableMessage,
 // invite the caller to post again.
 func (t *Thread) posted(ctx context.Context, sent *SentMessage, m PostableMessage, replyTo *Message) *PostedMessage {
 	msg := t.sentMessage(sent, m, replyTo)
-	unsent := sent.ID == "" && strings.TrimSpace(msg.Text) == "" // a stream without text
+	// A stream without text, or one of which none arrived.
+	unsent := (sent.ID == "" || sent.Delivered != nil) && strings.TrimSpace(msg.Text) == ""
 	if t.chat.traits(t.adapter).PersistThreadHistory && !unsent {
 		// The caller's deadline was for the post, not for this.
 		if err := appendHistory(context.WithoutCancel(ctx), t.chat.state, t.id, msg); err != nil {

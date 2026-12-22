@@ -112,7 +112,7 @@ func TestFallbackStream(t *testing.T) {
 		{name: "removes a placeholder nothing replaced", err: errModel, posts: []string{"..."}, deleted: 1},
 		{name: "posts nothing when nothing arrived", err: errModel, placeholder: &none},
 		{name: "blanks the placeholder of an empty reply", posts: []string{"..."}, final: " "},
-		{name: "posts an empty reply", placeholder: &none, posts: []string{" "}},
+		{name: "posts nothing for an empty reply", placeholder: &none},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -294,6 +294,21 @@ func TestStoppedStreamLeavesOutWhatWasNotShown(t *testing.T) {
 		if !errors.Is(err, context.Canceled) || sent == nil || sent.Text != "Shown." {
 			t.Errorf("native %v: Stream = %+v, %v; want the text that was shown", native, sent, err)
 		}
+	}
+}
+
+// The rate limit hits the only edit, so the thread shows the placeholder.
+func TestUnshownStreamIsNotInTheHistory(t *testing.T) {
+	a := newFullAdapter()
+	a.noStreaming, a.editErr = true, &chat.RateLimitError{}
+	a.TraitsValue.PersistThreadHistory = true
+	bot, state := newFullBot(t, a, chat.Config{})
+	_, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(oneChunk("Hi.")), chat.StreamOptions{UpdateInterval: time.Hour})
+	if !errors.Is(err, chat.ErrRateLimited) {
+		t.Fatalf("Stream = %v, want the rate limit", err)
+	}
+	if ms, err := chat.ThreadHistory(t.Context(), state, "test:C1:T1", 0); err != nil || len(ms) != 0 {
+		t.Errorf("the history has %v, %v; want nothing", ms, err)
 	}
 }
 
@@ -789,6 +804,17 @@ func TestStateErrors(t *testing.T) {
 	}
 }
 
+// On Google Chat and Gmail only the thread's ID marks a direct conversation.
+func TestChannelOfADirectConversation(t *testing.T) {
+	bot, err := chat.New(t.Context(), chat.Config{Adapters: []chat.Adapter{&threadDMs{chattest.New("test")}}, State: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th := thread(t, bot, "test:C1:dm"); !th.IsDM() || !th.Channel().IsDM() {
+		t.Errorf("IsDM = %v for the thread, %v for its channel; want true", th.IsDM(), th.Channel().IsDM())
+	}
+}
+
 func TestChannelJSONRoundTrip(t *testing.T) {
 	bot, _ := newBot(t, chattest.New("test"), chat.Concurrency{})
 	ch, err := bot.Channel("test:D1")
@@ -919,6 +945,11 @@ type fullAdapter struct {
 	postCalls     int
 	editPanic     any // EditMessage panics with it
 }
+
+// threadDMs is a platform whose channel IDs do not say what is a DM.
+type threadDMs struct{ *chattest.Adapter }
+
+func (*threadDMs) IsDM(threadID string) bool { return strings.HasSuffix(threadID, ":dm") }
 
 type openedModal struct {
 	triggerID, contextID string

@@ -293,7 +293,7 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 		}
 		return nil, PostableMessage{}, streamErr
 	case empty:
-		if !s.canEdit {
+		if s.msg == nil {
 			return &SentMessage{ThreadID: t.id}, m, nil // there is no placeholder to replace
 		}
 		text = " "

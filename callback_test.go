@@ -185,6 +185,24 @@ func TestChannelCallbackWorksInTheThreadItStarts(t *testing.T) {
 	}
 }
 
+// Chat.Thread takes a channel's ID too, and posting there starts a thread.
+func TestCallbackPostedAtTheTopLevel(t *testing.T) {
+	for _, id := range []string{"test:C1", "test:C1:"} {
+		receiver := newReceiver(t)
+		a := chattest.New("test")
+		bot, _ := newBot(t, a, chat.Concurrency{})
+		c := &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", CallbackURL: receiver.URL}}}}
+		if _, err := thread(t, bot, id).Post(t.Context(), chat.CardMessage(c)); err != nil {
+			t.Fatal(err)
+		}
+		a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T9", ActionID: "ok", Value: button(postedCard(a), 0, 0).Value})
+		shutdown(t, bot)
+		if n := len(receiver.received()); n != 1 {
+			t.Errorf("%s: callback URL called %d times, want once", id, n)
+		}
+	}
+}
+
 // OpenDM returns a thread without a message; a press names one.
 func TestCallbackInAnOpenedDM(t *testing.T) {
 	receiver := newReceiver(t)
@@ -257,6 +275,31 @@ func TestCallbackFailuresAreReported(t *testing.T) {
 				t.Errorf("token left in the store: %s, %v", left, err)
 			}
 		})
+	}
+}
+
+// Shutdown gives up while the receipt is being stored.
+func TestCallbackCutShortCanBePressedAgain(t *testing.T) {
+	a := chattest.New("test")
+	state := &stuckReceipt{StateStore: memory.New(), stuck: make(chan struct{})}
+	errs := &errorLog{}
+	bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: errs.add})
+	c := &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", CallbackURL: "https://example.com"}}}}
+	if _, err := thread(t, bot, "test:C1:T1").Post(t.Context(), chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	token := button(postedCard(a), 0, 0).Value
+	a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: token})
+	<-state.stuck
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := bot.Shutdown(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Shutdown = %v", err)
+	}
+	shutdown(t, bot) // waits for the callback
+	left, err := state.Get(t.Context(), "chat:callback:"+strings.TrimPrefix(token, "__cb:"))
+	if err != nil || left == nil {
+		t.Errorf("token = %s, %v; want it back in the store after %v", left, err, errs.all())
 	}
 }
 
@@ -410,4 +453,22 @@ func (s failingStore) Set(ctx context.Context, key string, v json.RawMessage, tt
 		return errStore
 	}
 	return s.StateStore.Set(ctx, key, v, ttl)
+}
+
+// stuckReceipt is a state store that never finishes storing a receipt, and
+// like one on a network does nothing under a cancelled context.
+type stuckReceipt struct {
+	chat.StateStore
+	stuck chan struct{}
+}
+
+func (s *stuckReceipt) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
+	if strings.HasPrefix(key, "chat:callback-receipt:") {
+		close(s.stuck)
+		<-ctx.Done()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return s.StateStore.Set(ctx, key, value, ttl)
 }

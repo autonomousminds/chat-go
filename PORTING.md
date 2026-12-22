@@ -105,6 +105,9 @@ The core differs from the TypeScript SDK in these ways:
   repeat across channels. While a Go and a TypeScript bot share a store, both
   could handle the same message.
 - `queueEntryTtlMs` does not count the wait of `debounce` and `burst`.
+- A message queued just after another got the lock counts as the newer of the
+  two. During the wait of `debounce` and `burst` the first message is held in
+  memory, not in the queue.
 - When a handler outlives its lock, the messages of other threads that were
   taken from the same queue wait until the lock is free again.
 - Messages that a cut-short `Shutdown` had taken from the queue go back to its
@@ -116,6 +119,11 @@ The core differs from the TypeScript SDK in these ways:
 - When a streamed reply has no text and the platform refuses to blank the
   placeholder, the placeholder is deleted, and the history does not record a
   message.
+- A streamed reply without text and without a placeholder posts nothing.
+  TypeScript posts a space, which most platforms refuse.
+- The callback of a button posted with `Chat.Thread` at the top level of a
+  channel works in the thread that the message starts.
+- Messages without an ID are never duplicates.
 - A reaction with a skin tone is the emoji without it, and one that lacks the
   U+FE0F selector is recognised; `RawEmoji` keeps the platform's form. Emoji
   placeholders may hold any name, such as `party-parrot`.

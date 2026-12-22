@@ -332,6 +332,7 @@ func TestLeftMessagesAreHandledFirst(t *testing.T) {
 				}
 				for _, text := range []string{"d", "e", "f"} {
 					a.Receive(t.Context(), "test:C1:T"+text, text)
+					synctest.Wait() // e and f would push out b and c if d had not taken them yet
 				}
 				time.Sleep(5 * time.Second)
 				synctest.Wait()
@@ -343,6 +344,82 @@ func TestLeftMessagesAreHandledFirst(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A message arrives between the moment the one before it gets the lock and the
+// moment that one empties the queue. It is the newer of the two.
+func TestMessageQueuedBehindANewHolderStaysBehind(t *testing.T) {
+	want := map[chat.Strategy][]string{
+		chat.Queue:    {"T1: old one", "T1: two"},
+		chat.Debounce: {"T1: old one two"},
+		chat.Burst:    {"T1: old one two"},
+	}
+	for _, strategy := range queueing {
+		t.Run(string(strategy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				store := memory.New()
+				now := time.Now()
+				old := chat.QueueEntry{Message: &chat.Message{ID: "old", ThreadID: "test:C1:T1", Text: "old"}, EnqueuedAt: now, ExpiresAt: now.Add(time.Minute)}
+				if _, err := store.Enqueue(t.Context(), "test:C1:T1", old, 10); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Second)
+				state := &slowDequeue{StateStore: store}
+				bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: strategy, Debounce: time.Second}})
+				state.before = sync.OnceFunc(func() {
+					time.Sleep(time.Millisecond)
+					a.Receive(t.Context(), "test:C1:T1", "two")
+					time.Sleep(time.Millisecond)
+				})
+				turns := recordTurns(bot)
+				a.Receive(t.Context(), "test:C1:T1", "one")
+				time.Sleep(time.Minute)
+				shutdown(t, bot)
+				if got := turns.sorted(); !slices.Equal(got, want[strategy]) {
+					t.Errorf("turns = %q, want %q", got, want[strategy])
+				}
+			})
+		})
+	}
+}
+
+// Somebody else takes the lock during the wait of Debounce. The messages that
+// the wait began with must not be handled beside theirs.
+func TestDebounceWaitsForALostLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		store := memory.New()
+		now := time.Now()
+		old := chat.QueueEntry{Message: &chat.Message{ID: "old", ThreadID: "test:C1:T1", Text: "old"}, EnqueuedAt: now, ExpiresAt: now.Add(time.Minute)}
+		if _, err := store.Enqueue(t.Context(), "test:C1:T1", old, 10); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		bot, _ := newBotWith(t, a, chat.Config{State: store, Concurrency: chat.Concurrency{Strategy: chat.Debounce, Debounce: 20 * time.Second}})
+		start := time.Now()
+		var turns callLog
+		bot.OnMessage(nil, func(_ context.Context, th *chat.Thread, m *chat.Message) error {
+			turns.add(fmt.Sprint(m.Text, len(th.Skipped())))
+			if since := time.Since(start); since < time.Minute {
+				t.Errorf("handled after %v, while somebody else has the lock", since)
+			}
+			return nil
+		})
+		a.Receive(t.Context(), "test:C1:T1", "one")
+		synctest.Wait()
+		if err := store.ForceReleaseLock(t.Context(), "test:C1:T1"); err != nil {
+			t.Fatal(err)
+		}
+		if lock, err := store.AcquireLock(t.Context(), "test:C1:T1", time.Minute); err != nil || lock == nil {
+			t.Fatal(lock, err)
+		}
+		time.Sleep(5 * time.Minute)
+		shutdown(t, bot)
+		if got := turns.sorted(); !slices.Equal(got, []string{"one1"}) {
+			t.Errorf("turns = %q, want one with the old message skipped", got)
+		}
+	})
 }
 
 // The handler that Shutdown stops has a message waiting behind it. Handling
@@ -491,6 +568,18 @@ type slowRelease struct {
 func (s *slowRelease) ReleaseLock(ctx context.Context, lock *chat.Lock) error {
 	s.before()
 	return s.StateStore.ReleaseLock(ctx, lock)
+}
+
+// slowDequeue is a state store that calls before when the queue is about to
+// be read.
+type slowDequeue struct {
+	chat.StateStore
+	before func()
+}
+
+func (s *slowDequeue) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error) {
+	s.before()
+	return s.StateStore.Dequeue(ctx, id)
 }
 
 // failAfterDequeue is a state store whose operation op fails once, right

@@ -386,6 +386,19 @@ func TestRedeliveredEventsAreDropped(t *testing.T) {
 	}
 }
 
+func TestMessagesWithoutAnIDAreNotDuplicates(t *testing.T) {
+	a := chattest.New("test")
+	bot, _ := newBot(t, a, chat.Concurrency{Strategy: chat.Concurrent})
+	turns := recordTurns(bot)
+	for _, text := range []string{"one", "two"} {
+		a.Host().ProcessMessage(t.Context(), a, "test:C1:T1", &chat.Message{ThreadID: "test:C1:T1", Text: text})
+	}
+	shutdown(t, bot)
+	if got := turns.sorted(); !slices.Equal(got, []string{"T1: one", "T1: two"}) {
+		t.Errorf("turns = %q, want both messages", got)
+	}
+}
+
 func TestMessageKeepsDecisionsOverJSON(t *testing.T) {
 	roundTrip := func(t *testing.T, m chat.Message) chat.Message {
 		t.Helper()
