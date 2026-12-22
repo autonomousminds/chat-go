@@ -483,6 +483,20 @@ func TestEventsThatCannotBeRecordedAreRefused(t *testing.T) {
 	}
 }
 
+// A store that hangs must not hold the platform's request for good.
+func TestRecordingAnEventHasALimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBotWith(t, a, chat.Config{State: hangingStore{memory.New()}, OnError: (&errorLog{}).add})
+		start := time.Now()
+		err := a.Host().ProcessMessage(t.Context(), a, "test:C1:T1", &chat.Message{ID: "1", ThreadID: "test:C1:T1", Text: "hi"})
+		if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > 10*time.Second {
+			t.Errorf("ProcessMessage = %v after %v, want a timeout within 10s", err, took)
+		}
+		shutdown(t, bot)
+	})
+}
+
 func TestMessageKeepsDecisionsOverJSON(t *testing.T) {
 	roundTrip := func(t *testing.T, m chat.Message) chat.Message {
 		t.Helper()
@@ -725,6 +739,14 @@ func (s *panickyState) Get(ctx context.Context, key string) (json.RawMessage, er
 }
 
 var errStoreDown = errors.New("store down")
+
+// hangingStore is a store that never answers a write.
+type hangingStore struct{ chat.StateStore }
+
+func (hangingStore) SetIfNotExists(ctx context.Context, _ string, _ json.RawMessage, _ time.Duration) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
+}
 
 // outageStore is a store that can go down for writes.
 type outageStore struct {

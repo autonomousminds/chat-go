@@ -74,26 +74,28 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		key = "telegram:webhook-update:" + a.webhookScope() + ":" + strconv.FormatInt(*id.UpdateID, 10)
-		claimed, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), updateTTL)
+		seen, err := host.State().Get(ctx, key)
 		if err != nil {
-			host.Logger().Warn("telegram: could not record webhook update", "update_id", *id.UpdateID, "error", err)
+			host.Logger().WarnContext(ctx, "telegram: could not look up a webhook update", "update_id", *id.UpdateID, "error", err)
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if !claimed {
+		if seen != nil {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 	}
 	if err := a.dispatch(ctx, host, &u); err != nil {
-		if key != "" {
-			// Else Telegram's next delivery would be taken for a duplicate.
-			if err := host.State().Delete(ctx, key); err != nil {
-				host.Logger().WarnContext(ctx, "telegram: could not forget a webhook update", "update_id", *id.UpdateID, "error", err)
-			}
-		}
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
+	}
+	// Only now: were the update recorded before it is delivered, one that
+	// fails while the store is down would count as delivered on Telegram's
+	// next try. The Chat tells apart two deliveries at the same time.
+	if key != "" {
+		if err := host.State().Set(ctx, key, json.RawMessage("true"), updateTTL); err != nil {
+			host.Logger().WarnContext(ctx, "telegram: could not record a webhook update", "update_id", *id.UpdateID, "error", err)
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 }

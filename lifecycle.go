@@ -1,6 +1,8 @@
 package chat
 
 import (
+	"time"
+
 	"context"
 	"errors"
 	"fmt"
@@ -72,6 +74,10 @@ func (c *Chat) background(ctx context.Context, task func(ctx context.Context) er
 	go run()
 }
 
+// recordTimeout is how long an event waits for the state store. Platforms wait
+// for their answer no longer than that.
+const recordTimeout = 10 * time.Second
+
 // accept takes an event in one span and two steps. First, before the adapter
 // answers the platform, record notes the event in the state store and reports
 // whether it is new. Then handle runs in the background, if it is.
@@ -87,6 +93,8 @@ func (c *Chat) accept(ctx context.Context, span spanOf, record func(ctx context.
 		ctx, end := c.startSpan(ctx, span)
 		var isNew bool
 		err := guard(ctx, func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, recordTimeout)
+			defer cancel()
 			var err error
 			isNew, err = record(ctx)
 			return err

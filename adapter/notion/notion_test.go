@@ -917,8 +917,8 @@ func TestDiscussionPageIsNotABlock(t *testing.T) {
 }
 
 // Notion's request may be cancelled while the comment is fetched; the event
-// must still be released for the retry.
-func TestEventReleasedAfterCancel(t *testing.T) {
+// must still be handled on the retry.
+func TestCancelledEventIsNotRecorded(t *testing.T) {
 	b := newTestBot(t, Config{MentionMode: MentionAll})
 	host := stubHost{state: ctxStore{b.adapter.host.State()}}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -934,7 +934,7 @@ func TestEventReleasedAfterCancel(t *testing.T) {
 		t.Fatalf("handleEvent = %v", err)
 	}
 	if v, _ := b.adapter.host.State().Get(t.Context(), "notion:event:evt-1"); v != nil {
-		t.Error("the event is still claimed")
+		t.Error("the event is recorded as handled")
 	}
 }
 

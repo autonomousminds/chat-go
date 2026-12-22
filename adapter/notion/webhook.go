@@ -22,8 +22,6 @@ const (
 	// dedupeTTL is how long an event ID is remembered, to drop Notion's
 	// retries of an event already handled.
 	dedupeTTL = 24 * time.Hour
-	// releaseTimeout bounds how long releasing a failed event may take.
-	releaseTimeout = 5 * time.Second
 )
 
 // ServeHTTP implements http.Handler for the webhook. It answers the
@@ -140,30 +138,25 @@ func events(envelope map[string]json.RawMessage, body []byte) ([]*WebhookEvent, 
 // handleEvent handles one event unless it was handled before.
 func (a *Adapter) handleEvent(ctx context.Context, host chat.Host, ev *WebhookEvent) error {
 	key := "notion:event:" + ev.ID
-	claimed, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), dedupeTTL)
+	seen, err := host.State().Get(ctx, key)
 	if err != nil {
-		return fmt.Errorf("notion: claiming event %s: %w", ev.ID, err)
+		return fmt.Errorf("notion: looking up event %s: %w", ev.ID, err)
 	}
-	if !claimed {
-		return nil
-	}
-	if ev.Type != "comment.created" {
+	if seen != nil || ev.Type != "comment.created" {
 		return nil
 	}
 	err = a.onCommentCreated(ctx, host, ev)
-	if errors.Is(err, ErrNotInThread) {
+	switch {
+	case errors.Is(err, ErrNotInThread):
 		host.Logger().InfoContext(ctx, "notion: dropping the event of a comment that is gone or out of reach", "event", ev.ID, "comment", ev.Entity.ID)
-		return nil
-	}
-	if err != nil {
-		// Let Notion's retry handle it again, even when this request was
-		// cancelled.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
-		defer cancel()
-		if derr := host.State().Delete(ctx, key); derr != nil {
-			err = errors.Join(err, derr)
-		}
+	case err != nil:
 		return fmt.Errorf("notion: event %s: %w", ev.ID, err)
+	}
+	// Only now: were the event recorded before it is delivered, one that
+	// fails while the store is down would count as handled on Notion's next
+	// try. The Chat tells apart two deliveries at the same time.
+	if err := host.State().Set(ctx, key, json.RawMessage("true"), dedupeTTL); err != nil {
+		host.Logger().WarnContext(ctx, "notion: could not record an event", "event", ev.ID, "error", err)
 	}
 	return nil
 }
