@@ -74,7 +74,7 @@ var emojiOfAward = func() map[string]chat.Emoji {
 // awardName is GitLab's name for e. A name the resolver does not know is
 // read as a character, such as "👍", or else a Slack alias, such as "+1".
 func (a *Adapter) awardName(e chat.Emoji) string {
-	if character := string(e); a.emoji.Unicode(e) == character {
+	if character := string(e); a.emoji.Unicode(e) == character && a.emoji.Slack(e) == character {
 		e = a.emoji.FromUnicode(character)
 		name, ok := awardOfCharacter[strings.TrimSuffix(character, "\uFE0F")]
 		switch unknown := string(e) == character; {
