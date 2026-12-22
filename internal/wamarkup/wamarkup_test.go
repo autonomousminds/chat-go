@@ -280,6 +280,11 @@ func TestParseKeepsWhatWhatsAppShowsAsItIs(t *testing.T) {
 		"> ```\n> C:\\.cache\n> ```": `C:\.cache`,
 		"- a\n\n    C:\\.cache":      "a\nC:\\.cache",
 		"- a\n\nb\n\n    C:\\.cache": "a\n\nb\n\nC:\\.cache",
+		"`config`    C:\\.cache":     `config    C:\.cache`,
+		"> Use ``` to start.\n\nOpen C:\\.cache.\n\n> Use ``` to end.": "Use ``` to start.\n\nOpen C:\\.cache.\n\nUse ``` to end.",
+		"    `a` C:\\.b":           "`a` C:\\.b",
+		"- a\n\n      C:\\.b":      "a\nC:\\.b",
+		`https://x.dev/a\_b \*c\*`: `https://x.dev/a\_b \c\`,
 	} {
 		if got := markdown.PlainText(Parse(in)); got != want {
 			t.Errorf("Parse(%q) reads %q, want %q", in, got, want)
