@@ -200,6 +200,12 @@ func TestCardToBlocksLimits(t *testing.T) {
 			t.Errorf("%s:\n got %q\nwant %q", tt.name, tt.got, tt.want)
 		}
 	}
+	for _, content := range []string{strings.Repeat("b", 2996) + "\n\n\n\n\n", strings.Repeat("b\n", 5000)} {
+		got := sectionText(card.Card{Children: []card.Child{card.Text{Content: content, Style: card.Bold}}})
+		if n := textLen(got); n > sectionTextMax || n < sectionTextMax-10 {
+			t.Errorf("bold lines have %d characters, want about %d", n, sectionTextMax)
+		}
+	}
 }
 
 func TestCardToBlocksRejectsTooManyVisibleUsers(t *testing.T) {
@@ -249,7 +255,7 @@ func TestCardToBlocksSplitsWhatIsTooMuchForABlock(t *testing.T) {
 }
 
 func TestCardToBlocksLeavesOutEmptyBlocks(t *testing.T) {
-	c := card.Card{Children: []card.Child{card.Text{}, card.Text{Content: " \n", Style: card.Bold}, card.Actions{}, card.Fields{}, card.Text{Content: "x"}}}
+	c := card.Card{Children: []card.Child{card.Text{}, card.Text{Content: " \n", Style: card.Bold}, card.Actions{}, card.Actions{card.Button{ID: "b", Label: "B", Disabled: true}}, card.Fields{}, card.Text{Content: "x"}}}
 	if got, want := blocksJSON(t, &c), `[{"text":{"text":"x","type":"mrkdwn"},"type":"section"}]`; got != want {
 		t.Errorf("blocks = %s, want %s", got, want)
 	}
@@ -260,6 +266,31 @@ func TestBoldInsideBoldIsNotMarkedTwice(t *testing.T) {
 	want := `[{"text":{"text":"*a b*","type":"mrkdwn"},"type":"section"},{"fields":[{"text":"*L*\n*v*","type":"mrkdwn"}],"type":"section"}]`
 	if got := blocksJSON(t, &c); got != want {
 		t.Errorf("blocks = %s, want %s", got, want)
+	}
+}
+
+func TestCardTextStaysInItsMarkup(t *testing.T) {
+	tests := []struct {
+		child card.Child
+		want  string
+	}{
+		{card.Text{Content: "one\n\n two ", Style: card.Bold}, "*one*\n\n *two* "},
+		{card.Link{Label: "Q1 > Q2 <new>", URL: "https://x.com/a|b"}, "<https://x.com/a%7Cb|Q1 &gt; Q2 &lt;new&gt;>"},
+		{card.Link{URL: "https://x.com"}, "<https://x.com>"},
+		{card.Table{Headers: []string{"<b> &lt;"}, Rows: make([][]string, 101)}, "&lt;b&gt; &amp;lt;"},
+	}
+	for _, tt := range tests {
+		blocks, err := CardToBlocks(&card.Card{Children: []card.Child{tt.child}}, emoji())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := blocks[0]["text"].(map[string]any)["text"].(string); got != tt.want && !strings.HasPrefix(got, "```\n"+tt.want) {
+			t.Errorf("%T = %q, want %q", tt.child, got, tt.want)
+		}
+	}
+	fields := card.Card{Children: []card.Child{card.Fields{{Label: "", Value: "v"}, {Label: "Total ", Value: "3"}}}}
+	if got, want := blocksJSON(t, &fields), `[{"fields":[{"text":"\nv","type":"mrkdwn"},{"text":"*Total* \n3","type":"mrkdwn"}],"type":"section"}]`; got != want {
+		t.Errorf("fields = %s, want %s", got, want)
 	}
 }
 

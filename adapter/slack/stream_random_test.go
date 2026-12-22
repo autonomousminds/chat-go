@@ -115,10 +115,11 @@ func (b *testBot) failOneCall(r *rand.Rand) *string {
 }
 
 // bareText returns text without what differs when a reply is cut into
-// messages: white space, code fences and repeated table headers.
+// messages: white space, code fences, the list item that a fence is reopened in
+// and repeated table headers.
 func bareText(text string) string { return repeated.ReplaceAllString(text, "") }
 
-var repeated = regexp.MustCompile("\\s+|```(?:go|java)?|\\| a \\| b \\|\n?\\|---\\|---\\|")
+var repeated = regexp.MustCompile("\\s+|(?:- +)?```(?:go|java)?|\\| a \\| b \\|\n?\\|---\\|---\\|")
 
 // randomReply returns Markdown in which every word has a number of its own.
 func randomReply(r *rand.Rand) string {

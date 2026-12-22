@@ -34,6 +34,9 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	if err != nil {
 		return nil, err
 	}
+	if len(m.Attachments) > 0 {
+		return nil, chat.NotSupported("slack", "attachments by URL")
+	}
 	if len(m.Files) > 0 {
 		return a.postWithFiles(ctx, t, threadID, m)
 	}
@@ -134,6 +137,9 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	if err != nil {
 		return nil, err
 	}
+	if len(m.Files) > 0 || len(m.Attachments) > 0 {
+		return nil, chat.NotSupported("slack", "files in edits")
+	}
 	m, err = a.resolveMentions(ctx, threadID, m)
 	if err != nil {
 		return nil, err
@@ -218,6 +224,9 @@ func (a *Adapter) PostEphemeral(ctx context.Context, threadID, userID string, m 
 	if err != nil {
 		return nil, err
 	}
+	if len(m.Files) > 0 || len(m.Attachments) > 0 {
+		return nil, chat.NotSupported("slack", "files in ephemeral messages")
+	}
 	m, err = a.resolveMentions(ctx, threadID, m)
 	if err != nil {
 		return nil, err
@@ -252,7 +261,7 @@ func (a *Adapter) ScheduleMessage(ctx context.Context, threadID string, m chat.P
 	if at.Unix() <= a.now().Unix() { // Slack counts whole seconds
 		return nil, errors.New("slack: a scheduled message must be in the future")
 	}
-	if len(m.Files) > 0 {
+	if len(m.Files) > 0 || len(m.Attachments) > 0 {
 		return nil, chat.NotSupported("slack", "files in scheduled messages")
 	}
 	m, err = a.resolveMentions(ctx, threadID, m)
@@ -424,9 +433,9 @@ func (a *Adapter) messageArgs(m chat.PostableMessage) (Args, error) {
 	}
 	switch {
 	case m.Markdown != "":
-		return Args{"markdown_text": finalize(m.Markdown, a.emoji)}, nil
+		return Args{"markdown_text": finalizeMarkdown(m.Markdown, a.emoji)}, nil
 	case m.AST != nil:
-		return Args{"markdown_text": finalize(markdown.String(m.AST), a.emoji)}, nil
+		return Args{"markdown_text": finalizeMarkdown(markdown.String(m.AST), a.emoji)}, nil
 	}
 	return Args{"text": finalize(m.Text, a.emoji)}, nil
 }
@@ -454,17 +463,18 @@ func (a *Adapter) responseURLPayload(m chat.PostableMessage) (map[string]any, er
 // Slack mentions of the users of that name the adapter has seen. A name
 // shared by several users resolves only if one of them is in the thread.
 func (a *Adapter) resolveMentions(ctx context.Context, threadID string, m chat.PostableMessage) (chat.PostableMessage, error) {
-	var text *string
-	switch {
-	case m.Card != nil || m.AST != nil || m.Native != nil:
+	if m.Card != nil || m.AST != nil || m.Native != nil {
 		return m, nil
-	case m.Markdown != "":
-		text = &m.Markdown
-	default:
-		text = &m.Text
+	}
+	replace := func(f func(mention, name string) string) {
+		if m.Markdown == "" {
+			m.Text = mention.ReplaceBare(m.Text, f)
+			return
+		}
+		m.Markdown = mapProse(m.Markdown, func(s string) string { return mention.ReplaceBare(s, f) })
 	}
 	names := map[string][]string{}
-	mention.ReplaceBare(*text, func(mention, name string) string {
+	replace(func(mention, name string) string {
 		if !userIDPattern.MatchString(name) {
 			names[strings.ToLower(name)] = nil
 		}
@@ -492,7 +502,7 @@ func (a *Adapter) resolveMentions(ctx context.Context, threadID string, m chat.P
 			return m, err
 		}
 	}
-	*text = mention.ReplaceBare(*text, func(mention, name string) string {
+	replace(func(mention, name string) string {
 		ids := names[strings.ToLower(name)]
 		if len(ids) > 1 {
 			var inThread []string
@@ -584,6 +594,11 @@ type mdSplitter struct {
 
 // add appends line, starting a new piece first if it does not fit.
 func (s *mdSplitter) add(line string) {
+	if s.fences.open != nil {
+		if _, ok := s.fences.open.inside(line); !ok {
+			s.fences.open = nil // the quote or list item around the code block ended
+		}
+	}
 	next := s.fences
 	next.feed(strings.TrimRight(line, "\r\n"))
 	if s.n > 0 && !s.fits(line, next.open) {
@@ -615,6 +630,10 @@ func (s *mdSplitter) add(line string) {
 		s.write(head)
 		line = line[len(head):]
 		s.cut()
+		if open := s.fences.open; open != nil {
+			// The rest needs what stands before the lines of the block.
+			s.write(open.indent)
+		}
 	}
 	s.write(line)
 	s.fences = next
@@ -632,7 +651,7 @@ func (s *mdSplitter) cut() {
 	piece := s.cur.String()
 	open := s.fences.open
 	if open != nil {
-		piece = strings.TrimSuffix(piece, "\n") + "\n" + open.marker
+		piece = strings.TrimSuffix(piece, "\n") + "\n" + open.closing()
 	} else {
 		piece = strings.TrimRight(piece, " \t\r\n")
 	}
@@ -643,10 +662,10 @@ func (s *mdSplitter) cut() {
 	s.n = 0
 	switch {
 	case open == nil:
-	case utf16.Len(open.opening) <= s.limit/repeatedPart:
-		s.write(open.opening + "\n")
+	case utf16.Len(open.opening()) <= s.limit/repeatedPart:
+		s.write(open.opening() + "\n")
 	default:
-		s.write(open.marker + "\n")
+		s.write(open.reopenedIndent() + open.marker + "\n")
 	}
 }
 
@@ -664,7 +683,7 @@ func closerLen(f *openFence) int {
 	if f == nil {
 		return 0
 	}
-	return len("\n") + len(f.marker)
+	return len("\n") + len(f.closing())
 }
 
 // postResponse is the response of chat.postMessage and chat.update.

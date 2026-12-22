@@ -68,11 +68,30 @@ func TestMrkdwnToMarkdown(t *testing.T) {
 		{"<mailto:a~b~c@example.com|email>", "[email](mailto:a~b~c@example.com)"},
 		{"<https://example.com/*path*|docs>", "[docs](https://example.com/*path*)"},
 		{"See <https://example.com|docs> and <https://example.com>", "See [docs](https://example.com) and https://example.com"},
+		{"run `curl <https://api.x.com/v1|api.x.com/v1>` or `<https://x.com>`", "run `curl api.x.com/v1` or `https://x.com`"},
+		{"```mail <mailto:a@b.com|a@b.com> <mailto:c@d.com>```", "```\nmail a@b.com c@d.com\n```"},
+		{"due <!date^1392734382^{date_short}|Feb 18, 2014>", "due Feb 18, 2014"},
+		{"<!date^1^{date}|2026. December *22*>", `2026\. December \*22\*`},
 		{"nope <javascript:alert(1)|x>", "nope <javascript:alert(1)|x>"},
 	}
 	for _, tt := range tests {
 		if got := MrkdwnToMarkdown(tt.in); got != tt.want {
 			t.Errorf("MrkdwnToMarkdown(%q)\n got %q\nwant %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestRenderMrkdwnKeepsTextOutOfMarkup(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"`a &lt; <!here>`", "`a &amp;lt; &lt;!here&gt;`"},
+		{"```html\n<https://x.com|y>\n```", "```\n&lt;https://x.com|y&gt;\n```"},
+		{"[a > @b](https://x.com/a|b)", "<https://x.com/a%7Cb|a &gt; @b>"},
+		{"![graph](https://x.com/g.png)", "<https://x.com/g.png|graph>"},
+		{"![](https://x.com/g.png)", "<https://x.com/g.png>"},
+	}
+	for _, tt := range tests {
+		if got := renderMrkdwn(markdown.Parse(tt.in), nil); got != tt.want {
+			t.Errorf("renderMrkdwn(%q)\n got %q\nwant %q", tt.in, got, tt.want)
 		}
 	}
 }
@@ -86,11 +105,11 @@ func TestMrkdwnToMarkdownIsLinear(t *testing.T) {
 }
 
 func TestMrkdwnFallback(t *testing.T) {
-	root, text := mrkdwnFallback("hi <@U1|jane>, see <https://example.com|docs> &amp; *stay*")
-	if text != "hi @jane, see docs & *stay*" {
+	root, text := mrkdwnFallback("hi <@U1|jane>, see <https://example.com|docs> &amp; *stay* <!date^1^{date}|today>")
+	if text != "hi @jane, see docs & *stay* today" {
 		t.Errorf("text = %q", text)
 	}
-	if got := markdown.String(root); got != "hi @jane, see [docs](https://example.com) & \\*stay\\*\n" {
+	if got := markdown.String(root); got != "hi @jane, see [docs](https://example.com) & \\*stay\\* today\n" {
 		t.Errorf("tree = %q", got)
 	}
 }

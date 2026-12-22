@@ -30,11 +30,20 @@ type slackTable struct {
 // then its attachments. name labels the mentions in a string with names; see
 // Adapter.mentionNamer.
 func messageContent(ev *event, name func(string) string) *markdown.Root {
-	parts := authorParts(ev)
-	size := 0
-	for i := range parts {
-		parts[i] = parts[i].mapText(name)
-		size += parts[i].mrkdwnLen()
+	named := func(parts []part) (size int) {
+		for i := range parts {
+			parts[i] = parts[i].mapText(name)
+			size += parts[i].mrkdwnLen()
+		}
+		return size
+	}
+	parts := authorParts(ev, bodyParts(ev))
+	size := named(parts)
+	if size > maxParseLength {
+		// The message's own text is shorter, as rich text escapes all
+		// punctuation, and can do without a Markdown parser.
+		parts = authorParts(ev, textParts(ev, ev.Text))
+		size = named(parts)
 	}
 	parse := ParseMrkdwn
 	if size > maxParseLength {
@@ -52,9 +61,9 @@ func messageContent(ev *event, name func(string) string) *markdown.Root {
 }
 
 // authorParts returns what a message's author wrote: all it shows but the
-// previews of its links.
-func authorParts(ev *event) []part {
-	parts := bodyParts(ev)
+// previews of its links. body is its content without attachments.
+func authorParts(ev *event, body []part) []part {
+	parts := body
 	for _, att := range authorAttachments(ev) {
 		parts = append(parts, attachmentParts(att)...)
 	}
@@ -64,17 +73,23 @@ func authorParts(ev *event) []part {
 // bodyParts returns a message's content without its attachments. Slack
 // shows the blocks of a message that has them, and its text only in
 // notifications. A message typed in Slack has rich_text blocks and its text
-// says the same, except that lists have lost their structure and tables are
-// left out.
+// leaves out tables and does not tell what is markup: "__init__" and "# 1"
+// are there as they are here.
 func bodyParts(ev *event) []part {
+	if body, ok := richTextBody(ev); ok {
+		return textParts(ev, body)
+	}
+	return textParts(ev, ev.Text)
+}
+
+// textParts returns what bodyParts does, with mrkdwn for the rich text in the
+// message.
+func textParts(ev *event, mrkdwn string) []part {
 	if parts := layoutParts(ev.Blocks); parts != nil {
 		return parts
 	}
 	var parts []part
-	text := part{mrkdwn: ev.Text}
-	if body, ok := richTextBody(ev); ok {
-		text.mrkdwn = body
-	}
+	text := part{mrkdwn: mrkdwn}
 	// Where a table stood in the text is not known, only whether it came
 	// before all of it.
 	placed := false

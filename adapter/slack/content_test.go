@@ -149,7 +149,7 @@ func TestRichTextBody(t *testing.T) {
 	}
 
 	for _, blocks := range []string{
-		`{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"no list"}]}]}`,
+		`{"type":"rich_text","elements":[]}`,
 		`{"type":"rich_text","elements":[` + item(`{"type":"new"}`) + `]}`,
 		`{"type":"rich_text","elements":[` + item(`{"type":"text","text":"x"}`) + `,{"type":"new"}]}`,
 		`{"type":"rich_text","elements":[` + item(`{"type":"text","text":"x"}`) + `]},{"type":"section"}`,
@@ -157,6 +157,32 @@ func TestRichTextBody(t *testing.T) {
 		if got, ok := richTextBody(parseEvent(t, `{"blocks":[`+blocks+`]}`)); ok {
 			t.Errorf("rendered %s as %q, want the message's text used", blocks, got)
 		}
+	}
+}
+
+// What someone types in Slack is not Markdown.
+func TestTypedTextIsKept(t *testing.T) {
+	for _, text := range []string{"2.", "1986. A great year", "# 1", "__init__", `C:\_tmp\*`, "[ref]: http://x", "- x\n- y", "a | b\n--|--", "&copy; <b>"} {
+		b, _ := json.Marshal(map[string]any{"text": Escape(text), "blocks": []any{map[string]any{"type": "rich_text", "elements": []any{
+			map[string]any{"type": "rich_text_section", "elements": []any{map[string]any{"type": "text", "text": text}}},
+		}}}})
+		got := markdown.PlainText(messageContent(parseEvent(t, string(b)), func(s string) string { return s }))
+		if got != text {
+			t.Errorf("text = %q, want %q", got, text)
+		}
+	}
+}
+
+func TestLongListIsReadable(t *testing.T) {
+	line := strings.Repeat("a.b-c ", 1500)
+	event, _ := json.Marshal(map[string]any{"text": "• " + line, "blocks": []any{map[string]any{"type": "rich_text", "elements": []any{
+		map[string]any{"type": "rich_text_list", "style": "bullet", "elements": []any{
+			map[string]any{"type": "rich_text_section", "elements": []any{map[string]any{"type": "text", "text": line}}},
+		}},
+	}}}})
+	got := markdown.PlainText(messageContent(parseEvent(t, string(event)), func(s string) string { return s }))
+	if want := "• " + strings.TrimSpace(line); strings.TrimSpace(got) != want {
+		t.Errorf("text = %.60q, want %.60q", got, want)
 	}
 }
 
