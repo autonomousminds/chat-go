@@ -222,17 +222,13 @@ func (s *stream) end() {
 	s.open, s.closeOpen = nil, nil
 }
 
-// data writes a data part. A part the client already holds is replaced in
-// place, so only a new one ends the open text.
+// data writes a data part.
 func (s *stream) data(kind, id string, v any) error {
 	payload, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	if key := kind + ":" + id; !s.dataParts[key] {
-		s.dataParts[key] = true
-		s.endOpenPart()
-	}
+	s.beginData(kind, id)
 	if err := s.emit(event{Type: kind, ID: id, Data: payload}); err != nil {
 		return err
 	}
@@ -290,6 +286,15 @@ func (s *stream) result() []Part {
 	return out
 }
 
+// beginData prepares for a data part; t.mu must be held. The client replaces
+// a part it already holds in place, so only a new one ends the open text.
+func (t *turn) beginData(kind, id string) {
+	if key := kind + ":" + id; !t.dataParts[key] {
+		t.dataParts[key] = true
+		t.endOpenPart()
+	}
+}
+
 // endOpenPart ends the text or reasoning part being streamed, if any; t.mu
 // must be held.
 func (t *turn) endOpenPart() {
@@ -314,7 +319,7 @@ func (a *Adapter) writeCard(ctx context.Context, t *turn, id string, c *card.Car
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.endOpenPart()
+	t.beginData("data-card", id)
 	e := event{Type: "data-card", ID: id, Data: data}
 	if err := t.emit(e); err != nil {
 		return nil, err
