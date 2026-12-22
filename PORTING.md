@@ -97,14 +97,35 @@ Slack, not yet ported:
 - Agent view: a session's state is set and its errors returned, not
   logged and skipped; the turn of a stopped session is cancelled before
   the stop handlers run.
-- Link unfurl enrichment; parsing rich_text, layout blocks and legacy
-  attachments into the message body.
+- Waiting for Slack's link previews: a link has the preview only when the
+  message already carries it.
 - Channel and user-group names for incoming `<#C…>` and `<!subteam^…>`
   mentions (user mentions are named).
-- `member_joined_channel`, `app_uninstalled`, `tokens_revoked` and
-  `user_change` events.
 - Configurable feedback buttons and caller-supplied stream-end blocks.
 - The mrkdwn parse budget beyond the 16 KiB length cap.
+
+Slack differs from the TypeScript adapter in these ways:
+
+- Links in rich text lists are in `Links`, and a link to a reply in a thread
+  can fetch it.
+- `ListThreads` pages by timestamp, so threads beyond a page's limit are on
+  the next one, and paging a channel forward starts at its beginning.
+- Cards split fields and actions over as many blocks as Slack's limits need,
+  leave out empty texts, and refuse a menu with too many options.
+- An edit, ephemeral or scheduled message with more text than Slack takes is
+  `ErrTooLong`; a new message, and a streamed reply that is posted and
+  edited, is split.
+- An upload whose message Slack does not report is sent, with an ID that
+  starts with `file-`; only a failure before the files are shared is an error.
+- Streaming that one workspace rejects stays on for the others.
+- A native stream sends its text as chunks only, as Slack rejects a stream
+  that mixes them with `markdown_text`, and goes on in a new message before it
+  reaches Slack's 12,000 characters.
+- The time, date-time, user, channel and conversation pickers of native
+  blocks have their values in actions and modal submissions.
+- An installation store that fails is a 500 to Slack, also for interactions
+  and slash commands.
+- `MemberJoinedChannelEvent.ChannelID` is a channel ID, `slack:C1`.
 
 WhatsApp differs from the TypeScript adapter in these ways:
 

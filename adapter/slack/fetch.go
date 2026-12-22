@@ -21,22 +21,24 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	}
 	if t.ThreadTS == "" {
 		// A whole DM conversation: its history is the channel's.
-		return a.FetchChannelMessages(ctx, "slack:"+t.Channel, opts)
+		return a.history(ctx, t.Channel, opts, func(*event) string { return threadID })
 	}
 	host, err := a.hostOf()
 	if err != nil {
 		return nil, err
 	}
-	limit := opts.Limit
-	if limit <= 0 {
-		limit = 100
-	}
+	limit := pageLimit(opts.Limit)
 	if opts.Direction == chat.Forward {
 		var resp historyResponse
 		if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": t.ThreadTS, "limit": limit, "cursor": nilIfEmptyString(opts.Cursor)}, &resp); err != nil {
 			return nil, err
 		}
-		return a.page(ctx, host, resp.Messages, func(*event) string { return threadID }, resp.ResponseMetadata.NextCursor)
+		msgs := resp.Messages
+		if opts.Cursor != "" {
+			// Slack repeats the parent at the top of every page.
+			msgs = slices.DeleteFunc(msgs, func(m *event) bool { return m.TS == t.ThreadTS })
+		}
+		return a.page(ctx, host, msgs, func(*event) string { return threadID }, resp.ResponseMetadata.NextCursor)
 	}
 	// Slack pages replies oldest first, so collect them all, keeping the
 	// newest limit+1 before the cursor.
@@ -56,7 +58,7 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 		}
 		for _, m := range resp.Messages {
 			if m.TS == t.ThreadTS {
-				// Slack repeats the parent at the top of every page.
+				// The parent is at the top of these pages too.
 				if parentSeen {
 					continue
 				}
@@ -94,7 +96,8 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 	}
 	var resp historyResponse
 	ts := firstNonEmpty(t.ThreadTS, messageID)
-	if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": ts, "oldest": messageID, "inclusive": true, "limit": 1}, &resp); err != nil {
+	// The thread's parent comes along with a reply.
+	if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": ts, "oldest": messageID, "inclusive": true, "limit": 2}, &resp); err != nil {
 		return nil, err
 	}
 	for _, m := range resp.Messages {
@@ -147,22 +150,29 @@ func (a *Adapter) FetchChannelMessages(ctx context.Context, channelID string, op
 	if err != nil {
 		return nil, err
 	}
+	return a.history(ctx, channel, opts, func(m *event) string {
+		if strings.HasPrefix(channel, "D") && !a.cfg.AgentView {
+			return ThreadID{Channel: channel}.String()
+		}
+		return ThreadID{Channel: channel, ThreadTS: firstNonEmpty(m.ThreadTS, m.TS)}.String()
+	})
+}
+
+// history fetches a page of a channel's top-level messages, oldest first.
+func (a *Adapter) history(ctx context.Context, channel string, opts chat.FetchOptions, threadIDOf func(*event) string) (*chat.MessagePage, error) {
 	host, err := a.hostOf()
 	if err != nil {
 		return nil, err
 	}
-	limit := opts.Limit
-	if limit <= 0 {
-		limit = 100
-	}
-	args := Args{"channel": channel, "limit": limit}
-	if opts.Cursor != "" {
-		args["inclusive"] = false
-		if opts.Direction == chat.Forward {
-			args["oldest"] = opts.Cursor
-		} else {
-			args["latest"] = opts.Cursor
-		}
+	limit := pageLimit(opts.Limit)
+	args := Args{"channel": channel, "limit": limit, "inclusive": false}
+	switch {
+	case opts.Direction == chat.Forward:
+		// Given oldest and no latest, Slack sends the messages closest to
+		// oldest. Without a cursor, start before any message.
+		args["oldest"] = firstNonEmpty(opts.Cursor, "1")
+	case opts.Cursor != "":
+		args["latest"] = opts.Cursor
 	}
 	var resp historyResponse
 	if err := a.client.Call(ctx, "conversations.history", args, &resp); err != nil {
@@ -171,24 +181,18 @@ func (a *Adapter) FetchChannelMessages(ctx context.Context, channelID string, op
 	msgs := slices.Clone(resp.Messages)
 	slices.Reverse(msgs) // Slack sends newest first
 	next := ""
-	if resp.HasMore && len(msgs) > 0 {
+	if resp.more() && len(msgs) > 0 {
 		if opts.Direction == chat.Forward {
 			next = msgs[len(msgs)-1].TS
 		} else {
 			next = msgs[0].TS
 		}
 	}
-	isDM := strings.HasPrefix(channel, "D")
-	return a.page(ctx, host, msgs, func(m *event) string {
-		if isDM {
-			return ThreadID{Channel: channel}.String()
-		}
-		return ThreadID{Channel: channel, ThreadTS: firstNonEmpty(m.ThreadTS, m.TS)}.String()
-	}, next)
+	return a.page(ctx, host, msgs, threadIDOf, next)
 }
 
 // ListThreads implements chat.ThreadLister with the channel's messages
-// that have replies, newest first.
+// that have replies, newest first. The cursor is a message timestamp.
 func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, limit int) (*chat.ThreadPage, error) {
 	channel, err := channelOf(channelID)
 	if err != nil {
@@ -203,15 +207,21 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 	}
 	var resp historyResponse
 	// Not every message has replies, so ask for more than needed.
-	if err := a.client.Call(ctx, "conversations.history", Args{"channel": channel, "limit": min(limit*3, 200), "cursor": nilIfEmptyString(cursor)}, &resp); err != nil {
+	args := Args{"channel": channel, "limit": min(limit*3, 200), "latest": nilIfEmptyString(cursor), "inclusive": false}
+	if err := a.client.Call(ctx, "conversations.history", args, &resp); err != nil {
 		return nil, err
 	}
-	page := &chat.ThreadPage{NextCursor: resp.ResponseMetadata.NextCursor}
-	for _, m := range resp.Messages {
+	page := &chat.ThreadPage{}
+	if n := len(resp.Messages); n > 0 && resp.more() {
+		page.NextCursor = resp.Messages[n-1].TS
+	}
+	for i, m := range resp.Messages {
 		if m.ReplyCount == 0 {
 			continue
 		}
 		if len(page.Threads) == limit {
+			// The next page starts at this message.
+			page.NextCursor = resp.Messages[i-1].TS
 			break
 		}
 		m.Channel = channel
@@ -231,7 +241,6 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 func (a *Adapter) page(ctx context.Context, host chat.Host, msgs []*event, threadIDOf func(*event) string, next string) (*chat.MessagePage, error) {
 	page := &chat.MessagePage{NextCursor: next, Messages: make([]*chat.Message, 0, len(msgs))}
 	for _, m := range msgs {
-		m.raw, _ = json.Marshal(m)
 		parsed, err := a.parseMessage(ctx, host, m, threadIDOf(m))
 		if err != nil {
 			return nil, err
@@ -246,6 +255,9 @@ type historyResponse struct {
 	Messages []*event `json:"messages"`
 	HasMore  bool     `json:"has_more"`
 }
+
+// more reports whether Slack has another page.
+func (r *historyResponse) more() bool { return r.HasMore || r.ResponseMetadata.NextCursor != "" }
 
 type conversation struct {
 	ID          string `json:"id"`
@@ -298,6 +310,18 @@ func channelOf(channelID string) (string, error) {
 	}
 	return parts[1], nil
 }
+
+// pageLimit is the number of messages to ask Slack for, when the caller wants
+// n and zero means the default.
+func pageLimit(n int) int {
+	if n <= 0 {
+		return 100
+	}
+	return min(n, historyLimitMax)
+}
+
+// historyLimitMax is the most messages Slack returns in a page.
+const historyLimitMax = 999
 
 // nilIfEmptyString turns "" into nil, which Args leaves out.
 func nilIfEmptyString(s string) any {

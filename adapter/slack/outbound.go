@@ -21,6 +21,10 @@ import (
 // PostMessage implements chat.Adapter. Text goes as plain text, Markdown
 // and trees as markdown_text (Slack renders them), and cards as Block Kit.
 // Files are uploaded to the thread first.
+//
+// Text longer than Slack takes in one message goes out as several, and the
+// last one is returned. If one of them fails, the message before it is
+// returned with the error.
 func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
@@ -37,29 +41,40 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	if err != nil {
 		return nil, err
 	}
-	// Slack takes at most 12,000 characters of markdown_text in a message;
-	// longer text goes out as several messages.
-	pieces := []Args{args}
-	if md, ok := args["markdown_text"].(string); ok && utf16.Len(md) > maxMarkdownText {
-		pieces = nil
-		for _, piece := range splitMarkdown(md, maxMarkdownText) {
-			pieces = append(pieces, Args{"markdown_text": piece})
-		}
-	}
+	pieces := splitArgs(args)
 	var sent *chat.SentMessage
-	for _, args := range pieces {
-		args["channel"] = t.Channel
-		if t.ThreadTS != "" {
-			args["thread_ts"] = t.ThreadTS
+	var delivered []string
+	for i, args := range pieces {
+		next, err := a.post(ctx, t, args)
+		if err != nil {
+			if len(pieces) > 1 {
+				err = fmt.Errorf("slack: posting message %d of %d: %w", i+1, len(pieces), err)
+			}
+			if sent != nil {
+				sent.Delivered = strings.Join(delivered, "\n")
+			}
+			return sent, err
 		}
-		args["unfurl_links"], args["unfurl_media"] = false, false
-		var resp postResponse
-		if err := a.client.Call(ctx, "chat.postMessage", args, &resp); err != nil {
-			return nil, err
+		sent = next
+		if md, ok := args["markdown_text"].(string); ok {
+			delivered = append(delivered, md)
 		}
-		sent = &chat.SentMessage{ID: resp.TS, ThreadID: threadID, Raw: resp.raw()}
 	}
 	return sent, nil
+}
+
+// post posts one message with the content args.
+func (a *Adapter) post(ctx context.Context, t ThreadID, args Args) (*chat.SentMessage, error) {
+	args["channel"] = t.Channel
+	if t.ThreadTS != "" {
+		args["thread_ts"] = t.ThreadTS
+	}
+	args["unfurl_links"], args["unfurl_media"] = false, false
+	var resp postResponse
+	if err := a.client.Call(ctx, "chat.postMessage", args, &resp); err != nil {
+		return nil, err
+	}
+	return &chat.SentMessage{ID: resp.TS, ThreadID: t.String(), Raw: resp.raw()}, nil
 }
 
 // postWithFiles uploads m's files and shares them in one message with m's
@@ -83,25 +98,29 @@ func (a *Adapter) postWithFiles(ctx context.Context, t ThreadID, threadID string
 		return nil, err
 	}
 	if ts == "" {
-		ts = "file-" + strings.Join(fileIDs, ",")
+		ts = fileMessagePrefix + strings.Join(fileIDs, ",")
 	}
 	return &chat.SentMessage{ID: ts, ThreadID: threadID, Raw: map[string]any{"channel": t.Channel, "ts": ts, "files": fileIDs}}, nil
 }
 
+// fileMessagePrefix starts the ID of a message with files whose ts Slack has
+// not reported.
+const fileMessagePrefix = "file-"
+
 // PostChannelMessage implements chat.ChannelPoster: it posts at the top
 // level of a channel.
 func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m chat.PostableMessage) (*chat.SentMessage, error) {
-	channel, ok := strings.CutPrefix(channelID, "slack:")
-	if !ok || channel == "" {
-		return nil, fmt.Errorf("slack: channel %q: %w", channelID, chat.ErrInvalidThreadID)
-	}
-	sent, err := a.PostMessage(ctx, ThreadID{Channel: channel}.String(), m)
+	channel, err := channelOf(channelID)
 	if err != nil {
 		return nil, err
 	}
+	sent, err := a.PostMessage(ctx, ThreadID{Channel: channel}.String(), m)
+	if sent == nil || strings.HasPrefix(sent.ID, fileMessagePrefix) {
+		return sent, err // the ts of files, and so their thread, may not be known
+	}
 	// The new message starts a thread of its own.
 	sent.ThreadID = ThreadID{Channel: channel, ThreadTS: sent.ID}.String()
-	return sent, nil
+	return sent, err
 }
 
 // EditMessage implements chat.Adapter. An ephemeral message is replaced
@@ -115,7 +134,11 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	if err != nil {
 		return nil, err
 	}
-	if ref, ok := decodeEphemeralID(messageID); ok {
+	ref, err := decodeEphemeralID(messageID)
+	if err != nil {
+		return nil, err
+	}
+	if ref != nil {
 		payload, err := a.responseURLPayload(m)
 		if err != nil {
 			return nil, err
@@ -133,15 +156,20 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	if err != nil {
 		return nil, err
 	}
-	if md, ok := args["markdown_text"].(string); ok && utf16.Len(md) > maxMarkdownText {
+	if tooLong(args) {
 		return nil, fmt.Errorf("slack: editing %s: %w", messageID, ErrTooLong)
 	}
-	args["channel"], args["ts"] = t.Channel, messageID
+	return a.update(ctx, t, messageID, args)
+}
+
+// update replaces a message's content with args.
+func (a *Adapter) update(ctx context.Context, t ThreadID, ts string, args Args) (*chat.SentMessage, error) {
+	args["channel"], args["ts"] = t.Channel, ts
 	var resp postResponse
 	if err := a.client.Call(ctx, "chat.update", args, &resp); err != nil {
 		return nil, err
 	}
-	return &chat.SentMessage{ID: firstNonEmpty(resp.TS, messageID), ThreadID: threadID, Raw: resp.raw()}, nil
+	return &chat.SentMessage{ID: firstNonEmpty(resp.TS, ts), ThreadID: t.String(), Raw: resp.raw()}, nil
 }
 
 // DeleteMessage implements chat.Adapter.
@@ -150,7 +178,11 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string)
 	if err != nil {
 		return err
 	}
-	if ref, ok := decodeEphemeralID(messageID); ok {
+	ref, err := decodeEphemeralID(messageID)
+	if err != nil {
+		return err
+	}
+	if ref != nil {
 		return a.client.postResponseURL(ctx, ref.ResponseURL, map[string]any{"delete_original": true})
 	}
 	return a.client.Call(ctx, "chat.delete", Args{"channel": t.Channel, "ts": messageID}, nil)
@@ -190,6 +222,9 @@ func (a *Adapter) PostEphemeral(ctx context.Context, threadID, userID string, m 
 	if err != nil {
 		return nil, err
 	}
+	if tooLong(args) {
+		return nil, fmt.Errorf("slack: posting an ephemeral message: %w", ErrTooLong)
+	}
 	args["channel"], args["user"] = t.Channel, userID
 	if t.ThreadTS != "" {
 		args["thread_ts"] = t.ThreadTS
@@ -210,7 +245,7 @@ func (a *Adapter) ScheduleMessage(ctx context.Context, threadID string, m chat.P
 	if err != nil {
 		return nil, err
 	}
-	if !at.After(time.Now()) {
+	if at.Unix() <= a.now().Unix() { // Slack counts whole seconds
 		return nil, errors.New("slack: a scheduled message must be in the future")
 	}
 	if len(m.Files) > 0 {
@@ -224,7 +259,11 @@ func (a *Adapter) ScheduleMessage(ctx context.Context, threadID string, m chat.P
 	if err != nil {
 		return nil, err
 	}
+	if tooLong(args) {
+		return nil, fmt.Errorf("slack: scheduling a message: %w", ErrTooLong)
+	}
 	args["channel"], args["post_at"] = t.Channel, at.Unix()
+	args["unfurl_links"], args["unfurl_media"] = false, false
 	if t.ThreadTS != "" {
 		args["thread_ts"] = t.ThreadTS
 	}
@@ -318,13 +357,17 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.Ty
 }
 
 // SetSuggestedPrompts shows prompts a user can click in an assistant
-// thread. title may be empty.
+// thread or, for a whole DM conversation under Config.AgentView, at the top
+// of it. title may be empty.
 func (a *Adapter) SetSuggestedPrompts(ctx context.Context, threadID, title string, prompts []SuggestedPrompt) error {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return err
 	}
-	args := Args{"channel_id": t.Channel, "thread_ts": t.ThreadTS, "prompts": prompts}
+	args := Args{"channel_id": t.Channel, "prompts": prompts}
+	if t.ThreadTS != "" {
+		args["thread_ts"] = t.ThreadTS
+	}
 	if title != "" {
 		args["title"] = title
 	}
@@ -467,14 +510,53 @@ func (a *Adapter) resolveMentions(ctx context.Context, threadID string, m chat.P
 // userIDPattern matches a Slack user ID, which needs no resolving.
 var userIDPattern = regexp.MustCompile(`^[UW][A-Z0-9]+$`)
 
-// maxMarkdownText is the most markdown_text Slack takes in one message.
-const maxMarkdownText = 12000
+// The most characters of markdown_text and of text Slack takes in one message.
+// It cuts longer text off without an error.
+const (
+	maxMarkdownText = 12000
+	maxPlainText    = 40000
+)
+
+// tooLong reports whether args hold more text than Slack takes in one message.
+func tooLong(args Args) bool {
+	key, limit := messageText(args)
+	text, _ := args[key].(string)
+	return utf16.Len(text) > limit
+}
+
+// splitArgs splits content that is tooLong for one message into the contents
+// of several.
+func splitArgs(args Args) []Args {
+	if !tooLong(args) {
+		return []Args{args}
+	}
+	key, limit := messageText(args)
+	var pieces []Args
+	for _, piece := range splitMarkdown(args[key].(string), limit) {
+		pieces = append(pieces, Args{key: piece})
+	}
+	return pieces
+}
+
+// messageText returns the argument that holds a message's text and the most
+// characters it may have. Beside blocks text is only the notification, which
+// may be cut off, so then key is "".
+func messageText(args Args) (key string, limit int) {
+	if _, ok := args["markdown_text"]; ok {
+		return "markdown_text", maxMarkdownText
+	}
+	if _, ok := args["blocks"]; ok {
+		return "", 0
+	}
+	return "text", maxPlainText
+}
 
 // splitMarkdown splits Markdown into pieces of at most limit characters,
 // counted in UTF-16 code units, at line breaks. A code block cut in two is
 // closed at the end of one piece and opened again, with its language tag,
 // at the start of the next; the lines inside it keep their indentation. A
-// single line too long for a piece is cut at the limit.
+// table cut in two repeats its header. A single line too long for a piece is
+// cut at the limit.
 func splitMarkdown(md string, limit int) []string {
 	if utf16.Len(md) <= limit {
 		return []string{md}
@@ -487,34 +569,35 @@ func splitMarkdown(md string, limit int) []string {
 	return s.pieces
 }
 
-// fenceCloser closes a code block cut at the end of a piece.
-const fenceCloser = "\n```"
-
 // mdSplitter builds the pieces of splitMarkdown, one line at a time.
 type mdSplitter struct {
 	limit  int
 	pieces []string
 	cur    strings.Builder
-	n      int    // length of cur in UTF-16 code units
-	fence  string // opening line of the code block open at the end of cur
+	n      int          // length of cur in UTF-16 code units
+	fences fenceTracker // the code block open at the end of cur
 }
 
 // add appends line, starting a new piece first if it does not fit.
 func (s *mdSplitter) add(line string) {
-	next := fenceAfter(s.fence, line)
-	if s.n > 0 && !s.fits(line, next) {
+	next := s.fences
+	next.feed(strings.TrimRight(line, "\r\n"))
+	if s.n > 0 && !s.fits(line, next.open) {
+		header := ""
+		if s.fences.open == nil && tableRowPattern.MatchString(strings.TrimSpace(line)) {
+			header = tableContinuation(s.cur.String())
+		}
 		s.cut()
+		if utf16.Len(header) <= s.limit/repeatedPart {
+			s.write(header)
+		}
 	}
-	if s.n == 0 && s.fence == "" && strings.TrimSpace(line) == "" {
+	if s.n == 0 && s.fences.open == nil && strings.TrimSpace(line) == "" {
 		return // no piece starts with a blank line
 	}
-	for !s.fits(line, next) {
+	for !s.fits(line, next.open) {
 		// Too long even for an empty piece: cut the line itself.
-		room := s.limit - s.n
-		if next != "" {
-			room -= len(fenceCloser)
-		}
-		head := utf16.Prefix(line, room)
+		head := utf16.Prefix(line, s.limit-s.n-closerLen(next.open))
 		if head == "" {
 			_, size := utf8.DecodeRuneInString(line)
 			head = line[:size] // never loop forever
@@ -524,25 +607,22 @@ func (s *mdSplitter) add(line string) {
 		s.cut()
 	}
 	s.write(line)
-	s.fence = next
+	s.fences = next
 }
 
 // fits reports whether line fits in the current piece, leaving room to
-// close the code block that is open after it.
-func (s *mdSplitter) fits(line, next string) bool {
-	n := s.n + utf16.Len(line)
-	if next != "" {
-		n += len(fenceCloser)
-	}
-	return n <= s.limit
+// close open, the code block that is open after it.
+func (s *mdSplitter) fits(line string, open *openFence) bool {
+	return s.n+utf16.Len(line)+closerLen(open) <= s.limit
 }
 
 // cut ends the current piece and starts the next, reopening the code block
 // that is open.
 func (s *mdSplitter) cut() {
 	piece := s.cur.String()
-	if s.fence != "" {
-		piece = strings.TrimSuffix(piece, "\n") + fenceCloser
+	open := s.fences.open
+	if open != nil {
+		piece = strings.TrimSuffix(piece, "\n") + "\n" + open.marker
 	} else {
 		piece = strings.TrimRight(piece, " \t\r\n")
 	}
@@ -551,8 +631,12 @@ func (s *mdSplitter) cut() {
 	}
 	s.cur.Reset()
 	s.n = 0
-	if s.fence != "" {
-		s.write(s.fence + "\n")
+	switch {
+	case open == nil:
+	case utf16.Len(open.opening) <= s.limit/repeatedPart:
+		s.write(open.opening + "\n")
+	default:
+		s.write(open.marker + "\n")
 	}
 }
 
@@ -561,19 +645,16 @@ func (s *mdSplitter) write(text string) {
 	s.n += utf16.Len(text)
 }
 
-// fenceAfter returns the opening line of the code block open after line,
-// given the one open before it, or "".
-func fenceAfter(fence, line string) string {
-	trimmed := strings.TrimSpace(line)
-	switch {
-	case !strings.HasPrefix(trimmed, "```"):
-		return fence
-	case fence == "":
-		return trimmed
-	case trimmed == "```":
-		return ""
+// repeatedPart bounds what a piece repeats from the one before it, a table's
+// header or a code block's opening line, to one part in this many.
+const repeatedPart = 4
+
+// closerLen is the length of the line that closes f.
+func closerLen(f *openFence) int {
+	if f == nil {
+		return 0
 	}
-	return fence
+	return len("\n") + len(f.marker)
 }
 
 // postResponse is the response of chat.postMessage and chat.update.

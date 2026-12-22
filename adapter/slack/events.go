@@ -4,14 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"regexp"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
-	"github.com/autonomousminds/chat-go/internal/mention"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -39,11 +38,18 @@ type event struct {
 	} `json:"edited"`
 	Files []file `json:"files"`
 
+	// What the message shows, as plain JSON: Slack has many kinds of block,
+	// and one of an unexpected shape should not lose the message.
+	Blocks      []Block `json:"blocks"`
+	Attachments []Block `json:"attachments"`
+
 	// Thread parents in conversations.history
 	ReplyCount  int    `json:"reply_count"`
 	LatestReply string `json:"latest_reply"`
 
-	// message_changed and message_deleted
+	// message_changed and message_deleted. Hidden marks an update Slack
+	// does not show as an edit.
+	Hidden          bool   `json:"hidden"`
 	Message         *event `json:"message"`
 	PreviousMessage *event `json:"previous_message"`
 	DeletedTS       string `json:"deleted_ts"`
@@ -70,15 +76,52 @@ type event struct {
 		} `json:"context"`
 	} `json:"assistant_thread"`
 
-	// app_home_opened
-	Tab string `json:"tab"`
+	// app_home_opened and app_context_changed
+	Tab     string          `json:"tab"`
+	Context json.RawMessage `json:"context"` // see contextEntities
+
+	// member_joined_channel
+	Inviter string `json:"inviter"`
 
 	// agent_session_stopped and agent_session_title_changed
 	StreamingMessageTS []string `json:"streaming_message_ts"`
 	Title              string   `json:"title"`
 	PreviousTitle      string   `json:"previous_title"`
 
-	raw json.RawMessage
+	raw        json.RawMessage // the event as Slack sent it
+	deliveryID string          // the ID of the request that brought it
+}
+
+// UnmarshalJSON implements json.Unmarshaler. It keeps the event's JSON, which
+// becomes the Raw of what the event turns into.
+func (ev *event) UnmarshalJSON(data []byte) error {
+	type fields event
+	if err := json.Unmarshal(data, (*fields)(ev)); err != nil {
+		return err
+	}
+	ev.raw = slices.Clone(data)
+	return nil
+}
+
+// isEdit reports whether a message_changed event is someone editing the
+// message. Slack also sends one when it unfurls a link, detects the
+// language, or updates the thread a message starts; then neither what the
+// author wrote nor the time of the last edit differs. An app's edit has no
+// time, and may change its blocks alone.
+func (ev *event) isEdit() bool {
+	before, after := ev.PreviousMessage, ev.Message
+	if before == nil {
+		return !ev.Hidden
+	}
+	return after.Text != before.Text || after.editedTS() != before.editedTS() ||
+		!reflect.DeepEqual(authorParts(after), authorParts(before))
+}
+
+func (ev *event) editedTS() string {
+	if ev.Edited == nil {
+		return ""
+	}
+	return ev.Edited.TS
 }
 
 type file struct {
@@ -92,7 +135,7 @@ type file struct {
 }
 
 // dispatchEvent hands an event to the Chat. Work that needs the Web API
-// runs in the background.
+// runs in the background. handlesEvent lists the types it knows.
 func (a *Adapter) dispatchEvent(ctx context.Context, host chat.Host, ev *event) {
 	switch ev.Type {
 	case "message", "app_mention":
@@ -111,8 +154,36 @@ func (a *Adapter) dispatchEvent(ctx context.Context, host chat.Host, ev *event) 
 			})
 		}
 	case "app_home_opened":
-		host.ProcessEvent(ctx, &chat.AppHomeOpenedEvent{Adapter: a, ChannelID: ev.Channel, UserID: ev.User, Tab: ev.Tab})
+		if ev.Tab == "home" || a.cfg.AgentView {
+			host.ProcessEvent(ctx, &chat.AppHomeOpenedEvent{
+				Adapter: a, ChannelID: ev.Channel, UserID: ev.User, Tab: ev.Tab, Entities: contextEntities(ev.Context),
+			})
+		}
+	case "app_context_changed":
+		host.ProcessEvent(ctx, &chat.AppContextChangedEvent{
+			Adapter: a, ChannelID: ev.Channel, UserID: ev.User, Entities: contextEntities(ev.Context), Raw: ev.raw,
+		})
+	case "member_joined_channel":
+		host.ProcessEvent(ctx, &chat.MemberJoinedChannelEvent{
+			Adapter: a, ChannelID: "slack:" + ev.Channel, UserID: ev.User, InviterID: ev.Inviter,
+		})
 	}
+}
+
+// handlesEvent reports whether dispatchEvent does anything with events of
+// type typ. The others are not decoded, as Slack gives some of them other
+// kinds of value under the same names.
+func handlesEvent(typ string) bool {
+	switch typ {
+	case "message", "app_mention",
+		"reaction_added", "reaction_removed",
+		"assistant_thread_started", "assistant_thread_context_changed",
+		"agent_session_stopped", "agent_session_title_changed",
+		"app_home_opened", "app_context_changed",
+		"member_joined_channel":
+		return true
+	}
+	return false
 }
 
 // ignoredSubtypes are message subtypes that carry no content: joins,
@@ -160,7 +231,7 @@ func (a *Adapter) messageEvent(ctx context.Context, host chat.Host, ev *event) {
 
 func (a *Adapter) messageChanged(ctx context.Context, host chat.Host, ev *event) {
 	inner := ev.Message
-	if inner == nil || ev.Channel == "" || inner.Subtype == "tombstone" {
+	if inner == nil || ev.Channel == "" || inner.Subtype == "tombstone" || !ev.isEdit() {
 		return
 	}
 	inner.Channel = firstNonEmpty(inner.Channel, ev.Channel)
@@ -176,7 +247,10 @@ func (a *Adapter) messageChanged(ctx context.Context, host chat.Host, ev *event)
 		var previous *chat.Message
 		if p := ev.PreviousMessage; p != nil {
 			p.Channel = firstNonEmpty(p.Channel, ev.Channel)
-			previous = a.messageFromEvent(ctx, p, threadID, nil)
+			p.TeamID = firstNonEmpty(p.TeamID, ev.TeamID)
+			if previous, err = a.parseMessage(ctx, host, p, threadID); err != nil {
+				return err
+			}
 		}
 		host.ProcessMessageUpdated(ctx, a, threadID, m, previous)
 		return nil
@@ -203,7 +277,7 @@ func (a *Adapter) messageDeleted(ctx context.Context, host chat.Host, ev *event)
 	}
 	if p := ev.PreviousMessage; p != nil {
 		p.Channel = firstNonEmpty(p.Channel, ev.Channel)
-		e.PreviousMessage = a.messageFromEvent(ctx, p, threadID, nil)
+		e.PreviousMessage = a.messageFromEvent(ctx, p, threadID, nil, func(s string) string { return s })
 	}
 	host.ProcessMessageDeleted(ctx, e)
 }
@@ -238,14 +312,15 @@ func (a *Adapter) reactionEvent(ctx context.Context, host chat.Host, ev *event) 
 		}
 	}
 	host.ProcessReaction(ctx, chat.ReactionEvent{
-		Adapter:   a,
-		ThreadID:  ThreadID{Channel: ev.Item.Channel, ThreadTS: parent}.String(),
-		MessageID: ev.Item.TS,
-		Emoji:     a.emoji.FromSlack(ev.Reaction),
-		RawEmoji:  ev.Reaction,
-		Added:     ev.Type == "reaction_added",
-		User:      user,
-		Raw:       ev.raw,
+		Adapter:    a,
+		ThreadID:   ThreadID{Channel: ev.Item.Channel, ThreadTS: parent}.String(),
+		MessageID:  ev.Item.TS,
+		Emoji:      a.emoji.FromSlack(ev.Reaction),
+		RawEmoji:   ev.Reaction,
+		Added:      ev.Type == "reaction_added",
+		User:       user,
+		Raw:        ev.raw,
+		DeliveryID: ev.deliveryID,
 	})
 	return nil
 }
@@ -294,12 +369,7 @@ func (a *Adapter) parseMessage(ctx context.Context, host chat.Host, ev *event, t
 	if ev.User != "" {
 		a.trackParticipant(ctx, host, threadID, ev.User)
 	}
-	m := a.messageFromEvent(ctx, ev, threadID, u)
-	if named := a.nameUserMentions(ctx, host, ev.Text); named != ev.Text {
-		m.Formatted = ParseMrkdwn(named)
-		m.Text = markdown.PlainText(m.Formatted)
-	}
-	return m, nil
+	return a.messageFromEvent(ctx, ev, threadID, u, a.mentionNamer(ctx, host)), nil
 }
 
 // trackParticipant records that userID wrote in the thread, so an @name
@@ -327,8 +397,8 @@ func (a *Adapter) trackParticipant(ctx context.Context, host chat.Host, threadID
 const maxThreadParticipants = 100
 
 // messageFromEvent builds a chat message from a message event. u is the
-// author's profile, if known.
-func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID string, u *cachedUser) *chat.Message {
+// author's profile, if known, and name labels mentions with names.
+func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID string, u *cachedUser, name func(string) string) *chat.Message {
 	botUserID, botID := a.botIdentity(ctx)
 	userID := ev.User
 	if userID == "" && ev.BotProfile != nil {
@@ -347,7 +417,7 @@ func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID stri
 	if u != nil {
 		author.UserName, author.FullName, author.Email = u.DisplayName, u.RealName, u.Email
 	}
-	formatted := ParseMrkdwn(ev.Text)
+	formatted := messageContent(ev, name)
 	m := &chat.Message{
 		ID:        ev.TS,
 		ThreadID:  threadID,
@@ -358,7 +428,7 @@ func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID stri
 		Metadata: chat.MessageMetadata{
 			DateSent: parseTS(ev.TS),
 		},
-		Links: extractLinks(ev.Text),
+		Links: a.links(ev),
 	}
 	if ev.Edited != nil {
 		m.Metadata.Edited = true
@@ -366,31 +436,14 @@ func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID stri
 	}
 	m.IsMention, m.MentionChecked = mentionsBot(ev, botUserID)
 	for _, f := range ev.Files {
-		m.Attachments = append(m.Attachments, a.attachment(ctx, f, firstNonEmpty(ev.TeamID, ev.Team)))
+		m.Attachments = append(m.Attachments, a.attachment(ctx, f, ev))
 	}
 	return m
 }
 
-// mentionsBot reports whether a message addresses the bot, and whether
-// that could be decided. Slack fires app_mention even for the bot's ID
-// inside code, so the decision reads the text: a mention outside code
-// counts, one inside code does not.
-func mentionsBot(ev *event, botUserID string) (mentioned, checked bool) {
-	text := mention.MaskCode(ev.Text, " ")
-	if botUserID == "" {
-		if ev.Type != "app_mention" {
-			return false, false
-		}
-		return anyUserMention.MatchString(text), true
-	}
-	return strings.Contains(text, "<@"+botUserID+">") || strings.Contains(text, "<@"+botUserID+"|"), true
-}
-
-var anyUserMention = regexp.MustCompile(`<@[UW][A-Z0-9]+(?:\|[^>]*)?>`)
-
 // attachment describes a file shared in a message. Fetch downloads it with
 // the token of the workspace the message came from.
-func (a *Adapter) attachment(ctx context.Context, f file, teamID string) chat.Attachment {
+func (a *Adapter) attachment(ctx context.Context, f file, ev *event) chat.Attachment {
 	att := chat.Attachment{
 		Type: chat.AttachmentFile, URL: f.URLPrivate, Name: f.Name, MIMEType: f.Mimetype,
 		Size: f.Size, Width: f.OriginalW, Height: f.OriginalH,
@@ -407,40 +460,59 @@ func (a *Adapter) attachment(ctx context.Context, f file, teamID string) chat.At
 	if f.URLPrivate != "" {
 		meta["url"] = f.URLPrivate
 	}
-	if teamID != "" {
-		meta["teamId"] = teamID
+	// The app reads the file as the workspace it is installed in. The sender's
+	// may be another, in a channel shared between organisations.
+	team, _ := TeamFrom(ctx)
+	if team = firstNonEmpty(team, ev.TeamID, ev.Team); team != "" {
+		meta["teamId"] = team
 	}
 	if w, ok := workspaceFrom(ctx); ok && w.enterpriseID != "" {
 		meta["enterpriseId"] = w.enterpriseID
+		if w.enterprise {
+			meta["isEnterpriseInstall"] = "true"
+		}
 	}
 	att.FetchMetadata = nilIfEmpty(meta)
 	if f.URLPrivate != "" {
 		token, hasToken := TokenFrom(ctx)
-		att.Fetch = func(fetchCtx context.Context) (io.ReadCloser, error) {
+		att.Fetch = a.fetcher(f.URLPrivate, f.Mimetype, func(ctx context.Context) (context.Context, error) {
 			if hasToken {
-				fetchCtx = WithToken(fetchCtx, token)
+				ctx = WithToken(ctx, token)
 			}
-			return a.client.fetchFile(fetchCtx, f.URLPrivate)
-		}
+			return ctx, nil
+		})
 	}
 	return att
 }
 
-var linkPattern = regexp.MustCompile(`<(https?://[^|>]+)(?:\|[^>]*)?>`)
-
-// extractLinks returns the links in mrkdwn text, in order and without
-// repeats.
-func extractLinks(text string) []chat.LinkPreview {
-	var links []chat.LinkPreview
-	seen := map[string]bool{}
-	for _, m := range linkPattern.FindAllStringSubmatch(text, -1) {
-		url := Unescape(m[1])
-		if !seen[url] {
-			seen[url] = true
-			links = append(links, chat.LinkPreview{URL: url})
-		}
+// RehydrateAttachment implements chat.AttachmentRehydrater: it restores
+// Fetch from the file's URL and workspace.
+func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
+	meta := att.FetchMetadata
+	fileURL := firstNonEmpty(meta["url"], att.URL)
+	if fileURL == "" {
+		return att
 	}
-	return links
+	enterprise := meta["isEnterpriseInstall"] == "true"
+	att.Fetch = a.fetcher(fileURL, att.MIMEType, func(ctx context.Context) (context.Context, error) {
+		if meta["teamId"] == "" && !enterprise {
+			return ctx, nil
+		}
+		return a.forInstallation(ctx, meta["teamId"], meta["enterpriseId"], enterprise)
+	})
+	return att
+}
+
+// fetcher returns an Attachment.Fetch that downloads the file of type mimeType
+// at fileURL with the token of the context authorize returns.
+func (a *Adapter) fetcher(fileURL, mimeType string, authorize func(context.Context) (context.Context, error)) func(context.Context) (io.ReadCloser, error) {
+	return func(ctx context.Context) (io.ReadCloser, error) {
+		ctx, err := authorize(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return a.client.fetchFile(ctx, fileURL, mimeType == "text/html")
+	}
 }
 
 // parseTS converts a Slack timestamp ("1700000000.000100") to a time.

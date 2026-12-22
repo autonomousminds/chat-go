@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -55,7 +56,7 @@ func (a *Adapter) lookupUser(ctx context.Context, host chat.Host, userID string)
 }
 
 func (a *Adapter) loadUser(ctx context.Context, host chat.Host, userID string) (*cachedUser, error) {
-	key := "slack:user:" + cacheScope(ctx) + userID
+	key := userKey(ctx, userID)
 	if raw, err := host.State().Get(ctx, key); err != nil {
 		return nil, err
 	} else if raw != nil {
@@ -114,26 +115,46 @@ func (a *Adapter) loadUser(ctx context.Context, host chat.Host, userID string) (
 	return u, nil
 }
 
-// nameUserMentions labels each bare user mention in mrkdwn text with the
-// user's display name, <@U123> becoming <@U123|alice>, so the message reads
-// "@alice" rather than "@U123". A user whose name can't be found keeps the
-// ID.
-func (a *Adapter) nameUserMentions(ctx context.Context, host chat.Host, text string) string {
+// userChanged forgets the cached profile of a user who changed it.
+func (a *Adapter) userChanged(ctx context.Context, host chat.Host, raw json.RawMessage) error {
+	var ev struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return fmt.Errorf("slack: decoding user_change: %w", err)
+	}
+	return host.State().Delete(ctx, userKey(ctx, ev.User.ID))
+}
+
+// userKey is the state key of a user's cached profile.
+func userKey(ctx context.Context, userID string) string {
+	return "slack:user:" + cacheScope(ctx) + userID
+}
+
+// mentionNamer returns a function that labels each bare user mention in
+// mrkdwn text with the user's display name, <@U123> becoming <@U123|alice>,
+// so the message reads "@alice" rather than "@U123". A user whose name can't
+// be found keeps the ID.
+func (a *Adapter) mentionNamer(ctx context.Context, host chat.Host) func(text string) string {
 	names := map[string]string{}
-	return bareUserMention.ReplaceAllStringFunc(text, func(m string) string {
-		id := m[2 : len(m)-1]
-		name, ok := names[id]
-		if !ok {
-			if u := a.lookupUser(ctx, host, id); u != nil {
-				name = u.DisplayName
+	return func(text string) string {
+		return bareUserMention.ReplaceAllStringFunc(text, func(m string) string {
+			id := m[2 : len(m)-1]
+			name, ok := names[id]
+			if !ok {
+				if u := a.lookupUser(ctx, host, id); u != nil {
+					name = u.DisplayName
+				}
+				names[id] = name
 			}
-			names[id] = name
-		}
-		if name == "" {
-			return m
-		}
-		return "<@" + id + "|" + name + ">"
-	})
+			if name == "" {
+				return m
+			}
+			return "<@" + id + "|" + name + ">"
+		})
+	}
 }
 
 // bareUserMention matches a user mention without a label, such as <@U123>.

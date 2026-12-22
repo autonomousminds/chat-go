@@ -22,7 +22,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -75,7 +74,7 @@ type Config struct {
 	APIURL string
 
 	// HTTPClient makes the adapter's HTTP requests. Nil means a client with a
-	// 30 second timeout.
+	// 30 second timeout, and ten minutes for uploading or downloading a file.
 	HTTPClient *http.Client
 
 	// Emoji translates reactions and :shortcodes:. Nil means the well-known
@@ -122,10 +121,10 @@ type Adapter struct {
 	botID     string
 	userName  string
 
-	// nativeStreamingBroken is set once the workspace rejects Slack's
-	// streaming API as unavailable, so later streams skip straight to the
-	// Chat's post-and-edit fallback.
-	nativeStreamingBroken atomic.Bool
+	// noNativeStreaming holds the cacheScope of every workspace that rejected
+	// Slack's streaming API as unavailable, so later streams there skip
+	// straight to the Chat's post-and-edit fallback.
+	noNativeStreaming sync.Map
 
 	// now is the clock for signature checks and stream segments; tests
 	// replace it.
@@ -133,26 +132,28 @@ type Adapter struct {
 }
 
 var (
-	_ chat.Adapter         = (*Adapter)(nil)
-	_ chat.Streamer        = (*Adapter)(nil)
-	_ chat.DMOpener        = (*Adapter)(nil)
-	_ chat.DMChecker       = (*Adapter)(nil)
-	_ chat.EphemeralPoster = (*Adapter)(nil)
-	_ chat.Scheduler       = (*Adapter)(nil)
-	_ chat.ModalOpener     = (*Adapter)(nil)
-	_ chat.UserFetcher     = (*Adapter)(nil)
-	_ chat.MessageFetcher  = (*Adapter)(nil)
-	_ chat.ChannelPoster   = (*Adapter)(nil)
-	_ chat.ChannelFetcher  = (*Adapter)(nil)
-	_ chat.ThreadLister    = (*Adapter)(nil)
-	_ chat.Mentioner       = (*Adapter)(nil)
+	_ chat.Adapter              = (*Adapter)(nil)
+	_ chat.Streamer             = (*Adapter)(nil)
+	_ chat.DMOpener             = (*Adapter)(nil)
+	_ chat.DMChecker            = (*Adapter)(nil)
+	_ chat.EphemeralPoster      = (*Adapter)(nil)
+	_ chat.Scheduler            = (*Adapter)(nil)
+	_ chat.ModalOpener          = (*Adapter)(nil)
+	_ chat.UserFetcher          = (*Adapter)(nil)
+	_ chat.MessageFetcher       = (*Adapter)(nil)
+	_ chat.ChannelPoster        = (*Adapter)(nil)
+	_ chat.ChannelFetcher       = (*Adapter)(nil)
+	_ chat.ThreadLister         = (*Adapter)(nil)
+	_ chat.Mentioner            = (*Adapter)(nil)
+	_ chat.AttachmentRehydrater = (*Adapter)(nil)
 )
 
 // New returns a Slack adapter.
 func New(cfg Config) *Adapter {
-	httpClient := cfg.HTTPClient
+	httpClient, fileClient := cfg.HTTPClient, cfg.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
+		fileClient = &http.Client{Timeout: 10 * time.Minute}
 	}
 	apiURL := cfg.APIURL
 	if apiURL == "" {
@@ -176,6 +177,7 @@ func New(cfg Config) *Adapter {
 	}
 	a.client = &Client{
 		httpClient: httpClient,
+		fileClient: fileClient,
 		apiURL:     apiURL,
 		token:      a.defaultToken,
 		shareWaits: []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second},

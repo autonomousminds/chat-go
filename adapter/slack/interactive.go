@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -47,10 +49,8 @@ type interaction struct {
 		ThreadTS string `json:"thread_ts"`
 	} `json:"message"`
 	Actions []struct {
-		ActionID        string           `json:"action_id"`
-		Value           string           `json:"value"`
-		SelectedOption  *selectedOption  `json:"selected_option"`
-		SelectedOptions []selectedOption `json:"selected_options"`
+		ActionID string `json:"action_id"`
+		input
 	} `json:"actions"`
 	State *struct {
 		Values stateValues `json:"values"`
@@ -59,24 +59,77 @@ type interaction struct {
 		ID              string `json:"id"`
 		CallbackID      string `json:"callback_id"`
 		PrivateMetadata string `json:"private_metadata"`
+		// InstalledTeamID is the workspace the app is installed in, which
+		// for a modal opened in a Slack Connect channel may not be the
+		// user's.
+		InstalledTeamID string `json:"app_installed_team_id"`
 		State           struct {
 			Values stateValues `json:"values"`
 		} `json:"state"`
 	} `json:"view"`
 }
 
+// input is what a user entered in an interactive element. Which field is set
+// depends on the kind of element.
+type input struct {
+	Value                *string         `json:"value"`
+	SelectedOption       *selectedOption `json:"selected_option"`
+	SelectedDate         *string         `json:"selected_date"`
+	SelectedTime         *string         `json:"selected_time"`
+	SelectedDateTime     *json.Number    `json:"selected_date_time"`
+	SelectedUser         *string         `json:"selected_user"`
+	SelectedChannel      *string         `json:"selected_channel"`
+	SelectedConversation *string         `json:"selected_conversation"`
+
+	// These are nil for an element that takes one value.
+	SelectedOptions       []selectedOption `json:"selected_options"`
+	SelectedUsers         []string         `json:"selected_users"`
+	SelectedChannels      []string         `json:"selected_channels"`
+	SelectedConversations []string         `json:"selected_conversations"`
+}
+
 type selectedOption struct {
 	Value string `json:"value"`
 }
 
+// single returns the value of an element that takes one, or nil when it has
+// none.
+func (in *input) single() *string {
+	if in.SelectedOption != nil {
+		return &in.SelectedOption.Value
+	}
+	if in.SelectedDateTime != nil {
+		return new(in.SelectedDateTime.String())
+	}
+	for _, v := range []*string{in.Value, in.SelectedDate, in.SelectedTime, in.SelectedUser, in.SelectedChannel, in.SelectedConversation} {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+// multiple returns the values of an element that takes several, and whether
+// it is one.
+func (in *input) multiple() ([]string, bool) {
+	if in.SelectedOptions != nil {
+		values := make([]string, len(in.SelectedOptions))
+		for i, o := range in.SelectedOptions {
+			values[i] = o.Value
+		}
+		return values, true
+	}
+	for _, values := range [][]string{in.SelectedUsers, in.SelectedChannels, in.SelectedConversations} {
+		if values != nil {
+			return values, true
+		}
+	}
+	return nil, false
+}
+
 // stateValues are the values of a message's or view's inputs, by block ID
 // and then action ID.
-type stateValues map[string]map[string]struct {
-	Value           *string           `json:"value"`
-	SelectedDate    *string           `json:"selected_date"`
-	SelectedOption  *selectedOption   `json:"selected_option"`
-	SelectedOptions *[]selectedOption `json:"selected_options"`
-}
+type stateValues map[string]map[string]input
 
 // serveInteraction handles an interactivity request.
 func (a *Adapter) serveInteraction(ctx context.Context, w http.ResponseWriter, host chat.Host, payload string) {
@@ -89,17 +142,14 @@ func (a *Adapter) serveInteraction(ctx context.Context, w http.ResponseWriter, h
 		http.Error(w, "invalid payload JSON", http.StatusBadRequest)
 		return
 	}
-	teamID := p.User.TeamID
-	if p.Team != nil && p.Team.ID != "" {
-		teamID = p.Team.ID
+	ctx, ok, err := a.interactionWorkspace(ctx, &p)
+	if err != nil {
+		host.Logger().ErrorContext(ctx, "slack: handling interaction", "type", p.Type, "error", err)
+		http.Error(w, "internal error", http.StatusInternalServerError) // Slack tells the user
+		return
 	}
-	var enterpriseID string
-	if p.Enterprise != nil {
-		enterpriseID = p.Enterprise.ID
-	}
-	ctx, ok, err := a.resolveWorkspace(ctx, teamID, enterpriseID, p.IsEnterpriseInstall)
-	if err != nil || !ok {
-		host.Logger().WarnContext(ctx, "slack: no installation for interaction", "team", teamID, "error", err)
+	if !ok {
+		host.Logger().WarnContext(ctx, "slack: no installation for interaction", "type", p.Type)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -132,6 +182,28 @@ func (a *Adapter) serveInteraction(ctx context.Context, w http.ResponseWriter, h
 	default:
 		w.WriteHeader(http.StatusOK)
 	}
+}
+
+// interactionWorkspace finds the workspace of an interaction, as
+// resolveWorkspace does.
+func (a *Adapter) interactionWorkspace(ctx context.Context, p *interaction) (context.Context, bool, error) {
+	teamID, enterpriseID := p.User.TeamID, ""
+	if p.Team != nil && p.Team.ID != "" {
+		teamID = p.Team.ID
+	}
+	if p.Enterprise != nil {
+		enterpriseID = p.Enterprise.ID
+	}
+	if p.View != nil && !p.IsEnterpriseInstall && strings.HasPrefix(p.View.InstalledTeamID, "T") &&
+		(p.Type == "view_submission" || p.Type == "view_closed") {
+		// Slack does not document this field, so the user's team remains
+		// the fallback.
+		wctx, ok, err := a.resolveWorkspace(ctx, p.View.InstalledTeamID, enterpriseID, false)
+		if ok || err != nil {
+			return wctx, ok, err
+		}
+	}
+	return a.resolveWorkspace(ctx, teamID, enterpriseID, p.IsEnterpriseInstall)
 }
 
 // blockActions dispatches each action of a block_actions payload.
@@ -172,17 +244,15 @@ func (a *Adapter) blockActions(ctx context.Context, host chat.Host, p *interacti
 	}
 	single, multi, ambiguous := values.extract(true)
 	for _, action := range p.Actions {
-		value := action.Value
-		if action.SelectedOption != nil {
-			value = action.SelectedOption.Value
+		value := ""
+		if v := action.single(); v != nil {
+			value = *v
 		}
 		multiValues := multi
-		if action.SelectedOptions != nil && !ambiguous[action.ActionID] {
+		if values, ok := action.multiple(); ok && !ambiguous[action.ActionID] {
 			multiValues = make(map[string][]string, len(multi)+1)
-			for k, v := range multi {
-				multiValues[k] = v
-			}
-			multiValues[action.ActionID] = optionValues(action.SelectedOptions)
+			maps.Copy(multiValues, multi)
+			multiValues[action.ActionID] = values
 		}
 		host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: messageID, Ephemeral: p.Container != nil && p.Container.IsEphemeral, ActionID: action.ActionID,
@@ -216,18 +286,19 @@ func (a *Adapter) loadOptions(ctx context.Context, host chat.Host, e chat.Option
 	case <-ctx.Done():
 		host.Logger().WarnContext(ctx, "slack: options handler timed out", "action", e.ActionID)
 	}
-	return optionsResponse(groups)
+	return a.optionsResponse(groups)
 }
 
 // optionsResponse is Slack's answer to an options request: option groups
 // when the handler labelled its groups, a flat list otherwise.
-func optionsResponse(groups []chat.OptionGroup) map[string]any {
+func (a *Adapter) optionsResponse(groups []chat.OptionGroup) map[string]any {
+	r := &blockRenderer{emoji: a.emoji}
 	grouped := len(groups) > 1 || len(groups) == 1 && groups[0].Label != ""
 	if !grouped {
 		options := []Block{}
 		if len(groups) == 1 {
 			for _, o := range groups[0].Options[:min(len(groups[0].Options), menuOptionsMax)] {
-				options = append(options, modalOption(o, "plain_text"))
+				options = append(options, r.option(o, "plain_text", "plain_text"))
 			}
 		}
 		return map[string]any{"options": options}
@@ -236,9 +307,9 @@ func optionsResponse(groups []chat.OptionGroup) map[string]any {
 	for _, g := range groups[:min(len(groups), menuOptionsMax)] {
 		options := make([]Block, 0, len(g.Options))
 		for _, o := range g.Options[:min(len(g.Options), menuOptionsMax)] {
-			options = append(options, modalOption(o, "plain_text"))
+			options = append(options, r.option(o, "plain_text", "plain_text"))
 		}
-		out = append(out, Block{"label": plainText(truncateBytes(g.Label, optionTextMax), false), "options": options})
+		out = append(out, Block{"label": plainText(truncate(r.convertEmoji(g.Label), optionTextMax), false), "options": options})
 	}
 	return map[string]any{"option_groups": out}
 }
@@ -306,16 +377,9 @@ func (v stateValues) extract(forAction bool) (single map[string]string, multi ma
 	seen := map[string]bool{}
 	for _, block := range v {
 		for actionID, input := range block {
-			var value *string
-			switch {
-			case input.Value != nil:
-				value = input.Value
-			case input.SelectedDate != nil:
-				value = input.SelectedDate
-			case input.SelectedOption != nil:
-				value = &input.SelectedOption.Value
-			}
-			if forAction && input.SelectedOptions == nil && value == nil {
+			value := input.single()
+			values, isMulti := input.multiple()
+			if forAction && !isMulti && value == nil {
 				continue
 			}
 			if forAction && seen[actionID] {
@@ -325,11 +389,12 @@ func (v stateValues) extract(forAction bool) (single map[string]string, multi ma
 				continue
 			}
 			seen[actionID] = true
-			if input.SelectedOptions != nil {
-				multi[actionID] = optionValues(*input.SelectedOptions)
-			} else if value != nil {
+			switch {
+			case isMulti:
+				multi[actionID] = values
+			case value != nil:
 				single[actionID] = *value
-			} else {
+			default:
 				single[actionID] = ""
 			}
 		}
@@ -338,14 +403,6 @@ func (v stateValues) extract(forAction bool) (single map[string]string, multi ma
 		single = nil
 	}
 	return single, multi, ambiguous
-}
-
-func optionValues(opts []selectedOption) []string {
-	values := make([]string, len(opts))
-	for i, o := range opts {
-		values[i] = o.Value
-	}
-	return values
 }
 
 // An ephemeral message has no ID Slack can edit it by; it is changed
@@ -365,25 +422,26 @@ type ephemeralRef struct {
 	UserID      string `json:"userId"`
 }
 
-func decodeEphemeralID(id string) (ephemeralRef, bool) {
+// decodeEphemeralID reads an ID made by encodeEphemeralID. It returns nil for
+// an ordinary message's ID.
+func decodeEphemeralID(id string) (*ephemeralRef, error) {
 	rest, ok := strings.CutPrefix(id, "ephemeral:")
 	if !ok {
-		return ephemeralRef{}, false
+		return nil, nil
 	}
-	ts, encoded, ok := strings.Cut(rest, ":")
-	if !ok {
-		return ephemeralRef{}, false
-	}
+	ts, encoded, _ := strings.Cut(rest, ":")
 	data, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
-		return ephemeralRef{}, false
+		return nil, fmt.Errorf("slack: message ID %q: %w", id, err)
 	}
-	var ref ephemeralRef
-	if json.Unmarshal(data, &ref) != nil || ref.UserID == "" || !isTrustedResponseURL(ref.ResponseURL) {
-		return ephemeralRef{}, false
+	ref := &ephemeralRef{TS: ts}
+	if err := json.Unmarshal(data, ref); err != nil {
+		return nil, fmt.Errorf("slack: message ID %q: %w", id, err)
 	}
-	ref.TS = ts
-	return ref, true
+	if ref.UserID == "" || !isTrustedResponseURL(ref.ResponseURL) {
+		return nil, fmt.Errorf("slack: message ID %q has no user or no Slack response URL", id)
+	}
+	return ref, nil
 }
 
 func firstNonEmpty(values ...string) string {

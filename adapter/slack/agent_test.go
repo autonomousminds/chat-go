@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -176,6 +177,37 @@ func TestStopCancelsTheReply(t *testing.T) {
 	}
 	if s := b.api.callsTo("agents.sessions.setStatus"); len(s) == 0 || s[len(s)-1].Args.Get("status") != "active" {
 		t.Errorf("setStatus calls = %v", s)
+	}
+}
+
+func TestStopIsDeliveredWhenSlackFails(t *testing.T) {
+	var errs []error
+	b := newTestBot(t, Config{AgentView: true})
+	bot, err := chat.New(t.Context(), chat.Config{
+		UserName: "bot",
+		Adapters: []chat.Adapter{b.adapter},
+		State:    memory.New(),
+		Go:       func(task func()) { task() },
+		Logger:   slog.New(slog.DiscardHandler),
+		OnError:  func(_ context.Context, err error) { errs = append(errs, err) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bot.Shutdown(context.Background()) })
+	b.chat = bot
+	b.api.respond("agents.sessions.setStatus", func(url.Values) any { return map[string]any{"ok": false, "error": "internal_error"} })
+	delivered := false
+	chat.On(bot, func(context.Context, *chat.AgentSessionStoppedEvent) error {
+		delivered = true
+		return nil
+	})
+	b.mustServe(b.signedJSON(eventJSON("Ev1", `{"type":"agent_session_stopped","user":"U1","channel":"D1","thread_ts":"1.1"}`)))
+	if !delivered {
+		t.Error("the stop was not delivered")
+	}
+	if len(errs) != 1 {
+		t.Errorf("errors = %v, want Slack's", errs)
 	}
 }
 

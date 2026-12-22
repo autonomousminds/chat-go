@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 
+	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/secret"
 )
 
@@ -170,6 +171,22 @@ func (a *Adapter) installationKey(id string) string {
 	return prefix + ":" + id
 }
 
+// uninstalled delivers the app being removed from a workspace or, for an
+// org-wide install, an organisation. The app deletes what it stored, with
+// DeleteInstallation or in its own InstallationStore.
+func (a *Adapter) uninstalled(ctx context.Context, host chat.Host, env *eventEnvelope) {
+	teamID, enterpriseID, enterprise := env.installation()
+	id := installationID(teamID, enterpriseID, enterprise)
+	if id == "" {
+		host.Logger().WarnContext(ctx, "slack: app_uninstalled names no workspace", "event", env.EventID)
+		return
+	}
+	ctx = context.WithValue(ctx, workspaceKey{}, workspace{teamID: teamID, enterpriseID: enterpriseID, enterprise: enterprise})
+	host.ProcessEvent(ctx, &chat.InstallationEvent{
+		Adapter: a, Action: chat.Uninstalled, ID: env.EventID, ConversationID: id, TenantID: enterpriseID, Raw: env.raw,
+	})
+}
+
 // installations returns the store that finds installations.
 func (a *Adapter) installations() InstallationStore {
 	if a.cfg.Installations != nil {
@@ -184,7 +201,13 @@ type workspace struct {
 	installationID string // team or enterprise ID the token was found under; "" with a BotToken
 	teamID         string
 	enterpriseID   string
+	enterprise     bool // the installation is org-wide
 	botUserID      string
+
+	// contextTeamID is the workspace through which the app sees
+	// contextChannel, the event's channel, when Slack named one.
+	contextTeamID  string
+	contextChannel string
 }
 
 type workspaceKey struct{}
@@ -249,12 +272,9 @@ func (a *Adapter) forInstallation(ctx context.Context, teamID, enterpriseID stri
 // installation for the workspace.
 func (a *Adapter) resolveWorkspace(ctx context.Context, teamID, enterpriseID string, enterpriseInstall bool) (context.Context, bool, error) {
 	if a.cfg.BotToken != "" {
-		return context.WithValue(ctx, workspaceKey{}, workspace{teamID: teamID, enterpriseID: enterpriseID}), true, nil
+		return context.WithValue(ctx, workspaceKey{}, workspace{teamID: teamID, enterpriseID: enterpriseID, enterprise: enterpriseInstall}), true, nil
 	}
-	id := teamID
-	if enterpriseInstall && enterpriseID != "" {
-		id = enterpriseID
-	}
+	id := installationID(teamID, enterpriseID, enterpriseInstall)
 	if id == "" {
 		return ctx, false, nil
 	}
@@ -265,6 +285,14 @@ func (a *Adapter) resolveWorkspace(ctx context.Context, teamID, enterpriseID str
 	if inst == nil {
 		return ctx, false, nil
 	}
-	w := workspace{installationID: id, teamID: teamID, enterpriseID: enterpriseID, botUserID: inst.BotUserID}
+	w := workspace{installationID: id, teamID: teamID, enterpriseID: enterpriseID, enterprise: enterpriseInstall, botUserID: inst.BotUserID}
 	return withWorkspace(ctx, w, inst.BotToken), true, nil
+}
+
+// installationID is the ID an installation is saved under.
+func installationID(teamID, enterpriseID string, enterprise bool) string {
+	if enterprise && enterpriseID != "" {
+		return enterpriseID
+	}
+	return teamID
 }

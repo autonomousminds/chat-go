@@ -39,7 +39,7 @@ func CardToBlocks(c *card.Card, emoji *chat.EmojiResolver) ([]Block, error) {
 	if c.ImageURL != "" {
 		alt := "Card image"
 		if c.Title != "" {
-			alt = truncate(c.Title, imageAltMax)
+			alt = truncate(r.convertEmoji(c.Title), imageAltMax)
 		}
 		blocks = append(blocks, Block{"type": "image", "image_url": c.ImageURL, "alt_text": alt})
 	}
@@ -64,21 +64,17 @@ type blockRenderer struct {
 func (r *blockRenderer) child(child card.Child) ([]Block, error) {
 	switch c := child.(type) {
 	case card.Text:
-		return []Block{r.text(c)}, nil
+		return r.text(c), nil
 	case card.Image:
 		alt := "Image"
 		if c.Alt != "" {
-			alt = truncate(c.Alt, imageAltMax)
+			alt = truncate(r.convertEmoji(c.Alt), imageAltMax)
 		}
 		return []Block{{"type": "image", "image_url": c.URL, "alt_text": alt}}, nil
 	case card.Divider:
 		return []Block{{"type": "divider"}}, nil
 	case card.Actions:
-		b, err := r.actions(c)
-		if err != nil {
-			return nil, err
-		}
-		return []Block{b}, nil
+		return r.actions(c)
 	case card.Section:
 		var blocks []Block
 		for _, cc := range c {
@@ -90,7 +86,7 @@ func (r *blockRenderer) child(child card.Child) ([]Block, error) {
 		}
 		return blocks, nil
 	case card.Fields:
-		return []Block{r.fields(c)}, nil
+		return r.fields(c), nil
 	case card.Link:
 		budget := sectionTextMax - textLen(c.URL) - 3
 		label := truncateMrkdwn(r.convertEmoji(c.Label), budget)
@@ -102,31 +98,33 @@ func (r *blockRenderer) child(child card.Child) ([]Block, error) {
 	case card.TextInput:
 		// An input block: its text reaches the handler of a button pressed
 		// on the message, in the action's Values.
-		b, err := r.modalChild(c)
-		if err != nil {
-			return nil, err
-		}
-		return []Block{b}, nil
+		return r.modalChild(c)
 	}
 	if text := card.ChildFallbackText(child); text != "" {
-		return []Block{section(truncateMrkdwn(text, sectionTextMax))}, nil
+		return []Block{section(truncateMrkdwn(r.convertEmoji(text), sectionTextMax))}, nil
 	}
 	return nil, nil
 }
 
-func (r *blockRenderer) text(t card.Text) Block {
-	text := markdownBoldToMrkdwn(r.convertEmoji(t.Content))
+// text renders a text, or nothing for a blank one, which Slack rejects.
+func (r *blockRenderer) text(t card.Text) []Block {
+	if strings.TrimSpace(t.Content) == "" {
+		return nil
+	}
+	text := r.convertEmoji(t.Content)
 	switch t.Style {
 	case card.Muted:
 		// Slack has no muted text; a context block is the closest.
-		return Block{"type": "context", "elements": []any{mrkdwnText(truncateMrkdwn(text, textObjectMax))}}
+		return []Block{{"type": "context", "elements": []any{mrkdwnText(truncateMrkdwn(markdownBoldToMrkdwn(text), textObjectMax))}}}
 	case card.Bold:
-		return section("*" + truncateMrkdwn(text, sectionTextMax-2) + "*")
+		return []Block{section("*" + truncateMrkdwn(stripMarkdownBold(text), sectionTextMax-2) + "*")}
 	}
-	return section(truncateMrkdwn(text, sectionTextMax))
+	return []Block{section(truncateMrkdwn(markdownBoldToMrkdwn(text), sectionTextMax))}
 }
 
-func (r *blockRenderer) actions(a card.Actions) (Block, error) {
+// actions renders interactive elements as actions blocks, as many as Slack's
+// limit on elements needs.
+func (r *blockRenderer) actions(a card.Actions) ([]Block, error) {
 	elements := make([]any, 0, len(a))
 	for _, action := range a {
 		var el Block
@@ -137,19 +135,13 @@ func (r *blockRenderer) actions(a card.Actions) (Block, error) {
 		case card.LinkButton:
 			el, err = r.linkButton(c)
 		case card.Select:
-			el = r.staticSelect(c)
+			el, err = r.staticSelect(c)
 		case card.RadioSelect:
-			el = r.radioButtons(c)
+			el = r.radioButtons(c, "mrkdwn")
 		case card.Checkboxes:
-			el, err = multiChoice("checkboxes", c.ID, c.Options, c.InitialOptions, checkboxOptionsMax, "mrkdwn")
+			el, err = r.checkboxes(c)
 		case card.MultiSelect:
-			el, err = multiChoice("multi_static_select", c.ID, c.Options, c.InitialOptions, menuOptionsMax, "plain_text")
-			if err == nil {
-				setPlaceholder(el, c.Placeholder)
-				if c.MaxSelectedItems > 0 {
-					el["max_selected_items"] = c.MaxSelectedItems
-				}
-			}
+			el, err = r.multiSelect(c)
 		default:
 			continue
 		}
@@ -158,7 +150,11 @@ func (r *blockRenderer) actions(a card.Actions) (Block, error) {
 		}
 		elements = append(elements, el)
 	}
-	return Block{"type": "actions", "elements": elements}, nil
+	var blocks []Block
+	for part := range slices.Chunk(elements, actionElementsMax) {
+		blocks = append(blocks, Block{"type": "actions", "elements": part})
+	}
+	return blocks, nil
 }
 
 func (r *blockRenderer) button(b card.Button) (Block, error) {
@@ -199,28 +195,46 @@ func (r *blockRenderer) linkButton(b card.LinkButton) (Block, error) {
 	return el, nil
 }
 
-func (r *blockRenderer) staticSelect(s card.Select) Block {
-	options := make([]Block, len(s.Options))
-	for i, o := range s.Options {
-		options[i] = r.option(o, false)
+func (r *blockRenderer) staticSelect(s card.Select) (Block, error) {
+	if len(s.Options) > menuOptionsMax {
+		return nil, tooManyOptions("static_select", s.ID, len(s.Options), menuOptionsMax)
 	}
+	options := r.options(s.Options, "plain_text", "plain_text")
 	el := Block{"type": "static_select", "action_id": s.ID}
 	setStaticOptions(el, options)
-	if s.Placeholder != "" {
-		el["placeholder"] = plainText(truncate(r.convertEmoji(s.Placeholder), placeholderMax), false)
-	}
+	r.setPlaceholder(el, s.Placeholder)
 	if o := findOption(options, s.InitialOption); o != nil {
 		el["initial_option"] = o
 	}
-	return el
+	return el, nil
 }
 
-func (r *blockRenderer) radioButtons(s card.RadioSelect) Block {
-	opts := s.Options[:min(len(s.Options), radioOptionsMax)]
-	options := make([]Block, len(opts))
-	for i, o := range opts {
-		options[i] = r.option(o, true)
+func (r *blockRenderer) multiSelect(s card.MultiSelect) (Block, error) {
+	if len(s.Options) > menuOptionsMax {
+		return nil, tooManyOptions("multi_static_select", s.ID, len(s.Options), menuOptionsMax)
 	}
+	options := r.options(s.Options, "plain_text", "plain_text")
+	el := Block{"type": "multi_static_select", "action_id": s.ID, "options": options}
+	setInitialOptions(el, options, s.InitialOptions)
+	r.setPlaceholder(el, s.Placeholder)
+	if s.MaxSelectedItems > 0 {
+		el["max_selected_items"] = s.MaxSelectedItems
+	}
+	return el, nil
+}
+
+func (r *blockRenderer) checkboxes(c card.Checkboxes) (Block, error) {
+	if len(c.Options) > checkboxOptionsMax {
+		return nil, tooManyOptions("checkboxes", c.ID, len(c.Options), checkboxOptionsMax)
+	}
+	options := r.options(c.Options, "mrkdwn", "plain_text")
+	el := Block{"type": "checkboxes", "action_id": c.ID, "options": options}
+	setInitialOptions(el, options, c.InitialOptions)
+	return el, nil
+}
+
+func (r *blockRenderer) radioButtons(s card.RadioSelect, descriptionType string) Block {
+	options := r.options(s.Options[:min(len(s.Options), radioOptionsMax)], "mrkdwn", descriptionType)
 	el := Block{"type": "radio_buttons", "action_id": s.ID, "options": options}
 	if o := findOption(options, s.InitialOption); o != nil {
 		el["initial_option"] = o
@@ -228,35 +242,53 @@ func (r *blockRenderer) radioButtons(s card.RadioSelect) Block {
 	return el
 }
 
-// option renders a select option, with mrkdwn text for radio buttons and
-// checkboxes and plain text for menus.
-func (r *blockRenderer) option(o card.Option, mrkdwn bool) Block {
-	text := func(s string) map[string]any {
-		if mrkdwn {
+func (r *blockRenderer) options(opts []card.Option, labelType, descriptionType string) []Block {
+	out := make([]Block, len(opts))
+	for i, o := range opts {
+		out[i] = r.option(o, labelType, descriptionType)
+	}
+	return out
+}
+
+// option renders an option of a menu, radio buttons or checkboxes. Each text
+// is a "plain_text" or "mrkdwn" object; menus take only plain text.
+func (r *blockRenderer) option(o card.Option, labelType, descriptionType string) Block {
+	text := func(kind, s string) map[string]any {
+		if kind == "mrkdwn" {
 			return mrkdwnText(truncateMrkdwn(r.convertEmoji(s), optionTextMax))
 		}
 		return plainText(truncate(r.convertEmoji(s), optionTextMax), false)
 	}
-	opt := Block{"text": text(o.Label), "value": o.Value}
+	opt := Block{"text": text(labelType, o.Label), "value": o.Value}
 	if o.Description != "" {
-		opt["description"] = text(o.Description)
+		opt["description"] = text(descriptionType, o.Description)
 	}
 	return opt
 }
 
-func (r *blockRenderer) fields(f card.Fields) Block {
+func tooManyOptions(kind, id string, n, limit int) error {
+	return fmt.Errorf("slack: a %s takes at most %d options, %q has %d", kind, limit, id, n)
+}
+
+// fields renders fields as sections, as many as Slack's limit on fields
+// needs.
+func (r *blockRenderer) fields(f card.Fields) []Block {
 	// Leave room for the * pair around the label and the line break.
 	const budget = fieldTextMax - 3
 	fields := make([]any, len(f))
 	for i, field := range f {
-		rawLabel := markdownBoldToMrkdwn(r.convertEmoji(field.Label))
+		rawLabel := stripMarkdownBold(r.convertEmoji(field.Label))
 		rawValue := markdownBoldToMrkdwn(r.convertEmoji(field.Value))
 		reserve := min(textLen(rawValue), budget/2)
 		label := truncateMrkdwn(rawLabel, budget-reserve)
 		value := truncateMrkdwn(rawValue, budget-textLen(label))
 		fields[i] = mrkdwnText("*" + label + "*\n" + value)
 	}
-	return Block{"type": "section", "fields": fields}
+	var blocks []Block
+	for part := range slices.Chunk(fields, sectionFieldsMax) {
+		blocks = append(blocks, Block{"type": "section", "fields": part})
+	}
+	return blocks
 }
 
 // table renders a data_table block (paginated and sortable), a table block
@@ -273,7 +305,7 @@ func (r *blockRenderer) table(t card.Table) Block {
 		}
 	}
 	if r.usedTable || len(t.Rows) > tableRowsMax || len(t.Headers) > tableColumnsMax || chars > tableCharsMax {
-		return asciiBlock(markdown.GridASCII(t.Headers, t.Rows))
+		return asciiBlock(r.convertEmoji(markdown.GridASCII(t.Headers, t.Rows)))
 	}
 	r.usedTable = true
 	cell := func(s string) Block {
@@ -320,7 +352,7 @@ func (r *blockRenderer) chart(c card.Chart) Block {
 			return b
 		}
 	}
-	return asciiBlock(card.ChartFallbackText(c))
+	return asciiBlock(r.convertEmoji(card.ChartFallbackText(c)))
 }
 
 func (r *blockRenderer) dataVisualization(c card.Chart) Block {
@@ -426,6 +458,19 @@ func setStaticOptions(el Block, options []Block) {
 	}
 }
 
+// setInitialOptions selects the options whose values are in initial.
+func setInitialOptions(el Block, options []Block, initial []string) {
+	var selected []Block
+	for _, o := range options {
+		if slices.Contains(initial, o["value"].(string)) {
+			selected = append(selected, o)
+		}
+	}
+	if len(selected) > 0 {
+		el["initial_options"] = selected
+	}
+}
+
 func findOption(options []Block, value string) Block {
 	if value == "" {
 		return nil
@@ -486,7 +531,13 @@ func markdownBoldToMrkdwn(s string) string {
 	return markdownBoldPattern.ReplaceAllString(s, "*$1*")
 }
 
-// Slack's limits, in characters.
+// stripMarkdownBold removes the ** of Markdown bold, for text that is bold
+// already.
+func stripMarkdownBold(s string) string {
+	return markdownBoldPattern.ReplaceAllString(s, "$1")
+}
+
+// Slack's limits: lengths in characters, and counts.
 const (
 	headerTextMax       = 150
 	buttonTextMax       = 75
@@ -496,7 +547,12 @@ const (
 	imageAltMax         = 2000
 	optionTextMax       = 75
 	placeholderMax      = 150
+	inputLabelMax       = 2000
+	sectionFieldsMax    = 10
+	actionElementsMax   = 25
 	radioOptionsMax     = 10
+	checkboxOptionsMax  = 10
+	menuOptionsMax      = 100
 	visibleToMax        = 10 // undocumented; blocks.validate enforces it
 	tableRowsMax        = 100
 	tableColumnsMax     = 20
