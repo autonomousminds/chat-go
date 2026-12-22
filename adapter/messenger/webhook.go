@@ -170,7 +170,7 @@ func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
 
 func attachmentType(t string) chat.AttachmentType {
 	switch t {
-	case "image":
+	case "image", "sticker":
 		return chat.AttachmentImage
 	case "video":
 		return chat.AttachmentVideo
@@ -232,7 +232,8 @@ type Message struct {
 
 // Attachment is a file, sticker or location in a message.
 type Attachment struct {
-	// Type is "image", "video", "audio", "file", "fallback" or "location".
+	// Type is "image", "sticker", "video", "audio", "file", "fallback" or
+	// "location".
 	Type    string `json:"type"`
 	Payload struct {
 		URL       string `json:"url,omitempty"`

@@ -1,6 +1,7 @@
 package instagram
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/internal/meta/metatest"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
@@ -336,6 +338,82 @@ func TestDeletedMessage(t *testing.T) {
 	}
 }
 
+func TestOnlyWebLinksBecomeButtons(t *testing.T) {
+	mail := card.LinkButton{Label: "Mail us", URL: "mailto:a@x.dev"}
+	docs := card.LinkButton{Label: "Docs", URL: "https://x.dev"}
+	for _, actions := range []card.Actions{{mail}, {docs, mail}} {
+		b := newTestBot(t, Config{UserName: "bot"})
+		c := &card.Card{Title: "T", Children: []card.Child{actions}}
+		if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.CardMessage(c)); err != nil {
+			t.Fatal(err)
+		}
+		text, _ := b.api.callsTo("/v26.0/ACCT/messages")[0].Body["message"].(map[string]any)["text"].(string)
+		if text != "T\nMail us (mailto:a@x.dev)" {
+			t.Errorf("text %q does not have the address", text)
+		}
+	}
+}
+
+func TestFilesWithoutAnExtensionAreRecognised(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n")
+	b := newTestBot(t, Config{UserName: "bot"})
+	_, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{
+		Files: []chat.FileUpload{{Filename: "chart", Data: png}},
+		Attachments: []chat.Attachment{{Type: chat.AttachmentImage, Name: "photo", Fetch: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(png)), nil
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range b.api.callsTo("/v26.0/ACCT/message_attachments") {
+		if u.FileType != "image/png" || !strings.Contains(u.Form["message"], `"type":"image"`) {
+			t.Errorf("uploaded as %s %s", u.FileType, u.Form["message"])
+		}
+	}
+}
+
+func TestFetchedAttachmentsAreRecognised(t *testing.T) {
+	png := "\x89PNG\r\n\x1a\n"
+	for _, tt := range []struct {
+		name           string
+		att            chat.Attachment
+		data           string
+		kind, mimeType string
+	}{
+		{"nothing known", chat.Attachment{Name: "chart"}, png, "image", "image/png"},
+		{"unnamed image", chat.Attachment{Type: chat.AttachmentImage}, png, "image", "image/png"},
+		{"unnamed video of an unknown format", chat.Attachment{Type: chat.AttachmentVideo}, "??\x00", "video", "video/mp4"},
+		{"type of the URL", chat.Attachment{URL: "https://x.dev/a.mov?s=1"}, "??\x00", "video", "video/quicktime"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{UserName: "bot"})
+			tt.att.Fetch = func(context.Context) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(tt.data)), nil }
+			if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{Attachments: []chat.Attachment{tt.att}}); err != nil {
+				t.Fatal(err)
+			}
+			u := b.api.callsTo("/v26.0/ACCT/message_attachments")[0]
+			if u.FileType != tt.mimeType || !strings.Contains(u.Form["message"], `"type":"`+tt.kind+`"`) {
+				t.Errorf("uploaded as %s %s", u.FileType, u.Form["message"])
+			}
+		})
+	}
+}
+
+func TestNumericMediaID(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	var got *chat.Message
+	b.chat.OnDirectMessage(func(_ context.Context, _ *chat.Thread, m *chat.Message) error { got = m; return nil })
+	event := textEvent("m1", "look")
+	event["message"].(map[string]any)["attachments"] = []any{
+		map[string]any{"type": "ig_post", "payload": map[string]any{"id": json.Number("17900000000000001"), "url": "https://lookaside.fbsbx.com/p"}},
+	}
+	b.mustServe(igWebhook(event))
+	if got == nil || len(got.Attachments) != 1 || got.Attachments[0].FetchMetadata["instagramMediaId"] != "17900000000000001" {
+		t.Errorf("message %+v", got)
+	}
+}
+
 func TestAttachmentKinds(t *testing.T) {
 	for want, att := range map[string]chat.Attachment{
 		"image": {URL: "https://x.dev/a.PNG?sig=1"},
@@ -496,6 +574,9 @@ func TestFetchThreadUsesTheProfile(t *testing.T) {
 	if err != nil || info.ChannelName != "alice" || !info.IsDM {
 		t.Fatalf("info %+v, %v", info, err)
 	}
+	if p := info.Metadata["profile"].(*Profile); p.ID != "USER1" || p.ProfilePictureURL != "https://scontent.cdninstagram.com/a.jpg" {
+		t.Errorf("profile %+v", p)
+	}
 	if _, err := b.adapter.FetchThread(t.Context(), "instagram:ACCT:USER1"); err != nil {
 		t.Fatal(err)
 	}
@@ -643,9 +724,15 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 		f.calls = append(f.calls, call)
 		switch r.URL.Path {
 		case "/v26.0/ACCT":
-			_, _ = io.WriteString(w, `{"id":"ACCT","name":"Acme","username":"acme"}`)
+			// The id is app-scoped, unlike the account ID in webhooks.
+			_, _ = io.WriteString(w, `{"id":"APP-SCOPED","name":"Acme","username":"acme"}`)
 		case "/v26.0/USER1":
-			_, _ = io.WriteString(w, `{"id":"USER1","name":"Alice","username":"alice"}`)
+			if strings.Contains(r.URL.Query().Get("fields"), "profile_picture_url") {
+				w.WriteHeader(http.StatusBadRequest) // a field of accounts; people have profile_pic
+				_, _ = io.WriteString(w, `{"error":{"message":"(#100) Tried accessing nonexisting field (profile_picture_url)","code":100}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"name":"Alice","username":"alice","profile_pic":"https://scontent.cdninstagram.com/a.jpg"}`)
 		case "/v26.0/HIDDEN":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, `{"error":{"message":"(#230) Requires pages_messaging permission","code":230}}`)
@@ -658,6 +745,11 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 			}
 			if call.Body["sender_action"] != nil {
 				_, _ = io.WriteString(w, `{"recipient_id":"USER1"}`)
+				return
+			}
+			if msg := metatest.MessageProblem(call.Body["message"], func(text string) bool { return len(text) <= 1000 }); msg != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, mustJSON(map[string]any{"error": map[string]any{"message": "(#100) " + msg, "code": 100}}))
 				return
 			}
 			_, _ = io.WriteString(w, `{"recipient_id":"USER1","message_id":"mid.sent"}`)

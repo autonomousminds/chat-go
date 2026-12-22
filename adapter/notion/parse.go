@@ -1,7 +1,9 @@
 package notion
 
 import (
+	"encoding/json"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -74,15 +76,19 @@ func (a *Adapter) message(c *Comment, threadID string, event *WebhookEvent) *cha
 		}
 		m.Attachments = append(m.Attachments, chat.Attachment{Type: typ, Name: att.Category, URL: att.File.URL})
 	}
-	m.IsMention, m.MentionChecked = a.mentions(plain, isMe)
+	m.IsMention, m.MentionChecked = a.mentions(c.RichText, isMe)
 	return m
 }
 
 // mentions decides whether a comment mentions the bot, and whether it
 // decided: when it did not, the Chat looks for "@{UserName}" itself.
-func (a *Adapter) mentions(plain string, isMe bool) (mention, checked bool) {
+func (a *Adapter) mentions(spans []RichText, isMe bool) (mention, checked bool) {
 	if isMe {
 		return false, true
+	}
+	plain, bot := richTextPlain(spans), a.BotUserID()
+	if slices.ContainsFunc(spans, func(s RichText) bool { return s.mentions(bot) }) {
+		return true, true
 	}
 	switch a.cfg.MentionMode {
 	case MentionAll:
@@ -95,7 +101,18 @@ func (a *Adapter) mentions(plain string, isMe bool) (mention, checked bool) {
 		}
 		return false, false
 	}
-	return textMentions(plain, a.UserName()) || textMentions(plain, a.BotUserID()), true
+	return textMentions(plain, a.UserName()) || textMentions(plain, bot), true
+}
+
+// mentions reports whether s is a mention of the user userID. Its text is
+// the user's name in Notion, or "@Anonymous", so only the ID tells.
+func (s *RichText) mentions(userID string) bool {
+	var m struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	return s.Type == "mention" && json.Unmarshal(s.Mention, &m) == nil && userID != "" && m.User.ID == userID
 }
 
 // textMentions reports whether text has "@name" followed by a word

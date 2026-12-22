@@ -84,7 +84,7 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 }
 
 // FetchMessage implements chat.MessageFetcher. It returns nil when the
-// message is not in the thread.
+// message is not in the thread or is gone.
 func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) (*chat.Message, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
@@ -98,6 +98,9 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 	ts := firstNonEmpty(t.ThreadTS, messageID)
 	// The thread's parent comes along with a reply.
 	if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": ts, "oldest": messageID, "inclusive": true, "limit": 2}, &resp); err != nil {
+		if platformCode(err) == "thread_not_found" {
+			return nil, nil
+		}
 		return nil, err
 	}
 	for _, m := range resp.Messages {
@@ -165,15 +168,14 @@ func (a *Adapter) history(ctx context.Context, channel string, opts chat.FetchOp
 		return nil, err
 	}
 	limit := pageLimit(opts.Limit)
-	args := Args{"channel": channel, "limit": limit, "inclusive": false}
-	switch {
-	case opts.Direction == chat.Forward:
-		// Given oldest and no latest, Slack sends the messages closest to
-		// oldest. Without a cursor, start before any message.
-		args["oldest"] = firstNonEmpty(opts.Cursor, "1")
-	case opts.Cursor != "":
-		args["latest"] = opts.Cursor
+	if opts.Direction == chat.Forward {
+		msgs, next, err := a.historyAfter(ctx, channel, opts.Cursor, limit)
+		if err != nil {
+			return nil, err
+		}
+		return a.page(ctx, host, msgs, threadIDOf, next)
 	}
+	args := Args{"channel": channel, "limit": limit, "latest": nilIfEmptyString(opts.Cursor), "inclusive": false}
 	var resp historyResponse
 	if err := a.client.Call(ctx, "conversations.history", args, &resp); err != nil {
 		return nil, err
@@ -182,13 +184,47 @@ func (a *Adapter) history(ctx context.Context, channel string, opts chat.FetchOp
 	slices.Reverse(msgs) // Slack sends newest first
 	next := ""
 	if resp.more() && len(msgs) > 0 {
-		if opts.Direction == chat.Forward {
-			next = msgs[len(msgs)-1].TS
-		} else {
-			next = msgs[0].TS
-		}
+		next = msgs[0].TS
 	}
 	return a.page(ctx, host, msgs, threadIDOf, next)
+}
+
+// historyAfter returns the first limit top-level messages of a channel after
+// the timestamp after, oldest first, and the timestamp to go on from, or "" at
+// the end.
+//
+// Slack's documentation says that the newest messages of a time range come
+// first, and used to say that with only a start they are the ones closest to
+// it. So this asks for what lies before each page until nothing does, which
+// under the older rule is one call more and under the newer one reads the
+// channel back to after.
+func (a *Adapter) historyAfter(ctx context.Context, channel, after string, limit int) (msgs []*event, next string, err error) {
+	// Without a start, begin before any message.
+	args := Args{"channel": channel, "limit": limit, "oldest": firstNonEmpty(after, "1"), "inclusive": false}
+	more := false
+	for {
+		var resp historyResponse
+		if err := a.client.Call(ctx, "conversations.history", args, &resp); err != nil {
+			return nil, "", err
+		}
+		page := slices.Clone(resp.Messages)
+		slices.Reverse(page) // Slack sends newest first
+		if len(page) > 0 {
+			msgs = append(page, msgs...)
+			args["latest"], args["limit"] = page[0].TS, historyLimitMax
+		}
+		more = more || resp.more()
+		if len(msgs) > limit {
+			msgs, more = msgs[:limit], true
+		}
+		if len(page) == 0 || !resp.more() {
+			break
+		}
+	}
+	if more && len(msgs) > 0 {
+		next = msgs[len(msgs)-1].TS
+	}
+	return msgs, next, nil
 }
 
 // ListThreads implements chat.ThreadLister with the channel's messages

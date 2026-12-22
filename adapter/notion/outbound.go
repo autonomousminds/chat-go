@@ -156,7 +156,7 @@ func (a *Adapter) render(ctx context.Context, m chat.PostableMessage, attach boo
 		return "", nil, chat.NotSupported("notion", "native messages")
 	case m.Card != nil:
 		// Buttons cannot be pressed in a comment; they are left out.
-		body = flattenMarkdown(card.FallbackText(m.Card))
+		body = escapeDollars(flattenMarkdown(card.FallbackText(m.Card)))
 	case m.Text != "":
 		body = flattenMarkdown(m.Text)
 	case m.Markdown != "":
@@ -169,8 +169,12 @@ func (a *Adapter) render(ctx context.Context, m chat.PostableMessage, attach boo
 	// Attachments without a URL cannot be linked, so they are files too.
 	files := len(m.Files)
 	for _, att := range m.Attachments {
-		if att.URL == "" && att.Fetch != nil {
+		switch {
+		case att.URL != "":
+		case att.Fetch != nil:
 			files++
+		default:
+			return "", nil, fmt.Errorf("notion: attachment %q has neither data nor a URL", att.Name)
 		}
 	}
 	if files > 0 && !attach {
@@ -188,7 +192,7 @@ func (a *Adapter) render(ctx context.Context, m chat.PostableMessage, attach boo
 		uploads = append(uploads, id)
 	}
 	for _, att := range m.Attachments {
-		if att.URL != "" || att.Fetch == nil {
+		if att.URL != "" {
 			continue
 		}
 		f, err := fetchAttachment(ctx, att)

@@ -2,10 +2,13 @@ package whatsapp
 
 import (
 	"cmp"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/callback"
+	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/internal/wamarkup"
 )
@@ -131,7 +134,7 @@ func renderCard(c *card.Card, opts CardOptions) (*Interactive, string) {
 			var rb ReplyButton
 			rb.Type = "reply"
 			rb.Reply.ID = callback.Encode(b.ID, b.Value)
-			rb.Reply.Title = utf16.Truncate(conv(b.Label), maxButtonTitle)
+			rb.Reply.Title = buttonTitle(conv(b.Label), in.Action.Buttons)
 			in.Action.Buttons = append(in.Action.Buttons, rb)
 		}
 		return in, ""
@@ -308,6 +311,18 @@ func replyButtons(c *card.Card) []card.Button {
 	return buttons[:min(len(buttons), maxReplyButtons)]
 }
 
+// buttonTitle cuts label to the limit of a button title. WhatsApp refuses a
+// message whose buttons share a title, so one that others already has gets a
+// number.
+func buttonTitle(label string, others []ReplyButton) string {
+	title := utf16.Truncate(label, maxButtonTitle)
+	for n := 2; slices.ContainsFunc(others, func(b ReplyButton) bool { return b.Reply.Title == title }); n++ {
+		suffix := " " + strconv.Itoa(n)
+		title = utf16.Truncate(label, maxButtonTitle-len(suffix)) + suffix
+	}
+	return title
+}
+
 // promotableLink returns the card's link button when it can become a
 // call-to-action URL message: it is the card's only button, its URL is a
 // web link, it has a label, the card has no image, and the body can carry
@@ -324,7 +339,7 @@ func promotableLink(c *card.Card) (card.LinkButton, bool) {
 		return card.LinkButton{}, false
 	}
 	link, ok := all[0].(card.LinkButton)
-	if !ok || strings.TrimSpace(link.Label) == "" || !isWebURL(link.URL) || !fitsBody(c.Children) {
+	if !ok || strings.TrimSpace(link.Label) == "" || !meta.IsWebURL(link.URL) || !fitsBody(c.Children) {
 		return card.LinkButton{}, false
 	}
 	return link, true
@@ -372,11 +387,6 @@ func allActions(children []card.Child) []card.Actions {
 		}
 	}
 	return found
-}
-
-func isWebURL(u string) bool {
-	lower := strings.ToLower(u)
-	return strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")
 }
 
 // bold writes s as bold text.

@@ -1,6 +1,7 @@
 package linear
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -135,6 +136,9 @@ func TestWebhookVerification(t *testing.T) {
 func TestCustomVerifier(t *testing.T) {
 	var refuse bool
 	b := newTestBot(t, Config{WebhookSecret: "-", VerifyWebhook: func(r *http.Request, body []byte) error {
+		if again, err := io.ReadAll(r.Body); err != nil || !bytes.Equal(again, body) {
+			t.Errorf("the request's body reads as %q, %v", again, err)
+		}
 		if refuse {
 			return errors.New("no")
 		}
@@ -477,7 +481,11 @@ func TestReactions(t *testing.T) {
 		"type": "Reaction", "action": "remove", "organizationId": "org-123", "webhookTimestamp": time.Now().UnixMilli(),
 		"data": map[string]any{"id": "r4", "emoji": "thumbsup", "commentId": "reply", "userId": "user-456"},
 	})
-	if len(got) != 2 {
+	b.deliver(map[string]any{
+		"type": "Reaction", "action": "create", "organizationId": "org-123", "webhookTimestamp": time.Now().UnixMilli(),
+		"data": map[string]any{"id": "r5", "emoji": "👀", "commentId": "reply", "externalUserId": "ext-1"},
+	})
+	if len(got) != 3 {
 		t.Fatalf("reactions %+v", got)
 	}
 	if got[0].DeliveryID == "" {
@@ -488,6 +496,9 @@ func TestReactions(t *testing.T) {
 	}
 	if e := got[1]; e.Emoji != "thumbs_up" || e.Added {
 		t.Errorf("removal %+v", e)
+	}
+	if u := got[2].User; u.UserID != "ext-1" || u.IsMe {
+		t.Errorf("user of an external reaction %+v", u)
 	}
 }
 
@@ -683,8 +694,11 @@ func TestFetchThreadAndUser(t *testing.T) {
 		t.Errorf("thread %+v", info)
 	}
 	u, err := b.adapter.FetchUser(t.Context(), "user-456")
-	if err != nil || u == nil || u.UserName != "test" || u.FullName != "Test User" || u.Email != "test@example.com" {
+	if err != nil || u == nil || u.UserName != "test" || u.FullName != "Test User" || u.Email != "test@example.com" || u.IsBot {
 		t.Errorf("user %+v, %v", u, err)
+	}
+	if u, err := b.adapter.FetchUser(t.Context(), "app-1"); err != nil || u == nil || !u.IsBot {
+		t.Errorf("app %+v, %v", u, err)
 	}
 	if u, err := b.adapter.FetchUser(t.Context(), "nobody"); u != nil || err != nil {
 		t.Errorf("missing user %+v, %v", u, err)
@@ -1110,13 +1124,15 @@ func TestFetchCommentAuthorsAndEdits(t *testing.T) {
 	external["externalUser"] = map[string]any{"id": "ext-1", "name": "Eve External", "displayName": "eve"}
 	resolved := apiComment("resolved", issueUUID, "", "user-456", "Resolved, not edited", "2025-01-03T00:00:00Z")
 	resolved["updatedAt"] = "2025-01-04T00:00:00Z"
-	b.api.commentPage = []any{deleted, external, resolved}
+	agent := apiComment("agent", issueUUID, "", "app-1", "From an agent", "2025-01-04T00:00:00Z")
+	agent["user"].(map[string]any)["app"] = true
+	b.api.commentPage = []any{deleted, external, resolved, agent}
 
 	page, err := b.adapter.FetchMessages(t.Context(), "linear:TEST-1", chat.FetchOptions{Limit: 1000})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ids(page.Messages); !slices.Equal(got, []string{"deleted", "external", "resolved"}) {
+	if got := ids(page.Messages); !slices.Equal(got, []string{"deleted", "external", "resolved", "agent"}) {
 		t.Fatalf("page %v", got)
 	}
 	if a := page.Messages[0].Author; a.UserID != "unknown" || a.IsMe {
@@ -1124,6 +1140,9 @@ func TestFetchCommentAuthorsAndEdits(t *testing.T) {
 	}
 	if a := page.Messages[1].Author; a.UserID != "ext-1" || a.UserName != "eve" || a.FullName != "Eve External" || a.IsBot != chat.NotBot {
 		t.Errorf("external author %+v", a)
+	}
+	if a := page.Messages[3].Author; a.UserID != "app-1" || a.IsBot != chat.Bot {
+		t.Errorf("author of an agent's comment %+v", a)
 	}
 	if page.Messages[2].Metadata.Edited {
 		t.Error("a resolved comment is reported as edited")
@@ -1566,6 +1585,9 @@ func newFakeLinear(t *testing.T) *fakeLinear {
 			return gqlError(http.StatusOK, "invalid input", "", "Entity not found: Issue")
 		},
 		"ChatUser": func(c gqlCall) any {
+			if c.vars["id"] == "app-1" {
+				return map[string]any{"user": map[string]any{"id": "app-1", "name": "Agent", "displayName": "agent", "app": true}}
+			}
 			if c.vars["id"] != "user-456" {
 				return gqlError(http.StatusOK, "invalid input", "", "Entity not found: User")
 			}
@@ -1663,6 +1685,7 @@ func (f *fakeLinear) serve(w http.ResponseWriter, r *http.Request) {
 		f.t.Errorf("no operation name in %s", req.Query)
 		return
 	}
+	f.checkRequest(req.Query, req.Variables)
 	call := gqlCall{op: m[1], vars: req.Variables, auth: r.Header.Get("Authorization")}
 	f.log = append(f.log, call)
 	var out any
@@ -1683,6 +1706,32 @@ func (f *fakeLinear) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+// checkRequest fails the test for a request that Linear would refuse: a
+// variable or fragment that the query does not define, both paging
+// directions at once, a page that is too large, or an empty comment.
+func (f *fakeLinear) checkRequest(query string, vars map[string]any) {
+	for name := range vars {
+		if !strings.Contains(query, "$"+name+":") {
+			f.t.Errorf("undeclared variable %s in %s", name, query)
+		}
+	}
+	for _, m := range regexp.MustCompile(`\.\.\.(\w+)`).FindAllStringSubmatch(query, -1) {
+		if n := strings.Count(query, "fragment "+m[1]+" on "); n != 1 {
+			f.t.Errorf("fragment %s is defined %d times in %s", m[1], n, query)
+		}
+	}
+	first, forward := vars["first"].(float64)
+	last, backward := vars["last"].(float64)
+	if forward && backward || first > 250 || last > 250 {
+		f.t.Errorf("paging arguments %v", vars)
+	}
+	if input, _ := vars["input"].(map[string]any); strings.Contains(query, "CommentCreateInput") || strings.Contains(query, "CommentUpdateInput") {
+		if body, _ := input["body"].(string); strings.TrimSpace(body) == "" {
+			f.t.Errorf("empty comment %v", input)
+		}
+	}
 }
 
 func (f *fakeLinear) calls(op string) []gqlCall {

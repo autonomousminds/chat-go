@@ -18,6 +18,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -968,16 +970,19 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = io.WriteString(w, body)
 	case r.Method == http.MethodGet && path == "/repos/acme/app/issues/42/comments":
-		pages := map[string][]int{"1": {1, 2}, "2": {3, 4}, "3": {5}}
+		const total = 5
+		n, per := max(atoi(page), 1), min(max(atoi(r.URL.Query().Get("per_page")), 0), 100)
+		if per == 0 {
+			per = 30
+		}
 		var cs []string
-		for _, id := range pages[page] {
+		for id := (n-1)*per + 1; id <= min(n*per, total); id++ {
 			cs = append(cs, comment(id, ""))
 		}
-		link := fmt.Sprintf(`<%s%s?page=3&per_page=2>; rel="last"`, f.srv.URL, path)
-		if page != "3" {
-			link += fmt.Sprintf(`, <%s%s?page=2&per_page=2>; rel="next"`, f.srv.URL, path)
+		// The last page links to none after it.
+		if last := (total + per - 1) / per; n < last {
+			w.Header().Set("Link", fmt.Sprintf(`<%[1]s%[2]s?page=%[3]d&per_page=%[5]d>; rel="next", <%[1]s%[2]s?page=%[4]d&per_page=%[5]d>; rel="last"`, f.srv.URL, path, n+1, last, per))
 		}
-		w.Header().Set("Link", link)
 		_, _ = io.WriteString(w, "["+strings.Join(cs, ",")+"]")
 	case r.Method == http.MethodGet && path == "/repos/acme/app/pulls/42/comments":
 		_, _ = io.WriteString(w, "["+comment(300, "")+","+comment(201, `,"in_reply_to_id":200`)+","+comment(200, "")+"]")
@@ -992,19 +997,39 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && path == "/repos/acme/app/pulls":
 		_, _ = io.WriteString(w, `[{"number":8,"title":"Add dark mode","state":"open","user":{"id":500,"login":"alice"},"created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-21T10:00:00Z"},
 			{"number":5,"title":"Fix","state":"open","user":{"id":500,"login":"alice"},"created_at":"2026-12-19T10:00:00Z","updated_at":"2026-12-20T10:00:00Z"}]`)
-	case r.Method == http.MethodPost && strings.HasSuffix(path, "/reactions"):
+	case r.Method == http.MethodPost && reactionsPath.MatchString(path):
+		if content, _ := call.JSON["content"].(string); !slices.Contains([]string{"+1", "-1", "laugh", "confused", "heart", "hooray", "rocket", "eyes"}, content) {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = io.WriteString(w, `{"message":"Validation Failed"}`)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"id":1,"content":"eyes","user":`+bot+`}`)
-	case r.Method == http.MethodPost, r.Method == http.MethodPatch:
-		w.WriteHeader(http.StatusCreated)
+	case r.Method == http.MethodPost && newCommentPath.MatchString(path), r.Method == http.MethodPatch && commentPath.MatchString(path):
+		if body, _ := call.JSON["body"].(string); strings.TrimSpace(body) == "" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = io.WriteString(w, `{"message":"Validation Failed","errors":[{"code":"missing_field","field":"body"}]}`)
+			return
+		}
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+		}
 		_, _ = io.WriteString(w, `{"id":777001,"body":"x","user":`+bot+`,"created_at":"2026-12-21T11:00:00Z","updated_at":"2026-12-21T11:00:00Z"}`)
-	case r.Method == http.MethodDelete:
+	case r.Method == http.MethodDelete && (commentPath.MatchString(path) || reactionPath.MatchString(path)):
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"message":"Not Found"}`)
 	}
 }
+
+// The paths GitHub takes writes on.
+var (
+	newCommentPath = regexp.MustCompile(`^/repos/[^/]+/[^/]+/(issues/\d+/comments|pulls/\d+/comments/\d+/replies)$`)
+	commentPath    = regexp.MustCompile(`^/repos/[^/]+/[^/]+/(issues|pulls)/comments/\d+$`)
+	reactionsPath  = regexp.MustCompile(`^/repos/[^/]+/[^/]+/(issues|(issues|pulls)/comments)/\d+/reactions$`)
+	reactionPath   = regexp.MustCompile(`^/repos/[^/]+/[^/]+/(issues|(issues|pulls)/comments)/\d+/reactions/\d+$`)
+)
 
 // reset forgets the calls made so far, such as Initialize's.
 func (f *fakeGitHub) reset() {

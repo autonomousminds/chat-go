@@ -260,7 +260,7 @@ func TestPlansAreDrawnAsPlanBlocks(t *testing.T) {
 
 	// A plan posted in a channel starts its own thread.
 	sent, err := b.adapter.PostPlan(t.Context(), "slack:C1", chat.NewPlan(chat.PlanText("Top")).Model())
-	if err != nil || sent.ThreadID != "slack:C1:1700000000.000500" {
+	if err != nil || sent.ThreadID != "slack:C1:1700000000.000501" {
 		t.Errorf("channel plan: %+v, %v", sent, err)
 	}
 }
@@ -295,6 +295,7 @@ func TestSplitMarkdownFencesAndTables(t *testing.T) {
 		{"tilde fence", "~~~go\n" + strings.Repeat("x\n", 100) + "~~~", "~~~go\n", "\n~~~"},
 		{"code span on a line", "```x```\n" + strings.Repeat("word\n", 40), "word", "word"},
 		{"table", "| a | b |\n|---|---|\n" + strings.Repeat(row, 20), "| a | b |\n|---|---|\n| 1", "| 2 |"},
+		{"table whose header ends a piece", strings.Repeat("x", 85) + "\n| a | b |\n|---|---|\n| 1 | 2 |", "| a | b |\n|---|---|\n| 1", "xxx"},
 		{"opening line longer than a piece", "```" + strings.Repeat("i", 150) + "\n" + strings.Repeat("x\n", 60) + "```", "", ""},
 	}
 	for _, tt := range tests {

@@ -98,7 +98,8 @@ func verificationToken(envelope map[string]json.RawMessage) (string, bool) {
 		return "", false
 	}
 	var token string
-	return token, json.Unmarshal(raw, &token) == nil
+	err := json.Unmarshal(raw, &token)
+	return token, err == nil && token != ""
 }
 
 // validSignature checks sig, "sha256=" and the hex HMAC-SHA256 of body

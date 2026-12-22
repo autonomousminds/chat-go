@@ -17,7 +17,9 @@ import (
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/internal/meta/metatest"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
@@ -200,6 +202,59 @@ func TestCardsBecomeTemplates(t *testing.T) {
 				t.Errorf("message\n%s\nwant\n%s", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestMarkdownIsSentWithoutEscapes(t *testing.T) {
+	b := newTestBot(t, Config{})
+	if _, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.Markdown("5 * 3 [draft]  \nsee https://x.dev/a and [docs](https://x.dev)")); err != nil {
+		t.Fatal(err)
+	}
+	got := b.api.callsTo("/v25.0/me/messages")[0].Body["message"].(map[string]any)["text"]
+	if want := "5 * 3 [draft]\nsee https://x.dev/a and [docs](https://x.dev)"; got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
+}
+
+func TestCardsWithoutBodyTextKeepTheirButtons(t *testing.T) {
+	approve := card.Actions{card.Button{ID: "approve", Label: "Approve"}}
+	for want, c := range map[string]*card.Card{
+		"Choose an option": {Children: []card.Child{approve}},
+		"Ready?":           {Subtitle: "Ready?", Children: []card.Child{approve}},
+		"Ready?\nBody":     {Subtitle: "Ready?", Children: []card.Child{card.Text{Content: "Body"}, approve}},
+	} {
+		b := newTestBot(t, Config{})
+		if _, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.CardMessage(c)); err != nil {
+			t.Fatal(err)
+		}
+		sends := b.api.callsTo("/v25.0/me/messages")
+		if tmpl, ok := CardToTemplate(c); !ok || tmpl.Text != want || len(tmpl.Buttons) != 1 || len(sends) != 1 {
+			t.Errorf("template %+v in %d messages, want one with the text %q", tmpl, len(sends), want)
+		}
+	}
+}
+
+func TestOnlyWebLinksBecomeButtons(t *testing.T) {
+	mail := card.LinkButton{Label: "Mail us", URL: "mailto:a@x.dev"}
+	approve := card.Button{ID: "approve", Label: "Approve"}
+	for _, c := range []*card.Card{
+		{Title: "T", Children: []card.Child{card.Actions{approve, mail}}},
+		{Title: "T", Children: []card.Child{card.Actions{mail}}},
+	} {
+		b := newTestBot(t, Config{})
+		if _, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.CardMessage(c)); err != nil {
+			t.Fatal(err)
+		}
+		text, _ := b.api.callsTo("/v25.0/me/messages")[0].Body["message"].(map[string]any)["text"].(string)
+		if !strings.Contains(text, "Mail us: mailto:a@x.dev") {
+			t.Errorf("text %q does not have the address", text)
+		}
+	}
+}
+
+func TestStickersAreImages(t *testing.T) {
+	if got := attachmentType("sticker"); got != chat.AttachmentImage {
+		t.Errorf("a sticker is %q", got)
 	}
 }
 
@@ -534,6 +589,11 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 			}
 			if call.Body["sender_action"] != nil {
 				_, _ = io.WriteString(w, `{"recipient_id":"USER1"}`)
+				return
+			}
+			if msg := metatest.MessageProblem(call.Body["message"], func(text string) bool { return utf16.Len(text) <= 2000 }); msg != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, mustJSON(map[string]any{"error": map[string]any{"message": "(#100) " + msg, "code": 100}}))
 				return
 			}
 			_, _ = io.WriteString(w, `{"recipient_id":"USER1","message_id":"mid.sent"}`)

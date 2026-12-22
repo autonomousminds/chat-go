@@ -114,7 +114,7 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 		return nil, err
 	}
 	u := resp.User
-	return &chat.UserInfo{UserID: u.ID, UserName: u.DisplayName, FullName: u.Name, Email: u.Email, AvatarURL: u.AvatarURL}, nil
+	return &chat.UserInfo{UserID: u.ID, UserName: u.DisplayName, FullName: u.Name, Email: u.Email, AvatarURL: u.AvatarURL, IsBot: u.App}, nil
 }
 
 // fetchSession fetches an agent session's messages.

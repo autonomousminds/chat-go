@@ -587,9 +587,15 @@ func (s *mdSplitter) add(line string) {
 	next := s.fences
 	next.feed(strings.TrimRight(line, "\r\n"))
 	if s.n > 0 && !s.fits(line, next.open) {
-		header := ""
+		header, cur := "", s.cur.String()
 		if s.fences.open == nil && tableRowPattern.MatchString(strings.TrimSpace(line)) {
-			header = tableContinuation(s.cur.String())
+			header = tableContinuation(cur)
+			if start := headerBefore(cur+line, len(cur)); start > 0 && start < len(cur) && utf16.Len(cur[start:]) <= s.limit/repeatedPart {
+				// The header row moves on with its separator.
+				header = cur[start:]
+				s.cur.Reset()
+				s.cur.WriteString(cur[:start])
+			}
 		}
 		s.cut()
 		if utf16.Len(header) <= s.limit/repeatedPart {
