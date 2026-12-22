@@ -158,6 +158,17 @@ Slack differs from the TypeScript adapter in these ways:
 - An installation store that fails is a 500 to Slack, also for interactions
   and slash commands.
 - `MemberJoinedChannelEvent.ChannelID` is a channel ID, `slack:C1`.
+- A message typed in Slack is read from its rich text blocks, so punctuation
+  that looks like Markdown, such as `__init__` or `2.`, stays in its text.
+- Addresses that Slack links inside code are read as the text Slack shows, and
+  a date token as its fallback.
+- `@names` in any fenced code block stay as they are, and names may have
+  accents.
+- A code block in a list or a quote is closed and opened again when a reply is
+  cut inside it. Where it is indented by four columns or more, the next message
+  opens it in a list item.
+- Attachments by URL, and files in edits and in ephemeral messages, are
+  `ErrNotSupported` instead of being left out.
 
 WhatsApp differs from the TypeScript adapter in these ways:
 

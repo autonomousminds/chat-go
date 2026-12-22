@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/markdown"
 )
 
 // Slack rejects a call in another form than the one the stream started with.
@@ -550,6 +552,54 @@ func TestStreamKeepsCodeInListsLiteral(t *testing.T) {
 	}
 }
 
+// However a reply is cut into messages, its code stays code and its prose
+// stays prose.
+func TestCutsKeepCodeApartFromProse(t *testing.T) {
+	blocks := map[string][3]string{ // the first line, what precedes code, the last line
+		"plain":         {"```go", "", "```"},
+		"longer fence":  {"````md\n```go", "", "```\n````"},
+		"tildes":        {"~~~", "", "~~~"},
+		"on an item":    {"1. ```bash", "   ", "   ```"},
+		"under an item": {"- step\n\n  ```bash", "  ", "  ```"},
+		"nested item":   {"- a\n  - step\n\n    ```bash", "    ", "    ```"},
+		"deeper item":   {"10. a\n    - b\n      - step\n\n        ```bash", "        ", "        ```"},
+		"quote":         {"> ```bash", "> ", "> ```"},
+		"item in quote": {"> 10. step\n>\n>     ```bash", ">     ", ">     ```"},
+	}
+	for name, block := range blocks {
+		t.Run(name, func(t *testing.T) {
+			var md strings.Builder
+			n := 0
+			lines := func(prefix, end string) {
+				for range 150 {
+					fmt.Fprintf(&md, "%sw%d; w%d; w%d; and more%s", prefix, n, n+1, n+2, end)
+					n += 3
+				}
+			}
+			for range 3 {
+				lines("", "\n\n")
+				md.WriteString(block[0] + "\n")
+				lines(block[1], "\n")
+				md.WriteString(block[2] + "\n\n")
+			}
+			want := codeWords(md.String())
+
+			b := newTestBot(t, Config{})
+			if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(md.String()), chat.StreamOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			for how, messages := range map[string][]string{"split": splitMarkdown(md.String(), 3000), "streamed": b.api.streamedSegments()} {
+				if len(messages) < 2 {
+					t.Fatalf("%s: %d messages, want several", how, len(messages))
+				}
+				if got := codeWords(messages...); !maps.Equal(got, want) {
+					t.Errorf("%s: code and prose are mixed up", how)
+				}
+			}
+		})
+	}
+}
+
 // A cancelled context must not cost the reader the end of a short reply, which
 // Slack has not seen before the stream ends.
 func TestShortReplySurvivesCancellationAtItsEnd(t *testing.T) {
@@ -640,3 +690,31 @@ func TestStreamIsAddressedToTheSendersWorkspace(t *testing.T) {
 		}
 	}
 }
+
+// codeWords returns the numbered words in Markdown messages, and for each
+// whether it is code.
+func codeWords(messages ...string) map[string]bool {
+	found := map[string]bool{}
+	var walk func(n markdown.Node)
+	walk = func(n markdown.Node) {
+		text, isCode := "", false
+		switch n := n.(type) {
+		case *markdown.Text:
+			text = n.Value
+		case *markdown.Code:
+			text, isCode = n.Value, true
+		}
+		for _, w := range numberedWord.FindAllString(text, -1) {
+			found[w] = isCode
+		}
+		for _, child := range markdown.Children(n) {
+			walk(child)
+		}
+	}
+	for _, m := range messages {
+		walk(markdown.Parse(m))
+	}
+	return found
+}
+
+var numberedWord = regexp.MustCompile(`w\d+;`)

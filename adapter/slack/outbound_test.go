@@ -318,6 +318,39 @@ func TestSplitMarkdownFencesAndTables(t *testing.T) {
 	}
 }
 
+func TestNamesInCodeAreNoMentions(t *testing.T) {
+	for _, md := range []string{
+		"````md\n```java\n@Override\n```\n````\nThanks @bob",
+		"~~~\n@Override\n~~~\nThanks @bob",
+		"Thanks @bob\n\n```java\n@Override",
+	} {
+		b := newTestBot(t, Config{})
+		if _, err := b.adapter.PostMessage(t.Context(), "slack:C1:", chat.Markdown(md)); err != nil {
+			t.Fatal(err)
+		}
+		got := b.api.callsTo("chat.postMessage")[0].Args.Get("markdown_text")
+		if want := strings.Replace(md, "@bob", "<@bob>", 1); got != want {
+			t.Errorf("posted %q, want %q", got, want)
+		}
+	}
+}
+
+func TestFilesThatCannotBeSentAreErrors(t *testing.T) {
+	b := newTestBot(t, Config{})
+	files := chat.PostableMessage{Text: "see", Files: []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}}
+	byURL := chat.PostableMessage{Text: "see", Attachments: []chat.Attachment{{URL: "https://x.com/a.png"}}}
+	const thread = "slack:C1:1700000000.000100"
+	_, post := b.adapter.PostMessage(t.Context(), thread, byURL)
+	_, edit := b.adapter.EditMessage(t.Context(), thread, "1700000000.000200", files)
+	_, ephemeral := b.adapter.PostEphemeral(t.Context(), thread, "U1", files)
+	_, scheduled := b.adapter.ScheduleMessage(t.Context(), thread, byURL, time.Now().Add(time.Hour))
+	for name, err := range map[string]error{"post": post, "edit": edit, "ephemeral": ephemeral, "scheduled": scheduled} {
+		if !errors.Is(err, chat.ErrNotSupported) {
+			t.Errorf("%s: err = %v, want ErrNotSupported", name, err)
+		}
+	}
+}
+
 func TestScheduleMessage(t *testing.T) {
 	b := newTestBot(t, Config{})
 	now := time.Unix(1_700_000_000, 0)

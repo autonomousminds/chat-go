@@ -88,9 +88,13 @@ func (r *blockRenderer) child(child card.Child) ([]Block, error) {
 	case card.Fields:
 		return r.fields(c), nil
 	case card.Link:
-		budget := sectionTextMax - textLen(c.URL) - 3
-		label := truncateMrkdwn(r.convertEmoji(c.Label), budget)
-		return []Block{section("<" + c.URL + "|" + label + ">")}, nil
+		link := mrkdwnLink(c.URL, r.convertEmoji(c.Label))
+		if textLen(link) > sectionTextMax {
+			budget := sectionTextMax - textLen(mrkdwnLink(c.URL, "")) - len("|")
+			address, label, _ := strings.Cut(strings.TrimSuffix(link, ">"), "|")
+			link = address + "|" + truncateMrkdwn(label, budget) + ">"
+		}
+		return []Block{section(link)}, nil
 	case card.Table:
 		return []Block{r.table(c)}, nil
 	case card.Chart:
@@ -117,7 +121,7 @@ func (r *blockRenderer) text(t card.Text) []Block {
 		// Slack has no muted text; a context block is the closest.
 		return []Block{{"type": "context", "elements": []any{mrkdwnText(truncateMrkdwn(markdownBoldToMrkdwn(text), textObjectMax))}}}
 	case card.Bold:
-		return []Block{section("*" + truncateMrkdwn(stripMarkdownBold(text), sectionTextMax-2) + "*")}
+		return []Block{section(boldMrkdwn(stripMarkdownBold(text), sectionTextMax))}
 	}
 	return []Block{section(truncateMrkdwn(markdownBoldToMrkdwn(text), sectionTextMax))}
 }
@@ -273,16 +277,15 @@ func tooManyOptions(kind, id string, n, limit int) error {
 // fields renders fields as sections, as many as Slack's limit on fields
 // needs.
 func (r *blockRenderer) fields(f card.Fields) []Block {
-	// Leave room for the * pair around the label and the line break.
-	const budget = fieldTextMax - 3
+	const budget = fieldTextMax - len("\n")
 	fields := make([]any, len(f))
 	for i, field := range f {
 		rawLabel := stripMarkdownBold(r.convertEmoji(field.Label))
 		rawValue := markdownBoldToMrkdwn(r.convertEmoji(field.Value))
 		reserve := min(textLen(rawValue), budget/2)
-		label := truncateMrkdwn(rawLabel, budget-reserve)
+		label := boldMrkdwn(rawLabel, budget-reserve)
 		value := truncateMrkdwn(rawValue, budget-textLen(label))
-		fields[i] = mrkdwnText("*" + label + "*\n" + value)
+		fields[i] = mrkdwnText(label + "\n" + value)
 	}
 	var blocks []Block
 	for part := range slices.Chunk(fields, sectionFieldsMax) {
@@ -446,7 +449,11 @@ func mrkdwnText(text string) map[string]any {
 // the section stays within Slack's limit with its closing fence intact.
 func asciiBlock(content string) Block {
 	const fences = len("```\n\n```")
-	return section("```\n" + truncate(content, sectionTextMax-fences) + "\n```")
+	content = Escape(content)
+	if textLen(content) > sectionTextMax-fences {
+		content = keepMrkdwnPrefix(content, sectionTextMax-fences) + ellipsis
+	}
+	return section("```\n" + content + "\n```")
 }
 
 // setStaticOptions sets a menu's options, with a search box on lists
@@ -529,6 +536,23 @@ var markdownBoldPattern = regexp.MustCompile(`\*\*(.+?)\*\*`)
 // markdownBoldToMrkdwn turns Markdown **bold** into mrkdwn *bold*.
 func markdownBoldToMrkdwn(s string) string {
 	return markdownBoldPattern.ReplaceAllString(s, "*$1*")
+}
+
+// boldMrkdwn returns text in bold, cut to at most maxLen characters. mrkdwn
+// has no bold that starts or ends with a blank or reaches over a line break,
+// so each line is bold by itself, inside of its blanks.
+func boldMrkdwn(text string, maxLen int) string {
+	bolder := func(text string) string {
+		lines := strings.Split(text, "\n")
+		for i, line := range lines {
+			if bare := strings.TrimSpace(line); bare != "" {
+				lines[i] = strings.Replace(line, bare, "*"+bare+"*", 1)
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
+	markers := textLen(bolder(text)) - textLen(text)
+	return bolder(truncateMrkdwn(text, maxLen-markers))
 }
 
 // stripMarkdownBold removes the ** of Markdown bold, for text that is bold

@@ -21,6 +21,9 @@ func TestReplaceBare(t *testing.T) {
 		{"see <at>bob</at>", "see <at>bob</at>"},
 		{"unclosed <tag @bob", "unclosed <tag <@bob>"},
 		{"café @bob", "café <@bob>"},
+		{"hi @José, @Иван and @anna_ß", "hi <@José>, <@Иван> and <@anna_ß>"},
+		{"mail josé@example.com", "mail josé@example.com"},
+		{"你好@bob请看", "你好<@bob>请看"},
 	}
 	for _, tt := range tests {
 		got := ReplaceBare(tt.in, func(_, name string) string { return "<@" + name + ">" })

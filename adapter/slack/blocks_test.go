@@ -263,6 +263,31 @@ func TestBoldInsideBoldIsNotMarkedTwice(t *testing.T) {
 	}
 }
 
+func TestCardTextStaysInItsMarkup(t *testing.T) {
+	tests := []struct {
+		child card.Child
+		want  string
+	}{
+		{card.Text{Content: "one\n\n two ", Style: card.Bold}, "*one*\n\n *two* "},
+		{card.Link{Label: "Q1 > Q2 <new>", URL: "https://x.com/a|b"}, "<https://x.com/a%7Cb|Q1 &gt; Q2 &lt;new&gt;>"},
+		{card.Link{URL: "https://x.com"}, "<https://x.com>"},
+		{card.Table{Headers: []string{"<b> &lt;"}, Rows: make([][]string, 101)}, "&lt;b&gt; &amp;lt;"},
+	}
+	for _, tt := range tests {
+		blocks, err := CardToBlocks(&card.Card{Children: []card.Child{tt.child}}, emoji())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := blocks[0]["text"].(map[string]any)["text"].(string); got != tt.want && !strings.HasPrefix(got, "```\n"+tt.want) {
+			t.Errorf("%T = %q, want %q", tt.child, got, tt.want)
+		}
+	}
+	fields := card.Card{Children: []card.Child{card.Fields{{Label: "", Value: "v"}, {Label: "Total ", Value: "3"}}}}
+	if got, want := blocksJSON(t, &fields), `[{"fields":[{"text":"\nv","type":"mrkdwn"},{"text":"*Total* \n3","type":"mrkdwn"}],"type":"section"}]`; got != want {
+		t.Errorf("fields = %s, want %s", got, want)
+	}
+}
+
 func TestOptions(t *testing.T) {
 	long := card.Option{Label: strings.Repeat("é", 80), Value: "v", Description: strings.Repeat("d", 80)}
 	for _, action := range []card.Action{

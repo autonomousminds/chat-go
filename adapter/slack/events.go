@@ -114,7 +114,7 @@ func (ev *event) isEdit() bool {
 		return !ev.Hidden
 	}
 	return after.Text != before.Text || after.editedTS() != before.editedTS() ||
-		!reflect.DeepEqual(authorParts(after), authorParts(before))
+		!reflect.DeepEqual(authorParts(after, bodyParts(after)), authorParts(before, bodyParts(before)))
 }
 
 func (ev *event) editedTS() string {

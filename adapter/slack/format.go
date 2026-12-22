@@ -67,11 +67,14 @@ func nodeToMrkdwn(n markdown.Node) string {
 	case *markdown.Delete:
 		return "~" + markdown.RenderChildren(n, nodeToMrkdwn) + "~"
 	case *markdown.InlineCode:
-		return "`" + n.Value + "`"
+		return "`" + Escape(n.Value) + "`"
 	case *markdown.Code:
-		return "```" + n.Lang + "\n" + n.Value + "\n```"
+		// mrkdwn has no language tag: it would show as the first line.
+		return codeFence + "\n" + Escape(n.Value) + "\n" + codeFence
 	case *markdown.Link:
-		return "<" + n.URL + "|" + markdown.RenderChildren(n, nodeToMrkdwn) + ">"
+		return mrkdwnLink(n.URL, markdown.RenderChildren(n, linkLabel))
+	case *markdown.Image:
+		return mrkdwnLink(n.URL, n.Alt)
 	case *markdown.Blockquote:
 		return markdown.RenderBlockquote(n, nodeToMrkdwn, ">")
 	case *markdown.List:
@@ -81,15 +84,39 @@ func nodeToMrkdwn(n markdown.Node) string {
 	case *markdown.ThematicBreak:
 		return "---"
 	case *markdown.Table:
-		return "```\n" + markdown.TableASCII(n) + "\n```"
+		return codeFence + "\n" + Escape(markdown.TableASCII(n)) + "\n" + codeFence
 	}
 	return markdown.RenderChildren(n, nodeToMrkdwn)
+}
+
+// linkLabel is nodeToMrkdwn for the label of a link, which holds no mentions.
+func linkLabel(n markdown.Node) string {
+	if t, ok := n.(*markdown.Text); ok {
+		return t.Value
+	}
+	return nodeToMrkdwn(n)
+}
+
+// mrkdwnLink returns the token for a link. A < or > in the label, or a | in
+// the address, would end it early.
+func mrkdwnLink(url, label string) string {
+	url = strings.NewReplacer("<", "%3C", ">", "%3E", "|", "%7C").Replace(url)
+	if strings.TrimSpace(label) == "" {
+		return "<" + url + ">"
+	}
+	return "<" + url + "|" + strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(label) + ">"
 }
 
 // finalize prepares text for Slack: bare @name mentions become <@name> and
 // emoji placeholders become :shortcodes:.
 func finalize(text string, emoji *chat.EmojiResolver) string {
 	return emojiToSlack(linkBareMentions(text), emoji)
+}
+
+// finalizeMarkdown is finalize for Markdown, in which it leaves code blocks
+// alone.
+func finalizeMarkdown(md string, emoji *chat.EmojiResolver) string {
+	return mapProse(md, func(s string) string { return finalize(s, emoji) })
 }
 
 func linkBareMentions(text string) string {
@@ -120,6 +147,7 @@ var (
 	specialMentionPattern = regexp.MustCompile(`^<!(here|channel|everyone)(?:\|[^<>]*)?>$`)
 	labeledGroupPattern   = regexp.MustCompile(`^<!subteam\^([A-Z0-9_]+)\|@?([^<>]+)>$`)
 	groupPattern          = regexp.MustCompile(`^<!subteam\^([A-Z0-9_]+)>$`)
+	datePattern           = regexp.MustCompile(`^<!date\^[^|<>]*\|([^<>]+)>$`)
 
 	blockMarkerPattern   = regexp.MustCompile("^(?:&gt;|&lt;|#{1,6}(?:[ \t\n]|$)|[-+*](?:[ \t\n]|$)|`{3,}|~{3,})")
 	orderedMarkerPattern = regexp.MustCompile(`^(\d{1,9})([.)])([ \t\n]|$)`)
@@ -171,7 +199,7 @@ func escapeChars(s, chars string) string {
 }
 
 func convertText(s string) string {
-	return convertTokens(convertSpecialMentions(applyEmphasis(s)))
+	return convertTokens(unlinkCode(convertSpecialMentions(applyEmphasis(s))))
 }
 
 // applyEmphasis doubles the markers of Slack *bold* and ~strike~ so that
@@ -214,7 +242,8 @@ func applyEmphasis(text string) string {
 }
 
 // convertSpecialMentions rewrites <!here>, <!channel>, <!everyone> and user
-// group tokens as @names, outside code.
+// group tokens as @names, and date tokens as their fallback text, outside
+// code.
 func convertSpecialMentions(s string) string {
 	var b strings.Builder
 	start := 0
@@ -243,6 +272,7 @@ func convertSpecialMentions(s string) string {
 		token = specialMentionPattern.ReplaceAllString(token, "@$1")
 		token = labeledGroupPattern.ReplaceAllString(token, "@$2")
 		token = groupPattern.ReplaceAllString(token, "@$1")
+		token = datePattern.ReplaceAllString(token, "$1")
 		b.WriteString(s[start:i])
 		b.WriteString(token)
 		start, i = end, end
@@ -250,6 +280,48 @@ func convertSpecialMentions(s string) string {
 	b.WriteString(s[start:])
 	return b.String()
 }
+
+// unlinkCode applies unlink to the inline code in s.
+func unlinkCode(s string) string {
+	var b strings.Builder
+	start := 0
+	for i := 0; i < len(s); {
+		end := -1
+		switch {
+		case strings.HasPrefix(s[i:], codeFence):
+			i += len(codeFence)
+			continue
+		case s[i] == '<':
+			end = angleTokenEnd(s, i)
+		case s[i] == '`':
+			if end = inlineCodeEnd(s, i); end >= 0 {
+				b.WriteString(s[start:i])
+				b.WriteString(unlink(s[i:end]))
+				start = end
+			}
+		}
+		i = max(i+1, end)
+	}
+	b.WriteString(s[start:])
+	return b.String()
+}
+
+// unlink replaces the links in code with the text Slack shows for them. Slack
+// links addresses in code too, but code has no links in Markdown.
+func unlink(code string) string {
+	return codeLinkPattern.ReplaceAllStringFunc(code, func(token string) string {
+		m := codeLinkPattern.FindStringSubmatch(token)
+		if m[3] != "" {
+			return m[3]
+		}
+		if strings.HasPrefix(m[1], "http") {
+			return m[1] + m[2]
+		}
+		return m[2]
+	})
+}
+
+var codeLinkPattern = regexp.MustCompile(`<(https?://|mailto:|tel:)([^|<>]+)(?:\|([^<>]+))?>`)
 
 // convertWithCodeFences converts mrkdwn that contains ``` fences. Slack
 // treats text right after an opening fence as code, where CommonMark reads it
@@ -308,7 +380,7 @@ func convertWithCodeFences(s string) string {
 		if !strings.HasPrefix(content, "\n") {
 			b.WriteByte('\n')
 		}
-		b.WriteString(convertTokens(content))
+		b.WriteString(convertTokens(unlink(content)))
 		if !strings.HasSuffix(content, "\n") {
 			b.WriteByte('\n')
 		}
@@ -470,6 +542,9 @@ func controlTokenText(token string) (controlToken, bool) {
 	}
 	if hasLabel && label == "" {
 		return controlToken{}, false
+	}
+	if strings.HasPrefix(target, "!date^") && !strings.Contains(label, "|") {
+		return controlToken{text: label}, true
 	}
 	if m := groupTokenPattern.FindStringSubmatch(token); m != nil {
 		if m[2] != "" {

@@ -5,7 +5,8 @@
 // mentions inside code. ReplaceBare scans the text once and skips inline code
 // and fenced code, URLs with an http(s) scheme, schemeless hosts followed by a
 // path (example.com/@x), and existing angle-bracket tokens (<@U1>, <at>…</at>).
-// Only an @ at a word boundary followed by a word character is a mention.
+// Only an @ at a word boundary followed by a word character is a mention,
+// which may have accents.
 package mention
 
 import (
@@ -71,10 +72,10 @@ func replaceRange(b *strings.Builder, text string, start, end int, replace func(
 			i = e
 			continue
 		}
-		if text[i] == '@' && (i == 0 || text[i-1] != '<' && !isWord(text[i-1])) && i+1 < end && isWord(text[i+1]) {
-			j := i + 2
-			for j < end && isWord(text[j]) {
-				j++
+		if text[i] == '@' && (i == 0 || text[i-1] != '<' && !endsInWord(text[:i])) && wordLen(text[i+1:end]) > 0 {
+			j := i + 1
+			for n := wordLen(text[j:end]); n > 0; n = wordLen(text[j:end]) {
+				j += n
 			}
 			b.WriteString(replace(text[i:j], text[i+1:j]))
 			i = j
@@ -174,7 +175,29 @@ func isBoundary(text string, i int) bool {
 	return unicode.IsSpace(r)
 }
 
+// wordLen returns the length of the word character that s starts with, or 0.
+func wordLen(s string) int {
+	if r, n := utf8.DecodeRuneInString(s); n > 0 && isWord(r) {
+		return n
+	}
+	return 0
+}
+
+func endsInWord(s string) bool {
+	r, _ := utf8.DecodeLastRuneInString(s)
+	return isWord(r)
+}
+
+// isWord reports whether r can be part of a name. Of the letters outside
+// ASCII, those of scripts that put spaces between words can: in others the
+// text around a mention may touch it.
+func isWord(r rune) bool {
+	if r < utf8.RuneSelf {
+		return r == '_' || isAlnum(byte(r))
+	}
+	return unicode.In(r, unicode.Latin, unicode.Greek, unicode.Cyrillic, unicode.Mn)
+}
+
 func isLetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 func isAlnum(c byte) bool  { return isLetter(c) || c >= '0' && c <= '9' }
-func isWord(c byte) bool   { return isAlnum(c) || c == '_' }
 func isHost(c byte) bool   { return isAlnum(c) || c == '.' || c == '-' }
