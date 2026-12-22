@@ -56,9 +56,25 @@ func hasCode(err error, code int) bool {
 	return errors.As(err, &e) && e.Code == code
 }
 
+// hasStatus reports whether err is an APIError with HTTP status status.
+func hasStatus(err error, status int) bool {
+	var e *APIError
+	return errors.As(err, &e) && e.StatusCode == status
+}
+
 // call makes a JSON API call as the bot and decodes the response into out,
 // when out is not nil. op names the call in errors.
 func (a *Adapter) call(ctx context.Context, op, method, path string, body, out any) error {
+	return a.callJSON(ctx, op, method, path, true, body, out)
+}
+
+// callInteraction makes a call on an interaction's webhook, which the
+// interaction token authorises instead of the bot token.
+func (a *Adapter) callInteraction(ctx context.Context, op, method, path string, body, out any) error {
+	return a.callJSON(ctx, op, method, path, false, body, out)
+}
+
+func (a *Adapter) callJSON(ctx context.Context, op, method, path string, asBot bool, body, out any) error {
 	var reader io.Reader
 	contentType := ""
 	if body != nil {
@@ -68,17 +84,7 @@ func (a *Adapter) call(ctx context.Context, op, method, path string, body, out a
 		}
 		reader, contentType = bytes.NewReader(b), "application/json"
 	}
-	return a.do(ctx, op, method, path, true, reader, contentType, out)
-}
-
-// callInteraction makes a call on an interaction's webhook, which the
-// interaction token authorises instead of the bot token.
-func (a *Adapter) callInteraction(ctx context.Context, op, method, path string, body, out any) error {
-	b, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("discord: %s: %w", op, err)
-	}
-	return a.do(ctx, op, method, path, false, bytes.NewReader(b), "application/json", out)
+	return a.do(ctx, op, method, path, asBot, reader, contentType, out)
 }
 
 // upload is a file sent with a message.

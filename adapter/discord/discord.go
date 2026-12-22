@@ -119,6 +119,8 @@ type Adapter struct {
 	host chat.Host
 
 	now func() time.Time
+	// handshakeTimeout bounds the opening of a Gateway connection.
+	handshakeTimeout time.Duration
 }
 
 var (
@@ -144,11 +146,12 @@ func New(cfg Config) *Adapter {
 		emoji = chat.NewEmojiResolver(nil)
 	}
 	a := &Adapter{
-		cfg:   cfg,
-		api:   strings.TrimRight(firstNonEmpty(cfg.APIURL, "https://discord.com/api/v10"), "/"),
-		http:  httpClient,
-		emoji: emoji,
-		now:   time.Now,
+		cfg:              cfg,
+		api:              strings.TrimRight(firstNonEmpty(cfg.APIURL, "https://discord.com/api/v10"), "/"),
+		http:             httpClient,
+		emoji:            emoji,
+		now:              time.Now,
+		handshakeTimeout: 30 * time.Second,
 	}
 	a.channels.now = func() time.Time { return a.now() }
 	return a
@@ -293,6 +296,8 @@ type channelCache struct {
 
 	mu      sync.Mutex
 	entries map[string]channelEntry
+	// sweepAt is the size at which to drop expired entries.
+	sweepAt int
 }
 
 type channelEntry struct {
@@ -300,7 +305,11 @@ type channelEntry struct {
 	expires time.Time
 }
 
-const channelCacheTTL = 5 * time.Minute
+const (
+	channelCacheTTL = 5 * time.Minute
+	// minChannelSweep is the smallest cache worth sweeping.
+	minChannelSweep = 10000
+)
 
 // remember records a channel's parent thread, "" for a channel that is
 // not a thread.
@@ -310,8 +319,10 @@ func (c *channelCache) remember(channel, parent string) {
 	if c.entries == nil {
 		c.entries = map[string]channelEntry{}
 	}
-	if len(c.entries) > 10000 {
+	if len(c.entries) >= max(c.sweepAt, minChannelSweep) {
 		c.sweep()
+		// Entries that are still fresh would be swept in vain each time.
+		c.sweepAt = 2 * len(c.entries)
 	}
 	c.entries[channel] = channelEntry{parent: parent, expires: c.now().Add(channelCacheTTL)}
 }

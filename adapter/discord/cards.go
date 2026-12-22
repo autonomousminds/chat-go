@@ -21,6 +21,13 @@ type MessagePayload struct {
 	Flags      int         `json:"flags,omitempty"`
 }
 
+// clone copies the payload, so that adding components leaves the original
+// as it was.
+func (p MessagePayload) clone() *MessagePayload {
+	p.Components = slices.Clone(p.Components)
+	return &p
+}
+
 // Embed is a rich embed: a card in the ContentEmbeds format.
 type Embed struct {
 	Title       string       `json:"title,omitempty"`
@@ -159,7 +166,10 @@ func EncodeCustomID(actionID, value string) (string, error) {
 	if value != "" {
 		id += customIDDelimiter + value
 	}
-	if id == "" || len(id) > maxCustomIDLength {
+	if id == "" {
+		return "", errors.New("discord: a button or select needs an ID")
+	}
+	if utf16.Len(id) > maxCustomIDLength {
 		return "", fmt.Errorf("%w: %q", ErrCustomIDTooLong, id)
 	}
 	return id, nil
@@ -407,9 +417,9 @@ func (r *cardRenderer) button(action card.Action) (Component, bool) {
 		case card.Danger:
 			style = buttonDanger
 		}
-		return Component{Type: ComponentButton, Style: style, Label: b.Label, CustomID: r.customID(b.ID, b.Value), Disabled: b.Disabled}, true
+		return Component{Type: ComponentButton, Style: style, Label: r.text(b.Label), CustomID: r.customID(b.ID, b.Value), Disabled: b.Disabled}, true
 	case card.LinkButton:
-		return Component{Type: ComponentButton, Style: buttonLink, Label: b.Label, URL: b.URL}, true
+		return Component{Type: ComponentButton, Style: buttonLink, Label: r.text(b.Label), URL: b.URL}, true
 	}
 	return Component{}, false
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,7 +27,11 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 		return nil, err
 	}
 	if c := commandReplyFor(ctx, threadID); c != nil {
-		return a.answerCommand(ctx, c, threadID, payload, files)
+		sent, err := a.answerCommand(ctx, c, threadID, payload, files)
+		if !expired(err) || c.ephemeral() {
+			return sent, err
+		}
+		// Too late to answer the command: post to its conversation.
 	}
 	target, err := a.target(ctx, t)
 	if err != nil {
@@ -46,8 +51,8 @@ func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m ch
 	if err != nil {
 		return nil, err
 	}
-	if c := commandReplyFor(ctx, channelID); c != nil {
-		return a.answerCommand(ctx, c, channelID, payload, files)
+	if commandReplyFor(ctx, channelID) != nil {
+		return a.PostMessage(ctx, channelID, m)
 	}
 	return a.create(ctx, t.Channel, channelID, payload, files)
 }
@@ -65,19 +70,18 @@ func (a *Adapter) create(ctx context.Context, channel, threadID string, payload 
 	if err != nil {
 		return nil, err
 	}
-	if err := a.rememberFormat(ctx, sent.ID, payload); err != nil {
-		return nil, err
-	}
+	a.rememberFormat(ctx, sent.ID, payload)
 	return &chat.SentMessage{ID: sent.ID, ThreadID: threadID, Raw: &sent}, nil
 }
 
 // answerCommand answers a slash command through its interaction: the first
 // answer fills in the deferred "thinking" response, later ones follow it.
 func (a *Adapter) answerCommand(ctx context.Context, c *commandReply, threadID string, payload *MessagePayload, files []upload) (*chat.SentMessage, error) {
-	path := "/webhooks/" + a.cfg.ApplicationID + "/" + url.PathEscape(c.token)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	path := a.webhookPath(c)
 	method, op := http.MethodPost, "POST /webhooks/{app}/{token}"
-	first := c.claim()
-	if first {
+	if len(c.sent) == 0 {
 		path += "/messages/@original"
 		method, op = http.MethodPatch, "PATCH /webhooks/{app}/{token}/messages/@original"
 	} else {
@@ -95,10 +99,14 @@ func (a *Adapter) answerCommand(ctx context.Context, c *commandReply, threadID s
 	if err != nil {
 		return nil, err
 	}
-	if err := a.rememberFormat(ctx, sent.ID, &body); err != nil {
-		return nil, err
-	}
+	c.sent = append(c.sent, sent.ID)
+	a.rememberFormat(ctx, sent.ID, &body)
 	return &chat.SentMessage{ID: sent.ID, ThreadID: threadID, Raw: &sent}, nil
+}
+
+// webhookPath is the API path of a command's interaction webhook.
+func (a *Adapter) webhookPath(c *commandReply) string {
+	return "/webhooks/" + a.cfg.ApplicationID + "/" + url.PathEscape(c.token)
 }
 
 // EditMessage implements chat.Adapter. Text replaces a card and a card
@@ -145,32 +153,29 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 		}
 	}
 	var edited Message
-	err = a.withMessageChannel(ctx, threadID, messageID, func(channel string) error {
-		return a.call(ctx, "PATCH /channels/{id}/messages/{id}", http.MethodPatch, "/channels/"+channel+"/messages/"+messageID, body, &edited)
-	})
-	if err != nil {
+	if err := a.changeMessage(ctx, threadID, messageID, http.MethodPatch, body, &edited); err != nil {
 		return nil, err
 	}
-	if err := a.rememberFormat(ctx, messageID, payload); err != nil {
-		return nil, err
-	}
+	a.rememberFormat(ctx, messageID, payload)
 	return &chat.SentMessage{ID: edited.ID, ThreadID: threadID, Raw: &edited}, nil
 }
 
 // rememberFormat records that the message id was sent as a Components v2
-// message, when payload is one, so a later text edit keeps that format.
-func (a *Adapter) rememberFormat(ctx context.Context, id string, payload *MessagePayload) error {
+// message, when payload is one, so a later text edit keeps that format. The
+// message is on Discord already, so a failure is only logged: an error would
+// make callers send it again.
+func (a *Adapter) rememberFormat(ctx context.Context, id string, payload *MessagePayload) {
 	if payload.Flags&flagIsComponentsV2 == 0 || id == "" {
-		return nil
+		return
 	}
 	host, err := a.hostOf()
 	if err != nil {
-		return err
+		return // not initialized: no state to record it in
 	}
+	ctx = context.WithoutCancel(ctx)
 	if err := host.State().Set(ctx, componentsV2KeyPrefix+id, json.RawMessage("true"), componentsV2TTL); err != nil {
-		return fmt.Errorf("discord: recording the format of message %s: %w", id, err)
+		host.Logger().WarnContext(ctx, "discord: recording a message's format", "message", id, "error", err)
 	}
-	return nil
 }
 
 // isComponentsV2 reports whether the message id was sent as a Components v2
@@ -196,8 +201,24 @@ const componentsV2TTL = 30 * 24 * time.Hour
 
 // DeleteMessage implements chat.Adapter.
 func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string) error {
+	return a.changeMessage(ctx, threadID, messageID, http.MethodDelete, nil, nil)
+}
+
+// changeMessage edits or deletes a message. Inside a slash command's
+// handlers, an answer to the command is changed through its interaction, the
+// only way to reach an ephemeral one.
+func (a *Adapter) changeMessage(ctx context.Context, threadID, messageID, method string, body, out any) error {
+	if err := checkMessageID(messageID); err != nil {
+		return err
+	}
+	if c := commandReplyFor(ctx, threadID); c != nil && c.answered(messageID) {
+		err := a.callInteraction(ctx, method+" /webhooks/{app}/{token}/messages/{id}", method, a.webhookPath(c)+"/messages/"+messageID, body, out)
+		if !expired(err) || c.ephemeral() {
+			return err
+		}
+	}
 	return a.withMessageChannel(ctx, threadID, messageID, func(channel string) error {
-		return a.call(ctx, "DELETE /channels/{id}/messages/{id}", http.MethodDelete, "/channels/"+channel+"/messages/"+messageID, nil, nil)
+		return a.call(ctx, method+" /channels/{id}/messages/{id}", method, "/channels/"+channel+"/messages/"+messageID, body, out)
 	})
 }
 
@@ -212,7 +233,11 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string
 }
 
 func (a *Adapter) react(ctx context.Context, threadID, messageID string, e chat.Emoji, method string) error {
-	emoji := url.PathEscape(a.emoji.Unicode(e))
+	emoji := a.emoji.Unicode(e)
+	if m := customEmojiID.FindStringSubmatch(emoji); m != nil {
+		emoji = m[1] // the API takes <:name:id> without the brackets
+	}
+	emoji = url.PathEscape(emoji)
 	return a.withMessageChannel(ctx, threadID, messageID, func(channel string) error {
 		return a.call(ctx, method+" /channels/{id}/messages/{id}/reactions/{emoji}/@me", method,
 			"/channels/"+channel+"/messages/"+messageID+"/reactions/"+emoji+"/@me", nil, nil)
@@ -314,10 +339,9 @@ func (a *Adapter) payload(m chat.PostableMessage) (*MessagePayload, []upload, er
 	case m.Native != nil:
 		switch n := m.Native.(type) {
 		case *MessagePayload:
-			cp := *n
-			p = &cp
+			p = n.clone()
 		case MessagePayload:
-			p = &n
+			p = n.clone()
 		default:
 			return nil, nil, chat.NotSupported("discord", fmt.Sprintf("native messages of type %T", m.Native))
 		}
@@ -366,7 +390,7 @@ func attachFilesV2(p *MessagePayload, files []upload) error {
 	}
 	for i := range p.Components {
 		if p.Components[i].Type == ComponentContainer {
-			p.Components[i].Components = append(p.Components[i].Components, refs...)
+			p.Components[i].Components = slices.Concat(p.Components[i].Components, refs)
 			return checkComponentsV2(p.Components)
 		}
 	}

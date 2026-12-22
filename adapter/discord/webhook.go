@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -185,8 +186,11 @@ type commandReply struct {
 	token     string
 	flags     int
 
-	mu   sync.Mutex
-	sent bool
+	// mu is held while an answer is sent, so that the first fills in the
+	// deferred response before the second follows it up.
+	mu sync.Mutex
+	// sent are the IDs of the answers.
+	sent []string
 }
 
 type commandKey struct{}
@@ -201,14 +205,21 @@ func commandReplyFor(ctx context.Context, conversation string) *commandReply {
 	return c
 }
 
-// claim reports whether this post is the command's first answer, which
-// replaces the deferred response, and marks the answer sent.
-func (c *commandReply) claim() (first bool) {
+// ephemeral reports whether only the user who ran the command sees the
+// answers. Such messages exist for the interaction alone, not the channel.
+func (c *commandReply) ephemeral() bool { return c.flags&flagEphemeral != 0 }
+
+// answered reports whether messageID is one of the answers.
+func (c *commandReply) answered(messageID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	first = !c.sent
-	c.sent = true
-	return first
+	return slices.Contains(c.sent, messageID)
+}
+
+// expired reports whether err means that the interaction's token is no
+// longer valid. Tokens last fifteen minutes.
+func expired(err error) bool {
+	return hasCode(err, errInvalidWebhookToken) || hasCode(err, errUnknownWebhook)
 }
 
 // parseCommand returns a command's path, with its subcommand and
