@@ -192,7 +192,7 @@ func entityAddress(e MessageEntity, text string) string {
 		return e.URL
 	case e.Type == "email":
 		return "mailto:" + text
-	case !absoluteURL.MatchString(text):
+	case !absoluteURL.MatchString(text) || hostPort.MatchString(text):
 		return "http://" + text // as Telegram opens "example.com"
 	}
 	return text

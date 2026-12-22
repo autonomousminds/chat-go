@@ -354,7 +354,11 @@ func (r v2Renderer) node(n markdown.Node) string {
 			return r.inline(n)
 		}
 		r.italic = true
-		return "_" + r.inline(n) + "_"
+		text := r.inline(n)
+		if text == "" {
+			return "" // "__" would start underlined text
+		}
+		return "_" + text + "_"
 	case *markdown.Delete:
 		if r.strike {
 			return r.inline(n)
@@ -393,7 +397,10 @@ func (r v2Renderer) node(n markdown.Node) string {
 // label. Telegram opens web and Telegram addresses only, so any other, such as
 // that of an email, is written out for people to use.
 func v2Link(shown, label, url string) string {
-	if absoluteURL.MatchString(url) && !linkable.MatchString(url) {
+	if strings.TrimSpace(shown) == "" {
+		shown = ""
+	}
+	if absoluteURL.MatchString(url) && !hostPort.MatchString(url) && !linkable.MatchString(url) {
 		plain := plainLink(label, url)
 		if address, ok := strings.CutPrefix(plain, strings.TrimSpace(label)); ok && shown != "" {
 			return shown + EscapeMarkdownV2(address)

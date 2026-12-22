@@ -58,9 +58,9 @@ func (r renderer) node(n markdown.Node) string {
 	switch n := n.(type) {
 	case *markdown.Text:
 		if r.inLink {
-			return escapeMarks(n.Value)
+			return r.escapeMarks(n.Value)
 		}
-		return escapeMarks(mention.ReplaceBare(n.Value, func(_, name string) string { return "<@" + name + ">" }))
+		return r.escapeMarks(mention.ReplaceBare(n.Value, func(_, name string) string { return "<@" + name + ">" }))
 	case *markdown.Strong:
 		return r.wrap("**", n, &r.bold)
 	case *markdown.Emphasis:
@@ -73,9 +73,12 @@ func (r renderer) node(n markdown.Node) string {
 		return codeBlock(n.Lang, n.Value)
 	case *markdown.Image:
 		if r.inLink {
-			return escapeMarks(n.Alt)
+			return r.escapeMarks(n.Alt)
 		}
-		if n.Alt == "" {
+		switch {
+		case !linkable.MatchString(n.URL):
+			return r.unlinked(r.escapeMarks(n.Alt), n.URL)
+		case n.Alt == "":
 			return n.URL
 		}
 		return "[" + n.Alt + "](" + linktext.Destination(n.URL) + ")"
@@ -96,6 +99,8 @@ func (r renderer) node(n markdown.Node) string {
 		case n.URL == "mailto:"+label || n.URL == "tel:"+label:
 			// An address or number Markdown turned into a link.
 			return text
+		case !linkable.MatchString(n.URL):
+			return r.unlinked(text, n.URL)
 		}
 		return "[" + text + "](" + linktext.Destination(n.URL) + ")"
 	case *markdown.Blockquote:
@@ -117,29 +122,53 @@ func (r renderer) node(n markdown.Node) string {
 	return r.children(n)
 }
 
+// unlinked writes a link that Discord would show as Markdown source, since it
+// links only to web addresses: an email's, for example, is written after the
+// label for people to use.
+func (r renderer) unlinked(label, url string) string {
+	switch {
+	case url == "" || strings.HasPrefix(url, "data:"):
+		return label
+	case label == "":
+		return r.escapeMarks(url)
+	}
+	return label + " (" + r.escapeMarks(url) + ")"
+}
+
 // children renders the children of n one after another. A zero-width space
 // keeps the marks of two apart, which would otherwise read as other marks: in
-// "*a***b**" the italic text would not end after "a".
+// "*a***b**" the italic text would not end after "a". A bare URL that would go
+// on in what follows, as in "https://x.com\*", is written as <url>.
 func (r renderer) children(n markdown.Node) string {
-	var b strings.Builder
+	var parts []string
 	last := byte(0) // of the formatted text or code before, or 0
+	url := ""       // the bare URL before, or ""
 	for _, c := range markdown.Children(n) {
 		s := r.node(c)
 		if s == "" {
 			continue
 		}
-		switch c.(type) {
+		if url != "" && urlLength(url+s) > len(url) {
+			parts[len(parts)-1] = "<" + url + ">"
+		}
+		url = ""
+		switch c := c.(type) {
 		case *markdown.Strong, *markdown.Emphasis, *markdown.Delete, *markdown.InlineCode:
 			if s[0] == last {
-				b.WriteString("\u200b")
+				parts = append(parts, "\u200b")
 			}
 			last = s[len(s)-1]
+		case *markdown.Link:
+			last = 0
+			if s == c.URL && !r.inLink {
+				url = s
+			}
 		default:
 			last = 0
 		}
-		b.WriteString(s)
+		parts = append(parts, s)
 	}
-	return b.String()
+	return strings.Join(parts, "")
 }
 
 // list renders a list. A list item of Discord's ends at a line that is not
@@ -164,7 +193,8 @@ func indentFirstBlocks(l *markdown.List, indent string, indents map[markdown.Nod
 		}
 		column := indent + strings.Repeat(" ", width)
 		li, _ := item.(*markdown.ListItem)
-		for j, child := range markdown.Children(item) {
+		blocks := slices.DeleteFunc(slices.Clone(markdown.Children(item)), isEmpty)
+		for j, child := range blocks {
 			_, isParagraph := child.(*markdown.Paragraph)
 			if nested, ok := child.(*markdown.List); ok {
 				indentFirstBlocks(nested, column, indents)
@@ -175,6 +205,13 @@ func indentFirstBlocks(l *markdown.List, indent string, indents map[markdown.Nod
 	}
 }
 
+// isEmpty reports whether n is a block such as the heading "#", which shows
+// nothing.
+func isEmpty(n markdown.Node) bool {
+	p, ok := n.(markdown.Parent)
+	return ok && len(p.Nodes()) == 0
+}
+
 // wrap renders n's children between marks, once: inside is the field of r
 // that says whether they are inside such marks already.
 func (r *renderer) wrap(marks string, n markdown.Node, inside *bool) string {
@@ -182,7 +219,11 @@ func (r *renderer) wrap(marks string, n markdown.Node, inside *bool) string {
 		return r.children(n)
 	}
 	*inside = true
-	return marks + r.children(n) + marks
+	text := r.children(n)
+	if text == "" {
+		return "" // Discord shows marks around nothing
+	}
+	return marks + text + marks
 }
 
 // escapeMarks escapes the characters of plain text that Discord would read
@@ -190,7 +231,7 @@ func (r *renderer) wrap(marks string, n markdown.Node, inside *bool) string {
 // Markdown already read those that mark something. A link's address may be a
 // node of its own after the text. Discord's own syntax, such as <@id>,
 // ||spoilers|| and "-# " for small text, is kept.
-func escapeMarks(text string) string {
+func (r renderer) escapeMarks(text string) string {
 	if !strings.ContainsAny(text, "*_~`\\#>-[") {
 		return text
 	}
@@ -213,7 +254,8 @@ func escapeMarks(text string) string {
 				continue
 			}
 		case '*':
-			escape = escape || before != ' ' || after != ' ' // "2 * 3" marks nothing
+			// "2 * 3" marks nothing, but keeps italic text around it from ending.
+			escape = escape || r.italic || before != ' ' || after != ' '
 		case '`':
 			escape = true
 		case '[':
@@ -283,9 +325,16 @@ func inlineCode(code string) string {
 // codeBlock writes a code block. Discord ends one at the first ```, however
 // long the opening fence, so a zero-width space splits those in the code. It
 // shows a language with other characters than those of a name, as in
-// "python:main.py", as the first line of the code, so only the name is kept.
+// "python:main.py", as the first line of the code, so only the name is kept. A
+// block without code would show its fences.
 func codeBlock(lang, code string) string {
-	return "```" + languageName.FindString(lang) + "\n" + strings.ReplaceAll(code, "```", "``\u200b`") + "\n```"
+	if strings.Trim(code, "\n") == "" {
+		code = "\u200b"
+	}
+	for strings.Contains(code, "```") { // again for a run of five
+		code = strings.ReplaceAll(code, "```", "``\u200b`")
+	}
+	return "```" + languageName.FindString(lang) + "\n" + code + "\n```"
 }
 
 // Go's regular expressions run in linear time, so these are safe on any
@@ -295,6 +344,7 @@ var (
 	backticks            = regexp.MustCompile("`+")
 	languageName         = regexp.MustCompile(`(?i)^[a-z0-9_+\-.#]*`)
 	blockMarker          = regexp.MustCompile(`^(?:#{1,3}|>|>>>|[-*])[ \t]`)
+	linkable             = regexp.MustCompile(`(?i)^(?:https?|discord|steam)://`)
 	linkAddress          = regexp.MustCompile(`^\((?:$|<?https?://)`)
 	discordToken         = regexp.MustCompile(`^<(?:[@#:/]|a:|t:|https?:)[^<>\n]*>`)
 	suppressedAutolink   = regexp.MustCompile(`(?i)(?:^|[^(])<(https?://[^<>\s]+)>`)
