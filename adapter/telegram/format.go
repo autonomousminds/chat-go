@@ -127,8 +127,8 @@ const maxRepeatedURL = 2048
 
 // entitySpans returns the spans of an entity that covers the runes between
 // from and to. Emphasis and links get one for each line, as Markdown has none
-// that cross a blank line or the start of a list item. A link stops when
-// repeating its URL on more lines would pass maxRepeatedURL.
+// that cross a blank line or the start of a list item. Once a link's
+// URL was repeated for maxRepeatedURL bytes, its other lines are only text.
 func entitySpans(e MessageEntity, runes []rune, from, to int) []entitySpan {
 	if from >= to {
 		return nil
@@ -158,13 +158,13 @@ func entitySpans(e MessageEntity, runes []rune, from, to int) []entitySpan {
 		}
 		s := entitySpan{from: from, to: end, open: marks, end: marks}
 		if e.Type == "text_link" {
-			s.open, s.end, s.kind = "[", "]("+entityURL(e.URL)+")", linkSpan
+			s.kind = linkSpan
+			if len(spans) == 0 || (len(spans)+1)*len(e.URL) <= maxRepeatedURL {
+				s.open, s.end = "[", "]("+entityURL(e.URL)+")"
+			}
 		}
 		if s.trim(runes); s.from < s.to {
 			spans = append(spans, s)
-		}
-		if s.kind == linkSpan && (len(spans)+1)*len(e.URL) > maxRepeatedURL {
-			break
 		}
 		from = end + 1
 	}
@@ -280,7 +280,7 @@ func writeSpans(b *strings.Builder, runes []rune, from, to int, spans []entitySp
 func (s entitySpan) blocked(runes []rune, nested []entitySpan) bool {
 	before, after := isWordRune(runeAt(runes, s.from-1)), isWordRune(runeAt(runes, s.to))
 	return slices.ContainsFunc(nested, func(n entitySpan) bool {
-		return n.open[:1] != s.open[:1] && (before && n.from == s.from || after && n.to == s.to)
+		return n.open != "" && n.open[:1] != s.open[:1] && (before && n.from == s.from || after && n.to == s.to)
 	})
 }
 

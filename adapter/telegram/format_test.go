@@ -129,13 +129,16 @@ func TestApplyEntities(t *testing.T) {
 }
 
 func TestLongLinkOverManyLinesKeepsTheFormatting(t *testing.T) {
-	text := "bold\n" + strings.Repeat("a\n", 100)
+	text := "bold\n" + strings.Repeat("a\n", 100) + "[b](https://other.io)"
 	md := ApplyEntities(text, []MessageEntity{
 		{Type: "bold", Offset: 0, Length: 4},
-		{Type: "text_link", Offset: 5, Length: 200, URL: "https://d.io/" + strings.Repeat("x", 500)},
+		{Type: "text_link", Offset: 5, Length: 221, URL: "https://d.io/" + strings.Repeat("x", 500)},
 	})
 	if len(md) > 3000 || !strings.HasPrefix(md, "**bold**\n[a](https://d.io/xxx") {
 		t.Errorf("%d bytes: %.60q", len(md), md)
+	}
+	if got := markdown.PlainText(markdown.Parse(md)); got != text {
+		t.Errorf("reads %q", got)
 	}
 }
 
