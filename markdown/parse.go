@@ -2,12 +2,12 @@ package markdown
 
 import (
 	"bytes"
+	"strconv"
 	"strings"
-	"unicode"
+	"unicode/utf8"
 
 	"github.com/yuin/goldmark"
 	gast "github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/extension"
 	east "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
@@ -17,8 +17,12 @@ import (
 // gfm parses CommonMark with the GitHub extensions that chat platforms
 // commonly speak: tables, strikethrough, task lists and bare-URL autolinks.
 var gfm = goldmark.New(
-	goldmark.WithExtensions(extension.Table, strikethrough{}, extension.TaskList, extension.Linkify),
-	goldmark.WithParserOptions(parser.WithAttribute()),
+	goldmark.WithParser(parser.NewParser(
+		parser.WithBlockParsers(parser.DefaultBlockParsers()...),
+		parser.WithInlineParsers(limitedInlineParsers()...),
+		parser.WithParagraphTransformers(util.Prioritized(references{}, 100)),
+	)),
+	goldmark.WithExtensions(tables{}, taskItems{}, bareURLs{}),
 ).Parser()
 
 // Parse parses GitHub Flavored Markdown into a tree.
@@ -26,39 +30,117 @@ var gfm = goldmark.New(
 // Parse never fails: as in any Markdown parser, input that is not valid
 // markup is kept as text.
 func Parse(src string) *Root {
+	src = normalizer.Replace(src)
+	if !strings.HasSuffix(src, "\n") {
+		src += "\n" // goldmark drops the language of a fence that ends the text
+	}
 	source := []byte(src)
 	doc := gfm.Parse(text.NewReader(source))
 	c := converter{source: source}
-	return &Root{Container{c.children(doc)}}
+	root := &Root{Container{c.children(doc)}}
+	linkAddresses(root)
+	return root
 }
+
+// normalizer turns every line ending into "\n", and replaces the NUL
+// characters CommonMark forbids. goldmark does neither.
+var normalizer = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\x00", "\uFFFD")
 
 // converter turns goldmark's tree into ours.
 type converter struct {
 	source []byte
+	depth  int // of the node being converted
 }
+
+// maxDepth is how deep a tree Parse builds. Containers nested deeper, which
+// only a hostile message has, are left out and their content kept: the
+// JSON decoders of Go and JavaScript fail on trees a few thousand deep.
+const maxDepth = 128
 
 func (c *converter) children(n gast.Node) []Node {
 	var out []Node
 	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
-		out = c.appendNode(out, child)
+		if t, ok := child.(*gast.Text); ok {
+			var nodes []Node
+			nodes, child = c.text(t)
+			out = append(out, nodes...)
+			continue
+		}
+		out = append(out, c.convertNested(child)...)
+	}
+	return mergeText(out)
+}
+
+// text converts a run of text, and returns the last node of the run.
+// goldmark splits text at characters that could have been markup, so a
+// reference such as "&amp;" may be in pieces.
+func (c *converter) text(first *gast.Text) ([]Node, gast.Node) {
+	last := first
+	for !last.SoftLineBreak() && !last.HardLineBreak() {
+		next, ok := last.NextSibling().(*gast.Text)
+		if !ok || next.Segment.Start != last.Segment.Stop {
+			break
+		}
+		last = next
+	}
+	stop := last.Segment.Stop
+	run := first.Segment.WithStop(stop)
+	v := string(run.Value(c.source))
+	if last.SoftLineBreak() || last.HardLineBreak() && c.source[stop] == ' ' {
+		// White space before a line ending is not text; goldmark keeps some.
+		v = strings.TrimRight(v, " \t")
+	}
+	out := []Node{T(unescape(v))}
+	switch {
+	case last.HardLineBreak():
+		out = append(out, &Break{})
+	case last.SoftLineBreak():
+		out = append(out, T("\n"))
+	}
+	return out, last
+}
+
+// convertNested is convert, one level further down the tree.
+func (c *converter) convertNested(n gast.Node) []Node {
+	if c.depth >= maxDepth && isContainer(n) {
+		return c.children(n)
+	}
+	c.depth++
+	defer func() { c.depth-- }()
+	return c.convert(n)
+}
+
+// mergeText joins adjacent text into one Text node, as in mdast, and drops
+// empty text. It reuses nodes.
+func mergeText(nodes []Node) []Node {
+	out := nodes[:0]
+	for i := 0; i < len(nodes); {
+		var run []string
+		for ; i < len(nodes); i++ {
+			t, ok := nodes[i].(*Text)
+			if !ok {
+				break
+			}
+			run = append(run, t.Value)
+		}
+		if value := strings.Join(run, ""); value != "" {
+			out = append(out, T(value))
+		}
+		if i < len(nodes) {
+			out = append(out, nodes[i])
+			i++
+		}
 	}
 	return out
 }
 
-// appendNode converts n and appends it to out, merging adjacent text so that
-// "a\*b" is one Text node rather than three, as in mdast.
-func (c *converter) appendNode(out []Node, n gast.Node) []Node {
-	converted := c.convert(n)
-	for _, node := range converted {
-		if t, ok := node.(*Text); ok && len(out) > 0 {
-			if prev, ok := out[len(out)-1].(*Text); ok {
-				prev.Value += t.Value
-				continue
-			}
-		}
-		out = append(out, node)
+// isContainer reports whether n can hold a node like itself.
+func isContainer(n gast.Node) bool {
+	switch n.(type) {
+	case *gast.Blockquote, *gast.List, *gast.ListItem, *gast.Emphasis, *east.Strikethrough:
+		return true
 	}
-	return out
+	return false
 }
 
 func (c *converter) convert(n gast.Node) []Node {
@@ -74,14 +156,14 @@ func (c *converter) convert(n gast.Node) []Node {
 	case *gast.List:
 		return []Node{c.list(n)}
 	case *gast.ListItem:
-		return []Node{c.listItem(n, false)}
+		return []Node{c.listItem(n)}
 	case *gast.FencedCodeBlock:
 		lang, meta := "", ""
 		if info := n.Info; info != nil {
 			lang, meta, _ = strings.Cut(string(info.Segment.Value(c.source)), " ")
-			meta = strings.TrimSpace(meta)
+			meta = unescape(strings.TrimSpace(meta))
 		}
-		return []Node{&Code{Value: c.lines(n), Lang: unescape(lang), Meta: meta}}
+		return []Node{&Code{Value: strings.TrimSuffix(c.lines(n), "\n"), Lang: unescape(lang), Meta: meta}}
 	case *gast.CodeBlock:
 		return []Node{&Code{Value: strings.TrimRight(c.lines(n), "\n")}}
 	case *gast.HTMLBlock:
@@ -90,19 +172,6 @@ func (c *converter) convert(n gast.Node) []Node {
 			v += string(n.ClosureLine.Value(c.source))
 		}
 		return []Node{&HTML{Value: strings.TrimRight(v, "\n")}}
-	case *gast.Text:
-		v := string(n.Segment.Value(c.source))
-		if !n.IsRaw() {
-			v = unescape(v)
-		}
-		out := []Node{&Text{Value: v}}
-		switch {
-		case n.HardLineBreak():
-			out = append(out, &Break{})
-		case n.SoftLineBreak():
-			out = append(out, &Text{Value: "\n"})
-		}
-		return out
 	case *gast.String:
 		return []Node{&Text{Value: string(n.Value)}}
 	case *gast.Emphasis:
@@ -144,20 +213,20 @@ func (c *converter) convert(n gast.Node) []Node {
 }
 
 func (c *converter) list(n *gast.List) *List {
-	l := &List{Ordered: n.IsOrdered(), Spread: !n.IsTight}
+	l := &List{Ordered: n.IsOrdered(), Spread: spread(n)}
 	if l.Ordered {
 		l.Start = n.Start
 	}
 	for item := n.FirstChild(); item != nil; item = item.NextSibling() {
 		if li, ok := item.(*gast.ListItem); ok {
-			l.Children = append(l.Children, c.listItem(li, l.Spread))
+			l.Children = append(l.Children, c.listItem(li))
 		}
 	}
 	return l
 }
 
-func (c *converter) listItem(n *gast.ListItem, spread bool) *ListItem {
-	item := &ListItem{Container: Container{c.children(n)}, Spread: spread}
+func (c *converter) listItem(n *gast.ListItem) *ListItem {
+	item := &ListItem{Container: Container{c.children(n)}, Spread: spread(n)}
 	// A task list item's checkbox is the first inline of its first block.
 	if first := n.FirstChild(); first != nil {
 		if box, ok := first.FirstChild().(*east.TaskCheckBox); ok {
@@ -171,6 +240,16 @@ func (c *converter) listItem(n *gast.ListItem, spread bool) *ListItem {
 		}
 	}
 	return item
+}
+
+// spread reports whether a blank line separates two children of n.
+func spread(n gast.Node) bool {
+	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
+		if child.PreviousSibling() != nil && child.HasBlankPreviousLines() {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *converter) table(n *east.Table) *Table {
@@ -204,7 +283,7 @@ func (c *converter) lines(n gast.Node) string {
 		seg := lines.At(i)
 		b.Write(seg.Value(c.source))
 	}
-	return strings.TrimSuffix(b.String(), "\n")
+	return b.String()
 }
 
 // codeSpan joins a code span's segments, stripping one space from each end
@@ -243,36 +322,49 @@ func unescape(s string) string {
 	}
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
-		switch c := s[i]; {
-		case c == '\\' && i+1 < len(s) && util.IsPunct(s[i+1]):
-			b.WriteByte(s[i+1])
+		if s[i] == '\\' && i+1 < len(s) && util.IsPunct(s[i+1]) {
 			i++
-		case c == '&':
-			end := strings.IndexByte(s[i:min(len(s), i+40)], ';')
-			if end > 1 && isEntityName(s[i+1:i+end]) {
-				ref := []byte(s[i : i+end+1])
-				resolved := util.ResolveEntityNames(util.ResolveNumericReferences(ref))
-				if string(resolved) != string(ref) {
-					b.Write(resolved)
-					i += end
-					continue
-				}
-			}
-			b.WriteByte(c)
-		default:
-			b.WriteByte(c)
+		} else if value, n := characterReference(s[i:]); n > 0 {
+			b.WriteString(value)
+			i += n - 1
+			continue
 		}
+		b.WriteByte(s[i])
 	}
 	return b.String()
 }
 
-// isEntityName reports whether name could sit between "&" and ";" in a
-// character reference, such as "amp" or "#169".
-func isEntityName(name string) bool {
-	for i, r := range name {
-		if !(r == '#' && i == 0) && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			return false
-		}
+// characterReference resolves the reference that s starts with, such as
+// "&amp;", "&#169;" or "&#xA9;", and returns its length, or 0 for none.
+func characterReference(s string) (value string, n int) {
+	if s[0] != '&' {
+		return "", 0
 	}
-	return true
+	name, _, ok := strings.Cut(s[1:min(len(s), maxReference)], ";")
+	if !ok {
+		return "", 0
+	}
+	n = len("&") + len(name) + len(";")
+	if digits, ok := strings.CutPrefix(name, "#"); ok {
+		base, longest := 10, 7
+		if hex := strings.TrimLeft(digits, "xX"); len(hex) == len(digits)-1 {
+			digits, base, longest = hex, 16, 6
+		}
+		code, err := strconv.ParseUint(digits, base, 32)
+		if err != nil || len(digits) > longest {
+			return "", 0
+		}
+		if code == 0 {
+			code = utf8.RuneError
+		}
+		return string(rune(code)), n
+	}
+	if entity, ok := util.LookUpHTML5EntityByName(name); ok {
+		return string(entity.Characters), n
+	}
+	return "", 0
 }
+
+// maxReference bounds the length of a character reference. The longest is
+// "&CounterClockwiseContourIntegral;".
+const maxReference = 40

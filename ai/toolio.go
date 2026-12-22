@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"time"
@@ -72,9 +73,9 @@ const (
 )
 
 func (b *body) UnmarshalJSON(data []byte) error {
-	if err := json.Unmarshal(data, &b.text); err == nil {
+	if bytes.HasPrefix(data, []byte(`"`)) {
 		b.kind = bodyText
-		return nil
+		return json.Unmarshal(data, &b.text)
 	}
 	var obj struct {
 		Markdown *string `json:"markdown"`
