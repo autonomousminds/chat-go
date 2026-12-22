@@ -28,16 +28,18 @@ func heal(s string, partial bool) string {
 		return end.fence.close(s, partial)
 	}
 	head, tail := s[:end.start], s[end.start:]
+	above := tail[:strings.LastIndexByte(tail, '\n')+1]
 	if partial {
 		tail = closeLinks(tail)
 	}
 	var underline string
-	if end.underline {
-		line := strings.LastIndexByte(tail, '\n')
+	// An unfinished link may have taken the line with it.
+	if end.underline && strings.HasPrefix(tail, above) {
+		line := len(above) - 1
 		tail, underline = tail[:line], tail[line:]
 	}
 	tail = closeInline(tail, partial)
-	if partial && end.underline {
+	if partial && underline != "" {
 		// A paragraph followed by "-" would show as a heading for as long as
 		// it takes the rest of the list item to arrive. A zero-width space
 		// makes the line text.
@@ -447,7 +449,7 @@ func closeInline(s string, partial bool) string {
 		in = inlineScanner{}
 		in.scan(body)
 	}
-	for _, m := range slices.Backward(in.open) {
+	for m := in.open; m != nil; m = m.below {
 		if strings.Trim(body[m.end:], " \t\n*_~`") == "" {
 			continue // nothing to emphasise
 		}
@@ -490,7 +492,7 @@ func trimLone(s string) string {
 // one stopped. The zero value is ready for a new text.
 type inlineScanner struct {
 	pos      int       // what is before it need not be read again
-	open     []marker  // emphasis and strikethrough
+	open     *marker   // the last emphasis or strikethrough
 	brackets []bracket // that have no partner
 	// inCode is whether a code span without an end starts at pos, and
 	// searched how far its end was looked for.
@@ -500,9 +502,9 @@ type inlineScanner struct {
 
 // A bracket is a "[" that could start a link.
 type bracket struct {
-	at      int
-	image   bool
-	markers int // how many emphasis markers were open before it
+	at    int
+	image bool
+	open  *marker // the last marker that was open before it
 }
 
 // scan reads s from where the last scan stopped.
@@ -520,7 +522,7 @@ func (in *inlineScanner) scan(s string) {
 			n = max(n, len(tagOrAutolink.FindString(s[i:])))
 		case '[':
 			if len(in.brackets) < maxBlockLinks {
-				in.brackets = append(in.brackets, bracket{i, i > 0 && s[i-1] == '!', len(in.open)})
+				in.brackets = append(in.brackets, bracket{i, i > 0 && s[i-1] == '!', in.open})
 			}
 		case ']':
 			if n = in.closeBracket(s); n == 0 {
@@ -545,8 +547,8 @@ func (in *inlineScanner) firstOpen() int {
 	if in.inCode {
 		first = in.pos
 	}
-	if len(in.open) > 0 && (first < 0 || in.open[0].at < first) {
-		first = in.open[0].at
+	if in.open != nil && (first < 0 || in.open.first < first) {
+		first = in.open.first
 	}
 	if len(in.brackets) > 0 && (first < 0 || in.brackets[0].at < first) {
 		first = in.brackets[0].at
@@ -586,7 +588,7 @@ func (in *inlineScanner) closeBracket(s string) int {
 	if n == 0 {
 		return 1
 	}
-	in.open = in.open[:min(b.markers, len(in.open))]
+	in.open = b.open // what is in the label neither opens nor closes anything outside it
 	if !b.image {
 		// A link cannot hold another, so what is open around it is text.
 		in.brackets = slices.DeleteFunc(in.brackets, func(b bracket) bool { return !b.image })
@@ -615,17 +617,30 @@ func openCode(s string) string {
 	return strings.Repeat("`", n-have)
 }
 
-// A marker is a run of emphasis characters that has not been closed.
+// A marker is a run of emphasis characters that has not been closed. It is
+// never changed, so a bracket can keep the markers that were open before it.
 type marker struct {
-	char byte
-	n    int // the characters not used yet
-	at   int // where the run begins
-	end  int // where the text after it begins
+	char  byte
+	n     int     // the characters not used yet
+	at    int     // where the run begins
+	end   int     // where the text after it begins
+	below *marker // the one open before it, if any
+	first int     // where the first open marker begins
+	count int     // how many are open, with this one
+}
+
+// push returns m on top of the markers in open.
+func (m marker) push(open *marker) *marker {
+	m.below, m.first, m.count = open, m.at, 1
+	if open != nil {
+		m.first, m.count = open.first, open.count+1
+	}
+	return &m
 }
 
 // delimit handles the run of n emphasis characters at s[i], following
 // CommonMark: it closes markers in open, or is added to them.
-func delimit(open []marker, s string, i, n int) []marker {
+func delimit(open *marker, s string, i, n int) *marker {
 	char := s[i]
 	before, _ := utf8.DecodeLastRuneInString(s[:i])
 	after, _ := utf8.DecodeRuneInString(s[i+n:])
@@ -643,27 +658,26 @@ func delimit(open []marker, s string, i, n int) []marker {
 		canClose = right && (!left || isPunct(after))
 	}
 
-	for j := len(open) - 1; j >= 0 && canClose && n > 0; j-- {
-		m := &open[j]
+	for m := open; m != nil && canClose && n > 0; m = m.below {
 		if m.char != char {
 			continue
 		}
 		used := min(m.n, n)
-		m.n -= used
 		n -= used
-		if m.n > 0 {
-			open = open[:j+1]
-		} else {
-			open = open[:j]
+		open = m.below
+		if m.n > used {
+			rest := *m
+			rest.n -= used
+			open = &rest
 		}
 	}
 	switch {
-	case !canOpen || n == 0 || len(open) == maxBlockEmphasis:
+	case !canOpen || n == 0 || open != nil && open.count == maxBlockEmphasis:
 	case char == '~' && n != 2:
 	case char == '*' && n == 1 && isWordRune(before) && isWordRune(after):
 		// More often a multiplication than emphasis.
 	default:
-		open = append(open, marker{char: char, n: n, at: i, end: i + runLen(s, i)})
+		open = marker{char: char, n: n, at: i, end: i + runLen(s, i)}.push(open)
 	}
 	return open
 }

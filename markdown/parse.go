@@ -300,7 +300,12 @@ func (c *converter) codeSpan(n *gast.CodeSpan) string {
 			b.Write(t.Value)
 		}
 	}
-	return strings.ReplaceAll(b.String(), "\n", " ")
+	code := strings.ReplaceAll(b.String(), "\n", " ")
+	if inExcessCell(n) {
+		// goldmark does this for the cells it made itself.
+		code = strings.ReplaceAll(code, `\|`, "|")
+	}
+	return code
 }
 
 func trimLeadingSpace(p Parent) {

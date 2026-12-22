@@ -1,6 +1,7 @@
 package markdown
 
 import (
+	"math/rand/v2"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,7 @@ func TestCommittable(t *testing.T) {
 		{"address with underscores", "see https://a.b/_c/d\nand\n", "see https://a.b/_c/d\nand\n"},
 		{"HTML tag with an asterisk", "a <b title='*'>c\n", "a <b title='*'>c\n"},
 		{"marker left open in a link", "[a *b](https://c.d) e\n", "[a *b](https://c.d) e\n"},
+		{"marker closed in a link", "*a [b*](https://c.d)\n", ""},
 		{"longer fence", "````\n```\n| a |\n", "````\n```\n| a |\n"},
 	}
 	for _, tt := range tests {
@@ -100,30 +102,26 @@ func FuzzStreamRenderer(f *testing.F) {
 		f.Add(s, uint8(7))
 	}
 	f.Fuzz(func(t *testing.T, doc string, size uint8) {
-		n := int(size)%16 + 1
-		var r StreamRenderer
-		sent := ""
-		for rest := doc; rest != ""; {
-			chunk := rest[:min(n, len(rest))]
-			rest = rest[len(chunk):]
-			r.Push(chunk)
-			got := r.Committable()
-			if !strings.HasPrefix(got, sent) {
-				t.Fatalf("committed %q, then %q", sent, got)
-			}
-			sent = got
-			_ = r.Render()
-		}
-		var whole StreamRenderer
-		whole.Push(doc)
-		if a, b := r.Committable(), whole.Committable(); a != b && !strings.HasPrefix(a, b) {
-			t.Errorf("committed %q in chunks and %q at once", a, b)
-		}
-		r.Finish()
-		if got := r.Committable(); got != doc {
-			t.Errorf("Committable after Finish = %q, want %q", got, doc)
-		}
+		checkStream(t, doc, int(size)%16+1)
 	})
+}
+
+// Pieces of markup in any order find what neither whole documents nor random
+// bytes do.
+func TestStreamRendererOnMarkupInAnyOrder(t *testing.T) {
+	pieces := []string{
+		"a", "b c", " ", "\n", "\n\n", "\n-", "\n- ", "\n--", "\n=", "\n1. ", "\n> ", "\n   - ", "# ",
+		"*", "**", "***", "_", "~~", "`", "``", "\n```\n", "\\", "[", "]", "![", "](", "](u \"t", "\")", ")",
+		"[x](u)", "<", ">", "<b>", "https://a.b/_c*", "|", "\n|-|\n", "[ ] ", "é", "😀",
+	}
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 20_000 {
+		var doc strings.Builder
+		for range 1 + r.IntN(12) {
+			doc.WriteString(pieces[r.IntN(len(pieces))])
+		}
+		checkStream(t, doc.String(), 1)
+	}
 }
 
 func BenchmarkStreamRenderer(b *testing.B) {
@@ -195,4 +193,32 @@ func TestStreamRendererIsLinear(t *testing.T) {
 		}
 	}
 	t.Error("streaming a line takes more than linear time")
+}
+
+// checkStream streams doc in chunks of n bytes and checks that text is only
+// ever added to what is committed.
+func checkStream(t *testing.T, doc string, n int) {
+	t.Helper()
+	var r StreamRenderer
+	sent := ""
+	for rest := doc; rest != ""; {
+		chunk := rest[:min(n, len(rest))]
+		rest = rest[len(chunk):]
+		r.Push(chunk)
+		got := r.Committable()
+		if !strings.HasPrefix(got, sent) {
+			t.Fatalf("committed %q, then %q", sent, got)
+		}
+		sent = got
+		_ = r.Render()
+	}
+	var whole StreamRenderer
+	whole.Push(doc)
+	if a, b := r.Committable(), whole.Committable(); a != b && !strings.HasPrefix(a, b) {
+		t.Errorf("committed %q in chunks and %q at once", a, b)
+	}
+	r.Finish()
+	if got := r.Committable(); got != doc {
+		t.Errorf("Committable after Finish = %q, want %q", got, doc)
+	}
 }

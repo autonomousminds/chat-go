@@ -66,10 +66,25 @@ func addExcessCells(table gast.Node, rows []text.Segment, source []byte) {
 		all := cells(line, source)
 		for _, content := range all[min(row.ChildCount(), len(all)):] {
 			cell := east.NewTableCell()
+			cell.SetAttributeString(excessCell, true)
 			cell.Lines().Append(content)
 			row.AppendChild(row, cell)
 		}
 	}
+}
+
+// excessCell is the attribute of the cells that addExcessCells added.
+const excessCell = "excess"
+
+// inExcessCell reports whether addExcessCells added the cell that holds n.
+func inExcessCell(n gast.Node) bool {
+	for ; n != nil; n = n.Parent() {
+		if n.Kind() == east.KindTableCell {
+			_, excess := n.AttributeString(excessCell)
+			return excess
+		}
+	}
+	return false
 }
 
 // tableRule matches the row of dashes under a table's header. A line of
