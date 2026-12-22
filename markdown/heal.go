@@ -39,10 +39,6 @@ func heal(s string, b *blockScanner, partial bool) string {
 		above = s[b.start:b.underline]
 	}
 	if partial {
-		if isRule(tail[len(above):]) {
-			// More often the start of bold italic text than a rule.
-			return head + above
-		}
 		tail = closeLinks(tail)
 	}
 	var underline string
@@ -62,6 +58,10 @@ func heal(s string, b *blockScanner, partial bool) string {
 		// So would an item that starts with a link of which nothing can be
 		// shown yet.
 		tail = "\u200b"
+	}
+	if partial && underline == "" {
+		// More often the start of bold text, also in a list item: "* **".
+		tail = dropRule(head, tail)
 	}
 	return head + tail + underline
 }
@@ -88,11 +88,22 @@ func saysNothing(line string) bool {
 	}
 }
 
-// isRule reports whether line holds only "*" or "_" and enough of them for a
-// rule.
-func isRule(line string) bool {
-	line = strings.TrimSpace(line)
-	return len(line) >= 3 && (line[0] == '*' || line[0] == '_') && runLen(line, 0) == len(line)
+// dropRule returns tail without its last line if that line reads as a rule of "*"
+// or "_", by itself or with what comes before it in head.
+func dropRule(head, tail string) string {
+	begin := strings.LastIndexByte(tail, '\n') + 1
+	last := strings.TrimLeft(tail[begin:], "> \t")
+	if last == "" || last[0] != '*' && last[0] != '_' {
+		return tail
+	}
+	line := last
+	if begin == 0 {
+		line = strings.TrimLeft(head[strings.LastIndexByte(head, '\n')+1:]+tail, "> \t")
+	}
+	if isRuleLine(last) || isRuleLine(line) {
+		return tail[:begin]
+	}
+	return tail
 }
 
 // closeLinks replaces a link that is cut off at the end of s with its label,
@@ -128,8 +139,8 @@ func closeLinks(s string) string {
 			if end < 0 && open < lastLine {
 				break // a bracket that is just a bracket
 			}
-			if end < 0 && strings.EqualFold(s[i:], "[x") {
-				return b.String() // may be a checkbox
+			if end < 0 && cutNote.MatchString(s[i:]) {
+				return b.String()
 			}
 			if end >= 0 && !cutLink(s, open, end) {
 				break
@@ -166,6 +177,9 @@ func cutLink(s string, open, end int) bool {
 // notLabel matches brackets that are a footnote's or a checked checkbox, not a
 // link's.
 var notLabel = regexp.MustCompile(`^\[(\^.*|[xX])\]$`)
+
+// cutNote matches the start of what notLabel does.
+var cutNote = regexp.MustCompile(`^\[(\^[\w-]*|[xX])$`)
 
 // matchBrackets returns, for each bracket in s, the index of its partner, or
 // -1 if it has none.

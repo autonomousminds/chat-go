@@ -63,7 +63,6 @@ func TestStringKeepsTrees(t *testing.T) {
 		"+1 is fine, 1986\\. was not, \\- nor this",
 		"[a\\]b](<c d> \"e\\\"f\")",
 		"a\\\\\\\nb",
-		"_*Tip* `foo`_*`bar`*",
 	}
 	for _, tt := range mdastCases(t) {
 		if strings.Contains(tt.Markdown, "| 3\n") {
@@ -193,6 +192,16 @@ func TestStringKeepsContent(t *testing.T) {
 		{"break before white space", []markdown.Node{T("a"), line, T(" ")}, "a "},
 		{"break before a newline", []markdown.Node{T("a"), line, T("\nb")}, "a\\\nb"},
 		{"break in bold", []markdown.Node{T("a"), B(line), T("b")}, "a\\\nb"},
+		{"italic in italic", []markdown.Node{I(I(T("Tip")), T(" "), C("foo")), I(C("bar"))}, "*Tip `foo`*_`bar`_"},
+		{"italic in bold in italic", []markdown.Node{I(B(I(T("a"))))}, "***a***"},
+		{"bold and bold italic", []markdown.Node{B(T("a")), I(B(T("b")), T("c."))}, "**a**___b__&#x63;._"},
+		{"backslash before an encoded letter", []markdown.Node{T(`C:\1`), B(T("(b)"))}, `C:\\&#x31;**(b)**`},
+		{"break that ends bold", []markdown.Node{B(T("a"), line), T("b")}, "**a**\\\nb"},
+		{"break and a space that end bold", []markdown.Node{B(T("a"), line, T(" ")), T("b")}, "**a**\\\nb"},
+		{"break that starts nested italic", []markdown.Node{T("a"), B(I(line, T("b")))}, "a\\\n***b***"},
+		{"tab that starts bold", []markdown.Node{B(T("\ta"))}, "**a**"},
+		{"newline that starts bold after a break", []markdown.Node{T("a"), line, B(T("\nb"))}, "a\\\n**b**"},
+		{"newline in code with two backticks", []markdown.Node{C("``\nb")}, "``` `` b ```"},
 		{"empty formatting", []markdown.Node{T("a"), C(""), B(T("(b)"))}, "&#x61;**(b)**"},
 	}
 	for _, tt := range tests {
