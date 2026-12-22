@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"iter"
 	"log/slog"
@@ -645,13 +647,13 @@ func TestReceivedAttachmentIsSentInline(t *testing.T) {
 	fetch := func(data string) func(context.Context) (io.ReadCloser, error) {
 		return func(context.Context) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(data)), nil }
 	}
-	image := chat.Attachment{Type: chat.AttachmentImage, MIMEType: "image/*", Name: "a.png", URL: "https://smba.trafficmanager.net/x", Fetch: fetch("\x89PNG\r\n\x1a\n")}
+	image := chat.Attachment{Type: chat.AttachmentImage, MIMEType: "image/*", Name: "a.png", URL: "https://smba.trafficmanager.net/x", Fetch: fetch(pngImage(t, 1, 1))}
 	sent, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.PostableMessage{Text: "see", Attachments: []chat.Attachment{image}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	body := b.api.all()[0].Body
-	if got := mustJSON(t, body["attachments"]); !strings.Contains(got, `"contentUrl":"data:image/png;base64,iVBORw0KGgo="`) || strings.Contains(got, "smba") {
+	if got := mustJSON(t, body["attachments"]); !strings.Contains(got, `"contentUrl":"data:image/png;base64,iVBORw0KGgo`) || strings.Contains(got, "smba") {
 		t.Errorf("attachments = %s, want the bytes inline", got)
 	}
 	if _, err := b.adapter.EditMessage(t.Context(), b.personalThread(), sent.ID, chat.PostableMessage{Text: "seen", Attachments: []chat.Attachment{image}}); err != nil {
@@ -662,7 +664,7 @@ func TestReceivedAttachmentIsSentInline(t *testing.T) {
 	}
 
 	big := image
-	big.Fetch = fetch(strings.Repeat("x", maxInlineImage+1))
+	big.Fetch = fetch(pngImage(t, 1, 1) + strings.Repeat("x", maxInlineImage))
 	if _, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.PostableMessage{Attachments: []chat.Attachment{big}}); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("sending an image over 1 MB: %v, want ErrNotSupported", err)
 	}
@@ -673,16 +675,19 @@ func TestReceivedAttachmentIsSentInline(t *testing.T) {
 }
 
 func TestFilesMustBeImagesTeamsTakesInline(t *testing.T) {
-	png := "\x89PNG\r\n\x1a\n"
+	small := pngImage(t, 800, 600)
 	tests := []struct {
 		name string
 		file chat.FileUpload
 		want string // the content type sent, or "" for ErrNotSupported
 	}{
-		{"image", chat.FileUpload{Filename: "a.png", MIMEType: "image/png", Data: []byte(png)}, "image/png"},
-		{"image without a type", chat.FileUpload{Filename: "a", Data: []byte(png)}, "image/png"},
+		{"image", chat.FileUpload{Filename: "a.png", MIMEType: "image/png", Data: []byte(small)}, "image/png"},
+		{"image without a type", chat.FileUpload{Filename: "a", Data: []byte(small)}, "image/png"},
 		{"document", chat.FileUpload{Filename: "a.pdf", MIMEType: "application/pdf", Data: []byte("%PDF-1.7")}, ""},
-		{"large image", chat.FileUpload{Filename: "a.png", MIMEType: "image/png", Data: []byte(png + strings.Repeat("x", maxInlineImage))}, ""},
+		{"wrong type", chat.FileUpload{Filename: "a.webp", MIMEType: "image/webp", Data: []byte(small)}, "image/png"},
+		{"format Teams does not show", chat.FileUpload{Filename: "a.webp", MIMEType: "image/webp", Data: []byte("RIFF\x24\x00\x00\x00WEBPVP8 ")}, ""},
+		{"too many pixels", chat.FileUpload{Filename: "a.png", MIMEType: "image/png", Data: []byte(pngImage(t, 1025, 10))}, ""},
+		{"large image", chat.FileUpload{Filename: "a.png", MIMEType: "image/png", Data: []byte(small + strings.Repeat("x", maxInlineImage))}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -898,6 +903,16 @@ func textEvery(clock *time.Time, d time.Duration, texts ...string) iter.Seq2[cha
 			*clock = clock.Add(d)
 		}
 	}
+}
+
+// pngImage is an empty PNG image.
+func pngImage(t *testing.T, width, height int) string {
+	t.Helper()
+	var b strings.Builder
+	if err := png.Encode(&b, image.NewGray(image.Rect(0, 0, width, height))); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
 }
 
 type roundTripper func(*http.Request) (*http.Response, error)

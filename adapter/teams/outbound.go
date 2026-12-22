@@ -11,8 +11,9 @@ import (
 )
 
 // PostMessage posts a message to the thread. Files are sent inline, which
-// Teams supports only for images of up to 1 MB; any other file gives an error
-// wrapping chat.ErrNotSupported. A card is sent as an Adaptive Card.
+// Teams supports only for PNG, JPEG and GIF images of up to 1 MB and 1024
+// pixels a side; any other file gives an error wrapping chat.ErrNotSupported.
+// A card is sent as an Adaptive Card.
 func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {

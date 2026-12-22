@@ -1,10 +1,15 @@
 package teams
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -96,7 +101,7 @@ func (a *Adapter) download(ctx context.Context, fileURL string, authenticated bo
 // outboundAttachments converts the attachments of a message being sent. A
 // public URL is sent as it is. An attachment with Fetch, such as one a user
 // sent, usually has a URL Teams can't read, so its bytes are sent inline
-// instead; Teams takes only images that way, of up to 1 MB.
+// instead; Teams takes only small images that way (see checkInline).
 func outboundAttachments(ctx context.Context, attachments []chat.Attachment) ([]Object, error) {
 	var out []Object
 	for _, att := range attachments {
@@ -119,7 +124,7 @@ func outboundAttachments(ctx context.Context, attachments []chat.Attachment) ([]
 // fetchImage downloads an image to send inline.
 func fetchImage(ctx context.Context, att chat.Attachment) (mimeType string, data []byte, err error) {
 	if att.Type != chat.AttachmentImage && !strings.HasPrefix(att.MIMEType, "image/") {
-		return "", nil, errOnlyImages
+		return "", nil, errInlineFormat
 	}
 	body, err := att.Fetch(ctx)
 	if err != nil {
@@ -130,7 +135,7 @@ func fetchImage(ctx context.Context, att chat.Attachment) (mimeType string, data
 	if err != nil {
 		return "", nil, err
 	}
-	mimeType, err = inlineType(att.MIMEType, data)
+	mimeType, err = checkInline(data)
 	return mimeType, data, err
 }
 
@@ -139,7 +144,7 @@ func fetchImage(ctx context.Context, att chat.Attachment) (mimeType string, data
 func fileAttachments(files []chat.FileUpload) ([]Object, error) {
 	var out []Object
 	for _, f := range files {
-		mimeType, err := inlineType(f.MIMEType, f.Data)
+		mimeType, err := checkInline(f.Data)
 		if err != nil {
 			return nil, fmt.Errorf("teams: file %q: %w", f.Filename, err)
 		}
@@ -148,28 +153,45 @@ func fileAttachments(files []chat.FileUpload) ([]Object, error) {
 	return out, nil
 }
 
-// inlineType returns the MIME type to send data inline with: the one given,
-// or the data's own when that names no image type, as Teams' "image/*" for
-// pasted images does not. Data that Teams does not take inline is an error.
-func inlineType(mimeType string, data []byte) (string, error) {
-	if !strings.HasPrefix(mimeType, "image/") || strings.HasSuffix(mimeType, "*") {
-		mimeType = http.DetectContentType(data)
-	}
-	if !strings.HasPrefix(mimeType, "image/") {
-		return "", errOnlyImages
+// checkInline returns the MIME type of an image to send inline, read from
+// the data, since the type a user's client names may be wrong or "image/*".
+// Teams accepts an image outside its limits but shows nothing, so one is an
+// error here.
+//
+// See https://learn.microsoft.com/microsoftteams/platform/bots/how-to/agents-inline-images
+func checkInline(data []byte) (string, error) {
+	mimeType := http.DetectContentType(data)
+	decode, ok := inlineFormats[mimeType]
+	if !ok {
+		return "", errInlineFormat
 	}
 	if len(data) > maxInlineImage {
 		return "", fmt.Errorf("%w: image is over the %d bytes Teams takes inline", chat.ErrNotSupported, maxInlineImage)
 	}
+	size, err := decode(bytes.NewReader(data))
+	if err != nil {
+		return "", fmt.Errorf("reading the image: %w", err)
+	}
+	if size.Width > maxInlinePixels || size.Height > maxInlinePixels {
+		return "", fmt.Errorf("%w: image of %d by %d pixels is over the %d a side Teams takes inline", chat.ErrNotSupported, size.Width, size.Height, maxInlinePixels)
+	}
 	return mimeType, nil
 }
 
-var errOnlyImages = fmt.Errorf("%w: Teams takes only images inline; send a link to the file", chat.ErrNotSupported)
+// inlineFormats are the image formats Teams shows inline.
+var inlineFormats = map[string]func(io.Reader) (image.Config, error){
+	"image/gif":  gif.DecodeConfig,
+	"image/jpeg": jpeg.DecodeConfig,
+	"image/png":  png.DecodeConfig,
+}
 
-// maxInlineImage is the largest image Teams takes inline.
-//
-// See https://learn.microsoft.com/microsoftteams/platform/bots/how-to/agents-inline-images
-const maxInlineImage = 1 << 20
+var errInlineFormat = fmt.Errorf("%w: Teams takes only PNG, JPEG and GIF images inline; send a link to the file", chat.ErrNotSupported)
+
+// The largest image Teams shows inline.
+const (
+	maxInlineImage  = 1 << 20 // bytes
+	maxInlinePixels = 1024    // a side
+)
 
 func dataURL(mimeType string, data []byte) string {
 	return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)

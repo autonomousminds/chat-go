@@ -132,7 +132,8 @@ Teams, different on purpose:
   When the producer fails or the context ends, the text so far is sent and
   `Stream` returns both the message and the error.
 - Files, and attachments whose bytes are at hand, go out inline when they are
-  images of up to 1 MB. Any other gives `ErrNotSupported`, since Teams takes
+  PNG, JPEG or GIF images of up to 1 MB and 1024 pixels a side. Any other
+  gives `ErrNotSupported`: Teams shows nothing for other images, and takes
   documents only through OneDrive or SharePoint. An edit sends them again,
   since it replaces the message's attachments.
 - The bot's token is only sent to the connector the message came from.
