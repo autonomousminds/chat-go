@@ -59,6 +59,26 @@ func TestParse(t *testing.T) {
 			in:   "| a | b |\n|:-|-:|\n| 1 | 2 |",
 			want: `{"type":"root","children":[{"type":"table","children":[{"type":"tableRow","children":[{"type":"tableCell","children":[{"type":"text","value":"a"}]},{"type":"tableCell","children":[{"type":"text","value":"b"}]}]},{"type":"tableRow","children":[{"type":"tableCell","children":[{"type":"text","value":"1"}]},{"type":"tableCell","children":[{"type":"text","value":"2"}]}]}],"align":["left","right"]}]}`,
 		},
+		{
+			name: "no checkbox in a heading",
+			in:   "- # [x] a",
+			want: `{"type":"root","children":[{"type":"list","children":[{"type":"listItem","children":[{"type":"heading","children":[{"type":"text","value":"[x] a"}],"depth":1}],"spread":false}],"ordered":false,"spread":false}]}`,
+		},
+		{
+			name: "tab after a checkbox",
+			in:   "- [x]\ta",
+			want: `{"type":"root","children":[{"type":"list","children":[{"type":"listItem","children":[{"type":"paragraph","children":[{"type":"text","value":"a"}]}],"spread":false,"checked":true}],"ordered":false,"spread":false}]}`,
+		},
+		{
+			name: "address after an escaped character",
+			in:   `\[https://a.b/_c_\]`,
+			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"["},{"type":"link","children":[{"type":"text","value":"https://a.b/_c_"}],"url":"https://a.b/_c_"},{"type":"text","value":"]"}]}]}`,
+		},
+		{
+			name: "escaped pipes in an address and at the end of a row",
+			in:   "| a |\n|---|\n| https://a.b/c\\|d |\n| b \\|",
+			want: `{"type":"root","children":[{"type":"table","children":[{"type":"tableRow","children":[{"type":"tableCell","children":[{"type":"text","value":"a"}]}]},{"type":"tableRow","children":[{"type":"tableCell","children":[{"type":"link","children":[{"type":"text","value":"https://a.b/c|d"}],"url":"https://a.b/c|d"}]}]},{"type":"tableRow","children":[{"type":"tableCell","children":[{"type":"text","value":"b |"}]}]}],"align":[null]}]}`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -290,6 +310,23 @@ func TestHeal(t *testing.T) {
 		// A code block ends with the list item it starts.
 		{"- ```\n  x\nafter *it", "- ```\n  x\nafter *it*"},
 		{"- ```\n  x\n\n  y", "- ```\n  x\n\n  y\n  ```"},
+
+		// A paragraph goes on without the marks of its quote.
+		{"> *a\nb", "> *a\nb*"},
+		{"a\n> *b\nc", "a\n> *b\nc*"},
+
+		// A line that may go on with the paragraph is not shown until it is
+		// clear that it does.
+		{"**a\n*", "**a**\n"},
+		{"**a\n#", "**a**\n"},
+		{"**a\n ", "**a**\n"},
+		{"**a\n> ", "**a**\n"},
+
+		// Right behind an opening marker, another does not close anything.
+		{"*_*a", "*_*a*_*"},
+
+		{"- [x", "- \u200b"},
+		{"- [X", "- \u200b"},
 	}
 	for _, tt := range tests {
 		if got := markdown.Heal(tt.in); got != tt.want {
@@ -309,6 +346,9 @@ func TestFinishLeavesCompleteTextAlone(t *testing.T) {
 		"- ```\n  x\nafter",
 		"-\t```\n    x\n    ```\n",
 		"> -\t```\n>   x\n>   ```\n",
+		"> *a\nb* c",
+		"**a\n> ",
+		"- [x",
 	} {
 		var r markdown.StreamRenderer
 		r.Push(in)

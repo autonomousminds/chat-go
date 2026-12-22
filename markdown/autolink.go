@@ -31,8 +31,9 @@ func (bareURLs) Extend(m goldmark.Markdown) {
 type bareURLParser struct{}
 
 // Trigger returns the characters an address can follow. A space stands for
-// any white space and for the start of a line.
-func (bareURLParser) Trigger() []byte { return []byte(" !\"#$%&'()*+,-./:;<=>?@[]^_{|}~") }
+// any white space and for the start of a line, and a backslash for the
+// character it escapes.
+func (bareURLParser) Trigger() []byte { return []byte(" !\"#$%&'()*+,-./:;<=>?@[\\]^_{|}~") }
 
 func (bareURLParser) Parse(parent gast.Node, block text.Reader, pc parser.Context) gast.Node {
 	if pc.IsInLinkLabel() {
@@ -42,6 +43,9 @@ func (bareURLParser) Parse(parent gast.Node, block text.Reader, pc parser.Contex
 	before := 0
 	if len(line) > 0 && (util.IsSpace(line[0]) || util.IsPunct(line[0])) {
 		before = 1
+		if line[0] == '\\' && len(line) > 1 && util.IsPunct(line[1]) {
+			before = 2
+		}
 	}
 	// Most characters are not followed by an address: look before copying.
 	if len(line) == before || !strings.ContainsRune("hHwW", rune(line[before])) {
@@ -53,6 +57,9 @@ func (bareURLParser) Parse(parent gast.Node, block text.Reader, pc parser.Contex
 	}
 	address = string(line[before:])
 	n := bareURL(address)
+	if before == 2 {
+		n = beforeEscape(address, n)
+	}
 	if n == 0 {
 		return nil
 	}
@@ -66,6 +73,22 @@ func (bareURLParser) Parse(parent gast.Node, block text.Reader, pc parser.Contex
 		link.Protocol = []byte("http")
 	}
 	return link
+}
+
+// beforeEscape returns how much of the address in s[:n] to link when an escaped
+// character is in front of it, as in `\[https://example.com\]`. The escaped
+// character that ends it is not part of it. With others inside, the text is
+// escaped as a whole, and left to linkAddresses, which sees it unescaped.
+func beforeEscape(s string, n int) int {
+	for i := range n {
+		if s[i] == '\\' && i+1 < len(s) && util.IsPunct(s[i+1]) {
+			if i+2 < n {
+				return 0
+			}
+			return i
+		}
+	}
+	return n
 }
 
 // linkAddresses replaces the bare URLs and email addresses left in the text

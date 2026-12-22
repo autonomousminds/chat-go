@@ -24,6 +24,8 @@ type StreamRenderer struct {
 	// block is where the inline content that is still open to change starts:
 	// emphasis, code and links cannot reach back over it.
 	block int
+	// quotes is how many block quotes are around the text at block.
+	quotes int
 	// inline has read the complete lines from inlineBlock, which is block at
 	// the time.
 	inline      inlineScanner
@@ -141,11 +143,12 @@ func (r *StreamRenderer) scanLine(line string, end int) {
 		return
 	}
 	r.table = noTable
-	switch {
-	case t == "" || strings.HasPrefix(t, "#"):
-		r.block = end
-	case startsBlock.MatchString(t):
-		r.block = r.line
+	c := scanContainers(line)
+	switch text := strings.TrimSpace(line[c.width:]); {
+	case text == "" || strings.HasPrefix(text, "#"):
+		r.block, r.quotes = end, c.quotes
+	case c.item || c.quotes > r.quotes:
+		r.block, r.quotes = r.line, c.quotes
 	}
 }
 
@@ -197,9 +200,6 @@ func leadingRun(s string) string {
 }
 
 func isSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
-
-// startsBlock matches a line that starts a new list item or quote.
-var startsBlock = regexp.MustCompile(`^(?:[-*+]|\d{1,9}[.)]|>)(?:\s|$)`)
 
 var (
 	tableRow       = regexp.MustCompile(`^\|.*\|$`)

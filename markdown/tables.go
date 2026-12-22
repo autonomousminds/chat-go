@@ -38,7 +38,7 @@ func (t tableTransformer) Transform(p *gast.Paragraph, reader text.Reader, pc pa
 		}
 		if len(cells(lines[i-1], source)) == len(cells(lines[i], source)) {
 			parent, previous, blank := p.Parent(), p.PreviousSibling(), p.HasBlankPreviousLines()
-			rows := slices.Clone(lines[i+1:])
+			header, rows := lines[i-1], slices.Clone(lines[i+1:])
 			t.ParagraphTransformer.Transform(p, reader, pc)
 			if p.Parent() == nil { // the table took its place
 				table := parent.FirstChild()
@@ -46,24 +46,27 @@ func (t tableTransformer) Transform(p *gast.Paragraph, reader text.Reader, pc pa
 					table = previous.NextSibling()
 				}
 				table.SetBlankPreviousLines(blank)
-				addExcessCells(table, rows, source)
+				completeRows(table, header, rows, source)
 			} else if table, ok := p.NextSibling().(*east.Table); ok {
-				addExcessCells(table, rows, source)
+				completeRows(table, header, rows, source)
 			}
 		}
 		return
 	}
 }
 
-// addExcessCells gives the rows of a table the cells they have beyond those
-// of its header. goldmark drops them, and with them a part of the message.
-func addExcessCells(table gast.Node, rows []text.Segment, source []byte) {
-	row := table.FirstChild() // the header
+// completeRows gives a table the parts of its rows that goldmark drops, and
+// with them a part of the message: the cells beyond those of the header, and
+// the escaped "|" that ends a row.
+func completeRows(table gast.Node, header text.Segment, rows []text.Segment, source []byte) {
+	row := table.FirstChild()
+	addLastPipe(row, cells(header, source))
 	for _, line := range rows {
 		if row = row.NextSibling(); row == nil {
 			return
 		}
 		all := cells(line, source)
+		addLastPipe(row, all)
 		for _, content := range all[min(row.ChildCount(), len(all)):] {
 			cell := east.NewTableCell()
 			cell.SetAttributeString(excessCell, true)
@@ -73,18 +76,48 @@ func addExcessCells(table gast.Node, rows []text.Segment, source []byte) {
 	}
 }
 
-// excessCell is the attribute of the cells that addExcessCells added.
+// addLastPipe gives the last of the cells written in row the "|" that ends it,
+// if it lacks it. all has the content of those cells.
+func addLastPipe(row gast.Node, all []text.Segment) {
+	cell := row.FirstChild()
+	for range len(all) - 1 {
+		if cell == nil {
+			return
+		}
+		cell = cell.NextSibling()
+	}
+	if cell == nil || cell.Lines().Len() == 0 {
+		return
+	}
+	if whole := all[len(all)-1]; whole.Stop == cell.Lines().At(0).Stop+1 {
+		cell.Lines().Set(0, whole)
+	}
+}
+
+// excessCell is the attribute of the cells that completeRows added.
 const excessCell = "excess"
 
-// inExcessCell reports whether addExcessCells added the cell that holds n.
+// inExcessCell reports whether completeRows added the cell that holds n.
 func inExcessCell(n gast.Node) bool {
+	cell := cellOf(n)
+	if cell == nil {
+		return false
+	}
+	_, excess := cell.AttributeString(excessCell)
+	return excess
+}
+
+// inCell reports whether n is in a table.
+func inCell(n gast.Node) bool { return cellOf(n) != nil }
+
+// cellOf returns the table cell that holds n, or nil.
+func cellOf(n gast.Node) gast.Node {
 	for ; n != nil; n = n.Parent() {
 		if n.Kind() == east.KindTableCell {
-			_, excess := n.AttributeString(excessCell)
-			return excess
+			return n
 		}
 	}
-	return false
+	return nil
 }
 
 // tableRule matches the row of dashes under a table's header. A line of

@@ -200,6 +200,10 @@ func (c *converter) convert(n gast.Node) []Node {
 	case *gast.AutoLink:
 		url := string(n.URL(c.source))
 		label := string(n.Label(c.source))
+		if inCell(n) {
+			// In a table, "|" is escaped everywhere.
+			url, label = strings.ReplaceAll(url, `\|`, "|"), strings.ReplaceAll(label, `\|`, "|")
+		}
 		if n.AutoLinkType == gast.AutoLinkEmail && !strings.HasPrefix(url, "mailto:") {
 			url = "mailto:" + url
 		}
@@ -324,7 +328,7 @@ func trimLeadingSpace(p Parent) {
 		return
 	}
 	if t, ok := children[0].(*Text); ok {
-		t.Value = strings.TrimLeft(t.Value, " ")
+		t.Value = strings.TrimLeft(t.Value, " \t")
 		if t.Value == "" {
 			p.SetNodes(children[1:])
 		}

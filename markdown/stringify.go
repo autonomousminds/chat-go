@@ -42,7 +42,8 @@ func String(n Node, opts ...StringifyOptions) string {
 // A Writer writes Markdown for String and for the custom handlers passed to
 // it.
 type Writer struct {
-	opts StringifyOptions
+	opts                  StringifyOptions
+	strong, deleted, link bool // whether the node being written is in one
 }
 
 // Node returns the Markdown for n.
@@ -70,12 +71,14 @@ func (w *Writer) Node(n Node) string {
 	case *HTML:
 		return n.Value
 	case *Text:
-		return escapeText(n.Value, true, strings.Count(n.Value, "~") > 1)
+		return escapeText(n.Value, true, w.deleted || strings.Count(n.Value, "~") > 1)
 	case *Emphasis:
 		return wrap(w.Inline(n.Children), w.emphasisMarker(n))
 	case *Strong:
+		defer set(&w.strong)()
 		return wrap(w.Inline(n.Children), strings.Repeat(string(w.opts.Emphasis), 2))
 	case *Delete:
+		defer set(&w.deleted)()
 		return wrap(w.Inline(n.Children), "~~")
 	case *InlineCode:
 		return codeSpan(n.Value)
@@ -85,9 +88,10 @@ func (w *Writer) Node(n Node) string {
 		if address, ok := autolink(n); ok {
 			return "<" + address + ">"
 		}
-		return "[" + w.Inline(n.Children) + "](" + destination(n.URL) + title(n.Title) + ")"
+		defer set(&w.link)()
+		return "[" + dropBlankLines(w.Inline(n.Children)) + "](" + destination(n.URL) + title(n.Title) + ")"
 	case *Image:
-		return "![" + escapeText(n.Alt, false, true) + "](" + destination(n.URL) + title(n.Title) + ")"
+		return "![" + dropBlankLines(escapeText(n.Alt, false, true)) + "](" + destination(n.URL) + title(n.Title) + ")"
 	case *Table:
 		return w.table(n)
 	case *TableRow, *TableCell:
@@ -109,6 +113,13 @@ func (w *Writer) emphasisMarker(n *Emphasis) string {
 		return "_"
 	}
 	return "*"
+}
+
+// set sets on, and returns a function that puts back what it was.
+func set(on *bool) (reset func()) {
+	outer := *on
+	*on = true
+	return func() { *on = outer }
 }
 
 // Blocks writes block nodes separated by blank lines.
@@ -172,13 +183,8 @@ func canFollow(previous, next Node) bool {
 // start a line of the document, where a character such as "-" could begin a
 // block.
 func (w *Writer) inline(nodes []Node, lineStart bool) string {
-	nodes = w.joinEmphasis(nodes)
-	written := make([]string, len(nodes)) // text needs to know what is around it
-	for i, n := range nodes {
-		if _, isText := n.(*Text); !isText || w.custom(n) {
-			written[i] = w.Node(n)
-		}
-	}
+	nodes = w.joinAlike(w.linkAddresses(w.flatten(nodes)))
+	written := w.writeMarkup(nodes) // text needs to know what is around it
 	tildes := 0
 	for _, n := range nodes {
 		if t, ok := n.(*Text); ok {
@@ -192,9 +198,13 @@ func (w *Writer) inline(nodes []Node, lineStart bool) string {
 		s := written[i]
 		switch t, isText := n.(*Text); {
 		case isText && !w.custom(n):
-			s = escapeText(t.Value, lineStart && b.Len() == 0 || strings.HasSuffix(last, "\n"), tildes > 1)
+			value := t.Value
+			if strings.HasSuffix(last, "\n") {
+				value = strings.TrimLeft(value, " \t\n") // a blank line would end the paragraph
+			}
+			s = escapeText(value, lineStart && b.Len() == 0 || strings.HasSuffix(last, "\n"), tildes > 1 || w.deleted)
 			s = w.besideEmphasis(s, nodes, written, i)
-		case n.Kind() == "break" && i == len(nodes)-1:
+		case n.Kind() == "break" && isBlank(nodes[i+1:]):
 			s = "" // with nothing after it, a break would read as a backslash
 		}
 		if s == "" {
@@ -220,6 +230,21 @@ func (w *Writer) inline(nodes []Node, lineStart bool) string {
 	return b.String()
 }
 
+// writeMarkup returns nodes as written, with "" for text.
+func (w *Writer) writeMarkup(nodes []Node) []string {
+	written := make([]string, len(nodes))
+	for i, n := range nodes {
+		if _, isText := n.(*Text); isText && !w.custom(n) {
+			continue
+		}
+		written[i] = w.Node(n)
+		if i > 0 && w.emphasises(n) && w.emphasises(nodes[i-1]) && markersMeet(written[i-1], written[i]) {
+			written[i] = w.otherEmphasis().Node(n)
+		}
+	}
+	return written
+}
+
 // besideEmphasis returns s, the text of nodes[i] as written, with what would
 // keep the markers of an emphasised neighbour from working encoded.
 func (w *Writer) besideEmphasis(s string, nodes []Node, written []string, i int) string {
@@ -232,38 +257,135 @@ func (w *Writer) besideEmphasis(s string, nodes []Node, written []string, i int)
 	return s
 }
 
-// joinEmphasis makes one node of neighbours that are formatted alike, since
-// the markers between them, as in "**a****b**", would read as text. It leaves
-// the tree as it is.
-func (w *Writer) joinEmphasis(nodes []Node) []Node {
+// flatten returns nodes without the formatting that shows nothing: bold inside
+// bold, strikethrough inside strikethrough, and formatting without content.
+// "**a**b**c**" is not bold all through, and "****" is text. Like the
+// functions below, it leaves the tree as it is.
+func (w *Writer) flatten(nodes []Node) []Node {
+	if !slices.ContainsFunc(nodes, w.redundant) {
+		return nodes
+	}
+	out := make([]Node, 0, len(nodes))
+	for _, n := range nodes {
+		if w.redundant(n) {
+			out = append(out, w.flatten(Children(n))...)
+		} else {
+			out = append(out, n)
+		}
+	}
+	return mergeText(out)
+}
+
+// redundant reports whether n shows nothing that its content alone, or the
+// formatting around it, does not.
+func (w *Writer) redundant(n Node) bool {
+	if w.custom(n) {
+		return false
+	}
+	switch n := n.(type) {
+	case *Strong:
+		return w.strong || isBlank(n.Children)
+	case *Emphasis:
+		return isBlank(n.Children)
+	case *Delete:
+		return w.deleted || isBlank(n.Children)
+	case *InlineCode:
+		return n.Value == ""
+	}
+	return false
+}
+
+// joinAlike makes one node of neighbours that are formatted alike, since the
+// markers between them, as in "**a****b**", would read as text. Inline code
+// stays apart where other markers can tell two emphasised nodes apart.
+func (w *Writer) joinAlike(nodes []Node) []Node {
 	out := make([]Node, 0, len(nodes))
 	for _, n := range nodes {
 		last := len(out) - 1
-		if last < 0 || !w.emphasises(n) || out[last].Kind() != n.Kind() || codeMeets(out[last], n) {
+		if last < 0 || w.custom(n) || out[last].Kind() != n.Kind() || n.Kind() != "delete" && codeMeets(out[last], n) {
 			out = append(out, n)
 			continue
 		}
 		children := slices.Concat(Children(out[last]), Children(n))
-		switch n.(type) {
+		switch n := n.(type) {
 		case *Strong:
 			out[last] = B(children...)
 		case *Emphasis:
 			out[last] = I(children...)
 		case *Delete:
 			out[last] = S(children...)
+		case *InlineCode:
+			out[last] = C(Value(out[last]) + n.Value)
+		default:
+			out = append(out, n)
 		}
 	}
 	return out
 }
 
-// codeMeets reports whether a ends and b starts in inline code. Without the
-// markers between them their backticks would run together and the two read as one.
+// codeMeets reports whether a ends and b starts in inline code.
 func codeMeets(a, b Node) bool {
 	end, start := Children(a), Children(b)
 	if len(end) == 0 || len(start) == 0 {
 		return false
 	}
 	return end[len(end)-1].Kind() == "inlineCode" && start[0].Kind() == "inlineCode"
+}
+
+// linkAddresses makes links of the addresses in the text of nodes that cannot
+// be written as text, since a "\\" before a character of an address would
+// become a part of it.
+func (w *Writer) linkAddresses(nodes []Node) []Node {
+	if _, custom := w.opts.Handlers["link"]; custom || w.link {
+		return nodes
+	}
+	var out []Node
+	for i, n := range nodes {
+		t, ok := n.(*Text)
+		if !ok || !urlStart.MatchString(t.Value) {
+			if out != nil {
+				out = append(out, n)
+			}
+			continue
+		}
+		if out == nil {
+			out = append(make([]Node, 0, len(nodes)+2), nodes[:i]...)
+		}
+		var parts []Node
+		for _, part := range linkMatches(t.Value, urlStart, urlAt) {
+			if link, ok := part.(*Link); ok && escapeMarkup(PlainText(link), true) == PlainText(link) {
+				part = link.Children[0]
+			}
+			parts = append(parts, part)
+		}
+		out = append(out, mergeText(parts)...)
+	}
+	if out == nil {
+		return nodes
+	}
+	return out
+}
+
+// markersMeet reports whether the markers of a and b, two emphasised nodes as
+// written, would run together and one of them not work: the "***" of
+// "**a***`b`*" closes and opens nothing.
+func markersMeet(a, b string) bool {
+	if a == "" || b == "" || a[len(a)-1] != b[0] || b[0] != '*' && b[0] != '_' {
+		return false
+	}
+	before, _ := utf8.DecodeLastRuneInString(strings.TrimRight(a, b[:1]))
+	after, _ := utf8.DecodeRuneInString(strings.TrimLeft(b, b[:1]))
+	return isPunct(before) || isPunct(after)
+}
+
+// otherEmphasis returns a Writer like w that uses the other emphasis marker.
+func (w *Writer) otherEmphasis() *Writer {
+	other := *w
+	other.opts.Emphasis = '*'
+	if w.opts.Emphasis == '*' {
+		other.opts.Emphasis = '_'
+	}
+	return &other
 }
 
 // emphasises reports whether the Writer puts emphasis markers around n.
@@ -273,6 +395,26 @@ func (w *Writer) emphasises(n Node) bool {
 		return !w.custom(n)
 	}
 	return false
+}
+
+// isBlank reports whether nodes show nothing.
+func isBlank(nodes []Node) bool {
+	for _, n := range nodes {
+		switch n := n.(type) {
+		case *Text:
+			if strings.TrimSpace(n.Value) != "" {
+				return false
+			}
+		case *Strong, *Emphasis, *Delete:
+			if !isBlank(Children(n)) {
+				return false
+			}
+		case *Break:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // custom reports whether a handler replaces the Writer for nodes like n.
@@ -285,7 +427,7 @@ func (w *Writer) custom(n Node) bool {
 func (w *Writer) heading(n *Heading) string {
 	s := oneLine(w.Inline(n.Children))
 	// "#"s that end the line would read as the heading's closing sequence.
-	if text := strings.TrimRight(s, "#"); text != s && (text == "" || strings.HasSuffix(text, " ")) {
+	if text := strings.TrimRight(s, "#"); text != s && (text == "" || isSpace(text[len(text)-1])) {
 		s = s[:len(s)-1] + `\#`
 	}
 	return s
@@ -403,6 +545,7 @@ func fence(n *Code) string {
 	if n.Meta != "" {
 		info += " " + n.Meta
 	}
+	info = oneLine(escapeQuoted(info, ""))
 	tick := "`"
 	if strings.Contains(info, tick) {
 		tick = "~" // the only fence whose first line may hold a "`"
@@ -422,7 +565,7 @@ func wrap(s, marker string) string {
 		return s
 	}
 	start := strings.Index(s, content)
-	return s[:start] + marker + content + marker + s[start+len(content):]
+	return s[:start] + marker + dropBlankLines(content) + marker + s[start+len(content):]
 }
 
 // encodeFirst writes the first letter of text as a character reference if it
@@ -472,6 +615,7 @@ func oneLine(s string) string {
 
 // codeSpan wraps value in enough backticks that none inside close it early.
 func codeSpan(value string) string {
+	value = dropBlankLines(value)
 	if value == "" {
 		return ""
 	}
@@ -572,6 +716,7 @@ func escapeInline(s string, strikes bool) string {
 func escapeMarkup(s string, strikes bool) string {
 	var b strings.Builder
 	runes := []rune(s)
+	last := len([]rune(strings.TrimRightFunc(s, unicode.IsSpace))) - 1
 	for i, r := range runes {
 		var before, after rune // 0 at the ends, where the neighbour is unknown
 		if i > 0 {
@@ -585,7 +730,7 @@ func escapeMarkup(s string, strikes bool) string {
 		case '*', '`', '[', ']', '<':
 			escape = true
 		case '\\':
-			escape = after == 0 || isASCIIPunct(after)
+			escape = isASCIIPunct(after) || i == last // a marker may follow
 		case '_':
 			// Inside a word, as in snake_case, it cannot open emphasis.
 			escape = !isWordRune(before) || !isWordRune(after)
@@ -657,12 +802,14 @@ func title(t string) string {
 	if t == "" {
 		return ""
 	}
-	// A blank line would end the paragraph the title is in.
-	for strings.Contains(t, "\n\n") {
-		t = strings.ReplaceAll(t, "\n\n", "\n")
-	}
-	return ` "` + escapeQuoted(t, `"`) + `"`
+	return ` "` + escapeQuoted(dropBlankLines(t), `"`) + `"`
 }
+
+// dropBlankLines removes the blank lines from s, which would end the paragraph
+// it is in.
+func dropBlankLines(s string) string { return blankLines.ReplaceAllString(s, "\n") }
+
+var blankLines = regexp.MustCompile(`\n\s*\n`)
 
 // escapeQuoted escapes delimiters in s, a link's destination or title, and
 // what would read as an escape or a character reference.

@@ -23,9 +23,12 @@ func Heal(s string) string { return heal(s, true) }
 func closeMarkers(s string) string { return heal(s, false) }
 
 func heal(s string, partial bool) string {
-	end := scanBlocks(s)
+	end := scanBlocks(s, partial)
 	if end.fence.marker != "" {
 		return end.fence.close(s, partial)
+	}
+	if end.stop > 0 {
+		s = s[:end.stop]
 	}
 	head, tail := s[:end.start], s[end.start:]
 	above := tail[:strings.LastIndexByte(tail, '\n')+1]
@@ -62,10 +65,13 @@ type blockEnd struct {
 	start     int       // where the inline text of the last block begins
 	fence     openFence // the open code fence, if any
 	underline bool      // the last line could turn the paragraph into a heading
+	// stop is where the last line begins if it may go on with the paragraph
+	// before it as well as start a block, or else 0.
+	stop int
 }
 
-// scanBlocks finds the last block of s.
-func scanBlocks(s string) blockEnd {
+// scanBlocks finds the last block of s, of which more may come if partial.
+func scanBlocks(s string, partial bool) blockEnd {
 	var (
 		end    blockEnd
 		quotes int  // block quotes around the last line
@@ -100,17 +106,23 @@ func scanBlocks(s string) blockEnd {
 		end.underline = cutOff && para && c.quotes == quotes && startsUnderline(line) && indentation(line) >= indent
 		switch {
 		case end.underline:
+		case partial && cutOff && para && saysNothing(line):
+			end.stop = pos
 		case text == "":
 			end.start, para = next, false
 		case isHeadingLine(text):
 			end.start, para = pos+c.width, false
 		case text[0] == '|':
 			end.start, para = pos+c.width+lastCell(text), false
-		case !para || c.item || c.quotes != quotes:
+		case !para || c.item || c.quotes > quotes:
 			end.start, para, indent = pos+c.width, true, 0
 			if c.item {
 				indent = columns(line[:c.width])
 			}
+		default:
+			// A paragraph goes on without the marks of the quotes it is in.
+			pos = next
+			continue
 		}
 		quotes = c.quotes
 		pos = next
@@ -176,6 +188,18 @@ func startsUnderline(line string) bool {
 		return true
 	}
 	return false
+}
+
+// saysNothing reports whether line, of which more may come, is too short to
+// tell what it is: blank so far, or a character that could mark a list item
+// or a heading as well as emphasis or text.
+func saysNothing(line string) bool {
+	switch text := strings.TrimLeft(line, "> \t"); text {
+	case "", "*", "+":
+		return true
+	default:
+		return strings.Trim(text, "#") == ""
+	}
 }
 
 // isRule reports whether line holds only "*" or "_" and enough of them for a
@@ -334,6 +358,9 @@ func closeLinks(s string) string {
 			end := closing[open]
 			if end < 0 && open < lastLine {
 				break // a bracket that is just a bracket
+			}
+			if end < 0 && strings.EqualFold(s[i:], "[x") {
+				return b.String() // may be a checkbox
 			}
 			if end >= 0 && !cutLink(s, open, end) {
 				break
@@ -706,7 +733,8 @@ func delimit(open *marker, s string, i, n int) *marker {
 			open = &rest
 		}
 	}
-	if n == unused {
+	// What follows an opening marker directly is not the end of anything.
+	if n == unused && (open == nil || open.end != i) {
 		if m := r.failedPartner(open, n); m != nil {
 			return m.below
 		}

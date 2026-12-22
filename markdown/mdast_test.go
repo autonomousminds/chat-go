@@ -139,6 +139,21 @@ func TestString(t *testing.T) {
 			want: "a[^1]\n\n[^1]: note\n",
 		},
 		{
+			name: "language that looks like markup",
+			in:   markdown.Doc(markdown.CodeBlock("x", `a\*b&amp;`)),
+			want: "```a\\\\*b\\&amp;\nx\n```\n",
+		},
+		{
+			name: "heading that ends in a tab and a number sign",
+			in:   markdown.Doc(&markdown.Heading{Depth: 1, Container: markdown.Container{Children: []markdown.Node{markdown.T("a\t#")}}}),
+			want: "# a\t\\#\n",
+		},
+		{
+			name: "blank line in a title",
+			in:   markdown.Doc(markdown.P(&markdown.Link{URL: "https://a.b", Title: "a\n\nb", Container: markdown.Container{Children: []markdown.Node{markdown.T("x")}}})),
+			want: "[x](https://a.b \"a\nb\")\n",
+		},
+		{
 			name: "GitHub alert",
 			in:   markdown.Parse("> [!NOTE]\n> text"),
 			want: "> [!NOTE]\n> text\n",
@@ -151,6 +166,39 @@ func TestString(t *testing.T) {
 	}
 }
 
+// What a hand-built tree shows is still there when it is read back.
+func TestStringKeepsContent(t *testing.T) {
+	T, B, I, S, C := markdown.T, markdown.B, markdown.I, markdown.S, markdown.C
+	line := &markdown.Break{}
+	tests := []struct {
+		name string
+		in   []markdown.Node
+		want string
+	}{
+		{"address with an asterisk", []markdown.Node{T("https://a.b/?q=*x")}, "<https://a.b/?q=*x>"},
+		{"italic code twice", []markdown.Node{I(C("a")), I(C("b"))}, "*`a`*_`b`_"},
+		{"bold label and italic code", []markdown.Node{B(T("a:")), I(C("b"))}, "**a:**_`b`_"},
+		{"code twice", []markdown.Node{C("a"), C("b")}, "`ab`"},
+		{"bold in bold", []markdown.Node{B(T("a "), B(T("b")), T(" c"))}, "**a b c**"},
+		{"strikethrough in strikethrough", []markdown.Node{S(T("a"), S(T("b")), T("c"))}, "~~abc~~"},
+		{"struck text that starts with a tilde", []markdown.Node{S(T("~5 €"))}, `~~\~5 €~~`},
+		{"backslash before bold", []markdown.Node{T(`a\ `), B(T("b"))}, `a\\ **b**`},
+		{"blank line in bold", []markdown.Node{B(T("a\n\nb"))}, "**a\nb**"},
+		{"blank line in a label", []markdown.Node{markdown.A("https://a.b", T("a\n\nb"))}, "[a\nb](https://a.b)"},
+		{"blank line in an alt text", []markdown.Node{&markdown.Image{URL: "https://a.b", Alt: "a\n\nb"}}, "![a\nb](https://a.b)"},
+		{"blank line in code", []markdown.Node{C("a\n\nb")}, "`a\nb`"},
+		{"break before white space", []markdown.Node{T("a"), line, T(" ")}, "a "},
+		{"break before a newline", []markdown.Node{T("a"), line, T("\nb")}, "a\\\nb"},
+		{"break in bold", []markdown.Node{T("a"), B(line), T("b")}, "a\\\nb"},
+		{"empty formatting", []markdown.Node{T("a"), C(""), B(T("(b)"))}, "&#x61;**(b)**"},
+	}
+	for _, tt := range tests {
+		if got := markdown.String(markdown.Doc(markdown.P(tt.in...))); got != tt.want+"\n" {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want+"\n")
+		}
+	}
+}
+
 // StreamRenderer looks only at the end of the text. That must not change what
 // it shows.
 func TestRenderEqualsHeal(t *testing.T) {
@@ -158,6 +206,7 @@ func TestRenderEqualsHeal(t *testing.T) {
 		"- a\n  ```go\n  x *y\n  ```\n- **b\n  c**",
 		"> ```\n> x\n\nafter *it*",
 		"~~~\n```\n~~~\n[a](https://b.c)",
+		"> *a\n> b\n> c* d",
 	}
 	for _, tt := range mdastCases(t) {
 		docs = append(docs, tt.Markdown)
