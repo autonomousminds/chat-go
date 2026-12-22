@@ -71,3 +71,26 @@ func TestDo(t *testing.T) {
 		})
 	}
 }
+
+func TestAfter(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	tests := []struct {
+		header string
+		want   time.Duration
+	}{
+		{"3", 3 * time.Second},
+		{"0.5", 500 * time.Millisecond},
+		{"Tue, 22 Dec 2026 10:01:00 GMT", time.Minute},
+		{"Tue, 22 Dec 2026 09:00:00 GMT", 0},
+		{"", 0},
+		{"-1", 0},
+		{"soon", 0},
+		{"1e300", 0},
+		{"NaN", 0},
+	}
+	for _, tt := range tests {
+		if got := After(tt.header, now); got != tt.want {
+			t.Errorf("After(%q) = %v, want %v", tt.header, got, tt.want)
+		}
+	}
+}

@@ -144,6 +144,8 @@ type Adapter struct {
 	endpoint string // learnt from verified requests when EndpointURL is empty
 
 	now func() time.Time
+	// sleep waits between looks at an operation. Tests replace it.
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 var (
@@ -178,11 +180,12 @@ func New(cfg Config) *Adapter {
 		http:   httpClient,
 		emoji:  emoji,
 		now:    time.Now,
+		sleep:  sleep,
 	}
 	now := func() time.Time { return a.now() }
 	a.oidcKeys = &jwt.KeySet{URL: googleOIDCKeysURL, Format: jwt.JWKS, Adapter: "gchat", HTTP: httpClient, MaxAge: time.Hour, Now: now}
 	a.chatKeys = &jwt.KeySet{URL: chatKeysURL, Format: jwt.X509, Adapter: "gchat", HTTP: httpClient, MaxAge: time.Hour, Now: now}
-	a.tokens = &tokenSource{custom: cfg.Token, http: httpClient, now: now}
+	a.tokens = newTokenSource(cfg, httpClient, now)
 	return a
 }
 
@@ -270,7 +273,8 @@ func (t ThreadID) String() string {
 func DecodeThreadID(id string) (ThreadID, error) {
 	rest, dm := strings.CutSuffix(id, dmSuffix)
 	parts := strings.Split(rest, ":")
-	if len(parts) < 2 || parts[0] != "gchat" || parts[1] == "" {
+	// The names go into API paths, so they must be what they look like.
+	if len(parts) < 2 || parts[0] != "gchat" || !spaceNamePattern.MatchString(parts[1]) {
 		return ThreadID{}, fmt.Errorf("gchat: %q: %w", id, chat.ErrInvalidThreadID)
 	}
 	t := ThreadID{Space: parts[1], DM: dm}
@@ -358,4 +362,16 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// sleep waits for d, or until ctx is done.
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }

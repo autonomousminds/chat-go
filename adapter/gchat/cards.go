@@ -1,7 +1,6 @@
 package gchat
 
 import (
-	"html"
 	"regexp"
 	"slices"
 	"strings"
@@ -189,7 +188,9 @@ func RenderCard(c *card.Card, opts CardOptions) CardV2 {
 			out.Card.Sections = append(out.Card.Sections, Section{Widgets: pending})
 			pending = nil
 		}
-		out.Card.Sections = append(out.Card.Sections, Section{Widgets: r.widgets(section)})
+		if widgets := r.widgets(section); len(widgets) > 0 {
+			out.Card.Sections = append(out.Card.Sections, Section{Widgets: widgets})
+		}
 	}
 	if len(pending) > 0 {
 		out.Card.Sections = append(out.Card.Sections, Section{Widgets: pending})
@@ -258,9 +259,13 @@ func (r cardRenderer) text(s string) string {
 	return chat.ReplaceEmojiPlaceholders(s, r.emoji.Unicode)
 }
 
-// formatted converts emoji placeholders and Markdown **bold**.
-func (r cardRenderer) formatted(s string) string {
-	return markdownBold.ReplaceAllString(r.text(s), "*$1*")
+// formatted renders Markdown as the HTML of card text.
+func (r cardRenderer) formatted(s string) string { return cardHTML(markdown.Parse(r.text(s))) }
+
+// label converts emoji placeholders and drops the markers of Markdown
+// **bold**, for text Google Chat does not format.
+func (r cardRenderer) label(s string) string {
+	return markdownBold.ReplaceAllString(r.text(s), "$1")
 }
 
 var markdownBold = regexp.MustCompile(`\*\*(.+?)\*\*`)
@@ -288,15 +293,13 @@ func (r cardRenderer) widgets(child card.Child) []Widget {
 	case card.Fields:
 		out := make([]Widget, len(c))
 		for i, f := range c {
-			out[i] = Widget{DecoratedText: &DecoratedText{TopLabel: r.formatted(f.Label), Text: r.formatted(f.Value)}}
+			out[i] = Widget{DecoratedText: &DecoratedText{TopLabel: r.label(f.Label), Text: r.formatted(f.Value)}}
 		}
 		return out
 	case card.Link:
-		text := `<a href="` + html.EscapeString(c.URL) + `">` + html.EscapeString(r.text(c.Label)) + `</a>`
-		return []Widget{{TextParagraph: &TextParagraph{Text: text}}}
+		return []Widget{{TextParagraph: &TextParagraph{Text: htmlLink(c.URL, escapeHTML(r.text(c.Label)))}}}
 	case card.Table:
-		ascii := markdown.GridASCII(c.Headers, c.Rows)
-		return []Widget{{TextParagraph: &TextParagraph{Text: `<font face="monospace">` + html.EscapeString(ascii) + `</font>`}}}
+		return []Widget{{TextParagraph: &TextParagraph{Text: htmlCode(markdown.GridASCII(c.Headers, c.Rows))}}}
 	case card.TextInput:
 		kind := "SINGLE_LINE"
 		if c.Multiline {
@@ -305,7 +308,7 @@ func (r cardRenderer) widgets(child card.Child) []Widget {
 		return []Widget{{TextInput: &TextInput{Name: c.ID, Label: r.text(c.Label), Type: kind, Value: c.InitialValue, HintText: r.text(c.Placeholder)}}}
 	}
 	if text := card.ChildFallbackText(child); text != "" {
-		return []Widget{{TextParagraph: &TextParagraph{Text: text}}}
+		return []Widget{{TextParagraph: &TextParagraph{Text: htmlCode(text)}}}
 	}
 	return nil
 }
@@ -313,13 +316,11 @@ func (r cardRenderer) widgets(child card.Child) []Widget {
 // paragraph renders a text element. Google Chat has no muted text, so a
 // muted element is plain text.
 func (r cardRenderer) paragraph(t card.Text) string {
-	switch t.Style {
-	case card.Bold:
-		return "*" + r.formatted(t.Content) + "*"
-	case card.Muted:
-		return r.text(t.Content)
+	text := r.formatted(t.Content)
+	if t.Style == card.Bold {
+		return "<b>" + text + "</b>"
 	}
-	return r.formatted(t.Content)
+	return text
 }
 
 // actions renders buttons as button rows, split by selects, which are
@@ -411,3 +412,74 @@ func styleColor(s card.ButtonStyle) *Color {
 	}
 	return nil
 }
+
+// cardHTML renders a Markdown tree in the subset of HTML that card text is
+// written in.
+//
+// See https://developers.google.com/workspace/chat/format-messages#card-formatting
+func cardHTML(root *markdown.Root) string { return blocksToHTML(root.Children) }
+
+func blocksToHTML(nodes []markdown.Node) string {
+	blocks := make([]string, len(nodes))
+	for i, n := range nodes {
+		blocks[i] = nodeToHTML(n)
+	}
+	return strings.Join(blocks, "<br><br>")
+}
+
+func nodeToHTML(n markdown.Node) string {
+	children := func() string { return markdown.RenderChildren(n, nodeToHTML) }
+	switch n := n.(type) {
+	case *markdown.Text:
+		return escapeHTML(n.Value)
+	case *markdown.HTML:
+		return escapeHTML(n.Value)
+	case *markdown.Strong, *markdown.Heading:
+		return "<b>" + children() + "</b>"
+	case *markdown.Emphasis:
+		return "<i>" + children() + "</i>"
+	case *markdown.Delete:
+		return "<s>" + children() + "</s>"
+	case *markdown.InlineCode:
+		return "<code>" + escapeHTML(n.Value) + "</code>"
+	case *markdown.Code:
+		return htmlCode(n.Value)
+	case *markdown.Link:
+		return htmlLink(n.URL, children())
+	case *markdown.Image:
+		return htmlLink(n.URL, escapeHTML(firstNonEmpty(n.Alt, n.URL)))
+	case *markdown.Break:
+		return "<br>"
+	case *markdown.ThematicBreak:
+		return "---"
+	case *markdown.Blockquote:
+		return blocksToHTML(n.Children)
+	case *markdown.List:
+		if n.Ordered {
+			return "<ol>" + children() + "</ol>"
+		}
+		return "<ul>" + children() + "</ul>"
+	case *markdown.ListItem:
+		return "<li>" + children() + "</li>"
+	case *markdown.Table:
+		return htmlCode(markdown.TableASCII(n))
+	}
+	return children()
+}
+
+// htmlCode is a monospaced block, in which line breaks and runs of spaces
+// are kept.
+func htmlCode(text string) string {
+	return "<pre><code>" + markupEscaper.Replace(text) + "</code></pre>"
+}
+
+func htmlLink(url, label string) string {
+	return `<a href="` + strings.ReplaceAll(markupEscaper.Replace(url), `"`, "%22") + `">` + label + "</a>"
+}
+
+// escapeHTML writes plain text as HTML.
+func escapeHTML(s string) string {
+	return strings.ReplaceAll(markupEscaper.Replace(s), "\n", "<br>")
+}
+
+var markupEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")

@@ -1,16 +1,9 @@
 package teams
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"strings"
 	"time"
-
-	chat "github.com/autonomousminds/chat-go"
 )
 
 // Activity is a Bot Framework activity as Teams sends it. It is the Raw
@@ -138,63 +131,19 @@ func (act *Activity) tenantID() string {
 	return ""
 }
 
+// deliveryID identifies one of the events an activity carries, the same when
+// Teams sends the activity again, or is "" when the activity has no ID.
+func (act *Activity) deliveryID(kind, name string) string {
+	if act.ID == "" {
+		return ""
+	}
+	return strings.Join([]string{act.Conversation.ID, act.ID, act.Timestamp, kind, name}, "|")
+}
+
 // timestamp returns when the activity was sent, or now if it doesn't say.
 func (act *Activity) timestamp() time.Time {
 	if t, err := time.Parse(time.RFC3339Nano, act.Timestamp); err == nil {
 		return t
 	}
 	return time.Now()
-}
-
-// download fetches a file sent with a message. The bot's token goes only
-// to Bot Framework hosts; other links, such as SharePoint download URLs,
-// carry their own authorization.
-func (a *Adapter) download(ctx context.Context, fileURL string) (io.ReadCloser, error) {
-	u, err := url.Parse(fileURL)
-	if err != nil || u.Scheme != "https" {
-		return nil, fmt.Errorf("teams: refusing to download %q", fileURL)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	if isBotFrameworkHost(u.Hostname()) {
-		token, err := a.tokens.token(ctx, a.cloud.BotScope)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := a.http.Do(req)
-	if err != nil {
-		return nil, &chat.PlatformError{Adapter: "teams", Op: "download", Err: err}
-	}
-	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return nil, &chat.PlatformError{Adapter: "teams", Op: "download", StatusCode: resp.StatusCode}
-	}
-	return resp.Body, nil
-}
-
-func isBotFrameworkHost(host string) bool {
-	host = strings.ToLower(host)
-	for _, suffix := range []string{".botframework.com", "smba.trafficmanager.net", ".botframework.us", ".botframework.azure.cn"} {
-		if host == strings.TrimPrefix(suffix, ".") || strings.HasSuffix(host, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-// attachmentType classifies a file by its MIME type.
-func attachmentType(mime string) chat.AttachmentType {
-	switch {
-	case strings.HasPrefix(mime, "image/"):
-		return chat.AttachmentImage
-	case strings.HasPrefix(mime, "video/"):
-		return chat.AttachmentVideo
-	case strings.HasPrefix(mime, "audio/"):
-		return chat.AttachmentAudio
-	}
-	return chat.AttachmentFile
 }

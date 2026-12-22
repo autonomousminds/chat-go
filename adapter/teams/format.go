@@ -65,12 +65,11 @@ func nodeToTeams(n markdown.Node) string {
 		return "_" + markdown.RenderChildren(n, nodeToTeams) + "_"
 	case *markdown.Delete:
 		return "~~" + markdown.RenderChildren(n, nodeToTeams) + "~~"
-	case *markdown.InlineCode:
-		return "`" + n.Value + "`"
-	case *markdown.Code:
-		return "```" + n.Lang + "\n" + n.Value + "\n```"
+	case *markdown.InlineCode, *markdown.Code, *markdown.Image:
+		// Written so that a backtick or a bracket inside can't end it early.
+		return strings.TrimSuffix(markdown.String(n), "\n")
 	case *markdown.Link:
-		return "[" + markdown.RenderChildren(n, nodeToTeams) + "](" + n.URL + ")"
+		return "[" + markdown.RenderChildren(n, nodeToTeams) + "](" + linkURL.Replace(n.URL) + ")"
 	case *markdown.Blockquote:
 		return markdown.RenderBlockquote(n, nodeToTeams, ">")
 	case *markdown.List:
@@ -100,6 +99,9 @@ func tableToGFM(t *markdown.Table) string {
 	}
 	return strings.Join(lines, "\n")
 }
+
+// linkURL percent-encodes the characters that would end a link's URL.
+var linkURL = strings.NewReplacer("(", "%28", ")", "%29", " ", "%20", "<", "%3C", ">", "%3E")
 
 func escapeTableCell(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
