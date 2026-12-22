@@ -367,6 +367,22 @@ func TestEmojiPlaceholdersInMarkdownV2(t *testing.T) {
 	}
 }
 
+func TestTablesAreDrawnAroundTheirEmoji(t *testing.T) {
+	const table = "| A | B |\n|---|---|\n| {{emoji:thumbs_up}} | 1 |"
+	a := New(Config{})
+	for _, m := range []chat.PostableMessage{
+		chat.Markdown(table),
+		chat.FromAST(markdown.Parse(table)),
+		chat.CardMessage(&card.Card{Children: []card.Child{
+			card.Table{Headers: []string{"A", "B"}, Rows: [][]string{{"{{emoji:thumbs_up}}", "1"}}},
+		}}),
+	} {
+		if got, want := a.bodies(m).text, "```\nA | B\n--|--\n👍 | 1\n```"; got != want {
+			t.Errorf("table = %q, want %q", got, want)
+		}
+	}
+}
+
 func TestSplitFailureReturnsTheLastPartSent(t *testing.T) {
 	b := newTestBot(t, Config{LongMessages: LongMessagesSplit})
 	b.adapter.richOff.Store(true)

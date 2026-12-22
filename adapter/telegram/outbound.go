@@ -14,7 +14,9 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/cardmap"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	iutf16 "github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -396,9 +398,10 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 	var b bodies
 	switch body := m.Body.(type) {
 	case chat.CardBody:
+		c := cardmap.Text(body.Card, a.unicode)
 		b = bodies{
-			a.markdownV2(markdown.Parse(cmp.Or(body.FallbackText, cardMarkdown(body.Card)))),
-			cmp.Or(body.FallbackText, card.FallbackText(body.Card)),
+			a.markdownV2(markdown.Parse(cmp.Or(body.FallbackText, cardMarkdown(c)))),
+			cmp.Or(body.FallbackText, card.FallbackText(c)),
 		}
 	case chat.TextBody:
 		b = bodies{string(body), string(body)}
@@ -416,9 +419,9 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 }
 
 // markdownV2 renders a tree as MarkdownV2 with its emoji placeholders
-// resolved.
+// resolved: in tables first, as they are drawn to the width of their text.
 func (a *Adapter) markdownV2(root *markdown.Root) string {
-	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(root), func(s string) string {
+	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(plaintext.ReplaceInTables(root, a.unicode)), func(s string) string {
 		return EscapeMarkdownV2(a.unicode(markdownV2Escape.ReplaceAllString(s, "$1")))
 	}))
 }

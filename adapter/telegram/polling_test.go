@@ -8,6 +8,7 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -306,6 +307,61 @@ func TestMarkupWithoutTextLeavesThePlaceholder(t *testing.T) {
 				t.Errorf("edit %v refused: %s", c.JSON, d)
 			}
 		}
+	}
+}
+
+func TestLongStreamsAreSplitWhenTheyEnd(t *testing.T) {
+	want := strings.TrimSpace(strings.Repeat(strings.Repeat("a", 999)+"\n\n", 9))
+	for name, tt := range map[string]struct {
+		config  Config
+		thread  string
+		richOff bool
+	}{
+		"edited":                    {Config{}, "telegram:-100", true},
+		"edited, first long answer": {Config{}, "telegram:-100", false}, // learns that rich messages are refused
+		"draft":                     {Config{NativeStreaming: true}, "telegram:500", true},
+	} {
+		tt.config.LongMessages = LongMessagesSplit
+		b := newTestBot(t, tt.config)
+		b.adapter.richOff.Store(tt.richOff)
+		b.adapter.sleep = func(context.Context, time.Duration) error { return nil }
+		sent, err := b.adapter.Stream(t.Context(), tt.thread, chat.TextChunks(textStream("aaaa", want[4:])), chat.StreamOptions{})
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		shown := map[string]string{} // what each message shows in the end
+		var ids []string
+		for _, c := range b.api.callsTo("sendMessage") {
+			ids = append(ids, strconv.Itoa(len(ids)+1))
+			shown[ids[len(ids)-1]] = c.JSON["text"].(string)
+		}
+		for _, c := range b.api.callsTo("editMessageText") {
+			if text, ok := c.JSON["text"].(string); ok {
+				shown[fmt.Sprint(c.JSON["message_id"])] = text
+			}
+		}
+		var got []string
+		for _, id := range ids {
+			got = append(got, shown[id])
+		}
+		if strings.Join(got, "\n\n") != want {
+			t.Errorf("%s: %d messages do not hold the whole reply", name, len(got))
+		}
+		if _, last, _ := strings.Cut(sent.ID, ":"); last != ids[len(ids)-1] {
+			t.Errorf("%s: returned message %s of %d", name, last, len(ids))
+		}
+	}
+}
+
+func TestSplitStreamReportsWhatWasDelivered(t *testing.T) {
+	b := newTestBot(t, Config{LongMessages: LongMessagesSplit, StreamingEditInterval: -1})
+	b.adapter.richOff.Store(true)
+	b.adapter.sleep = func(context.Context, time.Duration) error { return nil }
+	b.api.failOnce("sendMessage#2", http.StatusForbidden, "Forbidden: bot was kicked")
+	first, second := strings.Repeat("a", 3000), strings.Repeat("b", 3000)
+	sent, err := b.adapter.Stream(t.Context(), "telegram:-100", chat.TextChunks(textStream("aaaa", first[4:]+"\n\n"+second)), chat.StreamOptions{})
+	if err == nil || sent == nil || sent.Delivered == nil || *sent.Delivered != first {
+		t.Errorf("got %+v, %v; want the first part and an error", sent, err)
 	}
 }
 

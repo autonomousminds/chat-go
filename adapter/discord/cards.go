@@ -242,7 +242,7 @@ func (r *cardRenderer) embed(c *card.Card) (*MessagePayload, error) {
 			case card.Link:
 				parts = append(parts, r.link(ch))
 			case card.Table:
-				parts = append(parts, gfmTable(ch))
+				parts = append(parts, r.table(ch))
 			default:
 				if s := card.ChildFallbackText(child); s != "" {
 					parts = append(parts, r.text(s))
@@ -319,7 +319,7 @@ func (r *cardRenderer) v2Child(child card.Child) []Component {
 	case card.Link:
 		return []Component{textDisplay(r.link(ch))}
 	case card.Table:
-		return []Component{textDisplay(gfmTable(ch))}
+		return []Component{textDisplay(r.table(ch))}
 	}
 	if s := card.ChildFallbackText(child); s != "" {
 		return []Component{textDisplay(r.text(s))}
@@ -373,7 +373,7 @@ func (r *cardRenderer) v2Section(section card.Section) []Component {
 		case card.Link:
 			texts = append(texts, textDisplay(r.link(ch)))
 		case card.Table:
-			texts = append(texts, textDisplay(gfmTable(ch)))
+			texts = append(texts, textDisplay(r.table(ch)))
 		case card.Actions:
 			if b, ok := r.loneButton(ch); ok && accessory == nil {
 				accessory = &b
@@ -577,13 +577,13 @@ func separator() Component {
 	return Component{Type: ComponentSeparator, Divider: &divider, Spacing: separatorSmall}
 }
 
-// gfmTable renders a card table as a GitHub-flavoured Markdown table.
-func gfmTable(t card.Table) string {
+// table renders a card table as a GitHub-flavoured Markdown table.
+func (r *cardRenderer) table(t card.Table) string {
 	lines := []string{gfmRow(t.Headers), "|" + strings.Repeat(" --- |", len(t.Headers))}
 	for _, row := range t.Rows {
 		lines = append(lines, gfmRow(row))
 	}
-	return strings.Join(lines, "\n")
+	return r.text(strings.Join(lines, "\n"))
 }
 
 func gfmRow(cells []string) string {

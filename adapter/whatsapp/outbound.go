@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/poststream"
 	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/utf16"
@@ -397,7 +398,7 @@ func (a *Adapter) renderText(m chat.PostableMessage) string {
 		// Converted first, as a table is drawn to the width of its text.
 		return RenderMarkdown(markdown.Parse(a.unicodeEmoji(string(b))))
 	case chat.ASTBody:
-		return RenderMarkdown(b.Root)
+		return RenderMarkdown(plaintext.ReplaceInTables(b.Root, a.unicodeEmoji))
 	default: // not text
 		return ""
 	}

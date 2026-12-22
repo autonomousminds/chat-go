@@ -18,6 +18,8 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/cardmap"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -220,20 +222,23 @@ func (a *Adapter) prepare(ctx context.Context, m chat.PostableMessage, kind Kind
 
 // render renders m as plain text, with emoji placeholders replaced.
 func (a *Adapter) render(m chat.PostableMessage) (string, error) {
+	unicode := func(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
+	// Tables have their emoji first, as they are drawn to the width of
+	// their text.
 	var text string
 	switch b := m.Body.(type) {
 	case chat.NativeBody:
 		return "", chat.NotSupported("x", "native messages")
 	case chat.CardBody:
-		text = CardText(b.Card)
+		text = CardText(cardmap.Text(b.Card, unicode))
 	case chat.TextBody:
 		text = string(b)
 	case chat.MarkdownBody:
-		text = RenderMarkdown(markdown.Parse(string(b)))
+		text = RenderMarkdown(plaintext.ReplaceInTables(markdown.Parse(string(b)), unicode))
 	case chat.ASTBody:
-		text = RenderMarkdown(b.Root)
+		text = RenderMarkdown(plaintext.ReplaceInTables(b.Root, unicode))
 	}
-	return chat.ReplaceEmojiPlaceholders(text, a.emoji.Unicode), nil
+	return unicode(text), nil
 }
 
 // createPost creates a post and remembers it as the bot's. threadID is ""

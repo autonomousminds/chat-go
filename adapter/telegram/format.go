@@ -39,12 +39,6 @@ func (m parseMode) botAPI() string {
 	return ""
 }
 
-// ParseMessage parses the text of an incoming message, with its entities,
-// into a Markdown tree.
-func ParseMessage(text string, entities []MessageEntity) *markdown.Root {
-	return parseIncoming(ApplyEntities(text, entities))
-}
-
 // maxParseLength is the longest incoming text parsed as Markdown; longer
 // text is kept as one plain paragraph, as parsing pathological input can
 // take quadratic time.
