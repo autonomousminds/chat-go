@@ -157,6 +157,21 @@ func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
 	}
 }
 
+func TestLongCardWhoseButtonsAreRefused(t *testing.T) {
+	b := newTestBot(t, Config{})
+	long := strings.TrimSpace(strings.Repeat("word ", 300))
+	c := chat.CardMessage(&card.Card{Children: []card.Child{card.Text{Content: long}, card.Actions{card.Button{ID: "ok", Label: "OK"}}}})
+	sent, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", c)
+	if err != nil || sent.ID == "" || sent.Delivered != nil {
+		t.Fatalf("sent %+v, %v; want the message with the buttons", sent, err)
+	}
+	b.api.failFrom = 4 // the buttons of the second card
+	sent, err = b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", c)
+	if err == nil || sent == nil || sent.Delivered == nil || !strings.Contains(*sent.Delivered, "word word") {
+		t.Errorf("sent %+v, %v; want an error and the text that was delivered", sent, err)
+	}
+}
+
 func TestLongCardTextIsSentBeforeItsButtons(t *testing.T) {
 	b := newTestBot(t, Config{})
 	long := strings.TrimSpace(strings.Repeat("word ", 300))

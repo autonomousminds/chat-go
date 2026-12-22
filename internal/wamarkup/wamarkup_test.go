@@ -232,6 +232,23 @@ func TestLiteral(t *testing.T) {
 	}
 }
 
+func TestLiteralEnd(t *testing.T) {
+	for _, tt := range []struct {
+		in   string
+		want int
+	}{
+		{"{{emoji:wave}}", 14}, {"{{EMOJI:wave}} hi", 14}, {"{{emoji:two words}}", 0}, {"{{emoji:open", 0},
+		{"https://a.example/_b_/c d", 23}, {"word", 0},
+	} {
+		if got := literalEnd(tt.in, 0); got != tt.want {
+			t.Errorf("literalEnd(%q) = %d, want %d", tt.in, got, tt.want)
+		}
+		if got := literalEnd("*"+tt.in, 1); got != tt.want+1 {
+			t.Errorf("literalEnd(%q, 1) = %d, want %d", "*"+tt.in, got, tt.want+1)
+		}
+	}
+}
+
 func TestEscape(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"snake_case 5 * 3 * 2", "snake_case 5 * 3 * 2"},

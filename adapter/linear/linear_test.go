@@ -743,8 +743,8 @@ func TestClientCredentials(t *testing.T) {
 	}
 	// A revoked token is renewed once.
 	b.api.failNext("ChatUser", gqlError(http.StatusUnauthorized, "authentication error", "", "token revoked"))
-	if _, err := b.adapter.FetchUser(t.Context(), "user-456"); err != nil {
-		t.Fatal(err)
+	if u, err := b.adapter.FetchUser(t.Context(), "user-456"); err != nil || u == nil || u.UserID != "user-456" {
+		t.Fatalf("with a revoked token: %+v, %v", u, err)
 	}
 	if forms := b.api.tokenForms(); len(forms) != 3 {
 		t.Errorf("revoked token not renewed: %d requests", len(forms))

@@ -21,17 +21,21 @@ func TestRoundTrip(t *testing.T) {
 }
 
 func TestDecodePassesThroughForeignData(t *testing.T) {
-	tests := []struct{ data, id, value string }{
-		{"", "fallback", ""},
-		{"legacy_payload", "legacy_payload", "legacy_payload"},
-		{"chat:{broken", "chat:{broken", "chat:{broken"},
-		{`chat:{"a":""}`, `chat:{"a":""}`, `chat:{"a":""}`},
-		{`chat:{"a":"x","v":""}`, "x", ""},
+	tests := []struct {
+		data, id, value string
+		ok              bool
+	}{
+		{"", "fallback", "", false},
+		{"legacy_payload", "legacy_payload", "legacy_payload", true},
+		{"chat:{broken", "chat:{broken", "chat:{broken", true},
+		{`chat:{"a":""}`, `chat:{"a":""}`, `chat:{"a":""}`, true},
+		{`chat:{"a":"x","v":""}`, "x", "", true},
+		{`chat:{"a":"x"}`, "x", "", false},
 	}
 	for _, tt := range tests {
-		id, value, _ := Decode(tt.data, "fallback")
-		if id != tt.id || value != tt.value {
-			t.Errorf("Decode(%q) = %q, %q; want %q, %q", tt.data, id, value, tt.id, tt.value)
+		id, value, ok := Decode(tt.data, "fallback")
+		if id != tt.id || value != tt.value || ok != tt.ok {
+			t.Errorf("Decode(%q) = %q, %q, %t; want %q, %q, %t", tt.data, id, value, ok, tt.id, tt.value, tt.ok)
 		}
 	}
 }

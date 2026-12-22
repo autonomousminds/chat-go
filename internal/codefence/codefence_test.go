@@ -45,6 +45,21 @@ func TestNormalize(t *testing.T) {
 	}
 }
 
+func TestEscapeLeadingBlockMarker(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"- item", `\- item`}, {"+ item", `\+ item`}, {"* item", `\* item`}, {"-item", "-item"}, {"-", `\-`},
+		{"1. item", `1\. item`}, {"12) item", `12\) item`}, {"1.5 kg", "1.5 kg"}, {"1", "1"}, {"12 items", "12 items"},
+		{"123456789. item", `123456789\. item`}, {"1234567890. item", "1234567890. item"},
+		{"# title", `\# title`}, {"#tag", "#tag"}, {"####### x", "####### x"}, {"> x", `\> x`}, {"~~~", `\~~~`}, {"~~x~~", "~~x~~"},
+		{"    code", " code"}, {"\t- item", ` \- item`}, {"", ""},
+	}
+	for _, tt := range tests {
+		if got := escapeLeadingBlockMarker(tt.in); got != tt.want {
+			t.Errorf("escapeLeadingBlockMarker(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
 func TestEscapeRules(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"a\n---\nb", "a\n\\---\nb"},

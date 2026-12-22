@@ -748,6 +748,9 @@ func TestListThreadsLeavesNoneOut(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, th := range page.Threads {
+			if th.ReplyCount != 1 {
+				t.Errorf("%s has %d messages, want the one listed", th.ID, th.ReplyCount)
+			}
 			got = append(got, strings.TrimPrefix(th.RootMessage.ID, "spaces/A/messages/"))
 		}
 		if cursor = page.NextCursor; cursor == "" {
@@ -756,6 +759,35 @@ func TestListThreadsLeavesNoneOut(t *testing.T) {
 	}
 	if want := []string{"5.5", "4.4", "3.3", "2.2"}; !slices.Equal(got, want) {
 		t.Errorf("threads %v, want %v", got, want)
+	}
+}
+
+func TestDecodeCursor(t *testing.T) {
+	for cursor, want := range map[string]struct {
+		token string
+		skip  int
+	}{"": {"", 0}, "p2": {"p2", 0}, "p2|3": {"p2", 3}, "|3": {"", 3}, "p2|-1": {"p2", 0}, "p2|x": {"p2", 0}} {
+		if token, skip := decodeCursor(cursor); token != want.token || skip != want.skip {
+			t.Errorf("decodeCursor(%q) = %q, %d, want %q, %d", cursor, token, skip, want.token, want.skip)
+		}
+	}
+}
+
+func TestSpaceOfANotification(t *testing.T) {
+	tests := []struct {
+		name string
+		n    Notification
+		want string
+	}{
+		{"its target", Notification{TargetResource: "//chat.googleapis.com/spaces/A", Space: &Space{Name: "spaces/B"}}, "spaces/A"},
+		{"its space, when the target is a user", Notification{TargetResource: "//cloudidentity.googleapis.com/users/1", Space: &Space{Name: "spaces/B"}}, "spaces/B"},
+		{"its message's, when the space has no name", Notification{Space: &Space{}, Message: &Message{Space: &Space{Name: "spaces/C"}}}, "spaces/C"},
+		{"unknown", Notification{}, ""},
+	}
+	for _, tt := range tests {
+		if got := tt.n.spaceName(); got != tt.want {
+			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
 	}
 }
 
@@ -1062,6 +1094,18 @@ func TestUserCacheIsBounded(t *testing.T) {
 	}
 	if len(c.memory) > maxUsersInMemory {
 		t.Errorf("%d users in memory", len(c.memory))
+	}
+}
+
+func TestUserCacheLeavesOutUnknownUsers(t *testing.T) {
+	c := newUserCache(memory.New())
+	for _, u := range []*User{nil, {DisplayName: "Ann"}, {Name: "users/a"}, {Name: "users/a", DisplayName: "unknown"}} {
+		if err := c.set(t.Context(), u); err != nil {
+			t.Error(err)
+		}
+	}
+	if len(c.memory) != 0 {
+		t.Errorf("remembered %v", c.memory)
 	}
 }
 

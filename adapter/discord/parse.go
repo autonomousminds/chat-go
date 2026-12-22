@@ -329,6 +329,9 @@ func codeSpan(src string) (string, int) {
 // maskedLink reads the [label](url) that src starts with, and returns its
 // length, or 0 when there is none. Discord links only to web addresses.
 func maskedLink(src string) (label, url string, n int) {
+	if !strings.Contains(src, "](") { // spares a run of "[" the count below
+		return "", "", 0
+	}
 	depth := 0
 	for i := 0; i < len(src); i++ {
 		switch src[i] {

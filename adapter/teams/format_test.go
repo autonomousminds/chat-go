@@ -14,6 +14,8 @@ func TestMessageToMarkdown(t *testing.T) {
 		{"<b>bold</b> and <strong>strong</strong>", "**bold** and **strong**"},
 		{"<i>a</i> <em>b</em>", "_a_ _b_"},
 		{"<s>struck</s>", "~~struck~~"},
+		{`<a name="top">no address</a>`, "no address"},
+		{`<a href="">no address</a>`, "no address"},
 		{`<a href="https://example.com">link</a>`, "[link](https://example.com)"},
 		{`<a title="x" href="https://example.com/a?b=1&amp;c=2" target="_blank">docs</a>`, "[docs](https://example.com/a?b=1&c=2)"},
 		{"<code>const x</code>", "`const x`"},
@@ -147,6 +149,8 @@ func TestMessageToPlainText(t *testing.T) {
 func TestRenderMarkdown(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"**bold** _it_ ~~gone~~", "**bold** _it_ ~~gone~~"},
+		{"_first_ word", "_first_ word"},
+		{"un*frigging*believable", "un*frigging*believable"},
 		{"[link text](https://example.com)", "[link text](https://example.com)"},
 		{"Hello @someone", "Hello @someone"},
 		{"42.", "42."},

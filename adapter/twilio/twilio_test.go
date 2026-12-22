@@ -160,6 +160,8 @@ func TestMediaWebhooksAndMMS(t *testing.T) {
 	form.Set("MediaContentType0", "image/jpeg")
 	form.Set("Latitude", "52.5")
 	form.Set("Longitude", "13.4")
+	form.Set("Label", "Office")
+	form.Set("Address", "1 Main St")
 	b.mustServe(form)
 	if got == nil || len(got.Attachments) != 2 {
 		t.Fatalf("message = %+v", got)
@@ -176,6 +178,9 @@ func TestMediaWebhooksAndMMS(t *testing.T) {
 	rc.Close()
 	if string(data) != "JPEG" {
 		t.Errorf("downloaded %q", data)
+	}
+	if loc.FetchMetadata["label"] != "Office" || loc.FetchMetadata["address"] != "1 Main St" {
+		t.Errorf("location is described by %v", loc.FetchMetadata)
 	}
 	if loc.URL != "geo:52.5,13.4" || loc.Fetch != nil || b.adapter.RehydrateAttachment(loc).Fetch != nil {
 		t.Errorf("location = %+v", loc)
@@ -480,6 +485,27 @@ func TestRichCardKeepsMediaAndEmoji(t *testing.T) {
 	m.Files = []chat.FileUpload{{Filename: "a.txt", Data: []byte("x")}}
 	if _, err := b.adapter.PostMessage(t.Context(), "twilio:MG1:%2B15550000002", m); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("a card with a file: error = %v", err)
+	}
+}
+
+// A template that another process made is looked up once.
+func TestFoundTemplateIsRemembered(t *testing.T) {
+	c := &Content{Language: "en", Types: map[string]any{"twilio/text": textContent{Body: "x"}}}
+	hash, err := contentHash(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	a := New(Config{AccountSID: "AC123", AuthToken: "auth-token"})
+	a.http = &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+		calls++
+		body := `{"contents":[{"sid":"HX7","friendly_name":"chat_sdk_` + primaryType(c) + `_` + hash[:16] + `"}],"meta":{}}`
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	for range 2 {
+		if sid, err := a.contentSID(t.Context(), c); err != nil || sid != "HX7" || calls != 1 {
+			t.Errorf("contentSID = %q, %v after %d calls", sid, err, calls)
+		}
 	}
 }
 

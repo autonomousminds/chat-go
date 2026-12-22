@@ -392,6 +392,26 @@ func TestTokenRequestsDoNotBlockEachOther(t *testing.T) {
 	}
 }
 
+func TestInstallationID(t *testing.T) {
+	for _, tt := range []struct {
+		body string
+		id   int64
+		ok   bool
+	}{
+		{`{}`, 0, false}, {`{"installation":null}`, 0, false}, {`{"installation":{}}`, 0, false}, {`{"installation":{"id":null}}`, 0, false},
+		{`{"installation":{"id":77}}`, 77, true},
+		{`{"installation":{"id":0}}`, -1, true}, {`{"installation":{"id":-5}}`, -1, true}, {`{"installation":{"id":"77"}}`, -1, true},
+	} {
+		var p webhookPayload
+		if err := json.Unmarshal([]byte(tt.body), &p); err != nil {
+			t.Fatal(err)
+		}
+		if id, ok := installationID(p); id != tt.id || ok != tt.ok {
+			t.Errorf("installationID of %s = %d, %t, want %d, %t", tt.body, id, ok, tt.id, tt.ok)
+		}
+	}
+}
+
 func TestAppBeforeInitialize(t *testing.T) {
 	_, pemKey := rsaKey(t)
 	a := New(Config{AppID: "12", PrivateKey: pemKey, InstallationID: 77, WebhookSecret: "s"})
