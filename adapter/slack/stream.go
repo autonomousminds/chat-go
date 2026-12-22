@@ -94,6 +94,8 @@ const (
 	// streamBufferSize is how many characters of text are buffered before
 	// they are sent, as in Slack's own SDK.
 	streamBufferSize = 256
+	// abandonTimeout bounds the calls that end a reply that failed.
+	abandonTimeout = 30 * time.Second
 
 	errStreamExpired = "message_not_in_streaming_state"
 	errStreamStopped = "stopped_by_user"
@@ -173,9 +175,27 @@ type streamResponse struct {
 }
 
 func (s *nativeStream) run(ctx context.Context, chunks iter.Seq2[chat.StreamChunk, error]) (*chat.SentMessage, error) {
+	if err := s.consume(ctx, chunks); err != nil {
+		return s.abandon(ctx, err)
+	}
+	s.renderer.Finish()
+	if err := s.flushCommitted(ctx, true); err != nil {
+		return s.abandon(ctx, err)
+	}
+	var blocks []Block
+	if end, ok := s.opts.EndWith.([]Block); ok {
+		blocks = append(blocks, end...)
+	}
+	if s.opts.FeedbackButtons {
+		blocks = append(blocks, feedbackButtons())
+	}
+	return s.finish(ctx, blocks)
+}
+
+func (s *nativeStream) consume(ctx context.Context, chunks iter.Seq2[chat.StreamChunk, error]) error {
 	for c, err := range chunks {
 		if err != nil {
-			return nil, err
+			return err
 		}
 		switch {
 		case c.Markdown != "":
@@ -189,28 +209,47 @@ func (s *nativeStream) run(ctx context.Context, chunks iter.Seq2[chat.StreamChun
 		// Reasoning has no Slack chunk type, and a rejected append would
 		// disable task cards too, so it is dropped.
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	s.renderer.Finish()
-	if err := s.flushCommitted(ctx, true); err != nil {
-		return nil, err
-	}
-	if s.fallback {
-		return s.fallbackResult(ctx)
-	}
-	return s.finish(ctx)
+	return nil
 }
 
-// finish stops the last segment with the blocks of opts.EndWith, then the
-// feedback buttons if asked for.
-func (s *nativeStream) finish(ctx context.Context) (*chat.SentMessage, error) {
-	var blocks []Block
-	if end, ok := s.opts.EndWith.([]Block); ok {
-		blocks = append(blocks, end...)
+// abandon ends a reply that cause cut short: it shows the text that arrived
+// and stops the stream, which Slack would otherwise show as still being
+// written. It returns the message, or nil when Slack has none, with cause.
+func (s *nativeStream) abandon(ctx context.Context, cause error) (*chat.SentMessage, error) {
+	// cause is often that ctx was cancelled.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeout)
+	defer cancel()
+	s.renderer.Finish()
+	if s.renderer.Text() == "" && !s.rendered {
+		return nil, cause
 	}
-	if s.opts.FeedbackButtons {
-		blocks = append(blocks, feedbackButtons())
+	if platformCode(cause) != errStreamStopped {
+		// If this fails the text stays buffered, and finish sends it.
+		if err := s.flushCommitted(ctx, true); err != nil {
+			s.log.WarnContext(ctx, "slack: sending the rest of a failed stream", "channel", s.thread.Channel, "error", err)
+		}
+		sent, err := s.finish(ctx, nil)
+		if platformCode(err) != errStreamStopped {
+			if sent == nil && s.seg.ts != "" {
+				sent = s.result(s.seg.ts, nil)
+			}
+			return sent, errors.Join(cause, err)
+		}
+	}
+	// The user stopped the reply, which ended the stream too.
+	if s.seg.ts == "" {
+		return nil, cause
+	}
+	return s.result(s.seg.ts, nil), cause
+}
+
+// finish stops the last segment, with blocks under it.
+func (s *nativeStream) finish(ctx context.Context, blocks []Block) (*chat.SentMessage, error) {
+	if s.fallback {
+		return s.fallbackResult(ctx)
 	}
 	res, err := s.stop(ctx, "", nil, blocks, s.finalStatus())
 	if err != nil {
@@ -315,6 +354,8 @@ func (s *nativeStream) sendDelta(ctx context.Context, delta string, atBoundary b
 			return err
 		}
 	}
+	// From here the text is in the segment's buffer, sent or not.
+	s.appended = len(s.resolved)
 	if text != "" {
 		sent, err := s.append(ctx, s.withSegmentPrefix(text), nil, s.seg.flushNext)
 		if err != nil {
@@ -325,7 +366,6 @@ func (s *nativeStream) sendDelta(ctx context.Context, delta string, atBoundary b
 			s.flushed = len(s.resolved)
 		}
 	}
-	s.appended = len(s.resolved)
 	return nil
 }
 
@@ -376,6 +416,7 @@ func (s *nativeStream) rotate(ctx context.Context, delta string) (string, error)
 		tail = s.resolved[s.flushed:s.appended] + delta
 		sent = s.resolved[:s.flushed]
 	default:
+		s.appended += len(head) // buffered by stop
 		return "", err
 	}
 	s.startNextSegment(ctx, sent)

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 )
 
@@ -83,8 +84,13 @@ type heartbeat struct {
 	stop     chan struct{}
 	done     chan struct{}
 	lostFlag chan struct{}
-	until    time.Time
+	until    time.Time    // when the lock lapses unless extended; beat's
+	turn     atomic.Int64 // when the running handler started, in Unix nanoseconds
 }
+
+// startTurn restarts the clock of Concurrency.MaxLockLifetime, which limits
+// each handler and not a busy thread's whole queue.
+func (h *heartbeat) startTurn() { h.turn.Store(time.Now().UnixNano()) }
 
 func (h *heartbeat) lost() bool {
 	select {
@@ -96,21 +102,22 @@ func (h *heartbeat) lost() bool {
 }
 
 // withLock runs fn while extending lock, and releases it afterwards.
-func (c *Chat) withLock(ctx context.Context, lock *Lock, fn func(*heartbeat) error) error {
+func (c *Chat) withLock(ctx context.Context, lock *Lock, fn func(*heartbeat) error) (err error) {
 	hb := &heartbeat{stop: make(chan struct{}), done: make(chan struct{}), lostFlag: make(chan struct{}), until: lock.ExpiresAt}
+	hb.startTurn()
 	go c.beat(ctx, lock, hb)
-	err := fn(hb)
-	close(hb.stop)
-	<-hb.done
-	if rerr := c.state.ReleaseLock(context.WithoutCancel(ctx), lock); rerr != nil {
-		err = errors.Join(err, fmt.Errorf("chat: releasing lock %s: %w", lock.ID, rerr))
-	}
-	return err
+	defer func() {
+		close(hb.stop)
+		<-hb.done
+		if rerr := c.state.ReleaseLock(context.WithoutCancel(ctx), lock); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("chat: releasing lock %s: %w", lock.ID, rerr))
+		}
+	}()
+	return fn(hb)
 }
 
 func (c *Chat) beat(ctx context.Context, lock *Lock, hb *heartbeat) {
 	defer close(hb.done)
-	started := time.Now()
 	tick := time.NewTicker(lockTTL / 3)
 	defer tick.Stop()
 	for {
@@ -119,8 +126,13 @@ func (c *Chat) beat(ctx context.Context, lock *Lock, hb *heartbeat) {
 			return
 		case <-tick.C:
 		}
-		if time.Since(started) >= c.cfg.Concurrency.MaxLockLifetime {
+		if time.Since(time.Unix(0, hb.turn.Load())) >= c.cfg.Concurrency.MaxLockLifetime {
 			c.log.WarnContext(ctx, "chat: handler outlived MaxLockLifetime; its lock will lapse", "lock", lock.ID)
+			select {
+			case <-hb.stop:
+			case <-time.After(time.Until(hb.until)):
+				close(hb.lostFlag)
+			}
 			return
 		}
 		ok, err := c.state.ExtendLock(context.WithoutCancel(ctx), lock, lockTTL)

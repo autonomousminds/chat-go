@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"strings"
 
 	"github.com/autonomousminds/chat-go/card"
@@ -21,7 +20,7 @@ func (c *Chat) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID st
 	}
 	c.background(ctx, c.traceEvent("chat.processMessageUpdated", "message_updated", a, func(ctx context.Context) error {
 		t := c.newThread(ctx, a, threadID, m)
-		for _, h := range snapshot(c, c.handlers.updated) {
+		for _, h := range snapshot(c, &c.handlers.updated) {
 			if err := h(ctx, t, m, previous); err != nil {
 				return err
 			}
@@ -33,7 +32,7 @@ func (c *Chat) ProcessMessageUpdated(ctx context.Context, a Adapter, threadID st
 // ProcessMessageDeleted implements Host.
 func (c *Chat) ProcessMessageDeleted(ctx context.Context, e MessageDeletedEvent) {
 	c.background(ctx, c.traceEvent("chat.processMessageDeleted", "message_deleted", e.Adapter, func(ctx context.Context) error {
-		for _, h := range snapshot(c, c.handlers.deleted) {
+		for _, h := range snapshot(c, &c.handlers.deleted) {
 			if err := h(ctx, &e); err != nil {
 				return err
 			}
@@ -48,8 +47,11 @@ func (c *Chat) ProcessReaction(ctx context.Context, e ReactionEvent) {
 		return
 	}
 	c.background(ctx, c.traceEvent("chat.processReaction", "reaction", e.Adapter, func(ctx context.Context) error {
+		if seen, err := c.eventSeen(ctx, e.Adapter, "reaction", e.DeliveryID); err != nil || seen {
+			return err
+		}
 		e.Thread = c.newThread(ctx, e.Adapter, e.ThreadID, e.Message)
-		hs := matching(c, c.handlers.reaction, func(key string) bool {
+		hs := matching(c, &c.handlers.reaction, func(key string) bool {
 			return Emoji(key) == e.Emoji || key == e.RawEmoji
 		})
 		for _, h := range hs {
@@ -67,6 +69,9 @@ func (c *Chat) ProcessAction(ctx context.Context, e ActionEvent) {
 		return
 	}
 	c.background(ctx, c.traceEvent("chat.processAction", "action", e.Adapter, func(ctx context.Context) error {
+		if seen, err := c.eventSeen(ctx, e.Adapter, "action", e.DeliveryID); err != nil || seen {
+			return err
+		}
 		return c.processAction(ctx, e)
 	}))
 }
@@ -77,15 +82,21 @@ func (c *Chat) HandleAction(ctx context.Context, e ActionEvent) error {
 	if e.User.IsMe {
 		return nil
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer context.AfterFunc(c.ctx, cancel)()
-	return c.traceEvent("chat.processAction", "action", e.Adapter, func(ctx context.Context) error {
+	return c.foreground(ctx, c.traceEvent("chat.processAction", "action", e.Adapter, func(ctx context.Context) error {
 		return c.processAction(ctx, e)
-	})(ctx)
+	}))
 }
 
 func (c *Chat) processAction(ctx context.Context, e ActionEvent) error {
+	cb, err := c.takeCallback(ctx, &e)
+	if err != nil {
+		return fmt.Errorf("chat: resolving the callback of action %q: %w", e.ActionID, err)
+	}
+	if cb != nil {
+		// Beside the handlers, which may take long or fail.
+		press := e
+		c.background(ctx, func(ctx context.Context) error { return c.callBack(ctx, press, cb) })
+	}
 	if e.ThreadID != "" {
 		var m *Message
 		if e.MessageID != "" {
@@ -96,7 +107,7 @@ func (c *Chat) processAction(ctx context.Context, e ActionEvent) error {
 	e.openModal = func(modal *card.Modal) (string, error) {
 		return c.openModal(ctx, e.Adapter, e.TriggerID, modal, e.Thread, e.MessageID, nil)
 	}
-	for _, h := range matching(c, c.handlers.action, equals(e.ActionID)) {
+	for _, h := range matching(c, &c.handlers.action, equals(e.ActionID)) {
 		if err := h(ctx, &e); err != nil {
 			return err
 		}
@@ -119,6 +130,9 @@ func (c *Chat) ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) {
 		return
 	}
 	c.background(ctx, c.traceEvent("chat.processSlashCommand", "slash_command", e.Adapter, func(ctx context.Context) error {
+		if seen, err := c.eventSeen(ctx, e.Adapter, "command", e.DeliveryID); err != nil || seen {
+			return err
+		}
 		e.Channel = c.newChannel(e.Adapter, e.ChannelID)
 		e.openModal = func(modal *card.Modal) (string, error) {
 			return c.openModal(ctx, e.Adapter, e.TriggerID, modal, nil, "", e.Channel)
@@ -127,7 +141,7 @@ func (c *Chat) ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) {
 		if !strings.HasPrefix(command, "/") {
 			command = "/" + command
 		}
-		hs := matching(c, c.handlers.slash, func(key string) bool {
+		hs := matching(c, &c.handlers.slash, func(key string) bool {
 			return key == command || "/"+key == command
 		})
 		for _, h := range hs {
@@ -151,21 +165,21 @@ func (e *SlashCommandEvent) OpenModal(m *card.Modal) (viewID string, err error) 
 // since the platform waits for their response.
 func (c *Chat) ProcessModalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalResponse, error) {
 	var resp ModalResponse
-	err := c.trace(ctx, "chat.processModalSubmit", []slog.Attr{slog.String(AttrPlatform, adapterName(e.Adapter)), slog.String(AttrEvent, "modal_submit")},
-		func(ctx context.Context) error {
-			var err error
-			resp, err = c.modalSubmit(ctx, e)
-			return err
-		}, nil)
+	err := c.foreground(ctx, c.traceEvent("chat.processModalSubmit", "modal_submit", e.Adapter, func(ctx context.Context) error {
+		var err error
+		resp, err = c.modalSubmit(ctx, e)
+		return err
+	}))
 	return resp, err
 }
 
 func (c *Chat) modalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalResponse, error) {
-	if err := c.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel); err != nil {
+	callbackURL, err := c.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel)
+	if err != nil {
 		return ModalResponse{}, err
 	}
 	var resp ModalResponse
-	for _, h := range matching(c, c.handlers.modalSubmit, equals(e.CallbackID)) {
+	for _, h := range matching(c, &c.handlers.modalSubmit, equals(e.CallbackID)) {
 		r, err := h(ctx, &e)
 		if err != nil {
 			return ModalResponse{}, err
@@ -178,17 +192,20 @@ func (c *Chat) modalSubmit(ctx context.Context, e ModalSubmitEvent) (ModalRespon
 	if resp.Action != ModalErrors && resp.Action != ModalUpdate && resp.Action != ModalPush {
 		c.deleteModalContext(ctx, e.Adapter, e.ContextID)
 	}
+	if callbackURL != "" && resp.Action != ModalErrors {
+		c.background(ctx, func(ctx context.Context) error { return c.callBackModal(ctx, e, callbackURL) })
+	}
 	return resp, nil
 }
 
 // ProcessModalClose implements Host.
 func (c *Chat) ProcessModalClose(ctx context.Context, e ModalCloseEvent) {
 	c.background(ctx, c.traceEvent("chat.processModalClose", "modal_close", e.Adapter, func(ctx context.Context) error {
-		if err := c.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel); err != nil {
+		if _, err := c.loadModalContext(ctx, e.Adapter, e.ContextID, &e.RelatedThread, &e.RelatedMessage, &e.RelatedChannel); err != nil {
 			return err
 		}
 		defer c.deleteModalContext(ctx, e.Adapter, e.ContextID)
-		for _, h := range matching(c, c.handlers.modalClose, equals(e.CallbackID)) {
+		for _, h := range matching(c, &c.handlers.modalClose, equals(e.CallbackID)) {
 			if err := h(ctx, &e); err != nil {
 				return err
 			}
@@ -201,17 +218,16 @@ func (c *Chat) ProcessModalClose(ctx context.Context, e ModalCloseEvent) {
 // wins.
 func (c *Chat) ProcessOptionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGroup, error) {
 	var groups []OptionGroup
-	err := c.trace(ctx, "chat.processOptionsLoad", []slog.Attr{slog.String(AttrPlatform, adapterName(e.Adapter)), slog.String(AttrEvent, "options_load")},
-		func(ctx context.Context) error {
-			var err error
-			groups, err = c.optionsLoad(ctx, e)
-			return err
-		}, nil)
+	err := c.foreground(ctx, c.traceEvent("chat.processOptionsLoad", "options_load", e.Adapter, func(ctx context.Context) error {
+		var err error
+		groups, err = c.optionsLoad(ctx, e)
+		return err
+	}))
 	return groups, err
 }
 
 func (c *Chat) optionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGroup, error) {
-	for _, h := range matching(c, c.handlers.options, equals(e.ActionID)) {
+	for _, h := range matching(c, &c.handlers.options, equals(e.ActionID)) {
 		groups, err := h(ctx, &e)
 		if err != nil {
 			return nil, err
@@ -226,7 +242,7 @@ func (c *Chat) optionsLoad(ctx context.Context, e OptionsLoadEvent) ([]OptionGro
 // ProcessEvent implements Host.
 func (c *Chat) ProcessEvent(ctx context.Context, e Event) {
 	c.background(ctx, c.traceEvent("chat.processEvent", "event", e.EventAdapter(), func(ctx context.Context) error {
-		for _, h := range snapshot(c, c.handlers.events) {
+		for _, h := range snapshot(c, &c.handlers.events) {
 			if _, err := h(ctx, e); err != nil {
 				return err
 			}
@@ -276,33 +292,35 @@ type storedModalContext struct {
 	CallbackURL string          `json:"callbackUrl,omitempty"`
 }
 
-func (c *Chat) loadModalContext(ctx context.Context, a Adapter, contextID string, thread **Thread, msg **PostedMessage, ch **Channel) error {
+// loadModalContext fills in where a modal was opened from and returns the
+// modal's CallbackURL.
+func (c *Chat) loadModalContext(ctx context.Context, a Adapter, contextID string, thread **Thread, msg **PostedMessage, ch **Channel) (callbackURL string, err error) {
 	if contextID == "" {
-		return nil
+		return "", nil
 	}
 	var stored storedModalContext
 	found, err := getState(ctx, c.state, modalContextKey(a, contextID), &stored)
 	if err != nil || !found {
-		return err
+		return "", err
 	}
 	if len(stored.Thread) > 0 {
 		if *thread, err = c.ThreadFromJSON(stored.Thread); err != nil {
-			return err
+			return "", err
 		}
 		if len(stored.Message) > 0 {
 			var m Message
 			if err := json.Unmarshal(stored.Message, &m); err != nil {
-				return err
+				return "", err
 			}
 			*msg = (*thread).Posted(&m)
 		}
 	}
 	if len(stored.Channel) > 0 {
 		if *ch, err = c.ChannelFromJSON(stored.Channel); err != nil {
-			return err
+			return "", err
 		}
 	}
-	return nil
+	return stored.CallbackURL, nil
 }
 
 func (c *Chat) deleteModalContext(ctx context.Context, a Adapter, contextID string) {

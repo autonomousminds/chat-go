@@ -1,7 +1,6 @@
 package slack
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -504,11 +503,7 @@ func (a *Adapter) fetcher(fileURL string, authorize func(context.Context) (conte
 		if err != nil {
 			return nil, err
 		}
-		data, err := a.client.fetchFile(ctx, fileURL)
-		if err != nil {
-			return nil, err
-		}
-		return io.NopCloser(bytes.NewReader(data)), nil
+		return a.client.fetchFile(ctx, fileURL)
 	}
 }
 

@@ -27,6 +27,11 @@ var (
 	// ErrUnauthorized means a webhook request failed signature verification.
 	ErrUnauthorized = errors.New("chat: webhook signature verification failed")
 
+	// ErrShutdown means an event arrived after Chat.Shutdown was called and
+	// was not handled. It is also the cause of a handler context cancelled
+	// because Shutdown stopped waiting.
+	ErrShutdown = errors.New("chat: shutting down")
+
 	// ErrPlanNotPosted means a Plan was changed before it was posted.
 	ErrPlanNotPosted = errors.New("chat: plan is not posted")
 
