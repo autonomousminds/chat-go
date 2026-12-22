@@ -17,6 +17,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // Client calls the Graph API for one adapter.
@@ -57,6 +58,14 @@ func (c *Client) PostJSON(ctx context.Context, op, path string, body, out any) e
 	return c.Do(ctx, op, http.MethodPost, path, bytes.NewReader(data), "application/json", out)
 }
 
+// Upload posts a file, the multipart body data, to path and decodes the
+// response into out, waiting out rate limits.
+func (c *Client) Upload(ctx context.Context, op, path, contentType string, data []byte, out any) error {
+	return retry.Do(ctx, func(ctx context.Context) error {
+		return c.Do(ctx, op, http.MethodPost, path, bytes.NewReader(data), contentType, out)
+	})
+}
+
 // Do makes a request to path, which starts with "/", and decodes its JSON
 // response into out. An error response becomes an *Error, or a
 // *chat.RateLimitError wrapping one.
@@ -81,9 +90,7 @@ func (c *Client) Do(ctx context.Context, op, method, path string, body io.Reader
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		err := NewError(c.Adapter, op, resp.StatusCode, data)
 		if rl, ok := errors.AsType[*chat.RateLimitError](err); ok {
-			if secs, perr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); perr == nil && secs > 0 {
-				rl.RetryAfter = time.Duration(secs) * time.Second
-			}
+			rl.RetryAfter = retry.After(resp.Header.Get("Retry-After"), time.Now())
 		}
 		return err
 	}
@@ -230,7 +237,12 @@ func (e *Error) Error() string {
 // rate limit.
 func (e *Error) RateLimited() bool {
 	switch e.Code {
-	case 4, 17, 32, 613, 80007, 130429, 131048, 131056:
+	case 4, 17, 32, 613, 130429, 131048, 131056:
+		return true
+	}
+	// 80000 to 80014 are the limits of Meta's business use cases, such as
+	// Pages, Instagram, Messenger and WhatsApp.
+	if e.Code >= 80000 && e.Code <= 80014 {
 		return true
 	}
 	return e.StatusCode == http.StatusTooManyRequests

@@ -16,6 +16,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -471,8 +472,11 @@ func TestStream(t *testing.T) {
 	if len(posts) != 1 || posts[0].JSON["body"] != "Fixes ~bug, see !12" {
 		t.Errorf("posts %+v", posts)
 	}
-	if _, err := b.adapter.Stream(t.Context(), "gitlab:42:mr:7", chunks("  ", "\n"), chat.StreamOptions{}); !errors.Is(err, ErrEmptyComment) {
-		t.Errorf("empty stream: %v", err)
+	if _, err := b.adapter.Stream(t.Context(), "gitlab:42:mr:7", chunks("  ", "\n"), chat.StreamOptions{}); err != nil {
+		t.Errorf("blank stream: %v", err)
+	}
+	if posts := b.api.callsTo("POST", "/projects/42/merge_requests/7/notes"); len(posts) != 1 {
+		t.Errorf("a blank stream posted: %+v", posts)
 	}
 }
 
@@ -528,13 +532,29 @@ func TestAwardNames(t *testing.T) {
 	a := New(Config{})
 	// want is the emoji's name in GitLab's own list.
 	for e, want := range map[chat.Emoji]string{
-		"thumbs_up": "thumbsup", "+1": "thumbsup", "thinking": "thinking", "thinking_face": "thinking",
+		"thumbs_up": "thumbsup", "+1": "thumbsup", "👍": "thumbsup", "🚀": "rocket", "🎉": "tada", "🥳": "partying_face", "😂": "joy", "😆": "laughing", "✔️": "heavy_check_mark", "thinking": "thinking", "thinking_face": "thinking",
 		"cry": "sob", "party": "tada", "hug": "hugging", "memo": "pencil", "facepalm": "face_palm",
 		"email": "e-mail", "medal": "first_place", "rain": "cloud_rain", "rocket": "rocket",
 		"green_circle": "green_circle", "yellow_circle": "yellow_circle", "blue_circle": "large_blue_circle",
 	} {
 		if got := a.awardName(e); got != want {
 			t.Errorf("awardName(%q) = %q, want %q", string(e), got, want)
+		}
+	}
+	custom := New(Config{Emoji: chat.NewEmojiResolver(map[chat.Emoji]chat.EmojiFormats{
+		"lgtm":     {Slack: []string{"+1"}},
+		"thumbsup": {Slack: []string{"+1"}},
+		"check":    {Slack: []string{"shipit"}, Unicode: []string{"✔️"}},
+		"laugh":    {Slack: []string{"laughing"}, Unicode: []string{"😆"}}, // without 😂
+		"confetti": {Slack: []string{"confetti_ball", "party"}, Unicode: []string{"🎊"}},
+		"📅":        {Slack: []string{"spiral_calendar_pad"}, Unicode: []string{"📅"}},
+	})})
+	for e, want := range map[chat.Emoji]string{
+		"✔️": "shipit", "check": "shipit", "😂": "joy", "🥳": "partying_face", "🎉": "tada", "🎊": "confetti_ball",
+		"📅": "spiral_calendar_pad", "lgtm": "thumbsup", "thumbsup": "thumbsup",
+	} {
+		if got := custom.awardName(e); got != want {
+			t.Errorf("custom awardName(%q) = %q, want %q", string(e), got, want)
 		}
 	}
 	for name, want := range map[string]chat.Emoji{
@@ -572,6 +592,18 @@ func TestFetchMessages(t *testing.T) {
 	}
 	if m, err := b.adapter.FetchMessage(ctx, "gitlab:42:mr:7", "404"); m != nil || err != nil {
 		t.Errorf("missing note: %v %v", m, err)
+	}
+	if m, err := b.adapter.FetchMessage(ctx, "gitlab:42:mr:7:abc123", "11"); err != nil || m == nil || m.ID != "11" || m.ThreadID != "gitlab:42:mr:7:abc123" {
+		t.Errorf("note of the discussion: %v %v", m, err)
+	}
+	if m, err := b.adapter.FetchMessage(ctx, "gitlab:42:mr:7", "1"); err != nil || m == nil {
+		t.Errorf("note of the merge request: %v %v", m, err)
+	}
+	// Note 1 is on the merge request, but in another discussion.
+	for _, id := range []string{"gitlab:42:mr:7:abc123", "gitlab:42:mr:7:dead"} {
+		if m, err := b.adapter.FetchMessage(ctx, id, "1"); m != nil || err != nil {
+			t.Errorf("note outside %s: %v %v", id, m, err)
+		}
 	}
 }
 
@@ -987,6 +1019,8 @@ func (f *fakeGitLab) serve(w http.ResponseWriter, r *http.Request) {
 		// Newest first, as asked.
 		w.Header().Set("X-Next-Page", "2")
 		_, _ = io.WriteString(w, "["+note(4, `,"internal":true`)+","+note(3, `,"system":true`)+","+note(2, "")+","+note(1, "")+"]")
+	case r.Method == http.MethodGet && path == "/projects/42/merge_requests/7/notes/1":
+		_, _ = io.WriteString(w, note(1, ""))
 	case r.Method == http.MethodGet && path == "/projects/42/merge_requests/7/discussions/abc123":
 		_, _ = io.WriteString(w, `{"id":"abc123","notes":[`+note(11, "")+","+note(10, "")+`]}`)
 	case r.Method == http.MethodGet && path == "/projects/42/merge_requests":
@@ -1001,19 +1035,40 @@ func (f *fakeGitLab) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/notes/11/award_emoji"):
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"message":"404 Award Emoji Name has already been taken"}`)
-	case r.Method == http.MethodPost && strings.HasSuffix(path, "/award_emoji"):
+	case r.Method == http.MethodPost && awardsPath.MatchString(path):
+		if name, _ := call.JSON["name"].(string); !awardPattern.MatchString(name) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"404 Award Emoji Name is not a valid emoji name Not Found"}`)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"id":1,"name":"x"}`)
-	case r.Method == http.MethodPost || r.Method == http.MethodPut:
-		w.WriteHeader(http.StatusCreated)
+	case r.Method == http.MethodPost && newNotePath.MatchString(path), r.Method == http.MethodPut && notePathPattern.MatchString(path):
+		if body, _ := call.JSON["body"].(string); strings.TrimSpace(body) == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"message":"400 Bad request - Note {:note=>[\"can't be blank\"]}"}`)
+			return
+		}
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+		}
 		_, _ = io.WriteString(w, `{"id":900,"body":"x","author":`+bot+`,"created_at":"2026-12-21T11:00:00Z","updated_at":"2026-12-21T11:00:00Z","system":false}`)
-	case r.Method == http.MethodDelete:
+	case r.Method == http.MethodDelete && (notePathPattern.MatchString(path) || awardPath.MatchString(path)):
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"message":"404 Not found"}`)
 	}
 }
+
+// The paths GitLab takes writes on, and the form of an award's name.
+var (
+	newNotePath     = regexp.MustCompile(`^/projects/\d+/(merge_requests|issues)/\d+/(discussions/\w+/)?notes$`)
+	notePathPattern = regexp.MustCompile(`^/projects/\d+/(merge_requests|issues)/\d+/(discussions/\w+/)?notes/\d+$`)
+	awardsPath      = regexp.MustCompile(`^/projects/\d+/(merge_requests|issues)/\d+/notes/\d+/award_emoji$`)
+	awardPath       = regexp.MustCompile(`^/projects/\d+/(merge_requests|issues)/\d+/notes/\d+/award_emoji/\d+$`)
+	awardPattern    = regexp.MustCompile(`^[a-z0-9_+-]+$`)
+)
 
 func (f *fakeGitLab) setUserFails(fails bool) {
 	f.mu.Lock()

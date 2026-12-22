@@ -18,7 +18,14 @@ const (
 
 // excludedLabels are never handed off: the bot's own mail, drafts, spam and
 // trash.
-var excludedLabels = []string{"SENT", "DRAFT", "TRASH", "SPAM"}
+var excludedLabels = append([]string{sentLabel}, hiddenLabels...)
+
+// hiddenLabels are on the messages Gmail does not show in a conversation, or
+// that are not sent yet.
+var hiddenLabels = []string{"DRAFT", "TRASH", "SPAM"}
+
+// sentLabel is on the mail the mailbox itself sent.
+const sentLabel = "SENT"
 
 // Watch registers or renews the mailbox's push notifications for
 // Config.LabelID to Config.TopicName, and returns Google's watch. The
@@ -334,15 +341,13 @@ func (a *Adapter) handled(ctx context.Context, id string) (bool, error) {
 }
 
 func (a *Adapter) selected(labels []string) bool {
-	if !slices.Contains(labels, a.cfg.LabelID) {
-		return false
-	}
-	for _, l := range excludedLabels {
-		if slices.Contains(labels, l) {
-			return false
-		}
-	}
-	return true
+	r := Reference{LabelIDs: labels}
+	return r.hasLabel([]string{a.cfg.LabelID}) && !r.hasLabel(excludedLabels)
+}
+
+// hasLabel reports whether r has any of labels.
+func (r Reference) hasLabel(labels []string) bool {
+	return slices.ContainsFunc(labels, func(l string) bool { return slices.Contains(r.LabelIDs, l) })
 }
 
 // exclusive runs fn holding the mailbox's synchronization lock, renewed

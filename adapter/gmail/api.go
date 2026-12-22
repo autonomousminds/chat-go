@@ -215,13 +215,14 @@ func (c *Client) MessageLabels(ctx context.Context, id string) (*Reference, erro
 	return &r, nil
 }
 
-// Thread returns a thread's messages, oldest first, without their content.
+// Thread returns a thread's messages, oldest first, with their labels and
+// without their content. Drafts, spam and trash are among them.
 func (c *Client) Thread(ctx context.Context, id string) (*Thread, error) {
 	if !validIdentifier(id) {
 		return nil, fmt.Errorf("gmail: invalid thread ID %q", id)
 	}
 	var t Thread
-	if err := c.do(ctx, "get thread", http.MethodGet, "threads/"+id+"?format=minimal&fields=id,messages(id,threadId)", nil, &t); err != nil {
+	if err := c.do(ctx, "get thread", http.MethodGet, "threads/"+id+"?format=minimal&fields=id,messages(id,threadId,labelIds)", nil, &t); err != nil {
 		return nil, err
 	}
 	return &t, nil

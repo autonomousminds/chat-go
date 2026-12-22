@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // Content templates are account resources that the Content API never
@@ -68,7 +70,9 @@ func (a *Adapter) createContent(ctx context.Context, c *Content) (string, error)
 	var res struct {
 		SID string `json:"sid"`
 	}
-	err = a.do(ctx, "create content", http.MethodPost, a.contentURL("/v1/Content"), bytes.NewReader(body), "application/json", &res)
+	err = retry.Do(ctx, func(ctx context.Context) error {
+		return a.do(ctx, "create content", http.MethodPost, a.contentURL("/v1/Content"), bytes.NewReader(body), "application/json", &res)
+	})
 	if err == nil && res.SID == "" {
 		err = errors.New("twilio: create content: the API returned no SID")
 	}
@@ -89,7 +93,10 @@ func (a *Adapter) findContent(ctx context.Context, name string) (string, error) 
 				NextPageURL string `json:"next_page_url"`
 			} `json:"meta"`
 		}
-		if err := a.do(ctx, "list content", http.MethodGet, next, nil, "", &page); err != nil {
+		err := retry.Do(ctx, func(ctx context.Context) error {
+			return a.do(ctx, "list content", http.MethodGet, next, nil, "", &page)
+		})
+		if err != nil {
 			return "", err
 		}
 		for _, c := range page.Contents {

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -112,6 +114,11 @@ func TestWebhookVerification(t *testing.T) {
 	b := newTestBot(t, Config{OnVerificationToken: func(_ context.Context, tok string) { token = tok }})
 	if w := b.serve([]byte(`{"verification_token":"secret_abc"}`), ""); w.Code != 200 || token != "secret_abc" {
 		t.Errorf("handshake: %d, token %q", w.Code, token)
+	}
+	for _, body := range []string{`{"verification_token":null}`, `{"verification_token":""}`} {
+		if w := b.serve([]byte(body), ""); w.Code != http.StatusUnauthorized || token != "secret_abc" {
+			t.Errorf("%s: %d, token %q", body, w.Code, token)
+		}
 	}
 	body := mustJSON(t, commentEvent("evt-1", nil))
 	for name, tt := range map[string]struct {
@@ -266,6 +273,24 @@ func TestMentionModes(t *testing.T) {
 		m := b.adapter.message(&Comment{ID: commentID, DiscussionID: discussionID, CreatedBy: CommentAuthor{ID: personID}, RichText: []RichText{{Type: "text", PlainText: tt.text}}}, "notion:"+pageID, nil)
 		if m.IsMention != tt.mention || m.MentionChecked != tt.checked {
 			t.Errorf("%+v %q: mention %v checked %v", tt.cfg.MentionMode, tt.text, m.IsMention, m.MentionChecked)
+		}
+	}
+}
+
+// A mention picked from Notion's menu has the bot's name in Notion as its
+// text, not its UserName.
+func TestMentionByID(t *testing.T) {
+	b := newTestBot(t, Config{})
+	for id, want := range map[string]bool{botID: true, personID: false} {
+		var c Comment
+		if err := json.Unmarshal(mustJSON(t, fixtureComment(map[string]any{"rich_text": []any{
+			map[string]any{"type": "mention", "plain_text": "@Acme Helper", "mention": map[string]any{"type": "user", "user": map[string]any{"object": "user", "id": id}}},
+			map[string]any{"type": "text", "plain_text": " help"},
+		}})), &c); err != nil {
+			t.Fatal(err)
+		}
+		if m := b.adapter.message(&c, "notion:"+pageID, nil); m.IsMention != want || !m.MentionChecked {
+			t.Errorf("mention of %s: %v, checked %v", id, m.IsMention, m.MentionChecked)
 		}
 	}
 }
@@ -678,7 +703,9 @@ func TestFlattenMarkdown(t *testing.T) {
 		// Code is left as it is.
 		"a\n```sh\n# list\n- x\n> y\n```\nb": "a\n# list\n- x\n> y\nb",
 		"```c++\nint x;\n```":                "`int x;`",
-		"````\n```\nx\n```\n````":            "```\nx\n```",
+		"````\n```\nx\n```\n````":            "\\`\\`\\`\nx\n\\`\\`\\`",
+		"```\n*p = a[0]\n<b> $x `\\\n```":    "\\*p = a\\[0\\]\n\\<b> \\$x \\`\\\\",
+		"a\n\n    x*y*z":                     "a\n\n    x\\*y\\*z",
 		"- a\n  ```\n  # b\n    c\n  ```":    "a\n# b\n  c",
 		"> ```\n> # a\n>\n> b\n> ```\n> end": "# a\n\nb\nend",
 		"```\nnot closed":                    "`not closed`",
@@ -702,6 +729,39 @@ func TestFlattenMarkdown(t *testing.T) {
 	for in, want := range tests {
 		if got := flattenMarkdown(in); got != want {
 			t.Errorf("flattenMarkdown(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Notion reads "$x$" as an equation, so other dollar signs are escaped.
+func TestDollarSigns(t *testing.T) {
+	a := New(Config{})
+	for in, want := range map[string]string{
+		"from $5 to $10":                    `from \$5 to \$10`,
+		"$5-$10 or $HOME/bin:$PATH":         `\$5-\$10 or \$HOME/bin:\$PATH`,
+		"$5":                                `\$5`,
+		"so $x^2$ and $$E = mc^2$$, for $1": `so $x^2$ and $$E = mc^2$$, for \$1`,
+		"`$a $b` costs $1":                  "`$a $b` costs \\$1",
+		"[a](https://e.com/$x) $1":          `[a](https://e.com/$x) \$1`,
+		`$\alpha \beta$ costs $1`:           `$\alpha \beta$ costs \$1`,
+		"```\necho $a$\nb\n```":             "echo \\$a\\$\nb",
+	} {
+		if got := a.RenderMarkdown(markdown.Parse(in)); got != want {
+			t.Errorf("RenderMarkdown(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A card's text is Markdown as written, with its escapes.
+func TestEscapedDollarSigns(t *testing.T) {
+	for in, want := range map[string]string{
+		`$$\text{\$5}$$ or $\$5$, not \$5 or $5`: `$$\text{\$5}$$ or $\$5$, not \$5 or \$5`,
+		`in $]0,1[$, for $1`:                     `in $]0,1[$, for \$1`,
+		`Total $5 (was \$10). Change ($-5$).`:    `Total \$5 (was \$10). Change ($-5$).`,
+		`$5\$ and $6`:                            `\$5\$ and \$6`,
+	} {
+		if got := escapeDollars(in); got != want {
+			t.Errorf("escapeDollars(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
@@ -928,6 +988,10 @@ func TestFetchedAttachment(t *testing.T) {
 	}
 	if got := b.api.sentFiles; !slices.Equal(got, []string{"a.txt:text/plain:data"}) {
 		t.Errorf("sent files %v", got)
+	}
+	m.Attachments = []chat.Attachment{{Name: "lost.txt"}}
+	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, m); err == nil {
+		t.Error("an attachment with neither data nor a URL was dropped")
 	}
 	m.Attachments = []chat.Attachment{att, att, att, att}
 	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, m); !errors.Is(err, chat.ErrNotSupported) {
@@ -1379,6 +1443,7 @@ type fakeNotion struct {
 	// blockListing is GET /comments for a block, by block ID.
 	blockListing map[string][]any
 	uploads      map[string]int
+	uploaded     map[string]bool // file uploads that can be attached
 	sentFiles    []string
 	postN        int
 	// failPost is the number of the POST /comments to refuse, from 1.
@@ -1400,7 +1465,7 @@ type failure struct {
 }
 
 func newFakeNotion(t *testing.T) *fakeNotion {
-	f := &fakeNotion{t: t, status: map[string]int{}, failures: map[string][]failure{}, comments: map[string]map[string]any{}, blocks: map[string]any{}, blockListing: map[string][]any{}, uploads: map[string]int{}}
+	f := &fakeNotion{t: t, status: map[string]int{}, failures: map[string][]failure{}, comments: map[string]map[string]any{}, blocks: map[string]any{}, blockListing: map[string][]any{}, uploads: map[string]int{}, uploaded: map[string]bool{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -1464,6 +1529,14 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(data, &call.body)
 	}
 	f.log = append(f.log, call)
+	if call.auth == "" || call.version != Version || call.auth == "Bearer " {
+		f.t.Errorf("%s: authorization %q, version %q", route, call.auth, call.version)
+	}
+	if size := r.URL.Query().Get("page_size"); size != "" {
+		if n, err := strconv.Atoi(size); err != nil || n < 1 || n > 100 {
+			f.t.Errorf("%s: page size %s", route, size)
+		}
+	}
 	if fl := f.failures[route]; len(fl) > 0 {
 		f.failures[route] = fl[1:]
 		if fl[0].retryAfter != "" {
@@ -1509,6 +1582,7 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 	case route == "POST /comments" && f.postN+1 == f.failPost:
 		http.Error(w, `{"object":"error","code":"failure","message":"injected"}`, http.StatusBadGateway)
 	case route == "POST /comments":
+		f.checkPost(call.body)
 		f.postN++
 		disc := newDiscussionID
 		if d, ok := call.body["discussion_id"].(string); ok {
@@ -1540,6 +1614,9 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(b)
 	case route == "POST /file_uploads":
+		if name, _ := call.body["filename"].(string); name == "" || call.body["content_type"] == nil && !strings.Contains(name, ".") {
+			f.t.Errorf("a file upload Notion cannot tell the type of: %v", call.body)
+		}
 		f.uploadN++
 		upID := fmt.Sprintf("upload-%d", f.uploadN)
 		status := "pending"
@@ -1562,6 +1639,7 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		data, _ := io.ReadAll(part)
 		f.sentFiles = append(f.sentFiles, part.FileName()+":"+part.Header.Get("Content-Type")+":"+string(data))
+		f.uploaded[strings.TrimSuffix(strings.TrimPrefix(path, "/file_uploads/"), "/send")] = true
 		reply(map[string]any{"object": "file_upload", "status": "uploaded"})
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/file_uploads/"):
 		upID, _ := rest("/file_uploads/")
@@ -1569,10 +1647,29 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 		status := "pending"
 		if f.uploads[upID] <= 0 {
 			status = "uploaded"
+			f.uploaded[upID] = true
 		}
 		reply(map[string]any{"object": "file_upload", "id": upID, "status": status})
 	default:
 		f.t.Errorf("unexpected request %s", route)
 		notFound()
+	}
+}
+
+// checkPost fails the test for a comment Notion would refuse.
+func (f *fakeNotion) checkPost(body map[string]any) {
+	parent, _ := body["parent"].(map[string]any)
+	if (len(parent) == 1) == (body["discussion_id"] != nil) {
+		f.t.Errorf("a comment needs a parent or a discussion: %v", body)
+	}
+	md, _ := body["markdown"].(string)
+	atts, _ := body["attachments"].([]any)
+	if md == "" && len(atts) == 0 || len(md) > 4*maxCommentLength || len(atts) > maxAttachments {
+		f.t.Errorf("a comment of %d bytes with %d attachments", len(md), len(atts))
+	}
+	for _, att := range atts {
+		if id, _ := att.(map[string]any)["file_upload_id"].(string); !f.uploaded[id] {
+			f.t.Errorf("file upload %q is attached before it is uploaded", id)
+		}
 	}
 }

@@ -52,69 +52,80 @@ func RenderList(l *List, convert func(Node) string, style ListStyle) string {
 	if style.Bullet == "" {
 		style.Bullet = "-"
 	}
-	return strings.Join(listLines(l, "", convert, style), "\n")
+	r := listRenderer{convert, style}
+	return strings.Join(r.list(l, ""), "\n")
 }
 
-func listLines(l *List, indent string, convert func(Node) string, style ListStyle) []string {
+// listRenderer renders a list and those nested in it to lines.
+type listRenderer struct {
+	convert func(Node) string
+	style   ListStyle
+}
+
+func (r listRenderer) list(l *List, indent string) []string {
 	var lines []string
 	for i, item := range l.Children {
-		prefix := style.Bullet
+		prefix := r.style.Bullet
 		if l.Ordered {
 			prefix = strconv.Itoa(l.Start+i) + "."
 		}
-		marker := indent + prefix + " "
-		// Content after the marker starts at this column, so "1. " needs
-		// three spaces for a nested list to stay inside the item.
-		contentIndent := strings.Repeat(" ", utf8.RuneCountInString(marker))
-		var previous Node
-		for _, child := range Children(item) {
-			if nested, ok := child.(*List); ok {
-				nestedLines := listLines(nested, contentIndent, convert, style)
-				if len(nestedLines) == 0 {
-					continue
-				}
-				if previous != nil {
-					// A nested list can follow its parent's text directly,
-					// except after HTML or when it is ordered and does not
-					// start at 1: then it cannot interrupt a paragraph.
-					_, afterHTML := previous.(*HTML)
-					if afterHTML || nested.Ordered && nested.Start != 1 {
-						lines = append(lines, "")
-					}
-					lines = append(lines, nestedLines...)
-				} else {
-					lines = append(lines, marker+nestedLines[0][len(contentIndent):])
-					lines = append(lines, nestedLines[1:]...)
-				}
-				previous = child
-				continue
-			}
-			text := convert(child)
-			if strings.TrimSpace(text) == "" {
-				continue
-			}
-			first, rest, _ := strings.Cut(text, "\n")
-			if previous != nil {
-				// Two blocks need a blank line between them or they merge.
-				if first != "" {
-					first = contentIndent + first
-				}
-				lines = append(lines, "", first)
-			} else {
-				lines = append(lines, marker+first)
-			}
-			if rest != "" || strings.Contains(text, "\n") {
-				for _, line := range strings.Split(rest, "\n") {
-					if style.IndentContinuation && line != "" {
-						line = contentIndent + line
-					}
-					lines = append(lines, line)
-				}
-			}
-			previous = child
+		lines = append(lines, r.item(item, indent+prefix+" ")...)
+	}
+	return lines
+}
+
+// item renders the blocks of a list item, the first of them after marker.
+func (r listRenderer) item(item Node, marker string) []string {
+	// Content after the marker starts at this column, so "1. " needs
+	// three spaces for a nested list to stay inside the item.
+	indent := strings.Repeat(" ", utf8.RuneCountInString(marker))
+	var lines []string
+	var previous Node
+	for _, child := range Children(item) {
+		nested, isList := child.(*List)
+		var block []string // each line with its indent
+		if isList {
+			block = r.list(nested, indent)
+		} else {
+			block = r.block(child, indent)
+		}
+		if len(block) == 0 {
+			continue
+		}
+		switch {
+		case previous == nil:
+			block[0] = marker + strings.TrimPrefix(block[0], indent)
+		case !isList || !followsDirectly(nested, previous):
+			lines = append(lines, "")
+		}
+		lines = append(lines, block...)
+		previous = child
+	}
+	return lines
+}
+
+// block renders a block other than a list, or returns nil if it is blank.
+func (r listRenderer) block(n Node, indent string) []string {
+	text := r.convert(n)
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if line != "" && (i == 0 || r.style.IndentContinuation) {
+			lines[i] = indent + line
 		}
 	}
 	return lines
+}
+
+// followsDirectly reports whether a nested list can start on the line after
+// previous. It cannot after HTML, nor after a paragraph when it is ordered
+// and does not start at 1. Any other two blocks need a blank line between
+// them or they merge.
+func followsDirectly(nested *List, previous Node) bool {
+	_, afterHTML := previous.(*HTML)
+	return !afterHTML && (!nested.Ordered || nested.Start == 1)
 }
 
 // RenderBlockquote renders a block quote with "> " before every line and

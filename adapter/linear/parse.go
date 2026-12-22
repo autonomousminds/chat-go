@@ -112,6 +112,9 @@ func (a *Adapter) activityRaw(ctx context.Context, act *AgentActivity, issueID, 
 	}
 	if u := act.User; u != nil {
 		actor.ID = u.ID
+		if u.App {
+			actor.Type = "bot"
+		}
 		actor.DisplayName = firstNonEmpty(u.DisplayName, u.Name, actor.DisplayName)
 		actor.FullName = firstNonEmpty(u.Name, u.DisplayName, actor.FullName)
 		actor.Email, actor.AvatarURL = u.Email, u.AvatarURL
@@ -132,7 +135,11 @@ var unknownActor = Actor{Type: "user", ID: "unknown", DisplayName: "unknown", Fu
 
 // userActor is a user as the author of a comment.
 func userActor(u *User) Actor {
-	return Actor{Type: "user", ID: u.ID, DisplayName: u.DisplayName, FullName: u.Name, Email: u.Email, AvatarURL: u.AvatarURL}
+	typ := "user"
+	if u.App {
+		typ = "bot"
+	}
+	return Actor{Type: typ, ID: u.ID, DisplayName: u.DisplayName, FullName: u.Name, Email: u.Email, AvatarURL: u.AvatarURL}
 }
 
 // botActor is the bot as the author of a comment it posted.
