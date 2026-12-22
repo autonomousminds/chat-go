@@ -665,6 +665,35 @@ func TestStuckMessageDoesNotBlockItsChannel(t *testing.T) {
 	})
 }
 
+// A message that never gets its lock lets the next one go at once.
+func TestFailedMessageDoesNotHoldUpItsChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		errs := &errorLog{}
+		bot, _ := newBotWith(t, a, chat.Config{OnError: errs.add, LockScope: func(_ context.Context, _ chat.Adapter, threadID, _ string, _ bool) (chat.LockScope, error) {
+			switch threadID {
+			case "test:C1:T1":
+				panic("no scope")
+			case "test:C1:T2":
+				return "", errors.New("no scope")
+			}
+			return chat.LockThread, nil
+		}})
+		turns := recordTurns(bot)
+		start := time.Now()
+		for _, thread := range []string{"T1", "T2", "T3"} {
+			a.Receive(t.Context(), "test:C1:"+thread, "hi")
+		}
+		shutdown(t, bot)
+		if got := turns.all(); !slices.Equal(got, []string{"T3: hi"}) {
+			t.Errorf("turns = %q", got)
+		}
+		if waited := time.Since(start); waited >= time.Second {
+			t.Errorf("the third message waited %v", waited)
+		}
+	})
+}
+
 // One process puts messages back while another is asking for the lock, for a
 // message that came in later.
 func TestMessagesPutBackGoBeforeOneThatWaitsForTheLock(t *testing.T) {

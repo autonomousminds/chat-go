@@ -120,8 +120,6 @@ type heartbeat struct {
 	overdue  chan struct{} // has a value when the lock should be extended at once
 	until    atomic.Int64  // when the lock lapses unless extended, in Unix nanoseconds
 	turn     atomic.Int64  // when the running handler started, or 0 when none is
-
-	unhandled []*Message // dequeued before the lock was lost or the work cancelled
 }
 
 // unlocked returns a heartbeat without a lock, for handlers that run even
