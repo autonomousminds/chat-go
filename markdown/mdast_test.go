@@ -196,6 +196,8 @@ func TestStringKeepsContent(t *testing.T) {
 		{"italic in bold in italic", []markdown.Node{I(B(I(T("a"))))}, "***a***"},
 		{"underscore beside an encoded letter", []markdown.Node{I(T("x_a_b"), B(T("(c)")), T("d_e_"))}, `*x_a\_&#x62;**(c)**&#x64;\_e\_*`},
 		{"two bold parts in italic", []markdown.Node{I(B(T("a")), T("b"), B(T("c")), T("d"))}, "_**a**b**c**d_"},
+		{"neighbours with a literal asterisk", []markdown.Node{B(I(T("a")), T(" *")), I(B(T("b")), T(" *"))}, "***a* \\***___b__ \\*_"},
+		{"neighbours with a snake_case word", []markdown.Node{B(I(T("a")), T(" x_y *")), I(B(T("b")), T(" *"))}, "***a* x_y \\***___b__ \\*_"},
 		{"two italic parts in bold", []markdown.Node{B(I(T("a")), T("b"), I(T("c")), T("d"))}, "__*a*b*c*d__"},
 		{"bold and bold italic", []markdown.Node{B(T("a")), I(B(T("b")), T("c."))}, "**a**___b__&#x63;._"},
 		{"backslash before an encoded letter", []markdown.Node{T(`C:\1`), B(T("(b)"))}, `C:\\&#x31;**(b)**`},

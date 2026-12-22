@@ -118,15 +118,26 @@ func (w *Writer) emphasise(nodes []Node, size int) string {
 	return wrap(s, strings.Repeat(marker, size))
 }
 
-// countRuns returns how many runs of c are in s.
+// countRuns returns how many runs of c in s, inline content as written, are
+// markers of emphasis.
 func countRuns(s string, c byte) int {
-	n := 0
-	for i := range len(s) {
-		if s[i] == c && (i == 0 || s[i-1] != c) {
-			n++
+	count := 0
+	for i := 0; i < len(s); {
+		n := 1
+		switch s[i] {
+		case '\\':
+			n = 2
+		case '`':
+			n = codeSpanLen(s, i)
+		case c:
+			n = runLen(s, i)
+			if f := flank(s, i, n); f.canOpen || f.canClose {
+				count++
+			}
 		}
+		i += n
 	}
-	return n
+	return count
 }
 
 // set sets on, and returns a function that puts back what it was.
