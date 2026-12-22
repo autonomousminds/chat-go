@@ -277,9 +277,6 @@ func (r *EmojiResolver) Matches(raw string, e Emoji) bool {
 // with render(name), the name as it is written. Adapters call it with their resolver's Slack or Unicode
 // method, or a function of their own.
 func ReplaceEmojiPlaceholders(text string, render func(Emoji) string) string {
-	if !strings.Contains(text, "{{emoji:") {
-		return text
-	}
 	return emojiPlaceholder.ReplaceAllStringFunc(text, func(m string) string {
 		return render(Emoji(m[len("{{emoji:") : len(m)-2]))
 	})

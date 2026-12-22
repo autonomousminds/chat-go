@@ -95,6 +95,9 @@ func (h host) ProcessMessage(ctx context.Context, a Adapter, threadID string, m 
 			if m.Author.IsMe {
 				return false, nil
 			}
+			if m.ID == "" { // nothing tells it from the next
+				return true, nil
+			}
 			return h.isNewMessage(ctx, a, threadID, m)
 		},
 		func(ctx context.Context) error { return h.route(ctx, a, threadID, m, &d) },

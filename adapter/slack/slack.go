@@ -146,6 +146,7 @@ var (
 	_ chat.ThreadLister         = (*Adapter)(nil)
 	_ chat.Mentioner            = (*Adapter)(nil)
 	_ chat.AttachmentRehydrater = (*Adapter)(nil)
+	_ chat.LinkRehydrater       = (*Adapter)(nil)
 )
 
 // New returns a Slack adapter.

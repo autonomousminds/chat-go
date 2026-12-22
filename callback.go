@@ -237,7 +237,10 @@ func (c *Chat) callBack(ctx context.Context, e ActionEvent, cb *storedCallback) 
 	id := newReceiptID()
 	if err := c.state.Set(ctx, receiptKey(id), mustJSON(receipt), receiptTTL); err != nil {
 		// Without a receipt the receiver cannot check the press. Put the
-		// token back so that the user can press again.
+		// token back so that the user can press again, also when Shutdown has
+		// cancelled ctx.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), callbackTimeout)
+		defer cancel()
 		return errors.Join(fmt.Errorf("chat: storing the callback receipt of button %q: %w", cb.ActionID, err),
 			c.state.Set(ctx, callbackKey(cb.token), mustJSON(cb), callbackTTL),
 			c.state.Delete(ctx, pressedKey(cb.token)))

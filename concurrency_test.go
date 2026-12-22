@@ -405,6 +405,200 @@ func queue(t *testing.T, state chat.StateStore, lockKey, threadID, text string) 
 	}
 }
 
+// A message arrives between the moment the one before it gets the lock and the
+// moment that one looks at the queue. It is the newer of the two.
+func TestMessageQueuedBehindANewHolderStaysBehind(t *testing.T) {
+	want := map[chat.Strategy][]string{
+		chat.Queue:    {"T1: old", "T1: one", "T1: two"},
+		chat.Debounce: {"T1: old one two"},
+		chat.Burst:    {"T1: old one two"},
+	}
+	for _, strategy := range queueing {
+		t.Run(string(strategy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				store := memory.New()
+				queue(t, store, "test:C1:T1", "test:C1:T1", "old")
+				time.Sleep(time.Second)
+				state := &slowLock{StateStore: store}
+				bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: strategy, Debounce: time.Second}})
+				state.after = sync.OnceFunc(func() {
+					time.Sleep(time.Millisecond)
+					a.Receive(t.Context(), "test:C1:T1", "two")
+					time.Sleep(time.Millisecond)
+				})
+				turns := recordTurns(bot)
+				a.Receive(t.Context(), "test:C1:T1", "one")
+				time.Sleep(time.Minute)
+				shutdown(t, bot)
+				if got := turns.all(); !slices.Equal(got, want[strategy]) {
+					t.Errorf("turns = %q, want %q", got, want[strategy])
+				}
+			})
+		})
+	}
+}
+
+// A process that dies during the wait of Debounce or Burst must not take the
+// messages with it.
+func TestMessagesWaitInTheStore(t *testing.T) {
+	for _, strategy := range []chat.Strategy{chat.Debounce, chat.Burst} {
+		t.Run(string(strategy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				bot, state := newBotWith(t, a, chat.Config{Concurrency: chat.Concurrency{Strategy: strategy, Debounce: 30 * time.Second}})
+				turns := recordTurns(bot)
+				queue(t, state, "test:C1:T1", "test:C1:T1", "old")
+				time.Sleep(time.Second)
+				a.Receive(t.Context(), "test:C1:T1", "new")
+				time.Sleep(15 * time.Second)
+				if depth, err := state.QueueDepth(t.Context(), "test:C1:T1"); err != nil || depth != 2 {
+					t.Errorf("%d messages in the store during the wait, %v; want 2", depth, err)
+				}
+				time.Sleep(2 * time.Minute)
+				if got := turns.all(); !slices.Equal(got, []string{"T1: old new"}) {
+					t.Errorf("turns = %q", got)
+				}
+			})
+		})
+	}
+}
+
+// Somebody else takes the lock while Debounce waits again, for a message that
+// came in as it emptied the queue. The messages it already has must not be
+// handled beside theirs.
+func TestDebounceWaitsForALostLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		store := memory.New()
+		state := &hookedDepth{StateStore: store, before: sync.OnceFunc(func() {
+			a.Receive(t.Context(), "test:C1:T1", "two")
+			time.Sleep(time.Millisecond)
+		})}
+		bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: chat.Debounce, Debounce: 20 * time.Second}})
+		start := time.Now()
+		var turns callLog
+		bot.OnMessage(nil, func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+			if since := time.Since(start); since < time.Minute {
+				t.Errorf("handled after %v, while somebody else has the lock", since)
+			}
+			return turns.add(m.Text)
+		})
+		a.Receive(t.Context(), "test:C1:T1", "one")
+		time.Sleep(25 * time.Second)
+		if err := store.ForceReleaseLock(t.Context(), "test:C1:T1"); err != nil {
+			t.Fatal(err)
+		}
+		if lock, err := store.AcquireLock(t.Context(), "test:C1:T1", time.Minute); err != nil || lock == nil {
+			t.Fatal(lock, err)
+		}
+		time.Sleep(5 * time.Minute)
+		shutdown(t, bot)
+		if got := turns.all(); !slices.Equal(got, []string{"one", "two"}) {
+			t.Errorf("turns = %q, want both messages", got)
+		}
+	})
+}
+
+// A process that shuts down puts back the messages it had taken from the
+// queue while it still has the lock. Else another process could handle a newer
+// message first.
+func TestShutdownPutsMessagesBackUnderTheLock(t *testing.T) {
+	for _, strategy := range queueing {
+		t.Run(string(strategy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				a.TraitsValue.LockScope = chat.LockChannel
+				state := &hookedRestore{Store: memory.New()}
+				restored := false
+				state.before = func() {
+					restored = true
+					if lock, err := state.AcquireLock(t.Context(), "test:C1", time.Second); lock != nil || err != nil {
+						t.Errorf("AcquireLock = %v, %v; want the lock to be held", lock, err)
+					}
+				}
+				bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: strategy, Debounce: time.Second}})
+				bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				queue(t, state, "test:C1", "test:C1:T1", "one")
+				queue(t, state, "test:C1", "test:C1:T2", "two")
+				time.Sleep(time.Second)
+				a.Receive(t.Context(), "test:C1:T1", "three")
+				time.Sleep(5 * time.Second)
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				bot.Shutdown(ctx)
+				synctest.Wait()
+				if !restored {
+					t.Error("the messages were not put back")
+				}
+			})
+		})
+	}
+}
+
+// A message loses the functions of its links in the store.
+func TestQueuedMessageCanFetchItsLinks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &linkAdapter{Adapter: chattest.New("test")}
+		bot, state := newBotWith(t, a, chat.Config{Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		var got []string
+		bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, m *chat.Message) error {
+			for _, link := range m.Links {
+				linked, err := link.FetchMessage(ctx)
+				if err != nil {
+					return err
+				}
+				got = append(got, linked.Text)
+			}
+			return nil
+		})
+		queued := &chat.Message{ID: "queued", ThreadID: "test:C1:T1", Links: []chat.LinkPreview{{URL: "https://a.com"}}}
+		e := chat.QueueEntry{Message: queued, EnqueuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute)}
+		if _, err := state.Enqueue(t.Context(), "test:C1:T1", e, 10); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		if err := a.Host().ProcessMessage(t.Context(), a, "test:C1:T1", &chat.Message{ID: "next", ThreadID: "test:C1:T1"}); err != nil {
+			t.Fatal(err)
+		}
+		shutdown(t, bot)
+		if !slices.Equal(got, []string{"message at https://a.com"}) {
+			t.Errorf("fetched %q", got)
+		}
+	})
+}
+
+// Platforms can deliver messages out of order. Queue handles them as they
+// came in.
+func TestQueueKeepsTheOrderOfArrival(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		store := memory.New()
+		sent := time.Now()
+		time.Sleep(time.Second)
+		state := &slowLock{StateStore: store}
+		bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		state.after = sync.OnceFunc(func() {
+			time.Sleep(time.Millisecond)
+			m := &chat.Message{ID: "late", ThreadID: "test:C1:T1", Text: "late", Metadata: chat.MessageMetadata{DateSent: sent}}
+			e := chat.QueueEntry{Message: m, EnqueuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute)}
+			if _, err := store.Enqueue(t.Context(), "test:C1:T1", e, 10); err != nil {
+				t.Error(err)
+			}
+		})
+		turns := recordTurns(bot)
+		a.Receive(t.Context(), "test:C1:T1", "first")
+		time.Sleep(time.Minute)
+		shutdown(t, bot)
+		if got := turns.all(); !slices.Equal(got, []string{"T1: first", "T1: late"}) {
+			t.Errorf("turns = %q, want the order of arrival", got)
+		}
+	})
+}
+
 // The handler that Shutdown stops has a message waiting behind it. Handling
 // that with a cancelled context would lose it.
 func TestShutdownLeavesTheQueueToOthers(t *testing.T) {
@@ -551,6 +745,54 @@ type slowRelease struct {
 func (s *slowRelease) ReleaseLock(ctx context.Context, lock *chat.Lock) error {
 	s.before()
 	return s.StateStore.ReleaseLock(ctx, lock)
+}
+
+// slowLock is a state store that calls after when a lock was taken, before
+// its holder knows.
+type slowLock struct {
+	chat.StateStore
+	after func()
+}
+
+func (s *slowLock) AcquireLock(ctx context.Context, id string, ttl time.Duration) (*chat.Lock, error) {
+	lock, err := s.StateStore.AcquireLock(ctx, id, ttl)
+	if lock != nil {
+		s.after()
+	}
+	return lock, err
+}
+
+// hookedRestore is a state store that calls before when messages are put back.
+type hookedRestore struct {
+	*memory.Store
+	before func()
+}
+
+func (s *hookedRestore) RestoreQueue(ctx context.Context, id string, entries []chat.QueueEntry) error {
+	s.before()
+	return s.Store.RestoreQueue(ctx, id, entries)
+}
+
+// linkAdapter is an adapter whose links all point to messages.
+type linkAdapter struct{ *chattest.Adapter }
+
+func (a *linkAdapter) RehydrateLink(l chat.LinkPreview) chat.LinkPreview {
+	l.FetchMessage = func(context.Context) (*chat.Message, error) {
+		return &chat.Message{Text: "message at " + l.URL}, nil
+	}
+	return l
+}
+
+// hookedDepth is a state store that calls before when asked for the depth of
+// a queue.
+type hookedDepth struct {
+	chat.StateStore
+	before func()
+}
+
+func (s *hookedDepth) QueueDepth(ctx context.Context, id string) (int, error) {
+	s.before()
+	return s.StateStore.QueueDepth(ctx, id)
 }
 
 // failAfterDequeue is a state store whose operation op fails once, right

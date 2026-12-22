@@ -436,6 +436,13 @@ type AttachmentRehydrater interface {
 	RehydrateAttachment(a Attachment) Attachment
 }
 
+// LinkRehydrater is implemented by adapters that can rebuild
+// LinkPreview.FetchMessage from LinkPreview.URL after a message was
+// serialised.
+type LinkRehydrater interface {
+	RehydrateLink(l LinkPreview) LinkPreview
+}
+
 // Closer is implemented by adapters that hold connections, such as a
 // socket-mode client, to release when the Chat shuts down.
 type Closer interface {
