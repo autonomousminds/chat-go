@@ -712,6 +712,7 @@ func TestFlattenMarkdown(t *testing.T) {
 		"~~~sh\necho ~~~\n# next\n~~~~~\nb": "echo \\~\\~\\~\n# next\nb",
 		"- one\n- two\n1. three":            "one\ntwo\nthree",
 		"> quoted":                          "quoted",
+		"In which year?\n\n2026. ":          "In which year?\n\n2026.",
 		"| A | B |\n|---|---|\n| 1 | 2 |":   "A — B\n\n1 — 2",
 		"plain **bold** and _it_ [l](u)  ":  "plain **bold** and _it_ [l](u)",
 
@@ -762,6 +763,8 @@ func TestDollarSigns(t *testing.T) {
 		"from $5 to $10":                    `from \$5 to \$10`,
 		"$5-$10 or $HOME/bin:$PATH":         `\$5-\$10 or \$HOME/bin:\$PATH`,
 		"$5":                                `\$5`,
+		"**$5** or US$ 7, not $x$ 7":        `**\$5** or US\$ 7, not $x$ 7`,
+		`$5 is in C:\ $`:                    `\$5 is in C:\ \$`,
 		"so $x^2$ and $$E = mc^2$$, for $1": `so $x^2$ and $E = mc^2$, for \$1`,
 		"`$a $b` costs $1":                  "`$a $b` costs \\$1",
 		"[a](https://e.com/$x) $1":          `[a](https://e.com/$x) \$1`,

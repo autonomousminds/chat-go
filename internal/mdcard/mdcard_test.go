@@ -215,8 +215,9 @@ func TestRender(t *testing.T) {
 				card.Text{Content: "*a*", Style: card.Bold},
 				card.Text{Content: "_a_", Style: card.Muted},
 				card.Text{Content: "1. a", Style: card.Bold},
+				card.Text{Content: "2026.", Style: card.Bold},
 			}},
-			"**Total:**\n\n**a**\n\n**b**\n\n***a***\n\n_a_\n\n**1. a**",
+			"**Total:**\n\n**a**\n\n**b**\n\n***a***\n\n_a_\n\n**1. a**\n\n**2026.**",
 		},
 		{
 			// Markers around a list or a code block would show as they are.

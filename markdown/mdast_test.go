@@ -255,6 +255,11 @@ func TestStringKeepsContent(t *testing.T) {
 		{"italic before bold that holds italic", []markdown.Node{I(T("a")), B(T("b c"), I(T("x.")))}, "*a*__b &#x63;_x.___"},
 		{"escaped underscores beside italic in bold", []markdown.Node{I(T("x")), B(T("_ (_ "), I(T("1.")))}, `*x*__\_ (\_ _1.___`},
 		{"old Mac line ends", []markdown.Node{T("a\r- b\r\nc")}, "a\n\\- b\nc"},
+		{"address before a no-break space and code", []markdown.Node{T("https://a.b\u00a0"), C("c")}, "<https://a.b>\u00a0`c`"},
+		{"address after an encoded letter", []markdown.Node{B(T("a:")), T("bhttps://a.b/c_d"), I(T("e"))}, `**a:**&#x62;https\://a.b/c_d*e*`},
+		{"web address after an encoded letter", []markdown.Node{B(T("a:")), T("bwww.a.b"), C("e")}, "**a:**&#x62;www\\.a.b`e`"},
+		{"break that ends a label", []markdown.Node{markdown.A("u", T("a"), line), T("b")}, "[a ](u)b"},
+		{"label split between italic neighbours", []markdown.Node{I(T("[^1]")), I(T("(x)"))}, `*\[^1\](x)*`},
 		{"empty formatting", []markdown.Node{T("a"), C(""), B(T("(b)"))}, "&#x61;**(b)**"},
 	}
 	for _, tt := range tests {

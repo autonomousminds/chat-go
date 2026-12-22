@@ -204,7 +204,7 @@ func lineText(block markdown.Node, p string) (string, bool) {
 	case *markdown.List:
 		item := n.Children[0].(*markdown.ListItem)
 		if item.Checked == nil && !strings.Contains(p, "\n") {
-			return itemMarker.FindString(p) + markdown.PlainText(n), true
+			return itemMarker.FindString(p) + markdown.PlainText(item), true
 		}
 	}
 	return "", false

@@ -223,6 +223,9 @@ func (w *Writer) inline(nodes []Node, lineStart bool) string {
 			s = w.besideEmphasis(s, nodes, written, i)
 		case n.Kind() == "break" && isBlank(nodes[i+1:]):
 			s = "" // with nothing after it, a break would read as a backslash
+			if w.link {
+				s = " " // the text after the link follows
+			}
 		case startsLine && w.emphasises(n):
 			s = strings.TrimLeft(s, " \t\n") // as for text
 		}
@@ -379,7 +382,7 @@ func (w *Writer) joinAlike(nodes []Node) []Node {
 		}
 		switch n := n.(type) {
 		case *Strong, *Emphasis, *Delete:
-			out[last] = emphasisLike(n, slices.Concat(Children(out[last]), Children(n)))
+			out[last] = emphasisLike(n, mergeText(slices.Concat(Children(out[last]), Children(n))))
 		case *InlineCode:
 			out[last] = C(Value(out[last]) + n.Value)
 		default:
@@ -471,14 +474,14 @@ func (w *Writer) linkRunOn(nodes []Node, runsOn bool) []Node {
 
 // addressRunsOn reports whether an address right before s, which is text as
 // written, would go on in it. Punctuation does not tell: that depends on
-// whether it would in what comes after s.
+// whether it would in what comes after s. GitHub ends an address only at ASCII
+// white space, not at a no-break space.
 func addressRunsOn(s string, after bool) bool {
 	rest := strings.TrimLeft(s, trailing)
 	if rest == "" {
 		return after
 	}
-	r, _ := utf8.DecodeRuneInString(rest)
-	return !unicode.IsSpace(r)
+	return !isSpace(rest[0])
 }
 
 // markersMeet reports whether the markers of a and b, two emphasised nodes as
@@ -720,6 +723,11 @@ func encodeFirst(text, emphasis string) string {
 	after := text[size:]
 	if strings.HasPrefix(after, "_") {
 		after = `\` + after // it is no longer inside a word
+	}
+	if startsURL(after) {
+		// It is no longer glued to a letter, and would be a link.
+		i := strings.IndexAny(after, ":.")
+		after = after[:i] + `\` + after[i:]
 	}
 	return fmt.Sprintf("&#x%X;", r) + after
 }

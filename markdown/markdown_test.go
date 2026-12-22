@@ -75,6 +75,11 @@ func TestParse(t *testing.T) {
 			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"text","value":"["},{"type":"link","children":[{"type":"text","value":"https://a.b/_c_"}],"url":"https://a.b/_c_"},{"type":"text","value":"]"}]}]}`,
 		},
 		{
+			name: "email address at a www. host",
+			in:   "**a@www.b.co**",
+			want: `{"type":"root","children":[{"type":"paragraph","children":[{"type":"strong","children":[{"type":"link","children":[{"type":"text","value":"a@www.b.co"}],"url":"mailto:a@www.b.co"}]}]}]}`,
+		},
+		{
 			name: "escaped pipes in an address and at the end of a row",
 			in:   "| a |\n|---|\n| https://a.b/c\\|d |\n| b \\|",
 			want: `{"type":"root","children":[{"type":"table","children":[{"type":"tableRow","children":[{"type":"tableCell","children":[{"type":"text","value":"a"}]}]},{"type":"tableRow","children":[{"type":"tableCell","children":[{"type":"link","children":[{"type":"text","value":"https://a.b/c|d"}],"url":"https://a.b/c|d"}]}]},{"type":"tableRow","children":[{"type":"tableCell","children":[{"type":"text","value":"b |"}]}]}],"align":[null]}]}`,
@@ -132,6 +137,10 @@ func TestPlainText(t *testing.T) {
 		{"| x | y |\n|-|-|\n| 1 |  |", "x\ty\n1\t"},
 		{"![a cat](c.png)", "a cat"},
 		{"[link](https://x.y)", "link"},
+		{"2026.", "2026."},
+		{"The answer:\n\n42.", "The answer:\n\n42."},
+		{"- a\n-", "a"},
+		{"- a\n\n  1.", "a"},
 	}
 	for _, tt := range tests {
 		if got := markdown.FromMarkdownToPlainText(tt.in); got != tt.want {
@@ -451,7 +460,7 @@ https://x.co/search?q=*cost&page=_next_ for ` + "`a * b`" + `, and ***all*** of 
 	for i, c := range reply {
 		r.Push(string(c))
 		// A marker or a bracket at the end may still become anything.
-		shown := strings.TrimRight(visible(r.Render()), "*_~`<>[]|#-12")
+		shown := strings.TrimRight(visible(r.Render()), "*_~`<>[]|#-12.")
 		if tag := strings.LastIndexByte(shown, '<'); tag > strings.LastIndexByte(shown, '>') {
 			shown = shown[:tag]
 		}
@@ -527,6 +536,20 @@ func TestRenderListIndentsByCharacters(t *testing.T) {
 	got := markdown.RenderList(root.Children[0].(*markdown.List), convert, markdown.ListStyle{Bullet: "•", IndentContinuation: true})
 	if want := "• one\n  two\n  • nested"; got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// A text such as "2026." is a list to Markdown, and would show as nothing.
+func TestRenderListKeepsEmptyItems(t *testing.T) {
+	for in, want := range map[string]string{
+		"2026.":          "2026.",
+		"1. a\n2.\n3. b": "1. a\n2.\n3. b",
+		"- a\n-\n  - \n": "• a\n• •",
+	} {
+		root := markdown.Parse(in)
+		if got := markdown.RenderList(root.Children[0].(*markdown.List), markdown.PlainText, markdown.ListStyle{Bullet: "•"}); got != want {
+			t.Errorf("RenderList(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

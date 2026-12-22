@@ -1,6 +1,9 @@
 package markdown
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // PlainText returns the text of n with all formatting removed.
 //
@@ -52,8 +55,27 @@ func plain(n Node, links bool) string {
 		return ""
 	case *Root:
 		return joinPlain(n.Children, "\n\n", false, links)
-	case *List, *ListItem, *Blockquote:
-		return joinPlain(Children(n), "\n", false, links)
+	case *List:
+		if text := joinPlain(n.Children, "\n", false, links); text != "" || !n.Ordered {
+			return text
+		}
+		// The markers are all there is of a text such as "2026.".
+		markers := make([]string, len(n.Children))
+		for i := range markers {
+			markers[i] = strconv.Itoa(n.Start+i) + "."
+		}
+		return strings.Join(markers, "\n")
+	case *ListItem:
+		parts := make([]Node, len(n.Children))
+		for i, child := range n.Children {
+			if list, ok := child.(*List); ok {
+				child = &ListItem{Container: list.Container} // without markers: it is a list
+			}
+			parts[i] = child
+		}
+		return joinPlain(parts, "\n", false, links)
+	case *Blockquote:
+		return joinPlain(n.Children, "\n", false, links)
 	case *Table:
 		rows := make([]string, 0, len(n.Children))
 		for _, row := range n.Children {

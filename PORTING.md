@@ -808,6 +808,9 @@ Go additions beyond the TypeScript SDK:
 - `Host.Do` runs an adapter's own fetching as work that `Shutdown` waits for,
   so Gmail's `Sync` never marks an email as delivered that the Chat refused.
 - Task lists keep their `[x]` and `[ ]` on every platform.
+- A list item without content keeps its number or bullet, so that an answer such
+  as "42.", which Markdown reads as an empty list, is not lost. The plain text
+  of a numbered list keeps the numbers when they are all it has.
 - URLs found in plain text (X, Twitch) leave out the punctuation that follows
   them and keep balanced parentheses.
 - Cards take `Checkboxes` and `MultiSelect` in `Actions`, and Slack draws a
