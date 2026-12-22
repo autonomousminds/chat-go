@@ -211,6 +211,9 @@ func TestRenderEqualsHeal(t *testing.T) {
 		"> # **a\n> b",
 		"- # **a\n\nb",
 		"> *a\n---\nb",
+		"- a\n\n    b **c**\n\n      # **d\n\n        e *f\n\n    g *h*",
+		"- ```\n  x\n  ```\n\n    b **c",
+		"> - a\n>\n>     b **c**\n>     d",
 	}
 	for _, tt := range mdastCases(t) {
 		docs = append(docs, tt.Markdown)

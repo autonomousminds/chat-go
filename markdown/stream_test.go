@@ -33,6 +33,7 @@ func TestCommittable(t *testing.T) {
 		{"marker left open in an earlier paragraph", "2 *3\n\nNext\n", "2 *3\n\nNext\n"},
 		{"marker left open in an earlier list item", "- a *b\n- next\n", "- a *b\n- next\n"},
 		{"bold over two lines", "a **b\nc** d\n", "a **b\nc** d\n"},
+		{"rule in a list item", "- a ` b\n    ___\n    c\n", "- a ` b\n    ___\n    c\n"},
 		{"arithmetic", "2 * 3\n", "2 * 3\n"},
 		{"snake case", "use my_var now\n", "use my_var now\n"},
 		{"checkbox", "- [ ] task\n", "- [ ] task\n"},

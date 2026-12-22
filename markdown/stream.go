@@ -26,6 +26,9 @@ type StreamRenderer struct {
 	block int
 	// quotes is how many block quotes are around the text at block.
 	quotes int
+	// indent is the column of the text of the list item the lines are in, as
+	// containers.textColumn returns it.
+	indent int
 	// inline has read the complete lines from inlineBlock, which is block at
 	// the time.
 	inline      inlineScanner
@@ -81,7 +84,7 @@ func (r *StreamRenderer) Render() string {
 	}
 	if r.finished {
 		start := r.healFrom(text)
-		return text[:start] + closeMarkers(text[start:])
+		return text[:start] + closeMarkers(text[start:], r.indent)
 	}
 	switch {
 	case r.table == tableHeld:
@@ -90,7 +93,7 @@ func (r *StreamRenderer) Render() string {
 		text = text[:r.line] // the header row is arriving
 	}
 	start := r.healFrom(text)
-	return text[:start] + Heal(text[start:])
+	return text[:start] + heal(text[start:], true, r.indent)
 }
 
 // healFrom returns where the part of text that may need healing starts.
@@ -104,7 +107,7 @@ func (r *StreamRenderer) healFrom(text string) int {
 	last := strings.LastIndexByte(text[:len(text)-1], '\n') + 1
 	line := text[last:]
 	c := scanContainers(line)
-	if isHeadingLine(strings.TrimSpace(line[c.width:])) && !c.indented(line, 0) {
+	if isHeadingLine(strings.TrimSpace(line[c.width:])) && !c.indented(line, r.indent) {
 		return last
 	}
 	return start
@@ -144,7 +147,9 @@ func (r *StreamRenderer) scanLine(line string, end int) {
 		return
 	}
 	r.fence = openFence{}
-	if fence, ok := fenceIn(line, scanContainers(line)); ok {
+	c, para := scanContainers(line), r.block < r.line
+	r.indent = c.textColumn(line, r.indent, para && c.quotes <= r.quotes)
+	if fence, ok := fenceIn(line, c); ok {
 		r.fence, r.block, r.table = fence, end, noTable
 		return
 	}
@@ -160,9 +165,9 @@ func (r *StreamRenderer) scanLine(line string, end int) {
 		return
 	}
 	r.table = noTable
-	c := scanContainers(line)
 	switch text := strings.TrimSpace(line[c.width:]); {
-	case text == "" || isHeadingLine(text) || isRuleLine(text) && !c.indented(line, 0):
+	case text == "" || isHeadingLine(text) || c.indented(line, r.indent) && !para,
+		isRuleLine(text) && !c.indented(line, r.indent):
 		r.block, r.quotes = end, c.quotes
 	case c.item || c.quotes > r.quotes:
 		r.block, r.quotes = r.line, c.quotes
