@@ -268,6 +268,58 @@ func TestSyncRepeatsAnEmailTheChatRefused(t *testing.T) {
 	}
 }
 
+// Whatever goes wrong while a run records what it handed off, the next one
+// neither repeats the email nor answers the older one that it stands for.
+func TestSyncHandsOffOnceWhenTheReceiptFails(t *testing.T) {
+	for _, tt := range []struct {
+		id       string
+		failures int
+		next     time.Duration // from one run to the next
+	}{
+		{id: "m1", failures: 1, next: time.Hour}, // when the Chat has forgotten the email
+		{id: "m1", failures: 3, next: time.Hour},
+		{id: "m2", failures: 1, next: time.Hour},
+		{id: "m2", failures: 3, next: time.Second},
+	} {
+		for _, lost := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s fails %d times, answer lost %t", tt.id, tt.failures, lost), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					api := fakeGmailWithoutServer(t)
+					for _, id := range []string{"m1", "m2"} {
+						api.addEmail(id, "t1", []string{"Label_1"}, "Message-ID: <"+id+"@example.com>", "From: a@example.com", "", id)
+					}
+					api.history = []History{{History: []HistoryRecord{{ID: "101", MessagesAdded: []MessageChange{{Message: Reference{ID: "m1", ThreadID: "t1"}}, {Message: Reference{ID: "m2", ThreadID: "t1"}}}}}, HistoryID: "105"}}
+					cfg := testConfig("https://gmail.example.com/gmail/v1")
+					cfg.HTTPClient = &http.Client{Transport: api}
+					a := New(cfg)
+					store := &receiptStore{Store: memory.New(), key: a.syncKey("delivered:" + tt.id), failures: tt.failures, lost: lost}
+					bot, err := chat.New(t.Context(), chat.Config{UserName: "agent", Adapters: []chat.Adapter{a}, State: store, Logger: slog.New(slog.DiscardHandler)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					var got []string
+					bot.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+						got = append(got, strings.TrimSpace(m.Text))
+						return nil
+					})
+					if err := store.Set(t.Context(), a.syncKey("cursor"), jsonString("100"), 0); err != nil {
+						t.Fatal(err)
+					}
+					for a.Sync(t.Context()) != nil {
+						time.Sleep(tt.next)
+					}
+					if err := bot.Shutdown(t.Context()); err != nil {
+						t.Error(err)
+					}
+					if store.failures != 0 || !slices.Equal(got, []string{"m2"}) {
+						t.Errorf("handed off %q, want m2 once; %d failures left", got, store.failures)
+					}
+				})
+			})
+		}
+	}
+}
+
 func TestSyncRecordsEmailThatCannotBeParsed(t *testing.T) {
 	b := newTestBot(t, nil)
 	var got []string
@@ -1250,6 +1302,26 @@ func (s *refusingStore) SetIfNotExists(ctx context.Context, key string, value js
 	return s.Store.SetIfNotExists(ctx, key, value, ttl)
 }
 
+// receiptStore is a store that fails the first writes of key. If lost is set,
+// it has made them, but its answer gets lost.
+type receiptStore struct {
+	*memory.Store
+	key      string
+	failures int
+	lost     bool
+}
+
+func (s *receiptStore) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
+	if key != s.key || s.failures == 0 {
+		return s.Store.Set(ctx, key, value, ttl)
+	}
+	s.failures--
+	if s.lost {
+		_ = s.Store.Set(ctx, key, value, ttl)
+	}
+	return errRefused
+}
+
 type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -1321,11 +1393,26 @@ type sentEmail struct {
 }
 
 func newFakeGmail(t *testing.T) *fakeGmail {
-	f := &fakeGmail{t: t, messages: map[string]*Message{}, threads: map[string][]string{}, bodies: map[string][]string{},
-		profile: Profile{EmailAddress: "agent@example.com", HistoryID: "1"}, watch: Watch{HistoryID: "1", Expiration: "1"}}
+	f := fakeGmailWithoutServer(t)
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// fakeGmailWithoutServer is reached as an http.RoundTripper only, so that it
+// works in a synctest bubble.
+func fakeGmailWithoutServer(t *testing.T) *fakeGmail {
+	return &fakeGmail{t: t, messages: map[string]*Message{}, threads: map[string][]string{}, bodies: map[string][]string{},
+		profile: Profile{EmailAddress: "agent@example.com", HistoryID: "1"}, watch: Watch{HistoryID: "1", Expiration: "1"}}
+}
+
+func (f *fakeGmail) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body == nil {
+		r.Body = http.NoBody
+	}
+	w := httptest.NewRecorder()
+	f.serve(w, r)
+	return w.Result(), nil
 }
 
 func (f *fakeGmail) addEmail(id, threadID string, labels []string, lines ...string) {

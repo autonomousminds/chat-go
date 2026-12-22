@@ -6,6 +6,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/chattest"
@@ -65,6 +67,37 @@ func TestMessageIsHandledWhenItsHistoryCannotBeWritten(t *testing.T) {
 	}
 	if got := errs.all(); len(got) != 3 || !errors.Is(got[2], errStore) {
 		t.Errorf("OnError got %v, want the history failure, of three tries", got)
+	}
+}
+
+// On the web a user can send a message again, for another answer. One failed
+// call must not make the first time pass for the second.
+func TestMessageSentAgainIsRecordedAgain(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			a := chattest.New("test")
+			a.TraitsValue.PersistThreadHistory = true
+			state := &oneFailure{StateStore: memory.New(), lost: lost}
+			bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add})
+			send := func() {
+				m := &chat.Message{ID: "m1", ThreadID: "test:C1:T1", Text: "hi", Metadata: chat.MessageMetadata{DateSent: time.Now()}}
+				if err := a.Host().HandleMessage(t.Context(), a, m.ThreadID, m); err != nil {
+					t.Error(err)
+				}
+			}
+			send()
+			time.Sleep(time.Second)
+			state.arm(1)
+			send()
+			shutdown(t, bot)
+			if failed := state.failedCall(); !strings.HasPrefix(failed, "AppendToList ") {
+				t.Fatalf("the call that failed is %q", failed)
+			}
+			history, err := chat.ThreadHistory(t.Context(), state, "test:C1:T1", 0)
+			if err != nil || len(history) != 2 {
+				t.Errorf("answer lost %t: %d messages in the history, want 2; %v", lost, len(history), err)
+			}
+		})
 	}
 }
 
