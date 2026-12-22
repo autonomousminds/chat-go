@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -73,7 +74,10 @@ func TestButtonCallbackURL(t *testing.T) {
 	if v := press("test:C1:T1", "ok"); v != "build-7" {
 		t.Errorf("handler got value %q, want the button's own", v)
 	}
-	press("test:C1:T1", "ok") // a second press does not call back again
+	// A second press gets the value too but does not call back again.
+	if v := press("test:C1:T1", "ok"); v != "build-7" {
+		t.Errorf("handler got value %q for the second press, want the button's own", v)
+	}
 	shutdown(t, bot)
 
 	calls := receiver.received()
@@ -111,6 +115,35 @@ func TestButtonCallbackURL(t *testing.T) {
 	}
 	if r, _ := bot.CallbackReceipt(ctx, id, receiver.URL, "test:C1:T1"); r != nil {
 		t.Error("the deleted receipt is still there")
+	}
+}
+
+func TestDoubleClickCallsBackOnce(t *testing.T) {
+	receiver := newReceiver(t)
+	a := chattest.New("test")
+	bot, _ := newBot(t, a, chat.Concurrency{})
+	var mu sync.Mutex
+	var values []string
+	bot.OnAction("ok", func(_ context.Context, e *chat.ActionEvent) error {
+		mu.Lock()
+		defer mu.Unlock()
+		values = append(values, e.Value)
+		return nil
+	})
+	c := &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "ok", Value: "v", CallbackURL: receiver.URL}}}}
+	if _, err := thread(t, bot, "test:C1:T1").Post(t.Context(), chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	token := button(a.Posts()[0].Message.Card, 0, 0).Value
+	for range 20 {
+		a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: token})
+	}
+	shutdown(t, bot)
+	if want := slices.Repeat([]string{"v"}, 20); !slices.Equal(values, want) {
+		t.Errorf("handlers got %q", values)
+	}
+	if n := len(receiver.received()); n != 1 {
+		t.Errorf("callback URL called %d times, want once", n)
 	}
 }
 

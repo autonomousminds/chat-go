@@ -70,9 +70,10 @@ func (c *Chat) DeleteCallbackReceipt(ctx context.Context, id string) error {
 // The callback of a button works like this. When a card is posted, each
 // button with a CallbackURL gets a random token in place of its value, and
 // the URL and value are stored under the token. Pressing the button brings
-// the token back; it is swapped for what was stored, which is deleted, so a
-// button calls back once. The state keys and values are the TypeScript
-// SDK's.
+// the token back; it is swapped for what was stored, which then moves to
+// another key, so a button calls back once and later presses still find its
+// value. The state keys and values are the TypeScript SDK's, except for
+// pressed buttons, which it forgets.
 
 // storedCallback is what a button's token stands for.
 type storedCallback struct {
@@ -94,7 +95,6 @@ type callbackScope struct {
 const (
 	callbackTokenPrefix = "__cb:"
 	callbackTTL         = 7 * 24 * time.Hour
-	callbackLockTTL     = 10 * time.Second
 	receiptTTL          = 24 * time.Hour
 	callbackTimeout     = 30 * time.Second
 )
@@ -102,6 +102,7 @@ const (
 var receiptID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func callbackKey(token string) string { return "chat:callback:" + token }
+func pressedKey(token string) string  { return "chat:callback-pressed:" + token }
 func receiptKey(id string) string     { return "chat:callback-receipt:" + id }
 
 // withCallbacks returns m with a token in each button that has a
@@ -173,24 +174,21 @@ func (c *Chat) tokenize(ctx context.Context, children []card.Child, scope callba
 	return out, nil
 }
 
-// takeCallback swaps the token in e.Value for the button's own value and
-// returns the callback to make, or nil when e has no valid token.
-func (c *Chat) takeCallback(ctx context.Context, e *ActionEvent) (_ *storedCallback, err error) {
+// takeCallback swaps the token in e.Value for the button's own value. It
+// returns the callback to make, or nil when e has no valid token or the
+// button was pressed before.
+func (c *Chat) takeCallback(ctx context.Context, e *ActionEvent) (*storedCallback, error) {
 	token, ok := strings.CutPrefix(e.Value, callbackTokenPrefix)
 	if !ok {
 		return nil, nil
 	}
-	key := callbackKey(token)
-	// The lock makes sure that of two presses only one calls back.
-	lock, err := c.state.AcquireLock(ctx, key, callbackLockTTL)
-	if err != nil || lock == nil {
-		return nil, err
-	}
-	defer func() {
-		err = errors.Join(err, c.state.ReleaseLock(context.WithoutCancel(ctx), lock))
-	}()
 	var stored storedCallback
-	found, err := getState(ctx, c.state, key, &stored)
+	pressed := false
+	found, err := getState(ctx, c.state, callbackKey(token), &stored)
+	if err == nil && !found {
+		pressed = true
+		found, err = getState(ctx, c.state, pressedKey(token), &stored)
+	}
 	if err != nil || !found {
 		return nil, err
 	}
@@ -203,11 +201,16 @@ func (c *Chat) takeCallback(ctx context.Context, e *ActionEvent) (_ *storedCallb
 	if stored.ActionID != e.ActionID || stored.Scope.ID != from {
 		return nil, nil
 	}
-	if err := c.state.Delete(ctx, key); err != nil {
+	e.Value, stored.token = stored.Value, token
+	if pressed {
+		return nil, nil
+	}
+	// Of two presses at the same time only one gets to write this.
+	first, err := c.state.SetIfNotExists(ctx, pressedKey(token), mustJSON(stored), callbackTTL)
+	if err != nil || !first {
 		return nil, err
 	}
-	e.Value, stored.token = stored.Value, token
-	return &stored, nil
+	return &stored, c.state.Delete(ctx, callbackKey(token))
 }
 
 // callBack sends a button press to the button's CallbackURL.
@@ -221,7 +224,8 @@ func (c *Chat) callBack(ctx context.Context, e ActionEvent, cb *storedCallback) 
 		// Without a receipt the receiver cannot check the press. Put the
 		// token back so that the user can press again.
 		return errors.Join(fmt.Errorf("chat: storing the callback receipt of button %q: %w", cb.ActionID, err),
-			c.state.Set(ctx, callbackKey(cb.token), mustJSON(cb), callbackTTL))
+			c.state.Set(ctx, callbackKey(cb.token), mustJSON(cb), callbackTTL),
+			c.state.Delete(ctx, pressedKey(cb.token)))
 	}
 	return c.postCallback(ctx, cb.URL, struct {
 		Type string `json:"type"`

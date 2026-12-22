@@ -665,7 +665,8 @@ type fullAdapter struct {
 	nothingSent   bool  // sendErr came before anything was sent
 	editErr       error
 	fetchErr      error
-	hidePage      bool // the second page of messages comes back empty
+	receiver      string // where a test's callbacks go
+	hidePage      bool   // the second page of messages comes back empty
 	stopTypingErr error
 }
 
