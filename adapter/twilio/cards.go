@@ -156,10 +156,10 @@ func richCard(c *card.Card) (content *Content, intro string) {
 // when the card has no buttons and is better sent as text.
 //
 // Buttons become quick replies ("twilio/quick-reply"), or a rich card
-// ("twilio/card") when the card has a title or image or mixes in link
-// buttons; link buttons alone become a call-to-action ("twilio/call-to-
-// action") with at most two links. Links there is no room for are listed in
-// the body.
+// ("twilio/card") when the card has a title or image, mixes in link buttons
+// or has more than ten buttons; link buttons alone become a call-to-action
+// ("twilio/call-to-action") with at most two links. Links there is no room for
+// are listed in the body.
 func RenderRichCard(c *card.Card) *Content {
 	buttons, links := splitActions(c)
 	fallback := textContent{Body: smsText(c)}
@@ -168,7 +168,7 @@ func RenderRichCard(c *card.Card) *Content {
 	}
 
 	switch {
-	case len(buttons) > 0 && (c.ImageURL != "" || c.Title != "" || len(links) > 0):
+	case len(buttons) > 0 && (c.ImageURL != "" || c.Title != "" || len(links) > 0 || len(buttons) > maxQuickReplies):
 		buttons = buttons[:min(len(buttons), maxCardButtons)]
 		shown := links[:min(len(links), maxLinks(len(buttons)))]
 		var acts []contentAction

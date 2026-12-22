@@ -192,8 +192,8 @@ Twilio, not yet ported or different on purpose:
   angle brackets.
 - Cards to a `whatsapp:` recipient are text also from a Messaging Service:
   WhatsApp does not show the body of a `twilio/card`.
-- Quick replies are cut to 20 characters and 10 buttons, Twilio's documented
-  limits, and a text too long for a template is sent before it.
+- Quick replies are cut to 20 characters and 11 buttons (a rich card when
+  there are more than 10), Twilio's documented limits, and a text too long for a template is sent before it.
 - Fetched messages of the same second keep the order they were sent in.
   Twilio does not tell which of a received and a sent one came first, so the
   received one goes first.

@@ -886,6 +886,19 @@ func TestRichCardsFitTwilioLimits(t *testing.T) {
 	}
 }
 
+func TestElevenRepliesSurviveALongCard(t *testing.T) {
+	var row card.Actions
+	for i := range 11 {
+		row = append(row, card.Button{ID: strconv.Itoa(i), Label: "B"})
+	}
+	row = append(row, card.LinkButton{Label: "File", URL: "https://x.dev/" + strings.Repeat("s", 450)})
+	content, intro := richCard(&card.Card{Children: []card.Child{card.Text{Content: strings.Repeat("a", 1200)}, row}})
+	rc, ok := content.Types["twilio/card"].(cardContent)
+	if !ok || len(rc.Actions) != 11 || !strings.Contains(intro, "File: https://x.dev/") {
+		t.Errorf("content %+v, intro %q, want 11 replies and the link in the intro", content, intro)
+	}
+}
+
 func TestCardWithTooLongButtonsIsText(t *testing.T) {
 	b := newTestBot(t, Config{})
 	long := card.LinkButton{Label: "File", URL: "https://x.dev/" + strings.Repeat("s", 900)}
