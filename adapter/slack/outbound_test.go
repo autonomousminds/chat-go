@@ -409,7 +409,10 @@ func TestLongPostThatFailsHalfwayReturnsWhatWasSent(t *testing.T) {
 	m := chat.PostableMessage{Markdown: strings.Repeat("line\n", 3000)}
 	sent, err := b.adapter.PostChannelMessage(t.Context(), "slack:C1", m)
 	if sent == nil || sent.ID != "1.1" || sent.ThreadID != "slack:C1:1.1" {
-		t.Errorf("sent = %+v, want the first message", sent)
+		t.Fatalf("sent = %+v, want the first message", sent)
+	}
+	if first := b.api.callsTo("chat.postMessage")[0].Args.Get("markdown_text"); sent.Delivered != first {
+		t.Errorf("Delivered has %d bytes, want the first message's %d", len(sent.Delivered), len(first))
 	}
 	if perr, ok := errors.AsType[*chat.PlatformError](err); !ok || perr.Code != "is_archived" {
 		t.Errorf("err = %v, want is_archived", err)
