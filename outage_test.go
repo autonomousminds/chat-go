@@ -137,6 +137,86 @@ func TestMessageExpiresInALongOutage(t *testing.T) {
 	}
 }
 
+// The turn of a message that was left behind takes longer than QueueEntryTTL.
+// That does not count against the message after it, which must survive a short
+// failure of the store.
+func TestLongTurnDoesNotUseUpTheNextMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		state := &downStore{StateStore: memory.New(), failing: "IsSubscribed"}
+		bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		var turns callLog
+		bot.OnMessage(nil, func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+			if m.Text == "left" {
+				time.Sleep(2 * time.Minute)
+				state.down.Store(true)
+				time.AfterFunc(3*time.Second, func() { state.down.Store(false) })
+			}
+			return turns.add(m.Text)
+		})
+		queue(t, state, "test:C1:T1", "test:C1:T1", "left")
+		a.Receive(t.Context(), "test:C1:T1", "own")
+		time.Sleep(5 * time.Minute)
+		if got := turns.all(); !slices.Equal(got, []string{"left", "own"}) {
+			t.Errorf("turns = %q, want both", got)
+		}
+		shutdown(t, bot)
+	})
+}
+
+// While another process has the lock, the store fails for a moment, just when
+// the oldest of the messages that wait for the lock expires. The newer one goes
+// on waiting.
+func TestExpiringMessageDoesNotTakeOthersPastTheLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		a.TraitsValue.LockScope = chat.LockChannel
+		state := &downStore{StateStore: memory.New(), failing: "AcquireLock"}
+		bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{
+			Strategy: chat.Queue, QueueEntryTTL: 70 * time.Second, MaxLockLifetime: 2 * time.Minute,
+		}})
+		var turns callLog
+		var other atomic.Bool // whether another process has the lock
+		bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, m *chat.Message) error {
+			if other.Load() {
+				t.Errorf("%q is handled while another process has the lock", m.Text)
+			}
+			switch m.Text {
+			case "first":
+				time.Sleep(61 * time.Second)
+			case "long":
+				time.Sleep(3 * time.Minute) // its lock lapses
+				lock, err := state.AcquireLock(ctx, "test:C1", 10*time.Minute)
+				if err != nil || lock == nil {
+					t.Errorf("AcquireLock = %v, %v; want the lapsed lock", lock, err)
+					return err
+				}
+				other.Store(true)
+				time.AfterFunc(5*time.Second, func() { state.down.Store(true) })
+				time.AfterFunc(20*time.Second, func() { state.down.Store(false) })
+				time.AfterFunc(time.Minute, func() {
+					other.Store(false)
+					if err := state.ReleaseLock(context.Background(), lock); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			return turns.add(m.Text)
+		})
+		a.Receive(t.Context(), "test:C1:T1", "first")
+		synctest.Wait()
+		a.Receive(t.Context(), "test:C1:T2", "long")
+		a.Receive(t.Context(), "test:C1:T3", "old")
+		time.Sleep(time.Minute)
+		a.Receive(t.Context(), "test:C1:T4", "new")
+		time.Sleep(10 * time.Minute)
+		if got := turns.all(); !slices.Equal(got, []string{"first", "long", "new"}) {
+			t.Errorf("turns = %q, want those of the messages that did not expire", got)
+		}
+		shutdown(t, bot)
+	})
+}
+
 // A process that crashes leaves its lock behind until it expires. A message
 // that comes in before that is answered once it has.
 func TestMessageBehindACrashedHolderIsAnswered(t *testing.T) {

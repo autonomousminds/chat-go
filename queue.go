@@ -102,11 +102,10 @@ func (q *threadQueue) hold(ctx context.Context, lock *Lock, w work) error {
 			if err != nil {
 				q.c.reportError(ctx, err)
 			}
-			if lock, err = q.relock(ctx, left); lock == nil {
+			if lock, left, err = q.relock(ctx, left); lock == nil {
 				q.watch(ctx)
 				return err
 			}
-			left = q.unexpired(ctx, left)
 			w = func(ctx context.Context, hb *heartbeat) ([]*QueueEntry, error) {
 				if left := q.dispatch(ctx, hb, left); len(left) > 0 {
 					return left, nil
@@ -244,10 +243,12 @@ func (q *threadQueue) start(ctx context.Context, hb *heartbeat, own *ownEntry, d
 	// The messages left behind have a turn of their own, as they would have
 	// had before own came in.
 	began := time.Now()
-	if left := q.dispatch(ctx, hb, before); len(left) > 0 || hb.lost() {
-		behind := append([]*QueueEntry{&own.QueueEntry}, after...)
-		postpone(behind, time.Since(began))
-		return append(left, behind...), nil
+	left := q.dispatch(ctx, hb, before)
+	turns := time.Since(began)
+	postpone([]*QueueEntry{&own.QueueEntry}, turns)
+	if len(left) > 0 || hb.lost() {
+		postpone(after, turns)
+		return append(append(left, &own.QueueEntry), after...), nil
 	}
 	if left := q.dispatch(ctx, hb, []*QueueEntry{&own.QueueEntry}); len(left) > 0 {
 		return append(left, after...), nil
@@ -333,6 +334,9 @@ func (q *threadQueue) dispatch(ctx context.Context, hb *heartbeat, batch []*Queu
 		if err := q.c.dispatchLocked(ctx, hb, q.a, m.ThreadID, m, skipped); err != nil {
 			q.c.reportError(ctx, err)
 			if errors.Is(err, errNotStarted) {
+				if hb.unlocked() {
+					return batch // somebody else could get the lock meanwhile
+				}
 				_ = sleep(ctx, watchPeriod) // the loop looks at ctx
 				if ctx.Err() == nil {
 					batch = q.unexpired(ctx, batch)
@@ -346,58 +350,56 @@ func (q *threadQueue) dispatch(ctx context.Context, hb *heartbeat, batch []*Queu
 	return nil
 }
 
-// relock takes the lock again to handle the messages left over when it was
-// lost. When it returns no lock it has dealt with them itself: it puts them
-// back in the queue when Shutdown has cancelled ctx, and handles them without
-// the lock when the state store keeps failing.
-func (q *threadQueue) relock(ctx context.Context, left []*QueueEntry) (*Lock, error) {
-	lock, err := q.waitForLock(ctx, left)
-	if ctx.Err() != nil {
-		err = errors.Join(context.Cause(ctx), q.requeue(ctx, left))
-		if lock != nil { // it came just before the end
-			err = errors.Join(err, q.c.state.ReleaseLock(context.WithoutCancel(ctx), lock))
-		}
-		return nil, err
-	}
-	if err != nil {
-		// Better answered without the lock than not at all.
-		err = fmt.Errorf("chat: locking %s again: %w", q.key, err)
-		if left := q.dispatch(ctx, unlocked(), left); len(left) > 0 {
-			err = errors.Join(err, q.requeue(ctx, left))
-		}
-		return nil, err
-	}
-	return lock, nil
-}
-
-// waitForLock takes the lock for the messages in left as soon as it is free. It
-// fails when the state store still does as the first of them is about to expire.
-func (q *threadQueue) waitForLock(ctx context.Context, left []*QueueEntry) (*Lock, error) {
-	expiry := func(a, b *QueueEntry) int { return a.ExpiresAt.Compare(b.ExpiresAt) }
-	reported := false
-	for {
-		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
-		}
+// relock takes the lock again, as soon as it is free, to handle the messages
+// left over when it was lost, and returns those that have not expired. When it
+// returns no lock it has dealt with them itself: it puts them back in the queue
+// when Shutdown has cancelled ctx, and drops them as they expire while the state
+// store fails.
+//
+// When the store has failed for as long as a lock lasts, nobody can count on
+// theirs any more. A message that is about to expire is then better answered
+// without the lock than not at all, and takes the others with it.
+func (q *threadQueue) relock(ctx context.Context, left []*QueueEntry) (*Lock, []*QueueEntry, error) {
+	const period = time.Second
+	var failing time.Time // since when the store has failed, or zero
+	var err error
+	for len(left) > 0 {
+		var lock *Lock
 		asked := time.Now()
-		lock, err := q.c.state.AcquireLock(ctx, q.key, lockTTL)
-		switch {
-		case lock != nil:
-			return lock, nil
-		case err == nil:
-		case time.Now().Add(time.Second).After(slices.MinFunc(left, expiry).ExpiresAt):
-			return nil, err
-		case !reported:
-			reported = true // once is enough for an outage
-			q.c.reportError(ctx, fmt.Errorf("chat: locking %s again: %w", q.key, err))
+		if ctx.Err() == nil {
+			lock, err = q.c.state.AcquireLock(ctx, q.key, lockTTL)
 		}
-		if serr := sleep(ctx, time.Second); serr != nil {
-			return nil, serr
+		if ctx.Err() != nil {
+			err = errors.Join(context.Cause(ctx), q.requeue(ctx, left))
+			if lock != nil { // it came just before the end
+				err = errors.Join(err, q.c.state.ReleaseLock(context.WithoutCancel(ctx), lock))
+			}
+			return nil, nil, err
+		}
+		if lock != nil {
+			return lock, q.unexpired(ctx, left), nil
 		}
 		if err == nil {
-			postpone(left, time.Since(asked)) // another holder has the lock
+			failing = time.Time{}
+			_ = sleep(ctx, period) // the loop looks at ctx
+			postpone(left, time.Since(asked))
+			continue
+		}
+		err = fmt.Errorf("chat: locking %s again: %w", q.key, err)
+		if failing.IsZero() {
+			failing = asked
+			q.c.reportError(ctx, err) // once is enough for an outage
+		}
+		expiring := slices.ContainsFunc(left, func(e *QueueEntry) bool { return time.Until(e.ExpiresAt) <= period })
+		if expiring && time.Since(failing) >= lockTTL {
+			left = q.dispatch(ctx, unlocked(), left)
+		}
+		_ = sleep(ctx, period)
+		if ctx.Err() == nil {
+			left = q.unexpired(ctx, left)
 		}
 	}
+	return nil, nil, err
 }
 
 // full reports whether the queue turns new messages away.
