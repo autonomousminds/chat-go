@@ -124,7 +124,16 @@ func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error
 // being handled when it is in the thread, or else the newest email in it
 // that the mailbox did not send.
 func (a *Adapter) continuation(ctx context.Context, threadID string) (*Continuation, error) {
-	if e := emailFrom(ctx); e != nil && e.Message.ThreadID == threadID {
+	if m := chat.MessageFrom(ctx); m != nil && m.ThreadID == a.encode(ThreadID{ThreadID: threadID}) {
+		e, ok := m.Raw.(*Email)
+		if !ok {
+			// A message that was queued in the state store comes back
+			// without its email.
+			var err error
+			if e, err = a.fetchEmail(ctx, m.ThreadID, m.ID); err != nil {
+				return nil, err
+			}
+		}
 		return ExtractContinuation(e, a.mailbox, a.cfg.ReplyAll)
 	}
 	th, err := a.client.Thread(ctx, threadID)

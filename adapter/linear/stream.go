@@ -52,12 +52,7 @@ func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string
 			}
 		}
 	}
-	text := renderer.Finish()
-	if !strings.HasPrefix(text, sent) {
-		// Closing the Markdown left open changed text that was already sent.
-		text = renderer.Text()
-	}
-	final, err := flush("response", text, true)
+	final, err := flush("response", renderer.Finish(), true)
 	if err != nil {
 		return nil, err
 	}

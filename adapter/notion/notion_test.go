@@ -373,7 +373,7 @@ func TestCommentOwnership(t *testing.T) {
 		b.api.blocks[blockID] = blockOn("page_id", pageID)
 		b.api.failNext("GET /blocks/"+blockID, http.StatusForbidden)
 		var api *APIError
-		if err := mutate(b, "notion:"+pageID, commentID); !errors.As(err, &api) || api.StatusCode != 403 || len(b.api.calls(mutation)) != 0 {
+		if err := mutate(b, "notion:"+pageID, commentID); !errors.As(err, &api) || api.StatusCode != http.StatusForbidden || len(b.api.calls(mutation)) != 0 {
 			t.Errorf("%s with an unreadable block: %v", op, err)
 		}
 
@@ -1416,18 +1416,18 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(fixtureComment(map[string]any{"id": fmt.Sprintf("posted-%d", f.postN), "discussion_id": disc, "parent": parent,
 			"created_by": map[string]any{"object": "user", "id": botID}, "rich_text": richText(fmt.Sprint(call.body["markdown"]), "", false)}))
-	case r.Method == "GET" && strings.HasPrefix(path, "/comments/"):
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/comments/"):
 		c, ok := f.comments[strings.TrimPrefix(path, "/comments/")]
 		if !ok {
 			notFound()
 			return
 		}
 		reply(c)
-	case r.Method == "PATCH" && strings.HasPrefix(path, "/comments/"):
+	case r.Method == http.MethodPatch && strings.HasPrefix(path, "/comments/"):
 		reply(fixtureComment(map[string]any{"id": strings.TrimPrefix(path, "/comments/"), "rich_text": richText(fmt.Sprint(call.body["markdown"]), "", false)}))
-	case r.Method == "DELETE" && strings.HasPrefix(path, "/comments/"):
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/comments/"):
 		reply(map[string]any{"object": "comment"})
-	case r.Method == "GET" && strings.HasPrefix(path, "/blocks/"):
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/blocks/"):
 		id, _ := rest("/blocks/")
 		b, ok := f.blocks[id]
 		if !ok {
@@ -1448,7 +1448,7 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 			status = "failed"
 		}
 		reply(map[string]any{"object": "file_upload", "id": upID, "status": status})
-	case r.Method == "POST" && strings.HasSuffix(path, "/send"):
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/send"):
 		_, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		mr := multipart.NewReader(r.Body, params["boundary"])
 		part, err := mr.NextPart()
@@ -1459,7 +1459,7 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 		data, _ := io.ReadAll(part)
 		f.sentFiles = append(f.sentFiles, part.FileName()+":"+part.Header.Get("Content-Type")+":"+string(data))
 		reply(map[string]any{"object": "file_upload", "status": "uploaded"})
-	case r.Method == "GET" && strings.HasPrefix(path, "/file_uploads/"):
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/file_uploads/"):
 		upID, _ := rest("/file_uploads/")
 		f.uploads[upID]--
 		status := "pending"

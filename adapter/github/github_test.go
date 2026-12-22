@@ -928,13 +928,13 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"token":"inst-token-`+inst+`","expires_at":"2099-01-01T00:00:00Z"}`)
 	case path == "/user/500":
 		_, _ = io.WriteString(w, `{"id":500,"login":"alice","type":"User"}`)
-	case r.Method == "GET" && strings.HasSuffix(path, "/reactions"):
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/reactions"):
 		body, next := f.reactions(page)
 		if next != "" {
 			w.Header().Set("Link", fmt.Sprintf(`<%s%s?page=%s>; rel="next"`, f.srv.URL, path, next))
 		}
 		_, _ = io.WriteString(w, body)
-	case r.Method == "GET" && path == "/repos/acme/app/issues/42/comments":
+	case r.Method == http.MethodGet && path == "/repos/acme/app/issues/42/comments":
 		pages := map[string][]int{"1": {1, 2}, "2": {3, 4}, "3": {5}}
 		var cs []string
 		for _, id := range pages[page] {
@@ -946,26 +946,26 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Link", link)
 		_, _ = io.WriteString(w, "["+strings.Join(cs, ",")+"]")
-	case r.Method == "GET" && path == "/repos/acme/app/pulls/42/comments":
+	case r.Method == http.MethodGet && path == "/repos/acme/app/pulls/42/comments":
 		_, _ = io.WriteString(w, "["+comment(300, "")+","+comment(201, `,"in_reply_to_id":200`)+","+comment(200, "")+"]")
-	case r.Method == "GET" && path == "/repos/acme/app/issues/comments/5":
+	case r.Method == http.MethodGet && path == "/repos/acme/app/issues/comments/5":
 		_, _ = io.WriteString(w, comment(5, `,"issue_url":"https://api.github.com/repos/acme/app/issues/42"`))
-	case r.Method == "GET" && path == "/repos/acme/app/issues/comments/500":
+	case r.Method == http.MethodGet && path == "/repos/acme/app/issues/comments/500":
 		w.WriteHeader(http.StatusInternalServerError)
-	case r.Method == "GET" && path == "/repos/acme/app/pulls/comments/201":
+	case r.Method == http.MethodGet && path == "/repos/acme/app/pulls/comments/201":
 		_, _ = io.WriteString(w, comment(201, `,"in_reply_to_id":200,"pull_request_url":"https://api.github.com/repos/acme/app/pulls/42"`))
-	case r.Method == "GET" && path == "/repos/acme/app/issues/42":
+	case r.Method == http.MethodGet && path == "/repos/acme/app/issues/42":
 		_, _ = io.WriteString(w, `{"id":4242,"number":42,"title":"PR","state":"open","user":{"id":500,"login":"alice"},"pull_request":{"url":"x"}}`)
-	case r.Method == "GET" && path == "/repos/acme/app/pulls":
+	case r.Method == http.MethodGet && path == "/repos/acme/app/pulls":
 		_, _ = io.WriteString(w, `[{"number":8,"title":"Add dark mode","state":"open","user":{"id":500,"login":"alice"},"created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-21T10:00:00Z"},
 			{"number":5,"title":"Fix","state":"open","user":{"id":500,"login":"alice"},"created_at":"2026-12-19T10:00:00Z","updated_at":"2026-12-20T10:00:00Z"}]`)
-	case r.Method == "POST" && strings.HasSuffix(path, "/reactions"):
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/reactions"):
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"id":1,"content":"eyes","user":`+bot+`}`)
-	case r.Method == "POST", r.Method == "PATCH":
+	case r.Method == http.MethodPost, r.Method == http.MethodPatch:
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"id":777001,"body":"x","user":`+bot+`,"created_at":"2026-12-21T11:00:00Z","updated_at":"2026-12-21T11:00:00Z"}`)
-	case r.Method == "DELETE":
+	case r.Method == http.MethodDelete:
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusNotFound)

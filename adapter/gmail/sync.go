@@ -291,7 +291,7 @@ func (a *Adapter) deliver(ctx context.Context, ref Reference) (bool, error) {
 	}
 	msg := a.parseMessage(e)
 	msg.IsMention, msg.MentionChecked = true, true
-	host.ProcessMessage(context.WithValue(ctx, emailKey{}, e), a, msg.ThreadID, msg)
+	host.ProcessMessage(ctx, a, msg.ThreadID, msg)
 	if err := a.guard(ctx); err != nil {
 		return false, err
 	}
@@ -418,15 +418,6 @@ func (a *Adapter) syncKey(suffix string) string {
 		k += ":" + suffix
 	}
 	return k
-}
-
-// emailKey is the context key of the email being handed off, which a
-// reply in its thread continues.
-type emailKey struct{}
-
-func emailFrom(ctx context.Context) *Email {
-	e, _ := ctx.Value(emailKey{}).(*Email)
-	return e
 }
 
 func jsonString(s string) json.RawMessage {

@@ -728,7 +728,7 @@ func TestMultiTenant(t *testing.T) {
 		t.Errorf("call outside a webhook: %v", err)
 	}
 
-	r := httptest.NewRequest("GET", "/oauth?code=the-code", nil)
+	r := httptest.NewRequest(http.MethodGet, "/oauth?code=the-code", nil)
 	res, err := b.adapter.HandleOAuthCallback(t.Context(), r, "https://app.example/oauth")
 	if err != nil {
 		t.Fatal(err)
@@ -746,7 +746,7 @@ func TestMultiTenant(t *testing.T) {
 	}
 
 	for _, q := range []string{"/oauth?error=access_denied&error_description=no", "/oauth"} {
-		if _, err := b.adapter.HandleOAuthCallback(t.Context(), httptest.NewRequest("GET", q, nil), "https://app.example/oauth"); err == nil {
+		if _, err := b.adapter.HandleOAuthCallback(t.Context(), httptest.NewRequest(http.MethodGet, q, nil), "https://app.example/oauth"); err == nil {
 			t.Errorf("%s: no error", q)
 		}
 	}
@@ -931,12 +931,12 @@ func TestReactionToDeletedComment(t *testing.T) {
 	})
 }
 
-func TestStreamDoesNotRepeatHealedText(t *testing.T) {
+func TestStreamKeepsALinkWhole(t *testing.T) {
 	b := newTestBot(t, Config{Mode: ModeAgentSessions})
 	chunks := []chat.StreamChunk{
 		chat.TextChunk("See [docs](http"),
 		{Task: &chat.TaskUpdate{Title: "Search", Status: chat.TaskComplete}},
-		chat.TextChunk("s://x.example"),
+		chat.TextChunk("s://x.example)"),
 	}
 	_, err := b.thread("linear:issue-123:s:s1").Stream(t.Context(), func(yield func(chat.StreamChunk, error) bool) {
 		for _, c := range chunks {
@@ -949,7 +949,7 @@ func TestStreamDoesNotRepeatHealedText(t *testing.T) {
 		t.Fatal(err)
 	}
 	acts := b.api.activityInputs()
-	if last := acts[len(acts)-1]; last != `{"agentSessionId":"s1","content":{"body":"s://x.example","type":"response"}}` {
+	if last := acts[len(acts)-1]; last != `{"agentSessionId":"s1","content":{"body":"See [docs](https://x.example)","type":"response"}}` {
 		t.Errorf("activities %s", strings.Join(acts, "\n"))
 	}
 }

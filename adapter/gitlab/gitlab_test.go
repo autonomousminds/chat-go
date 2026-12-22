@@ -444,7 +444,7 @@ func TestEditMessage(t *testing.T) {
 func TestQuickActionsPostNoComment(t *testing.T) {
 	b := newTestBot(t, Config{}, func(f *fakeGitLab) {
 		f.handle = func(w http.ResponseWriter, r *http.Request) bool {
-			if r.Method != "POST" && r.Method != "PUT" {
+			if r.Method != http.MethodPost && r.Method != http.MethodPut {
 				return false
 			}
 			w.WriteHeader(http.StatusAccepted)
@@ -738,7 +738,7 @@ func TestRedirectedWriteIsAnError(t *testing.T) {
 			if !strings.HasSuffix(r.URL.Path, "/notes/900") {
 				return false
 			}
-			if r.Method == "GET" {
+			if r.Method == http.MethodGet {
 				_, _ = io.WriteString(w, noteJSON(900, "10:00:00"))
 			} else {
 				http.Redirect(w, r, r.URL.Path, http.StatusMovedPermanently)
@@ -969,31 +969,31 @@ func (f *fakeGitLab) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"message":{"note":["is invalid"],"body":["is too long"]}}`)
 	case path == "/projects/42/uploads":
 		_, _ = io.WriteString(w, fmt.Sprintf(`{"markdown":"[%s](/uploads/%s)"}`, upload, upload))
-	case r.Method == "GET" && path == "/projects/42/merge_requests/7/notes":
+	case r.Method == http.MethodGet && path == "/projects/42/merge_requests/7/notes":
 		// Newest first, as asked.
 		w.Header().Set("X-Next-Page", "2")
 		_, _ = io.WriteString(w, "["+note(4, `,"internal":true`)+","+note(3, `,"system":true`)+","+note(2, "")+","+note(1, "")+"]")
-	case r.Method == "GET" && path == "/projects/42/merge_requests/7/discussions/abc123":
+	case r.Method == http.MethodGet && path == "/projects/42/merge_requests/7/discussions/abc123":
 		_, _ = io.WriteString(w, `{"id":"abc123","notes":[`+note(11, "")+","+note(10, "")+`]}`)
-	case r.Method == "GET" && path == "/projects/42/merge_requests":
+	case r.Method == http.MethodGet && path == "/projects/42/merge_requests":
 		_, _ = io.WriteString(w, `[{"id":700,"iid":7,"project_id":42,"title":"Dark mode","description":"Adds dark mode","state":"opened","author":{"id":500,"username":"alice","name":"Alice"},"created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-21T10:00:00Z"}]`)
-	case r.Method == "GET" && strings.HasSuffix(path, "/notes/11/award_emoji"):
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/notes/11/award_emoji"):
 		if r.URL.Query().Get("page") == "1" {
 			w.Header().Set("X-Next-Page", "2")
 			_, _ = io.WriteString(w, `[{"id":201,"name":"eyes","user":{"id":500,"username":"alice"}}]`)
 			return
 		}
 		_, _ = io.WriteString(w, `[{"id":202,"name":"eyes","user":`+bot+`}]`)
-	case r.Method == "POST" && strings.HasSuffix(path, "/notes/11/award_emoji"):
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/notes/11/award_emoji"):
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"message":"404 Award Emoji Name has already been taken"}`)
-	case r.Method == "POST" && strings.HasSuffix(path, "/award_emoji"):
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/award_emoji"):
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"id":1,"name":"x"}`)
-	case r.Method == "POST" || r.Method == "PUT":
+	case r.Method == http.MethodPost || r.Method == http.MethodPut:
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"id":900,"body":"x","author":`+bot+`,"created_at":"2026-12-21T11:00:00Z","updated_at":"2026-12-21T11:00:00Z","system":false}`)
-	case r.Method == "DELETE":
+	case r.Method == http.MethodDelete:
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusNotFound)

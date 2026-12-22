@@ -157,6 +157,47 @@ func TestSyncHandsOffTheNewestEmailOfAConversation(t *testing.T) {
 	}
 }
 
+// Ann's email is being answered when Bob's, in the same conversation, is
+// queued behind it.
+func TestQueuedEmailIsAnsweredToItsSender(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		raw  bool // whether the queued message kept its Raw
+	}{{"in memory", true}, {"from the state store", false}} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, nil, func(c *chat.Config) { c.Concurrency.Strategy = chat.Queue })
+			b.api.addEmail("m1", "t1", []string{"Label_1"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "", "first")
+			b.api.addEmail("m2", "t1", []string{"Label_1"}, "Message-ID: <m2@example.com>", "From: bob@example.com", "", "second")
+			deliver := func(id string, raw bool) {
+				m, err := b.adapter.loadMessage(t.Context(), id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.IsMention, m.MentionChecked = true, true
+				if !raw {
+					m.Raw = nil
+				}
+				b.adapter.host.ProcessMessage(t.Context(), b.adapter, m.ThreadID, m)
+			}
+			b.chat.OnMention(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+				if m.Text == "first" {
+					deliver("m2", tt.raw)
+				}
+				_, err := th.Post(ctx, chat.Text("Re "+m.Text))
+				return err
+			})
+			deliver("m1", true)
+			var got []string
+			for _, s := range b.api.sent() {
+				got = append(got, s.Email.To[0].Address+" "+strings.TrimSpace(s.Email.Text))
+			}
+			if want := []string{"ann@example.com Re first", "bob@example.com Re second"}; !slices.Equal(got, want) {
+				t.Errorf("sent %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestSyncRechecksTheLabel(t *testing.T) {
 	b := newTestBot(t, nil)
 	var got int
@@ -699,7 +740,7 @@ func testConfig(apiURL string) Config {
 	}
 }
 
-func newTestBot(t *testing.T, configure func(*Config)) *testBot {
+func newTestBot(t *testing.T, configure func(*Config), opts ...func(*chat.Config)) *testBot {
 	t.Helper()
 	api := newFakeGmail(t)
 	cfg := testConfig(api.srv.URL + "/gmail/v1")
@@ -715,14 +756,18 @@ func newTestBot(t *testing.T, configure func(*Config)) *testBot {
 	store := memory.New()
 	logs := &strings.Builder{}
 	var logMu sync.Mutex
-	c, err := chat.New(t.Context(), chat.Config{
+	chatCfg := chat.Config{
 		UserName: "agent",
 		Adapters: []chat.Adapter{a},
 		State:    store,
 		Go:       func(task func()) { task() },
 		Logger:   slog.New(slog.NewTextHandler(lockedWriter{logs, &logMu}, nil)),
 		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
-	})
+	}
+	for _, opt := range opts {
+		opt(&chatCfg)
+	}
+	c, err := chat.New(t.Context(), chatCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
