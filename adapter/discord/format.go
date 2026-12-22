@@ -35,18 +35,31 @@ func ParseMessage(text string) *markdown.Root {
 // as markup and Discord does not, such as "2." alone, is escaped. The content
 // of code is kept as it is.
 func ToMarkdown(text string) string {
-	return toMarkdown(cutCode(lineEndings.Replace(text)))
+	text, code := cutCode(lineEndings.Replace(text))
+	return toMarkdown(text, code, false)
 }
 
-// toMarkdown converts text and the code that cutCode took out of it. What
-// follows a fence that is never closed is code, so ">>> " quotes nothing there.
-func toMarkdown(text string, code []string) string {
-	at, fence := quoteRest.FindStringIndex(text), openFence.FindStringIndex(text)
-	if at != nil && (fence == nil || at[0] < fence[0]) {
-		before := strings.Count(text[:at[0]], codeMark)
-		return toMarkdown(text[:at[0]], code[:before]) + "> " +
-			strings.ReplaceAll(toMarkdown(text[at[1]:], code[before:]), "\n", "\n> ")
+// quoteRest starts a line that quotes the rest of the message.
+const quoteRest = ">>> "
+
+// toMarkdown converts text and the code that cutCode took out of it. quoted
+// says that text is in a quote already, where Discord starts no other.
+func toMarkdown(text string, code []string, quoted bool) string {
+	lines := strings.Split(text, "\n")
+	at := 0
+	for i, inCode := range unclosedCode(lines) {
+		line := lines[i]
+		if rest, ok := strings.CutPrefix(text[at:], quoteRest); ok && !inCode {
+			if !quoted {
+				before := strings.Count(text[:at], codeMark)
+				return toMarkdown(text[:at], code[:before], false) + "> " +
+					strings.ReplaceAll(toMarkdown(rest, code[before:], true), "\n", "\n> ")
+			}
+			lines[i] = `\` + line
+		}
+		at += len(line) + 1
 	}
+	text = strings.Join(lines, "\n")
 	text = userMention.ReplaceAllString(text, "@$1")
 	text = channelMention.ReplaceAllString(text, "#$1")
 	text = roleMention.ReplaceAllString(text, "@&$1")
@@ -107,19 +120,33 @@ func fenceLines(code, line string, ends bool) string {
 }
 
 // escapeUnread escapes what Markdown reads as markup and Discord shows as
-// text, line by line. It leaves indented lines and what follows a fence that is
-// never closed as they are, which Markdown reads as code.
+// text, line by line. It leaves indented lines and code that is never closed as
+// they are, which Markdown reads as code.
 func escapeUnread(text string) string {
 	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		if openFence.MatchString(line) {
-			break
-		}
-		if !indented.MatchString(line) {
-			lines[i] = escapeUnreadLine(line)
+	for i, inCode := range unclosedCode(lines) {
+		if !inCode && !indented.MatchString(lines[i]) {
+			lines[i] = escapeUnreadLine(lines[i])
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// unclosedCode reports which lines are in a code block that is never closed.
+// Markdown ends one with the quote it is in, or else with the text.
+func unclosedCode(lines []string) []bool {
+	inCode := make([]bool, len(lines))
+	open, quoted := false, false
+	for i, line := range lines {
+		if quoted && !strings.HasPrefix(line, ">") {
+			open, quoted = false, false
+		}
+		if !open && openFence.MatchString(line) {
+			open, quoted = true, strings.HasPrefix(line, ">")
+		}
+		inCode[i] = open
+	}
+	return inCode
 }
 
 // escapeUnreadLine escapes list markers and "#" with nothing after them,
@@ -378,10 +405,9 @@ var (
 	channelMention       = regexp.MustCompile(`<#(\w+)>`)
 	roleMention          = regexp.MustCompile(`<@&(\w+)>`)
 	backticks            = regexp.MustCompile("`+")
-	quoteRest            = regexp.MustCompile(`(?m)^>>> `) // quotes the rest of the message
 	listMarker           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-*]|\d+\.)[ \t]+$`)
 	language             = regexp.MustCompile(`^[\w+\-.#]*$`)
-	openFence            = regexp.MustCompile("(?m)^(?:> )?[ \t]*```[^`\x00\n]*$")
+	openFence            = regexp.MustCompile("^(?:> )?[ \t]*```[^`\x00]*$")
 	indented             = regexp.MustCompile(`^(?:> )?(?: {4}| {0,3}\t)`)
 	markerLine           = regexp.MustCompile(`^(?:> )?[ \t]*(?:[-+*]|\d{1,9}[.)]|#{1,6}|=+|-+|(?:[-*_][ \t]*){3,}|~{3,}.*)[ \t]*$`)
 	marker               = regexp.MustCompile(`[-+*.)#=_~]`)

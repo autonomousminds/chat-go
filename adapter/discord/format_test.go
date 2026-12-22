@@ -111,6 +111,9 @@ func TestCodeBlocksEndWhereDiscordEndsThem(t *testing.T) {
 		{"```py\n>>> 2 + 2\n4", "```py\n>>> 2 + 2\n4"},
 		{">>> ```py\n>>> 2 + 2\n4", "> ```py\n> >>> 2 + 2\n> 4"},
 		{"```py\n>>> 2 + 2\n```\n>>> a\nb", "```py\n>>> 2 + 2\n```\n> a\n> b"},
+		{"> ```go\n> a()\n\n>>> b\n\n---", "> ```go\n> a()\n\n> b\n> \n> \\-\\-\\-"},
+		{"> ```go\n> ---\n---", "> ```go\n> ---\n\\-\\-\\-"},
+		{">>> a\n>>> b", "> a\n> \\>>> b"},
 		{"```go\r\na()\r\n```\r\n>>> b\r\nc", "```go\na()\n```\n> b\n> c"},
 	}
 	for _, tt := range tests {
@@ -141,6 +144,15 @@ func TestMessagesReadAsShown(t *testing.T) {
 		if got := strings.Fields(markdown.PlainText(ParseMessage(src))); !slices.Equal(got, want) {
 			t.Fatalf("%q reads %q, want %q", src, got, want)
 		}
+	}
+}
+
+// TestManyQuotesStaySmall sends a message of nothing but quotes, which would
+// grow with the square of its length if they nested.
+func TestManyQuotesStaySmall(t *testing.T) {
+	in := strings.Repeat(">>> \n", 1000)
+	if got := ToMarkdown(in); len(got) > 4*len(in) {
+		t.Errorf("%d bytes became %d", len(in), len(got))
 	}
 }
 
