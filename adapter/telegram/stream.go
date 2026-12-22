@@ -276,7 +276,7 @@ type draft struct {
 }
 
 func (d *draft) markdownV2(md string) string {
-	return truncate(d.a.unicode(RenderMarkdown(markdown.Parse(md))), MessageLimit, modeMarkdownV2)
+	return truncate(d.a.markdownV2(markdown.Parse(md)), MessageLimit, modeMarkdownV2)
 }
 
 func (d *draft) plain() string {

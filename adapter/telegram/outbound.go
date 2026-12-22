@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -60,7 +61,7 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 	s := &splitState{}
 	parts := a.splitLong(m, !a.richOff.Load())
 	if parts == nil {
-		return a.send(ctx, threadID, m, replyTo, s)
+		parts = []chat.PostableMessage{m}
 	}
 	var sent *chat.SentMessage
 	for i, part := range parts {
@@ -75,6 +76,7 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 		if err != nil {
 			if s.delivered > 0 {
 				err = fmt.Errorf("telegram: only %d messages of a split post were sent: %w", s.delivered, err)
+				sent.Delivered = strings.Join(s.sent, "\n\n")
 			}
 			return sent, err
 		}
@@ -162,6 +164,9 @@ func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMess
 		}
 		last = a.parseMessage(raw, threadOf(raw, &thread).String(), content)
 		a.cache.put(last)
+		if s != nil {
+			s.sent = append(s.sent, strings.TrimSpace(markdown.String(last.Formatted)))
+		}
 	}
 	return &chat.SentMessage{ID: last.ID, ThreadID: last.ThreadID, Raw: last.Raw}, err
 }
@@ -290,6 +295,7 @@ func (a *Adapter) withRichFallback(method string, op, fallback func() ([]*Messag
 type splitState struct {
 	delivered int
 	lastAt    time.Time
+	sent      []string // the Markdown of each message delivered
 }
 
 // sendPart sends one message of a split post. After the first, it waits
@@ -389,7 +395,7 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 	switch {
 	case m.Card != nil:
 		fallback := firstNonEmpty(m.FallbackText, card.FallbackText(m.Card))
-		b = bodies{RenderMarkdown(markdown.Parse(fallback)), fallback}
+		b = bodies{a.markdownV2(markdown.Parse(fallback)), fallback}
 	case m.Text != "":
 		b = bodies{m.Text, m.Text}
 	case m.Markdown != "":
@@ -397,12 +403,23 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 		if strings.TrimSpace(plain) == "" {
 			plain = m.Markdown
 		}
-		b = bodies{RenderMarkdown(markdown.Parse(m.Markdown)), plain}
+		b = bodies{a.markdownV2(markdown.Parse(m.Markdown)), plain}
 	case m.AST != nil:
-		b = bodies{RenderMarkdown(m.AST), plainWithLinks(m.AST)}
+		b = bodies{a.markdownV2(m.AST), plainWithLinks(m.AST)}
 	}
 	return bodies{a.unicode(b.text), a.unicode(b.plain)}
 }
+
+// markdownV2 renders a tree as MarkdownV2 with its emoji placeholders
+// resolved.
+func (a *Adapter) markdownV2(root *markdown.Root) string {
+	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(root), func(s string) string {
+		return EscapeMarkdownV2(a.unicode(strings.ReplaceAll(s, `\`, "")))
+	}))
+}
+
+// escapedPlaceholder is an emoji placeholder with MarkdownV2's escapes.
+var escapedPlaceholder = regexp.MustCompile(`(?i)\\\{\\\{emoji:(?:[a-z0-9]|\\_)+\\\}\\\}`)
 
 func (a *Adapter) unicode(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
 

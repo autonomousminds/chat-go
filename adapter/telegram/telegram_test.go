@@ -17,6 +17,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -310,6 +311,24 @@ func TestSplitLongMessages(t *testing.T) {
 	}
 }
 
+func TestEmojiPlaceholdersInMarkdownV2(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.adapter.richOff.Store(true)
+	for _, m := range []chat.PostableMessage{
+		chat.Markdown("Done! **{{emoji:thumbs_up}}** `{{emoji:rocket}}`"),
+		{AST: markdown.Parse("Done! **{{emoji:thumbs_up}}** `{{emoji:rocket}}`")},
+	} {
+		if _, err := b.adapter.PostMessage(t.Context(), "telegram:-100", m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, call := range b.api.callsTo("sendMessage") {
+		if got := call.JSON["text"]; got != "Done\\! *👍* `🚀`" {
+			t.Errorf("sent %q", got)
+		}
+	}
+}
+
 func TestSplitFailureReturnsTheLastPartSent(t *testing.T) {
 	b := newTestBot(t, Config{LongMessages: LongMessagesSplit})
 	b.adapter.richOff.Store(true)
@@ -318,6 +337,9 @@ func TestSplitFailureReturnsTheLastPartSent(t *testing.T) {
 	sent, err := b.adapter.PostMessage(t.Context(), "telegram:-100", chat.Text(strings.Repeat("word ", 1500)))
 	if err == nil || sent == nil || sent.ID != "-100:1" {
 		t.Errorf("got %+v, %v; want the first part and an error", sent, err)
+	}
+	if n := len(sent.Delivered); n == 0 || n > MessageLimit || strings.Trim(sent.Delivered, "word ") != "" {
+		t.Errorf("delivered %d bytes, want those of the first part", n)
 	}
 }
 
@@ -720,8 +742,14 @@ func (f *fakeTelegram) handle(call apiCall) (string, *apiFailure) {
 	case "sendMessage":
 		return f.sent(call, call.JSON["text"].(string)), nil
 	case "editMessageText":
-		m := f.message(call, int(call.JSON["message_id"].(float64)), call.JSON["text"].(string))
-		return m, nil
+		text, ok := call.JSON["text"].(string)
+		if !ok {
+			if !f.richOK {
+				return "", &apiFailure{http.StatusBadRequest, "Bad Request: message text is empty"}
+			}
+			text = call.JSON["rich_message"].(map[string]any)["markdown"].(string)
+		}
+		return f.message(call, int(call.JSON["message_id"].(float64)), text), nil
 	default:
 		return "true", nil
 	}
