@@ -165,6 +165,7 @@ func TestUnusualCharsets(t *testing.T) {
 		{"named in the HTML", "text/html", "<meta charset=windows-1251><p>\xcf\xf0\xe8</p>", "При"},
 		{"seven-bit Japanese named in the HTML", "text/html", "<meta charset=iso-2022-jp><p>\x1b$BF|K\\\x1b(B</p>", "日本"},
 		{"UTF-8 under another name", "text/html", "<meta charset=windows-1251><p>é</p>", "é"},
+		{"UTF-8 with an escape under another name", "text/html", "<meta charset=windows-1251><p>é \x1b[1m</p>", "é \x1b[1m"},
 		{"named nowhere", "text/html", "<p>caf\xe9</p>", "café"},
 	}
 	for _, tt := range tests {

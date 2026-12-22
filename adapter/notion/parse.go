@@ -355,11 +355,13 @@ func (s *RichText) markdown() string {
 		}
 		return s.PlainText
 	}
-	text := s.PlainText
+	text, url := s.PlainText, s.url()
 	if s.Annotations.Code {
 		text = codeSpan(text)
+	} else if url != "" {
+		text = labelEscaper.Replace(text)
 	}
-	if url := s.url(); url != "" {
+	if url != "" {
 		text = link(text, url)
 	}
 	return text
@@ -412,6 +414,9 @@ func isPunctuation(r rune) bool { return unicode.IsPunct(r) || unicode.IsSymbol(
 
 // isLetter reports whether r is neither missing, space nor punctuation.
 func isLetter(r rune) bool { return r != 0 && !unicode.IsSpace(r) && !isPunctuation(r) }
+
+// labelEscaper escapes the characters that could end the label of a link.
+var labelEscaper = strings.NewReplacer(`\`, `\\`, "[", `\[`, "]", `\]`)
 
 // link writes a Markdown link, with the URL between angle brackets when it
 // could end the link early.

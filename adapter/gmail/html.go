@@ -52,7 +52,8 @@ func htmlToText(src string) string {
 func htmlCharset(src []byte) string {
 	// Text that is UTF-8 may name another charset by mistake. Only the escape
 	// characters of iso-2022-jp, which is all ASCII, show that it is not.
-	if utf8.Valid(src) && !bytes.Contains(src, []byte("\x1b")) {
+	sevenBit := !bytes.ContainsFunc(src, func(r rune) bool { return r >= utf8.RuneSelf })
+	if utf8.Valid(src) && !(sevenBit && bytes.Contains(src, []byte("\x1b"))) {
 		return ""
 	}
 	if _, name, _ := charset.DetermineEncoding(src, ""); name != "utf-8" {

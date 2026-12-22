@@ -1032,6 +1032,7 @@ func TestRichTextMarkdownIsParsed(t *testing.T) {
 		{"a mention after a bold colon", []RichText{{PlainText: "See:", Annotations: bold}, {Type: "mention", PlainText: "Roadmap"}}, "**See**:Roadmap"},
 		{"bold paragraphs", []RichText{{PlainText: "Title\n\n", Annotations: bold}, {PlainText: "Summary", Annotations: Annotations{Bold: true, Italic: true}}}, "**Title**\n\n**_Summary_**"},
 		{"a bold list", []RichText{{PlainText: "a\n\nb\nc", Annotations: bold}}, "**a**\n\n**b**\n**c**"},
+		{"brackets over two lines of a link", []RichText{{PlainText: "a [b\nc] d", Href: "https://e.com"}}, "[a \\[b](https://e.com)\n[c\\] d](https://e.com)"},
 		{"parenthesis in a link", []RichText{{PlainText: "x", Href: "https://e.com/a)b"}}, "[x](<https://e.com/a)b>)"},
 	}
 	for _, tt := range tests {
