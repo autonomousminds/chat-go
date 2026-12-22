@@ -267,7 +267,7 @@ func (a *Adapter) resolveAttachment(ctx context.Context, att chat.Attachment) (m
 		return media{}, fmt.Errorf("instagram: fetching attachment %q: %w", att.Name, err)
 	}
 	mimeType := att.MIMEType
-	if mimeType == "" {
+	if saysNothing(mimeType) {
 		name := att.Name
 		if u, err := url.Parse(att.URL); name == "" && err == nil {
 			name = u.Path
@@ -292,7 +292,7 @@ func (a *Adapter) resolveAttachment(ctx context.Context, att chat.Attachment) (m
 
 // uploadFile uploads a file to send, its kind taken from its MIME type.
 func (a *Adapter) uploadFile(ctx context.Context, filename, mimeType string, data []byte) (media, error) {
-	if mimeType == "" {
+	if saysNothing(mimeType) {
 		mimeType = inferMIMEType(filename, data)
 	}
 	kind := kindOfMIMEType(mimeType)
@@ -349,7 +349,7 @@ func attachmentKind(att chat.Attachment) string {
 	switch {
 	case att.Type != "":
 		return mediaKind(string(att.Type))
-	case att.MIMEType != "":
+	case !saysNothing(att.MIMEType):
 		return kindOfMIMEType(att.MIMEType)
 	}
 	if t, ok := mimeTypes[strings.ToLower(path.Ext(att.Name))]; ok {
@@ -359,6 +359,16 @@ func attachmentKind(att chat.Attachment) string {
 		return kindOfMIMEType(mimeTypes[strings.ToLower(path.Ext(u.Path))])
 	}
 	return "file"
+}
+
+// saysNothing reports whether mimeType leaves open what a file is, as that of a
+// file from a store that kept no type does.
+func saysNothing(mimeType string) bool {
+	switch strings.ToLower(mimeType) {
+	case "", "application/octet-stream", "binary/octet-stream":
+		return true
+	}
+	return false
 }
 
 func kindOfMIMEType(mimeType string) string {

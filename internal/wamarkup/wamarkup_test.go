@@ -75,6 +75,30 @@ func TestRenderMakesNoMarkersThatShow(t *testing.T) {
 	}
 }
 
+func TestRenderEscapesMarkersThatWouldPairWithFormatting(t *testing.T) {
+	for in, want := range map[string]string{
+		"*Prices exclude VAT. **Contact us** for more.": `\*Prices exclude VAT. *Contact us* for more.`,
+		"_id is a *required* field":                     `\_id is a _required_ field`,
+		"~5 min, ~~10 min~~":                            `\~5 min, ~10 min~`,
+		"**Total** 5* and *more*":                       "*Total* 5* and _more_",
+		"2 * **3**":                                     "2 * *3*",
+	} {
+		if got := Render(markdown.Parse(in)); got != want {
+			t.Errorf("Render(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestRenderKeepsAFenceInsideACodeBlock(t *testing.T) {
+	for n := 3; n <= 9; n++ {
+		inner := strings.Repeat("`", n)
+		got := Render(markdown.Doc(markdown.CodeBlock(inner+"go\nx := 1\n"+inner, "md")))
+		if fences := strings.Count(got, "```"); fences != 2 || strings.ReplaceAll(got, "\u200b", "") != "```\n"+inner+"go\nx := 1\n"+inner+"\n```" {
+			t.Errorf("Render = %q, with %d fences, want 2", got, fences)
+		}
+	}
+}
+
 func TestRenderTablesBecomeCodeBlocks(t *testing.T) {
 	got := Render(markdown.Parse("| A | B |\n| --- | --- |\n| 1 | 2 |"))
 	if !strings.HasPrefix(got, "```\n") || strings.Contains(got, "| --- |") {
@@ -240,6 +264,30 @@ func TestParse(t *testing.T) {
 	for _, tt := range tests {
 		if got := markdown.String(Parse(tt.in)); got != tt.want {
 			t.Errorf("Parse(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestParseKeepsWhatWhatsAppShowsAsItIs(t *testing.T) {
+	for in, want := range map[string]string{
+		"Order 5\n---\nnext":         "Order 5\n---\nnext",
+		"# 5 pizzas":                 "# 5 pizzas",
+		`\\srv\_new_\x`:              `\\srv\new\x`,
+		"`C:\\_a_` in C:\\Users\\":   `C:\_a_ in C:\Users\`,
+		"*a*\\":                      `a\`,
+		"see\n\n    C:\\.cache\\":    "see\n\nC:\\.cache\\",
+		"see\n    C:\\.cache":        "see\nC:\\.cache",
+		"> ```\n> C:\\.cache\n> ```": `C:\.cache`,
+		"- a\n\n    C:\\.cache":      "a\nC:\\.cache",
+		"- a\n\nb\n\n    C:\\.cache": "a\n\nb\n\nC:\\.cache",
+		"`config`    C:\\.cache":     `config    C:\.cache`,
+		"> Use ``` to start.\n\nOpen C:\\.cache.\n\n> Use ``` to end.": "Use ``` to start.\n\nOpen C:\\.cache.\n\nUse ``` to end.",
+		"    `a` C:\\.b":           "`a` C:\\.b",
+		"- a\n\n      C:\\.b":      "a\nC:\\.b",
+		`https://x.dev/a\_b \*c\*`: `https://x.dev/a\_b \c\`,
+	} {
+		if got := markdown.PlainText(Parse(in)); got != want {
+			t.Errorf("Parse(%q) reads %q, want %q", in, got, want)
 		}
 	}
 }

@@ -228,7 +228,12 @@ WhatsApp differs from the TypeScript adapter in these ways:
 - An image, video or sound in a format WhatsApp has no such message for, such
   as a GIF, is sent as a document, also when only its name or bytes tell.
   Meta does not list such documents as supported, so it may refuse them. A
-  WebP is sent as an image, which Meta now takes.
+  WebP is sent as an image, which Meta now takes. A MIME type that says
+  nothing, `application/octet-stream`, counts as none.
+- Incoming text that is markup only to Markdown, such as "# 1", a line of
+  dashes or a backslash, stays text in `Message.Formatted`.
+- A fence inside a code block has a zero-width space between its backticks,
+  since it would end the block.
 - A code block that is split over two messages is closed and opened again.
 - Links are written "label (url)", since WhatsApp shows `[label](url)` as it
   is.
