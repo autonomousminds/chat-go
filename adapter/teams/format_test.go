@@ -182,6 +182,26 @@ func TestRenderMarkdown(t *testing.T) {
 	}
 }
 
+func TestOnlyItsOwnMentionAddressesTheBot(t *testing.T) {
+	b := newTestBot(t, Config{})
+	bot, alice := &Account{ID: "28:" + testAppID}, &Account{ID: "29:alice"}
+	for _, tt := range []struct {
+		name     string
+		entities []Entity
+		want     bool
+	}{
+		{"nobody", nil, false},
+		{"someone else", []Entity{{Type: "mention", Mentioned: alice}}, false},
+		{"the bot after someone else", []Entity{{Type: "mention", Mentioned: alice}, {Type: "mention", Mentioned: bot}}, true},
+		{"a mention of no account", []Entity{{Type: "mention"}}, false},
+		{"another kind of entity", []Entity{{Type: "clientInfo"}}, false},
+	} {
+		if m := b.adapter.message(&Activity{Entities: tt.entities}, "teams:x"); m.IsMention != tt.want {
+			t.Errorf("%s: mention %v, want %v", tt.name, m.IsMention, tt.want)
+		}
+	}
+}
+
 func TestIncomingFullNameMentionsRoundTrip(t *testing.T) {
 	if got := renderMarkdown(ParseMessage("Hi <at>Alex Smith</at>")); got != "Hi @Alex Smith" {
 		t.Errorf("got %q", got)

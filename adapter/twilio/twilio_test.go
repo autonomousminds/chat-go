@@ -898,8 +898,9 @@ func TestFetchedPartsOfOneReplyKeepTheirOrder(t *testing.T) {
 		{"sid":"SM_part2","direction":"outbound-api","body":"two","date_sent":"Mon, 01 Jan 2024 00:00:05 +0000"},
 		{"sid":"SM_part1","direction":"outbound-api","body":"one","date_sent":"Mon, 01 Jan 2024 00:00:05 +0000"}]}`
 	b.api.inbound = `{"messages":[
-		{"sid":"SM_question","direction":"inbound","body":"?","date_sent":"Mon, 01 Jan 2024 00:00:05 +0000"}]}`
-	for limit, want := range map[int]string{10: "SM_question,SM_part1,SM_part2", 1: "SM_part2"} {
+		{"sid":"SM_question","direction":"inbound","body":"?","date_sent":"Mon, 01 Jan 2024 00:00:05 +0000"},
+		{"sid":"SM_hello","direction":"inbound","body":"hi","date_sent":"Mon, 01 Jan 2024 00:00:05 +0000"}]}`
+	for limit, want := range map[int]string{10: "SM_hello,SM_question,SM_part1,SM_part2", 1: "SM_part2"} {
 		page, err := b.adapter.FetchMessages(t.Context(), "twilio:%2B15550000001:%2B15550000002", chat.FetchOptions{Limit: limit})
 		if err != nil {
 			t.Fatal(err)

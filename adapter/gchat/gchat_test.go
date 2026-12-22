@@ -704,29 +704,32 @@ func TestMentionAnnotationOffsets(t *testing.T) {
 func TestChannelPagesEnd(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
-		body := `{"messages":[` + root("5") + `,` + root("4") + `],"nextPageToken":"p2"}`
+		body := `{"messages":[` + root("5") + `,` + root("4") + `,` + root("3") + `],"nextPageToken":"p2"}`
 		if c.Query.Get("pageToken") == "p2" {
-			body = `{"messages":[` + root("3") + `]}`
+			body = `{"messages":[` + root("2") + `]}`
 		}
 		_, _ = io.WriteString(w, body)
 		return true
 	}
-	var got []string
-	cursor := ""
-	for range 10 {
-		page, err := b.adapter.FetchChannelMessages(t.Context(), "gchat:spaces/A", chat.FetchOptions{Limit: 4, Cursor: cursor})
-		if err != nil {
-			t.Fatal(err)
+	// A limit of 1 stops in the middle of a page of Google Chat's.
+	for limit, want := range map[int][]string{5: {"2.2", "3.3", "4.4", "5.5"}, 1: {"5.5", "4.4", "3.3", "2.2"}} {
+		var got []string
+		cursor := ""
+		for range 10 {
+			page, err := b.adapter.FetchChannelMessages(t.Context(), "gchat:spaces/A", chat.FetchOptions{Limit: limit, Cursor: cursor})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range page.Messages {
+				got = append(got, strings.TrimPrefix(m.ID, "spaces/A/messages/"))
+			}
+			if cursor = page.NextCursor; cursor == "" {
+				break
+			}
 		}
-		for _, m := range page.Messages {
-			got = append(got, strings.TrimPrefix(m.ID, "spaces/A/messages/"))
+		if !slices.Equal(got, want) {
+			t.Errorf("limit %d: messages %v, want each once: %v", limit, got, want)
 		}
-		if cursor = page.NextCursor; cursor == "" {
-			break
-		}
-	}
-	if want := []string{"3.3", "4.4", "5.5"}; !slices.Equal(got, want) {
-		t.Errorf("messages %v, want each once: %v", got, want)
 	}
 }
 
