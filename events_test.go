@@ -720,6 +720,35 @@ func TestAbortTurnReachesOtherProcesses(t *testing.T) {
 	})
 }
 
+// The message that waits behind a stopped reply gets its own.
+func TestAbortTurnSparesTheNextTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		a.TraitsValue.TurnCancellation = true
+		bot, _ := newBotWith(t, a, chat.Config{State: &slowState{StateStore: memory.New()}, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		causes := make(chan error, 2)
+		bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Minute):
+			}
+			causes <- context.Cause(ctx)
+			return nil
+		})
+		a.Receive(t.Context(), "test:C1:T1", "first")
+		time.Sleep(time.Second)
+		a.Receive(t.Context(), "test:C1:T1", "second")
+		time.Sleep(time.Second)
+		if err := bot.AbortTurn(t.Context(), "test:C1:T1"); err != nil {
+			t.Fatal(err)
+		}
+		if first, second := <-causes, <-causes; !errors.Is(first, chat.ErrTurnAborted) || second != nil {
+			t.Errorf("first ended with %v, second with %v", first, second)
+		}
+		shutdown(t, bot)
+	})
+}
+
 func TestUnknownWebhook(t *testing.T) {
 	bot, _ := newBot(t, chattest.New("test"), chat.Concurrency{})
 	w := httptest.NewRecorder()
@@ -910,4 +939,14 @@ type extendStore struct {
 
 func (s *extendStore) ExtendLock(context.Context, *chat.Lock, time.Duration) (bool, error) {
 	return s.extend()
+}
+
+// slowState takes a while to store an abort marker.
+type slowState struct{ chat.StateStore }
+
+func (s *slowState) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
+	if strings.HasPrefix(key, "abort-turn:") {
+		time.Sleep(100 * time.Millisecond)
+	}
+	return s.StateStore.Set(ctx, key, value, ttl)
 }

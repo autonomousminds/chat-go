@@ -52,6 +52,21 @@ func (c *Chat) publishTurn(ctx context.Context, t *turn) error {
 	return c.state.Set(ctx, activeTurnKey(t.threadID), mustJSON(t.id), activeTurnTTL)
 }
 
+// publishAbort leaves the marker that stops the thread's turns in other
+// processes. Any new value does; the TypeScript SDK looks for the ID of the
+// newest turn.
+func (c *Chat) publishAbort(ctx context.Context, threadID string) error {
+	marker, err := c.state.Get(ctx, activeTurnKey(threadID))
+	if err != nil {
+		return err
+	}
+	if marker == nil {
+		// The newest turn has ended, but an older one may still run.
+		marker = mustJSON(rand.Text())
+	}
+	return c.state.Set(ctx, abortTurnKey(threadID), marker, activeTurnTTL)
+}
+
 // watchAbort polls the state store for an abort of t from another process.
 func (c *Chat) watchAbort(ctx context.Context, t *turn) {
 	tick := time.NewTicker(abortPollPeriod)

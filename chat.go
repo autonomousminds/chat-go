@@ -2,12 +2,13 @@ package chat
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -281,21 +282,16 @@ func (c *Chat) AbortTurn(ctx context.Context, threadID string) error {
 	if _, err := c.adapterFor(threadID); err != nil {
 		return err
 	}
-	key := threadID
 	c.turnsMu.Lock()
-	for t := range c.turns[key] {
+	local := slices.Collect(maps.Keys(c.turns[threadID]))
+	c.turnsMu.Unlock()
+	// Mark the stop first: once a turn here is cancelled the next one may
+	// start, and it must find the marker already there to outlive it.
+	err := c.publishAbort(ctx, threadID)
+	for _, t := range local {
 		t.cancel(ErrTurnAborted)
 	}
-	c.turnsMu.Unlock()
-	active, err := c.state.Get(ctx, activeTurnKey(key))
-	if err != nil {
-		return err
-	}
-	if active == nil {
-		// The newest turn has ended, but an older one may still run.
-		active = mustJSON(rand.Text())
-	}
-	return c.state.Set(ctx, abortTurnKey(key), active, activeTurnTTL)
+	return err
 }
 
 // ErrTurnAborted is the cause of a handler context cancelled by AbortTurn.
