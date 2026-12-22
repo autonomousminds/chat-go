@@ -6,58 +6,87 @@ import (
 	"errors"
 	"iter"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 )
 
-// Stream streams a reply. In a one-to-one chat it uses Teams' streaming
-// protocol: typing activities that carry the text so far, at most once per
-// update interval, then a final message. Teams streams nowhere else, so in
-// channels and group chats, or when Teams refuses to stream, the reply is
-// posted once, complete, rather than edited as it grows.
+// StreamOptions are the options of Thread.Stream that only Teams has. Set them
+// as chat.StreamOptions.Platform.
+type StreamOptions struct {
+	// ReplyToID is the message the stream answers. Teams streams into a
+	// channel or group chat only as such an answer. Empty means the message
+	// being handled, if it is in the same thread.
+	ReplyToID string
+}
+
+// PlatformOptions implements chat.PlatformOptions.
+func (StreamOptions) PlatformOptions() {}
+
+// streamOptions returns Teams' own options in opts.
+func streamOptions(opts chat.PlatformOptions) StreamOptions {
+	switch o := opts.(type) {
+	case StreamOptions:
+		return o
+	case *StreamOptions:
+		if o != nil {
+			return *o
+		}
+	}
+	return StreamOptions{}
+}
+
+// Stream streams a reply with Teams' streaming protocol: typing activities
+// that carry the text so far, at most once per update interval, then a final
+// message. In channels and group chats Teams takes a stream only as the answer
+// to a message: the one being handled, unless opts.Platform is a StreamOptions
+// that names another. Without one, or when Teams refuses to stream, the reply
+// is posted once, complete, rather than edited as it grows.
+//
+// Until the first text arrives, Teams shows the title of the newest task in
+// progress, or of the plan while no task is running. Later task chunks, and
+// reasoning chunks, are not shown.
 //
 // An update that fails is skipped: the next one, or the final message,
 // carries its text. When chunks ends with an error or ctx is done, the text
 // that arrived is still sent, and Stream returns the message together with
 // the error.
-//
-// Task and reasoning chunks are not shown.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return nil, err
 	}
+	replyTo := streamOptions(opts.Platform).ReplyToID
+	if m := chat.MessageFrom(ctx); replyTo == "" && m != nil && m.ThreadID == threadID {
+		replyTo = m.ID
+	}
 	// Teams takes at most one request a second on a stream.
 	// A stream paces and repeats its requests itself.
 	ctx = oneshot.Context(ctx)
-	s := &teamsStream{a: a, thread: t, native: t.isPersonal(), interval: max(opts.UpdateInterval, minStreamInterval)}
-	var streamErr error
-	for c, err := range chunks {
-		if err != nil {
-			streamErr = err
-			break
-		}
-		if c.Markdown == "" {
-			continue
-		}
-		s.text.WriteString(c.Markdown)
-		s.update(ctx)
+	s := &teamsStream{
+		a:        a,
+		thread:   t,
+		replyTo:  replyTo,
+		native:   t.isPersonal() || replyTo != "",
+		interval: max(opts.UpdateInterval, minStreamInterval),
 	}
+	streamErr := s.consume(ctx, chunks)
 	if streamErr == nil {
 		// A producer may also end quietly when ctx does.
 		streamErr = context.Cause(ctx)
 	}
-	if strings.TrimSpace(s.text.String()) == "" {
-		if streamErr != nil {
-			return nil, streamErr
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), streamFinishTimeout)
+	defer cancel()
+	if !s.hasText() {
+		if err := errors.Join(streamErr, s.discard(ctx)); err != nil {
+			return nil, err
 		}
 		return &chat.SentMessage{ThreadID: threadID}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), streamFinishTimeout)
-	defer cancel()
 	sent, err := s.finish(ctx, threadID, opts)
 	if sent != nil {
 		delivered := s.text.String()
@@ -78,26 +107,90 @@ const (
 	streamFinishTimeout = time.Minute
 	// finalAttempts is how often the final message of a stream is tried.
 	finalAttempts = 4
+	// maxProgressSize is the most bytes Teams takes in a progress update.
+	maxProgressSize = 1000
 )
 
-// teamsStream is one reply streamed into a one-to-one chat.
+// teamsStream is one reply streamed into a conversation.
 type teamsStream struct {
 	a        *Adapter
 	thread   ThreadID
-	native   bool // still streaming natively
+	replyTo  string // the message the reply answers, or ""
 	interval time.Duration
 
+	mu       sync.Mutex // guards what follows while chunks arrive
+	native   bool       // still streaming natively
 	text     strings.Builder
 	sent     string // the text of the last update
+	progress progress
+	shown    string // the progress Teams shows
+	waiting  bool   // showLater is running
 	id       string // the streamed message, once Teams has started it
 	sequence int
 	next     time.Time // when Teams takes another request
 	nextPoll time.Time // when the next update is due
 }
 
-// update sends the text so far, unless one was sent within the interval.
-// Teams refusing an update turns streaming off for the rest of this reply;
-// any other failure only delays the next one.
+// consume streams chunks and returns the error they end with.
+func (s *teamsStream) consume(ctx context.Context, chunks iter.Seq2[chat.StreamChunk, error]) error {
+	waitCtx, stop := context.WithCancel(ctx)
+	var waiting sync.WaitGroup
+	defer waiting.Wait()
+	defer stop()
+	for c, err := range chunks {
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		switch {
+		case c.Markdown != "":
+			s.text.WriteString(c.Markdown)
+			s.update(ctx)
+		case c.Task != nil || c.PlanTitle != "":
+			s.progress.add(c)
+			s.update(ctx)
+			if s.progressDue() && !s.waiting {
+				s.waiting = true
+				waiting.Go(func() { s.showLater(ctx, waitCtx) })
+			}
+		}
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+// showLater shows progress that came too soon after the last update, since a
+// task may run for long before the next chunk. It gives up when waitCtx is
+// done; an update under way is not cut short, as it may start the stream.
+func (s *teamsStream) showLater(ctx, waitCtx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer func() { s.waiting = false }()
+	for s.progressDue() {
+		wait := s.nextPoll.Sub(s.a.now())
+		s.mu.Unlock()
+		err := s.a.sleep(waitCtx, wait)
+		s.mu.Lock()
+		if err != nil || waitCtx.Err() != nil {
+			return
+		}
+		s.update(ctx)
+	}
+}
+
+// progressDue reports whether there is progress that Teams would show but does
+// not yet.
+func (s *teamsStream) progressDue() bool {
+	title := s.progress.title()
+	return s.native && !s.hasText() && title != "" && title != s.shown
+}
+
+func (s *teamsStream) hasText() bool { return strings.TrimSpace(s.text.String()) != "" }
+
+// update sends the text so far, or the progress before there is any, unless an
+// update was sent within the interval. Teams refusing an update turns
+// streaming off for the rest of this reply; any other failure only delays the
+// next one.
 func (s *teamsStream) update(ctx context.Context) {
 	now := s.a.now()
 	if !s.native || now.Before(s.nextPoll) {
@@ -107,29 +200,38 @@ func (s *teamsStream) update(ctx context.Context) {
 	// emoji placeholder still arriving is held back rather than sent as
 	// text and replaced once it is complete.
 	text := withoutOpenPlaceholder(s.text.String())
-	if text == s.sent || strings.TrimSpace(text) == "" {
+	streamType, content := "streaming", unicodeEmoji(text, s.a.emoji)
+	switch {
+	case s.progressDue():
+		streamType, content = "informative", s.progressText(s.progress.title())
+	case text == s.sent || strings.TrimSpace(text) == "":
 		return
 	}
 	sequence := s.sequence + 1
-	channelData := Object{"streamType": "streaming", "streamSequence": sequence}
-	info := Object{"type": "streaminfo", "streamType": "streaming", "streamSequence": sequence}
+	channelData := Object{"streamType": streamType, "streamSequence": sequence}
+	info := Object{"type": "streaminfo", "streamType": streamType, "streamSequence": sequence}
 	activity := Object{
 		"type":        "typing",
-		"text":        unicodeEmoji(text, s.a.emoji),
+		"text":        content,
 		"channelData": channelData,
 		"entities":    []Object{info},
 	}
 	if s.id != "" {
 		activity["id"], channelData["streamId"], info["streamId"] = s.id, s.id, s.id
 	}
-	id, err := s.a.sendActivity(ctx, s.thread, activity)
+	id, err := s.send(ctx, activity)
 	s.next, s.nextPoll = now.Add(minStreamInterval), now.Add(s.interval)
 	if err == nil && s.id == "" && id == "" {
 		err = errors.New("teams: the stream has no ID")
 		s.native = false
 	}
 	if err == nil {
-		s.sent, s.sequence = text, sequence
+		if streamType == "informative" {
+			s.shown = s.progress.title()
+		} else {
+			s.sent = text
+		}
+		s.sequence = sequence
 		s.id = cmp.Or(s.id, id)
 		return
 	}
@@ -153,44 +255,64 @@ func (s *teamsStream) update(ctx context.Context) {
 	}
 }
 
+// progressText is the title of a task or plan as Teams takes it.
+func (s *teamsStream) progressText(title string) string {
+	return truncate(unicodeEmoji(title, s.a.emoji), maxProgressSize)
+}
+
+// send sends an activity of the stream.
+func (s *teamsStream) send(ctx context.Context, activity Object) (string, error) {
+	if s.replyTo != "" {
+		activity["replyToId"] = s.replyTo
+	}
+	return s.a.sendActivity(ctx, s.thread, activity)
+}
+
+// discard ends a stream that showed progress but got no text. Teams ends a
+// stream only with a message that has text, and would otherwise show the
+// progress for ten minutes and take no other stream, so discard ends it with
+// the progress and deletes that message.
+func (s *teamsStream) discard(ctx context.Context) error {
+	if s.id == "" {
+		return nil
+	}
+	err := s.retry(ctx, isTemporary, func() error {
+		_, err := s.send(ctx, s.message(s.progressText(s.shown), true))
+		return err
+	})
+	// If Teams refused, the stream had ended: ten minutes after it started, or
+	// by an earlier attempt that did get through, which left a message.
+	ended := isRefused(err)
+	if err != nil && !ended {
+		return err
+	}
+	err = s.retry(ctx, isTemporary, func() error { return s.a.deleteActivity(ctx, s.thread, s.id) })
+	if ended && isRejected(err) {
+		return nil // there is no message
+	}
+	return err
+}
+
 // finish sends the whole reply: as the stream's final message, or as an
 // ordinary message when no stream was started.
 func (s *teamsStream) finish(ctx context.Context, threadID string, opts chat.StreamOptions) (*chat.SentMessage, error) {
 	text := s.text.String()
 	if s.id == "" {
-		var sent *chat.SentMessage
-		// Teams may have posted a message whose request failed some other
-		// way, so only a rate limit makes it safe to post again.
-		err := s.retry(ctx, isRateLimited, func() (err error) {
-			sent, err = s.a.PostMessage(ctx, threadID, chat.PostableMessage{Body: chat.MarkdownBody(text), AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons})
-			return err
-		})
-		return sent, err
+		return s.post(ctx, threadID, opts)
 	}
 	message := func(final bool) Object {
-		channelData, entities := Object{}, []Object{}
-		if final {
-			channelData["streamId"], channelData["streamType"] = s.id, "final"
-			entities = append(entities, Object{"type": "streaminfo", "streamId": s.id, "streamType": "final"})
-		}
+		m := s.message(unicodeEmoji(text, s.a.emoji), final)
 		if opts.AIGenerated {
-			entities = append(entities, aiGeneratedEntity())
+			m["entities"] = append(m["entities"].([]Object), aiGeneratedEntity())
 		}
 		if opts.FeedbackButtons {
-			channelData["feedbackLoop"] = Object{"type": "default"}
+			m["channelData"].(Object)["feedbackLoop"] = Object{"type": "default"}
 		}
-		return Object{
-			"type":        "message",
-			"id":          s.id,
-			"text":        unicodeEmoji(text, s.a.emoji),
-			"textFormat":  "markdown",
-			"channelData": channelData,
-			"entities":    entities,
-		}
+		return m
 	}
 	activity := message(true)
 	err := s.retry(ctx, isTemporary, func() error {
-		_, err := s.a.sendActivity(ctx, s.thread, activity)
+		_, err := s.send(ctx, activity)
 		return err
 	})
 	if isRefused(err) {
@@ -199,8 +321,42 @@ func (s *teamsStream) finish(ctx context.Context, threadID string, opts chat.Str
 		// place.
 		activity = message(false)
 		err = s.retry(ctx, isTemporary, func() error { return s.a.updateActivity(ctx, s.thread, s.id, activity) })
+		if s.sent == "" && isRejected(err) {
+			// The stream ended showing only progress, which left no message.
+			return s.post(ctx, threadID, opts)
+		}
 	}
 	return &chat.SentMessage{ID: s.id, ThreadID: threadID, Raw: activity}, err
+}
+
+// post sends the whole reply as an ordinary message.
+func (s *teamsStream) post(ctx context.Context, threadID string, opts chat.StreamOptions) (*chat.SentMessage, error) {
+	var sent *chat.SentMessage
+	// Teams may have posted a message whose request failed some other way, so
+	// only a rate limit makes it safe to post again.
+	err := s.retry(ctx, isRateLimited, func() (err error) {
+		sent, err = s.a.PostMessage(ctx, threadID, chat.PostableMessage{Body: chat.MarkdownBody(s.text.String()), AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons})
+		return err
+	})
+	return sent, err
+}
+
+// message is the streamed message with its whole text. If final is set, it
+// ends the stream.
+func (s *teamsStream) message(text string, final bool) Object {
+	channelData, entities := Object{}, []Object{}
+	if final {
+		channelData["streamId"], channelData["streamType"] = s.id, "final"
+		entities = append(entities, Object{"type": "streaminfo", "streamId": s.id, "streamType": "final"})
+	}
+	return Object{
+		"type":        "message",
+		"id":          s.id,
+		"text":        text,
+		"textFormat":  "markdown",
+		"channelData": channelData,
+		"entities":    entities,
+	}
 }
 
 // retry calls send, once Teams takes another request, until it succeeds,
@@ -224,6 +380,50 @@ func (s *teamsStream) retry(ctx context.Context, again func(error) bool, send fu
 	return err
 }
 
+// progress is what an agent is doing, from the task and plan chunks so far.
+type progress struct {
+	plan    string
+	running []chat.TaskUpdate // the tasks in progress, oldest first
+}
+
+func (p *progress) add(c chat.StreamChunk) {
+	p.plan = cmp.Or(c.PlanTitle, p.plan)
+	if c.Task == nil {
+		return
+	}
+	i := slices.IndexFunc(p.running, func(t chat.TaskUpdate) bool { return t.ID == c.Task.ID })
+	switch {
+	case c.Task.Status != chat.TaskInProgress:
+		if i >= 0 {
+			p.running = slices.Delete(p.running, i, i+1)
+		}
+	case i < 0:
+		p.running = append(p.running, *c.Task)
+	default:
+		p.running[i].Title = cmp.Or(c.Task.Title, p.running[i].Title)
+	}
+}
+
+// title is the title of the newest task in progress that has one, or else the
+// plan's.
+func (p *progress) title() string {
+	for _, t := range slices.Backward(p.running) {
+		if title := strings.TrimSpace(t.Title); title != "" {
+			return title
+		}
+	}
+	return strings.TrimSpace(p.plan)
+}
+
+// truncate cuts s to at most size bytes, between characters.
+func truncate(s string, size int) string {
+	if len(s) <= size {
+		return s
+	}
+	const ellipsis = "…"
+	return strings.ToValidUTF8(s[:size-len(ellipsis)], "") + ellipsis
+}
+
 func isRateLimited(err error) bool { return errors.Is(err, chat.ErrRateLimited) }
 
 // isTemporary reports whether an activity that names its message, which is
@@ -231,6 +431,12 @@ func isRateLimited(err error) bool { return errors.Is(err, chat.ErrRateLimited) 
 func isTemporary(err error) bool {
 	var pe *chat.PlatformError
 	return isRateLimited(err) || errors.As(err, &pe) && pe.StatusCode/100 != 4
+}
+
+// isRejected reports whether Teams rejected a request, so it had no effect.
+func isRejected(err error) bool {
+	var pe *chat.PlatformError
+	return !isRateLimited(err) && errors.As(err, &pe) && pe.StatusCode/100 == 4
 }
 
 // withoutOpenPlaceholder cuts text before a trailing "{{" that has not been

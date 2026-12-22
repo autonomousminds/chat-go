@@ -1250,7 +1250,15 @@ func (f *fakeTeams) stream(c connectorCall, id string) (int, string) {
 	streamID, _ := info["streamId"].(string)
 	sequence, numbered := info["streamSequence"].(float64)
 	final := info["streamType"] == "final"
+	content := text // what later updates must start with
+	if info["streamType"] == "informative" {
+		content = ""
+	}
 	switch {
+	case strings.Contains(c.Path, "/19:") && c.Body["replyToId"] == nil:
+		return http.StatusForbidden, "Content stream is not allowed"
+	case content == "" && len(text) > 1000:
+		return http.StatusBadRequest, "Informative text too long"
 	case strings.TrimSpace(text) == "":
 		return http.StatusBadRequest, "Start streaming activities should include text"
 	case final != (c.Body["type"] == "message") || final == numbered:
@@ -1261,7 +1269,7 @@ func (f *fakeTeams) stream(c connectorCall, id string) (int, string) {
 		if f.streams == nil {
 			f.streams = map[string]*fakeStream{}
 		}
-		f.streams[id] = &fakeStream{text: text, sequence: 1}
+		f.streams[id] = &fakeStream{text: content, sequence: 1}
 		return 0, ""
 	}
 	s := f.streams[streamID]
@@ -1270,12 +1278,12 @@ func (f *fakeTeams) stream(c connectorCall, id string) (int, string) {
 		return 0, "" // started by a test's own answer
 	case s.ended:
 		return http.StatusForbidden, "Content stream is not allowed on an already completed streamed message"
-	case !strings.HasPrefix(text, s.text):
+	case content != "" && !strings.HasPrefix(content, s.text):
 		return http.StatusForbidden, "Request streamed content should contain the previously streamed content"
 	case !final && sequence <= s.sequence:
 		return http.StatusBadRequest, "Sequence number already seen"
 	}
-	s.text, s.sequence, s.ended = text, sequence, final
+	s.text, s.sequence, s.ended = content, sequence, final
 	return 0, ""
 }
 

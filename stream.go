@@ -14,8 +14,8 @@ import (
 )
 
 // A StreamChunk is a piece of a streamed reply: text, a reasoning delta, a
-// task update or a plan title. Exactly one of the chunk kinds is set; Text
-// returns a text chunk.
+// task update or a plan title. Exactly one of the chunk kinds is set;
+// TextChunk returns a text chunk.
 type StreamChunk struct {
 	// Markdown is reply text, in Markdown.
 	Markdown string
@@ -67,7 +67,8 @@ type StreamOptions struct {
 	// them.
 	TaskDisplay TaskDisplay
 	// Platform holds options that only one platform has, such as
-	// slack.StreamOptions, or is nil. Adapters ignore another platform's.
+	// slack.StreamOptions or teams.StreamOptions, or is nil. Adapters ignore
+	// another platform's.
 	Platform PlatformOptions
 }
 

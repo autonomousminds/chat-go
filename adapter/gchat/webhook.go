@@ -330,7 +330,7 @@ func (a *Adapter) completeMessage(ctx context.Context, m *Message) (*Message, er
 		return nil, nil
 	}
 	var full Message
-	err := a.call(ctx, asBot, "spaces.messages.get", http.MethodGet, a.api, resourcePath(m.Name), nil, nil, &full)
+	err := a.call(ctx, asBot, request{op: "spaces.messages.get", method: http.MethodGet, url: a.api + resourcePath(m.Name)}, &full)
 	if isUnreadable(err) {
 		return nil, nil
 	}
@@ -369,7 +369,7 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 	var msg *Message
 	if messageName != "" {
 		var fetched Message
-		if err := a.call(ctx, asBot, "spaces.messages.get", http.MethodGet, a.api, resourcePath(messageName), nil, nil, &fetched); err != nil {
+		if err := a.call(ctx, asBot, request{op: "spaces.messages.get", method: http.MethodGet, url: a.api + resourcePath(messageName)}, &fetched); err != nil {
 			// The reaction is still worth delivering, at the space's top level.
 			host.Logger().WarnContext(ctx, "gchat: fetching a reacted-to message", "message", messageName, "error", err)
 		} else {

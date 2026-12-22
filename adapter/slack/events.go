@@ -319,11 +319,11 @@ func (a *Adapter) reactionEvent(ctx context.Context, host chat.Host, ev *event) 
 	}
 	botUserID, botID := a.botIdentity(ctx)
 	user := chat.Author{
-		UserID: ev.User, UserName: ev.User, FullName: ev.User, IsBot: chat.NotBot,
+		UserID: ev.User, UserName: ev.User, FullName: ev.User, IsBot: chat.BotUnknown,
 		IsMe: ev.User != "" && (ev.User == botUserID || ev.User == botID),
 	}
 	if u := a.lookupUser(ctx, host, ev.User); u != nil {
-		user.UserName, user.FullName = u.DisplayName, u.RealName
+		user.UserName, user.FullName, user.IsBot = u.DisplayName, u.RealName, chat.NotBot
 		if u.IsBot {
 			user.IsBot = chat.Bot
 		}
@@ -370,7 +370,7 @@ func (a *Adapter) assistantEvent(ctx context.Context, host chat.Host, ev *event)
 // it is in DMs under Config.AgentView, unless the app subscribed to the whole
 // conversation: then the message goes there, so that a conversation the bot
 // started keeps receiving the user's messages.
-func (a *Adapter) threadOf(ctx context.Context, host chat.Host, ev *event) (string, error) {
+func (a *Adapter) threadOf(ctx context.Context, host chat.Services, ev *event) (string, error) {
 	thread := ThreadID{Channel: ev.Channel, ThreadTS: cmp.Or(ev.ThreadTS, ev.TS)}
 	// Once a message has replies, edits of it name it as their thread.
 	if ev.ChannelType != "im" || thread.ThreadTS != ev.TS {
@@ -405,7 +405,7 @@ const (
 // first app_mention with an ID must not be dropped as a repeat, although a
 // handler for ordinary messages may have seen the message by then. From then
 // on parseMessage knows the ID, and both events are the same mention.
-func (a *Adapter) aliasMention(ctx context.Context, host chat.Host, ev *event, threadID string) (aliasDelivery, error) {
+func (a *Adapter) aliasMention(ctx context.Context, host chat.Services, ev *event, threadID string) (aliasDelivery, error) {
 	botUserID, _ := a.botIdentity(ctx)
 	found := mentionsIn(ev)
 	if botUserID == "" || len(found.shown) == 0 || found.all[strings.ToUpper(botUserID)] {
@@ -435,7 +435,7 @@ func (a *Adapter) aliasMention(ctx context.Context, host chat.Host, ev *event, t
 
 // firstAliasMention decides how to deliver an app_mention with an ID that was
 // not known to be the bot's, and records under key that it was delivered.
-func (a *Adapter) firstAliasMention(ctx context.Context, host chat.Host, key, threadID string) (aliasDelivery, error) {
+func (a *Adapter) firstAliasMention(ctx context.Context, host chat.Services, key, threadID string) (aliasDelivery, error) {
 	// In a subscribed thread either event reaches the same handlers.
 	if subscribed, err := host.State().IsSubscribed(ctx, threadID); err != nil || subscribed {
 		return deliverOnce, err
@@ -449,7 +449,7 @@ func (a *Adapter) firstAliasMention(ctx context.Context, host chat.Host, key, th
 
 // learnAlias records the ID by which an app_mention names the bot, if there is
 // no doubt which it is: the only one in the message, and a bot's.
-func (a *Adapter) learnAlias(ctx context.Context, host chat.Host, found userMentions) error {
+func (a *Adapter) learnAlias(ctx context.Context, host chat.Services, found userMentions) error {
 	if len(found.all) != 1 {
 		return nil
 	}
@@ -463,7 +463,7 @@ func (a *Adapter) learnAlias(ctx context.Context, host chat.Host, found userMent
 
 // showsAlias reports whether one of the users mentioned is the bot under
 // another ID, as learnAlias recorded.
-func (a *Adapter) showsAlias(ctx context.Context, host chat.Host, found userMentions) (bool, error) {
+func (a *Adapter) showsAlias(ctx context.Context, host chat.Services, found userMentions) (bool, error) {
 	for id := range found.shown {
 		if alias, err := host.State().Get(ctx, aliasKey(ctx, id)); err != nil || alias != nil {
 			return alias != nil, err
@@ -479,7 +479,7 @@ func aliasKey(ctx context.Context, userID string) string {
 
 // parseMessage builds a chat message from a message event, looking up the
 // author's name.
-func (a *Adapter) parseMessage(ctx context.Context, host chat.Host, ev *event, threadID string) (*chat.Message, error) {
+func (a *Adapter) parseMessage(ctx context.Context, host chat.Services, ev *event, threadID string) (*chat.Message, error) {
 	var u *cachedUser
 	if ev.User != "" && ev.Username == "" {
 		u = a.lookupUser(ctx, host, ev.User)
@@ -500,7 +500,7 @@ func (a *Adapter) parseMessage(ctx context.Context, host chat.Host, ev *event, t
 // trackParticipant records that userID wrote in the thread, so an @name
 // shared by several users resolves to the one taking part. Like user names,
 // participants are a nicety: a failure is logged, not returned.
-func (a *Adapter) trackParticipant(ctx context.Context, host chat.Host, threadID, userID string) {
+func (a *Adapter) trackParticipant(ctx context.Context, host chat.Services, threadID, userID string) {
 	key := "slack:thread-participants:" + threadID
 	err := func() error {
 		ids, err := stringList(ctx, host.State(), key)

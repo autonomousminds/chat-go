@@ -108,7 +108,7 @@ func (a *Adapter) actOnLifecycle(ctx context.Context, host chat.Host, eventType,
 	var sub struct {
 		TargetResource string `json:"targetResource"`
 	}
-	if err := a.call(ctx, asEvents, "subscriptions.get", http.MethodGet, a.events, resourcePath(name), nil, nil, &sub); err != nil {
+	if err := a.call(ctx, asEvents, request{op: "subscriptions.get", method: http.MethodGet, url: a.events + resourcePath(name)}, &sub); err != nil {
 		return err
 	}
 	space := trimTargetResource(sub.TargetResource)
@@ -144,7 +144,7 @@ func (a *Adapter) DeleteSpaceSubscription(ctx context.Context, name string) erro
 	if !subscriptionNamePattern.MatchString(name) {
 		return fmt.Errorf("gchat: %q is not a subscription name, subscriptions/{id}", name)
 	}
-	return a.call(ctx, asEvents, "subscriptions.delete", http.MethodDelete, a.events, resourcePath(name), nil, nil, nil)
+	return a.call(ctx, asEvents, request{op: "subscriptions.delete", method: http.MethodDelete, url: a.events + resourcePath(name)}, nil)
 }
 
 // spaceSubscription is what the state store records for a subscribed space,
@@ -229,7 +229,7 @@ func (a *Adapter) findSubscription(ctx context.Context, space string) (*eventSub
 	var page struct {
 		Subscriptions []eventSubscription `json:"subscriptions"`
 	}
-	if err := a.call(ctx, asEvents, "subscriptions.list", http.MethodGet, a.events, "/v1/subscriptions", url.Values{"filter": {filter}}, nil, &page); err != nil {
+	if err := a.call(ctx, asEvents, request{op: "subscriptions.list", method: http.MethodGet, url: a.events + "/v1/subscriptions", query: url.Values{"filter": {filter}}}, &page); err != nil {
 		return nil, err
 	}
 	var best *eventSubscription
@@ -262,7 +262,7 @@ func (a *Adapter) createSubscription(ctx context.Context, space string) (*spaceS
 // subscription as it then is.
 func (a *Adapter) changeSubscription(ctx context.Context, op, method, path string, query url.Values, body any) (*spaceSubscription, error) {
 	var o operation
-	if err := a.call(ctx, asEvents, op, method, a.events, path, query, body, &o); err != nil {
+	if err := a.call(ctx, asEvents, request{op: op, method: method, url: a.events + path, query: query, body: body}, &o); err != nil {
 		return nil, err
 	}
 	for wait := 250 * time.Millisecond; !o.Done && wait <= 4*time.Second; wait *= 2 {
@@ -274,7 +274,7 @@ func (a *Adapter) changeSubscription(ctx context.Context, op, method, path strin
 		}
 		name := o.Name
 		o = operation{}
-		if err := a.call(ctx, asEvents, "operations.get", http.MethodGet, a.events, resourcePath(name), nil, nil, &o); err != nil {
+		if err := a.call(ctx, asEvents, request{op: "operations.get", method: http.MethodGet, url: a.events + resourcePath(name)}, &o); err != nil {
 			return nil, err
 		}
 	}

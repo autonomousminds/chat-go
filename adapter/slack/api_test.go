@@ -421,6 +421,17 @@ func TestReactionWhoseThreadIsUnknown(t *testing.T) {
 	}
 }
 
+func TestReactionByUserWithoutProfile(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("users.info", func(url.Values) any { return slackError("internal_error") })
+	var got *chat.ReactionEvent
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error { got = e; return nil })
+	b.mustServe(b.signedJSON(eventJSON("Ev1", `{"type":"reaction_added","user":"U5","reaction":"+1","item":{"type":"message","channel":"C1","ts":"1.3"}}`)))
+	if got == nil || got.User.UserID != "U5" || got.User.IsBot != chat.BotUnknown {
+		t.Errorf("event %+v, want one from U5, who may be a bot", got)
+	}
+}
+
 func TestInitializeIdentifiesTheBot(t *testing.T) {
 	api := newFakeSlack(t)
 	a := New(Config{BotToken: "xoxb-test", SigningSecret: testSigningSecret, APIURL: api.srv.URL + "/api/"})

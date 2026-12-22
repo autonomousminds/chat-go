@@ -44,7 +44,7 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 // lookupUser returns a user's profile, from the cache or from Slack, or nil
 // when Slack cannot say. Names are cosmetic, so a failed lookup is logged
 // and the caller falls back to the user ID.
-func (a *Adapter) lookupUser(ctx context.Context, host chat.Host, userID string) *cachedUser {
+func (a *Adapter) lookupUser(ctx context.Context, host chat.Services, userID string) *cachedUser {
 	if userID == "" {
 		return nil
 	}
@@ -56,7 +56,7 @@ func (a *Adapter) lookupUser(ctx context.Context, host chat.Host, userID string)
 	return u
 }
 
-func (a *Adapter) loadUser(ctx context.Context, host chat.Host, userID string) (*cachedUser, error) {
+func (a *Adapter) loadUser(ctx context.Context, host chat.Services, userID string) (*cachedUser, error) {
 	key := userKey(ctx, userID)
 	if raw, err := host.State().Get(ctx, key); err != nil {
 		return nil, err
@@ -117,7 +117,7 @@ func (a *Adapter) loadUser(ctx context.Context, host chat.Host, userID string) (
 }
 
 // userChanged forgets the cached profile of a user who changed it.
-func (a *Adapter) userChanged(ctx context.Context, host chat.Host, raw json.RawMessage) error {
+func (a *Adapter) userChanged(ctx context.Context, host chat.Services, raw json.RawMessage) error {
 	var ev struct {
 		User struct {
 			ID string `json:"id"`
@@ -138,7 +138,7 @@ func userKey(ctx context.Context, userID string) string {
 // mrkdwn text with the user's display name, <@U123> becoming <@U123|alice>,
 // so the message reads "@alice" rather than "@U123". A user whose name can't
 // be found keeps the ID.
-func (a *Adapter) mentionNamer(ctx context.Context, host chat.Host) func(text string) string {
+func (a *Adapter) mentionNamer(ctx context.Context, host chat.Services) func(text string) string {
 	names := map[string]string{}
 	return func(text string) string {
 		return bareUserMention.ReplaceAllStringFunc(text, func(m string) string {

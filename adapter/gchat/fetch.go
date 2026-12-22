@@ -64,7 +64,7 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 		return nil, err
 	}
 	var m Message
-	if err := a.call(ctx, asBot, "spaces.messages.get", http.MethodGet, a.api, resourcePath(messageID), nil, nil, &m); err != nil {
+	if err := a.call(ctx, asBot, request{op: "spaces.messages.get", method: http.MethodGet, url: a.api + resourcePath(messageID)}, &m); err != nil {
 		if isNotFound(err) {
 			return nil, nil
 		}
@@ -272,7 +272,7 @@ type messageList struct {
 
 func (a *Adapter) listMessages(ctx context.Context, space string, query url.Values) (*messageList, error) {
 	var list messageList
-	if err := a.call(ctx, asUser, "spaces.messages.list", http.MethodGet, a.api, resourcePath(space)+"/messages", query, nil, &list); err != nil {
+	if err := a.call(ctx, asUser, request{op: "spaces.messages.list", method: http.MethodGet, url: a.api + resourcePath(space) + "/messages", query: query}, &list); err != nil {
 		return nil, err
 	}
 	return &list, nil
@@ -280,7 +280,7 @@ func (a *Adapter) listMessages(ctx context.Context, space string, query url.Valu
 
 func (a *Adapter) getSpace(ctx context.Context, name string) (*Space, error) {
 	var space Space
-	if err := a.call(ctx, asBot, "spaces.get", http.MethodGet, a.api, resourcePath(name), nil, nil, &space); err != nil {
+	if err := a.call(ctx, asBot, request{op: "spaces.get", method: http.MethodGet, url: a.api + resourcePath(name)}, &space); err != nil {
 		return nil, err
 	}
 	return &space, nil

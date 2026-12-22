@@ -68,7 +68,7 @@ func (a *Adapter) create(ctx context.Context, channel, threadID string, payload 
 	var sent Message
 	var err error
 	if len(files) > 0 {
-		err = a.callWithFiles(ctx, op, http.MethodPost, "/channels/"+channel+"/messages", true, payload, files, &sent)
+		err = a.callWithFiles(ctx, apiRequest{op: op, method: http.MethodPost, path: "/channels/" + channel + "/messages", asBot: true}, payload, files, &sent)
 	} else {
 		err = a.call(ctx, op, http.MethodPost, "/channels/"+channel+"/messages", payload, &sent)
 	}
@@ -97,7 +97,7 @@ func (a *Adapter) answerCommand(ctx context.Context, c *commandReply, threadID s
 	var sent Message
 	var err error
 	if len(files) > 0 {
-		err = a.callWithFiles(ctx, op, method, path, false, &body, files, &sent)
+		err = a.callWithFiles(ctx, apiRequest{op: op, method: method, path: path}, &body, files, &sent)
 	} else {
 		err = a.callInteraction(ctx, op, method, path, &body, &sent)
 	}

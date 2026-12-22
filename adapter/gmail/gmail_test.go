@@ -42,11 +42,12 @@ func TestThreadIDs(t *testing.T) {
 	if got, err := a.DecodeThreadID(dm); err != nil || got.Recipient != "Person@example.com" || !a.IsDM(dm) || a.IsDM(id) {
 		t.Errorf("route %q decodes to %+v, %v", dm, got, err)
 	}
+	route := func(to string) string { return a.channel() + ":dm:" + base64.RawURLEncoding.EncodeToString([]byte(to)) }
 	other := "gmail:" + base64.RawURLEncoding.EncodeToString([]byte("other@example.com")) + ":t1"
 	if _, err := a.DecodeThreadID(other); !errors.Is(err, ErrOtherMailbox) {
 		t.Errorf("other mailbox: %v", err)
 	}
-	for _, bad := range []string{"slack:C1", id + "/x", a.channel() + ":dm:!!"} {
+	for _, bad := range []string{"slack:C1", id + "/x", a.channel() + ":dm:!!", route("ann"), route("ann@example.com") + "="} {
 		if _, err := a.DecodeThreadID(bad); !errors.Is(err, chat.ErrInvalidThreadID) {
 			t.Errorf("DecodeThreadID(%q) = %v", bad, err)
 		}
@@ -65,6 +66,9 @@ func TestConfigIsChecked(t *testing.T) {
 		"credentials":     func(c *Config) { c.Token = nil },
 		"audience":        func(c *Config) { c.PubSubAudience = "" },
 		"service account": func(c *Config) { c.PubSubServiceAccountEmail = "" },
+		"client ID":       func(c *Config) { c.Token, c.OAuth = nil, OAuthConfig{ClientSecret: "s", RefreshToken: "r"} },
+		"client secret":   func(c *Config) { c.Token, c.OAuth = nil, OAuthConfig{ClientID: "c", RefreshToken: "r"} },
+		"refresh token":   func(c *Config) { c.Token, c.OAuth = nil, OAuthConfig{ClientID: "c", ClientSecret: "s"} },
 	} {
 		cfg := ok
 		change(&cfg)
@@ -77,6 +81,11 @@ func TestConfigIsChecked(t *testing.T) {
 	custom.VerifyRequest = func(*http.Request, []byte) error { return nil }
 	if err := New(custom).Initialize(t.Context(), nil); err != nil {
 		t.Errorf("custom verifier: %v", err)
+	}
+	owner := ok
+	owner.Token, owner.OAuth = nil, OAuthConfig{ClientID: "c", ClientSecret: "s", RefreshToken: "r"}
+	if err := New(owner).Initialize(t.Context(), nil); err != nil {
+		t.Errorf("the owner's refresh token: %v", err)
 	}
 }
 
@@ -498,6 +507,66 @@ func TestWebhook(t *testing.T) {
 	}
 }
 
+func TestWebhookChecksTheTokensClaims(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.seedCursor(t, "100")
+	push := pushBody("projects/acme/subscriptions/gmail", "agent@example.com", 101)
+	tests := []struct {
+		name   string
+		claims map[string]any
+		want   int
+	}{
+		{"Google's other issuer", map[string]any{"iss": "accounts.google.com"}, http.StatusNoContent},
+		{"email in another case", map[string]any{"email": "Gmail-Push@acme.iam.gserviceaccount.com"}, http.StatusNoContent},
+		{"other issuer", map[string]any{"iss": "https://accounts.example.com"}, http.StatusUnauthorized},
+		{"no subject", map[string]any{"sub": ""}, http.StatusUnauthorized},
+		{"no issue time", map[string]any{"iat": 0}, http.StatusUnauthorized},
+		{"no expiry", map[string]any{"exp": 0}, http.StatusUnauthorized},
+		{"not valid yet", map[string]any{"nbf": time.Now().Add(time.Hour).Unix()}, http.StatusUnauthorized},
+	}
+	for _, tt := range tests {
+		r := httptest.NewRequest(http.MethodPost, "/webhooks/gmail", strings.NewReader(push))
+		r.Header.Set("Authorization", "Bearer "+b.idToken(t, tt.claims))
+		w := httptest.NewRecorder()
+		b.adapter.ServeHTTP(w, r)
+		if w.Code != tt.want {
+			t.Errorf("%s: status %d, want %d", tt.name, w.Code, tt.want)
+		}
+	}
+	for _, header := range []string{"Bearer", "Bearer ", "Basic " + b.idToken(t, nil)} {
+		r := httptest.NewRequest(http.MethodPost, "/webhooks/gmail", strings.NewReader(push))
+		r.Header.Set("Authorization", header)
+		w := httptest.NewRecorder()
+		b.adapter.ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("Authorization %.10q: status %d", header, w.Code)
+		}
+	}
+}
+
+func TestWebhookLimits(t *testing.T) {
+	b := newTestBot(t, func(c *Config) { c.VerifyRequest = func(*http.Request, []byte) error { return nil } })
+	b.seedCursor(t, "100")
+	push := pushBody("projects/acme/subscriptions/gmail", "agent@example.com", 101)
+	for size, want := range map[int]int{maxNotificationSize: http.StatusNoContent, maxNotificationSize + 1: http.StatusBadRequest} {
+		w := httptest.NewRecorder()
+		b.adapter.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(push+strings.Repeat(" ", size-len(push)))))
+		if w.Code != want {
+			t.Errorf("a push of %d bytes: status %d, want %d", size, w.Code, want)
+		}
+	}
+	w := httptest.NewRecorder()
+	b.adapter.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/", nil))
+	if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != http.MethodPost {
+		t.Errorf("PUT: status %d, Allow %q", w.Code, w.Header().Get("Allow"))
+	}
+	w = httptest.NewRecorder()
+	New(testConfig("")).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(push)))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("before Initialize: status %d", w.Code)
+	}
+}
+
 func TestCustomVerifier(t *testing.T) {
 	var seen []byte
 	b := newTestBot(t, func(c *Config) {
@@ -535,6 +604,50 @@ func TestParseNotification(t *testing.T) {
 	for _, bad := range []string{`{}`, `{"subscription":"x","message":{"messageId":"1","data":"e30="}}`, `{"subscription":"projects/a/subscriptions/b","message":{"messageId":"1","data":"e30="}}`} {
 		if _, err := ParseNotification([]byte(bad)); err == nil {
 			t.Errorf("ParseNotification(%s) accepted it", bad)
+		}
+	}
+}
+
+func TestParseNotificationLimits(t *testing.T) {
+	envelope := func(messageID, payload string) []byte {
+		return fmt.Appendf(nil, `{"subscription":"projects/a/subscriptions/b","message":{"messageId":%q,"data":%q}}`,
+			messageID, base64.RawURLEncoding.EncodeToString([]byte(payload)))
+	}
+	payload := func(historyID string) string {
+		return `{"emailAddress":"agent@example.com","historyId":` + historyID + `}`
+	}
+	// padded is a payload that takes size characters of base64.
+	padded := func(size int) string {
+		p := payload("1")
+		return p + strings.Repeat(" ", base64.RawURLEncoding.DecodedLen(size)-len(p))
+	}
+	tests := []struct {
+		name string
+		body []byte
+		ok   bool
+	}{
+		{"longest message ID", envelope(strings.Repeat("9", 256), payload("1")), true},
+		{"long message ID", envelope(strings.Repeat("9", 257), payload("1")), false},
+		{"no message ID", envelope("", payload("1")), false},
+		{"most data", envelope("9", padded(16384)), true},
+		{"too much data", envelope("9", padded(16386)), false},
+		{"largest history ID", envelope("9", payload("9223372036854775807")), true},
+		{"history ID out of range", envelope("9", payload("9223372036854775808")), false},
+		{"negative history ID", envelope("9", payload("-1")), false},
+		{"signed history ID", envelope("9", payload(`"+1"`)), false},
+		{"no history ID", envelope("9", `{"emailAddress":"agent@example.com"}`), false},
+		{"no mailbox", envelope("9", `{"historyId":1}`), false},
+		{"no JSON", envelope("9", "hello"), false},
+	}
+	for _, tt := range tests {
+		if n, err := ParseNotification(tt.body); (err == nil) != tt.ok {
+			t.Errorf("%s: %+v, %v", tt.name, n, err)
+		}
+	}
+	for _, id := range []string{"1", "1?"} {
+		body := fmt.Sprintf(`{"subscription":"projects/a/subscriptions/b","message":{"messageId":"9","data":%q}}`, id)
+		if _, err := ParseNotification([]byte(body)); err == nil {
+			t.Errorf("the data %q was accepted", id)
 		}
 	}
 }
@@ -612,6 +725,23 @@ func TestStreamSendsOnce(t *testing.T) {
 	}
 	if sent := b.api.sent(); len(sent) != 1 || strings.TrimSpace(sent[0].Email.Text) != "Part one, part two." {
 		t.Errorf("sent %+v", sent)
+	}
+}
+
+func TestStreamLimit(t *testing.T) {
+	b := newTestBot(t, nil)
+	dm, err := b.adapter.OpenDM(t.Context(), "ann@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for size, ok := range map[int]bool{maxStreamText: true, maxStreamText + 1: false} {
+		text := func(yield func(chat.StreamChunk, error) bool) { yield(chat.TextChunk(strings.Repeat("a", size)), nil) }
+		if _, err := b.adapter.Stream(t.Context(), dm, text, chat.StreamOptions{}); ok != (err == nil) || !ok && !errors.Is(err, ErrTooLarge) {
+			t.Errorf("a stream of %d bytes: %v", size, err)
+		}
+	}
+	if n := len(b.api.sent()); n != 1 {
+		t.Errorf("sent %d emails, want 1", n)
 	}
 }
 
@@ -727,6 +857,79 @@ func TestHistoryPages(t *testing.T) {
 	}
 }
 
+func TestHistoryLimits(t *testing.T) {
+	b := newTestBot(t, nil)
+	for i := 1; i <= 101; i++ {
+		id := fmt.Sprintf("m%d", i)
+		b.api.addEmail(id, "t1", []string{"INBOX"}, "Message-ID: <"+id+"@example.com>", "From: ann@example.com", "", id)
+	}
+	th := b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"})
+	tests := []struct {
+		opts        chat.FetchOptions
+		n           int // the page's size
+		first, last string
+		next        string // the cursor's message, or "" when nothing is left
+	}{
+		{chat.FetchOptions{}, 50, "m52", "m101", "m52"},
+		{chat.FetchOptions{Limit: 1}, 1, "m101", "m101", "m101"},
+		{chat.FetchOptions{Limit: 100}, 100, "m2", "m101", "m2"},
+		{chat.FetchOptions{Limit: 100, Cursor: "m101"}, 100, "m1", "m100", ""},
+		{chat.FetchOptions{Limit: 10, Cursor: "m3"}, 2, "m1", "m2", ""},
+		{chat.FetchOptions{Limit: 10, Direction: chat.Forward, Cursor: "m90"}, 10, "m91", "m100", "m100"},
+		{chat.FetchOptions{Limit: 11, Direction: chat.Forward, Cursor: "m90"}, 11, "m91", "m101", ""},
+	}
+	for _, tt := range tests {
+		opts := tt.opts
+		if opts.Cursor != "" {
+			opts.Cursor = b.adapter.encodeMessageID(opts.Cursor)
+		}
+		page, err := b.adapter.FetchMessages(t.Context(), th, opts)
+		if err != nil || len(page.Messages) != tt.n {
+			t.Errorf("%+v: %+v, %v", tt.opts, page, err)
+			continue
+		}
+		next := ""
+		if tt.next != "" {
+			next = b.adapter.encodeMessageID(tt.next)
+		}
+		if first, last := page.Messages[0].Text, page.Messages[tt.n-1].Text; first != tt.first || last != tt.last || page.NextCursor != next {
+			t.Errorf("%+v: %s to %s, cursor %q, want %s to %s, then %q", tt.opts, first, last, page.NextCursor, tt.first, tt.last, tt.next)
+		}
+	}
+	for _, limit := range []int{-1, 101} {
+		if _, err := b.adapter.FetchMessages(t.Context(), th, chat.FetchOptions{Limit: limit}); err == nil {
+			t.Errorf("the limit %d was accepted", limit)
+		}
+	}
+	dm, _ := b.adapter.OpenDM(t.Context(), "ann@example.com")
+	if _, err := b.adapter.FetchMessages(t.Context(), th, chat.FetchOptions{Cursor: dm}); err == nil {
+		t.Error("a recipient was accepted as a cursor")
+	}
+}
+
+func TestMessageDates(t *testing.T) {
+	a := New(testConfig(""))
+	for in, want := range map[string]time.Time{"1788481753000": time.UnixMilli(1788481753000), "": {}, "soon": {}} {
+		m := a.parseMessage(&Email{Message: &Message{InternalDate: in}})
+		if !m.Metadata.DateSent.Equal(want) {
+			t.Errorf("%q: sent %v, want %v", in, m.Metadata.DateSent, want)
+		}
+	}
+}
+
+func TestRefreshTokenUsesTheAdaptersClient(t *testing.T) {
+	var asked []string
+	cfg := testConfig("https://gmail.test")
+	cfg.Token, cfg.OAuth = nil, OAuthConfig{ClientID: "c", ClientSecret: "s", RefreshToken: "r"}
+	cfg.HTTPClient = answer(func(r *http.Request) (int, string) {
+		asked = append(asked, r.URL.Host)
+		return http.StatusOK, `{"access_token":"at","expires_in":3600,"historyId":"7"}`
+	})
+	if _, err := New(cfg).Client().Profile(t.Context()); err != nil || !slices.Equal(asked, []string{"oauth2.googleapis.com", "gmail.test"}) {
+		t.Errorf("asked %v, %v", asked, err)
+	}
+}
+
 func TestFetchThread(t *testing.T) {
 	b := newTestBot(t, nil)
 	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "", "hi")
@@ -801,6 +1004,12 @@ func TestAttachmentsAreRestoredFromGmail(t *testing.T) {
 	old.Name, old.FetchMetadata["index"] = "notes.txt", "0"
 	if _, err := b.adapter.RehydrateAttachment(old).Fetch(t.Context()); err == nil {
 		t.Error("another file was returned as notes.txt")
+	}
+	for _, index := range []string{"", "-1", "first"} {
+		old.Name, old.FetchMetadata["index"] = "r.pdf", index
+		if _, err := b.adapter.RehydrateAttachment(old).Fetch(t.Context()); err == nil {
+			t.Errorf("the index %q was accepted", index)
+		}
 	}
 	att.FetchMetadata = map[string]string{"mailbox": "other@example.com", "messageId": "m1", "index": "0"}
 	if _, err := b.adapter.RehydrateAttachment(att).Fetch(t.Context()); !errors.Is(err, ErrOtherMailbox) {

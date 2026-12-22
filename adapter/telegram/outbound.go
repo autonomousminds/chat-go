@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"strconv"
 	"strings"
@@ -107,64 +108,34 @@ func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMess
 	if err != nil {
 		return nil, err
 	}
-	var reply *replyParameters
+	if len(m.Files) > 0 && len(m.Attachments) > 0 {
+		return nil, fmt.Errorf("%w: a message cannot have both files and attachments", ErrMediaGroup)
+	}
+	o, err := a.prepare(thread, m)
+	if err != nil {
+		return nil, err
+	}
 	if replyTo != "" {
 		id, err := decodeMessageID(replyTo, thread.ChatID)
 		if err != nil {
 			return nil, err
 		}
-		reply = &replyParameters{MessageID: id, AllowSendingWithoutReply: true}
+		o.reply = &replyParameters{MessageID: id, AllowSendingWithoutReply: true}
 	}
-	keyboard, err := a.keyboard(m)
-	if err != nil {
-		return nil, err
-	}
-	if len(m.Files) > 0 && len(m.Attachments) > 0 {
-		return nil, fmt.Errorf("%w: a message cannot have both files and attachments", ErrMediaGroup)
-	}
-	mode := modeOf(m)
-	full := a.bodies(m)
-	plainLimit := MessageLimit
-	if len(m.Files) > 0 || len(m.Attachments) > 0 {
-		plainLimit = CaptionLimit
-	}
-	b := bodies{truncate(full.text, MessageLimit, mode), truncatePlain(full.plain, plainLimit)}
-	rich := a.richContent(m)
-
-	var msgs []*Message
-	switch {
-	case len(m.Files) == 1:
-		msg, err := a.sendDocument(ctx, thread, m.Files[0], b, mode, keyboard, reply)
-		if err != nil {
-			return nil, err
-		}
-		msgs = []*Message{msg}
-	case len(m.Files) > 1:
-		msgs, err = a.sendDocumentGroup(ctx, thread, m.Files, b, mode, keyboard, reply)
-	case len(m.Attachments) == 1:
-		msg, err := a.sendAttachment(ctx, thread, m.Attachments[0], b, mode, keyboard, reply)
-		if err != nil {
-			return nil, err
-		}
-		msgs = []*Message{msg}
-	case len(m.Attachments) > 1:
-		msgs, err = a.sendAttachmentGroup(ctx, thread, m.Attachments, b, mode, keyboard, reply)
-	default:
-		msgs, err = a.sendTextMessage(ctx, thread, threadID, m, full, b, mode, keyboard, reply, rich, s)
-	}
+	msgs, err := a.sendContent(ctx, o, m, s)
 	if len(msgs) == 0 {
 		if err != nil {
 			return nil, err
 		}
 		return nil, &chat.PlatformError{Adapter: "telegram", Op: "send", Err: errors.New("no message in the response")}
 	}
+	var content *sentContent
+	// The whole message's content describes only a single sent message.
+	if o.rich != nil && len(msgs) == 1 {
+		content = &sentContent{text: o.rich.text, formatted: o.rich.formatted}
+	}
 	var last *chat.Message
 	for _, raw := range msgs {
-		var content *sentContent
-		// The whole message's content describes only a single sent message.
-		if rich != nil && len(msgs) == 1 {
-			content = &sentContent{text: rich.text, formatted: rich.formatted}
-		}
 		last = a.parseMessage(raw, threadOf(raw, &thread).String(), content)
 		a.cache.put(last)
 		if s != nil {
@@ -174,90 +145,131 @@ func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMess
 	return &chat.SentMessage{ID: last.ID, ThreadID: last.ThreadID, Raw: last.Raw}, err
 }
 
-// sendTextMessage sends a message without files: as a rich message when it
-// has one, falling back to a regular message. It returns the messages sent
-// before an error with it.
-func (a *Adapter) sendTextMessage(ctx context.Context, thread ThreadID, threadID string, m chat.PostableMessage, full, b bodies, mode parseMode, keyboard *InlineKeyboard, reply *replyParameters, rich *richContent, s *splitState) ([]*Message, error) {
-	if strings.TrimSpace(b.text) == "" {
-		return nil, ErrEmptyMessage
-	}
-	send := func(op func() (*Message, error)) (*Message, error) {
-		if s != nil {
-			return a.sendPart(ctx, threadID, s, op)
-		}
-		return op()
-	}
-	regular := func() ([]*Message, error) {
-		// In split mode, text sized for a rich message, or sent after rich
-		// messages became unavailable, can be over the regular limit; it is
-		// split again rather than truncated.
-		var parts []chat.PostableMessage
-		if s != nil && !fitsRegular(full) {
-			parts = a.splitLong(m, false)
-		}
-		if parts == nil {
-			msg, err := send(func() (*Message, error) { return a.sendText(ctx, thread, b, mode, keyboard, reply) })
-			if err != nil {
-				return nil, err
-			}
-			return []*Message{msg}, nil
-		}
-		var out []*Message
-		for i, part := range parts {
-			pm := modeOf(part)
-			pb := a.bodies(part)
-			pb = bodies{truncate(pb.text, MessageLimit, pm), truncatePlain(pb.plain, MessageLimit)}
-			r := reply
-			if i > 0 {
-				r = nil
-			}
-			msg, err := send(func() (*Message, error) { return a.sendText(ctx, thread, pb, pm, nil, r) })
-			if err != nil {
-				return out, err
-			}
-			out = append(out, msg)
-		}
-		return out, nil
-	}
-	if rich == nil {
-		return regular()
-	}
-	return a.withRichFallback("sendRichMessage", func() ([]*Message, error) {
-		msg, err := send(func() (*Message, error) {
-			p := thread.target()
-			p["rich_message"] = map[string]any{"markdown": rich.markdown}
-			if keyboard != nil {
-				p["reply_markup"] = keyboard
-			}
-			if reply != nil {
-				p["reply_parameters"] = reply
-			}
-			var out Message
-			return &out, a.call(ctx, "sendRichMessage", p, &out)
-		})
-		if err != nil {
-			return nil, err
-		}
-		return []*Message{msg}, nil
-	}, regular)
+// outgoing is a message as the Bot API takes it.
+type outgoing struct {
+	thread ThreadID
+	text   bodies // cut to what one message holds
+	cut    bool   // whether the whole text is over MessageLimit
+	mode   parseMode
+	rich   *richContent // nil when the message has no rich form
+	// keyboard and reply are nil when the message has none.
+	keyboard *InlineKeyboard
+	reply    *replyParameters
 }
 
-// sendText sends a regular text message, again as plain text when Telegram
+// prepare renders m, to be sent to thread or to replace a message there.
+func (a *Adapter) prepare(thread ThreadID, m chat.PostableMessage) (outgoing, error) {
+	keyboard, err := a.keyboard(m)
+	if err != nil {
+		return outgoing{}, err
+	}
+	plainLimit := MessageLimit
+	if len(m.Files) > 0 || len(m.Attachments) > 0 {
+		plainLimit = CaptionLimit
+	}
+	full, mode := a.bodies(m), modeOf(m)
+	return outgoing{
+		thread:   thread,
+		text:     bodies{truncate(full.text, MessageLimit, mode), truncatePlain(full.plain, plainLimit)},
+		cut:      !fitsRegular(full),
+		mode:     mode,
+		rich:     a.richContent(m),
+		keyboard: keyboard,
+	}, nil
+}
+
+// addOptions sets the fields of a request for o's keyboard and reply.
+func (o *outgoing) addOptions(fields map[string]any) {
+	if o.keyboard != nil {
+		fields["reply_markup"] = o.keyboard
+	}
+	if o.reply != nil {
+		fields["reply_parameters"] = o.reply
+	}
+}
+
+// sendContent sends o with the files of m, or as text when it has none. It
+// returns the messages sent before an error with it.
+func (a *Adapter) sendContent(ctx context.Context, o outgoing, m chat.PostableMessage, s *splitState) ([]*Message, error) {
+	switch {
+	case len(m.Files) == 1:
+		return one(a.sendDocument(ctx, o, m.Files[0]))
+	case len(m.Files) > 1:
+		return a.sendDocumentGroup(ctx, o, m.Files)
+	case len(m.Attachments) == 1:
+		return one(a.sendAttachment(ctx, o, m.Attachments[0]))
+	case len(m.Attachments) > 1:
+		return a.sendAttachmentGroup(ctx, o, m.Attachments)
+	case strings.TrimSpace(o.text.text) == "":
+		return nil, ErrEmptyMessage
+	}
+	regular := func() ([]*Message, error) { return a.sendRegular(ctx, o, m, s) }
+	if o.rich == nil {
+		return regular()
+	}
+	return a.withRichFallback("sendRichMessage", func() ([]*Message, error) { return one(a.sendRich(ctx, o, s)) }, regular)
+}
+
+// one is the list of the message sent, for a call that sends only one.
+func one(m *Message, err error) ([]*Message, error) {
+	if err != nil {
+		return nil, err
+	}
+	return []*Message{m}, nil
+}
+
+// sendRich sends o as a rich message.
+func (a *Adapter) sendRich(ctx context.Context, o outgoing, s *splitState) (*Message, error) {
+	return a.sendPart(ctx, o.thread, s, func() (*Message, error) {
+		p := o.thread.target()
+		p["rich_message"] = map[string]any{"markdown": o.rich.markdown}
+		o.addOptions(p)
+		var out Message
+		return &out, a.call(ctx, "sendRichMessage", p, &out)
+	})
+}
+
+// sendRegular sends o, the rendered m, as a regular message. In split mode,
+// text sized for a rich message, or sent after rich messages became
+// unavailable, can be over the regular limit; it is split again rather than
+// cut. The messages sent before an error are returned with it.
+func (a *Adapter) sendRegular(ctx context.Context, o outgoing, m chat.PostableMessage, s *splitState) ([]*Message, error) {
+	var parts []chat.PostableMessage
+	if s != nil && o.cut {
+		parts = a.splitLong(m, false)
+	}
+	if parts == nil {
+		return one(a.sendPart(ctx, o.thread, s, func() (*Message, error) { return a.sendText(ctx, o) }))
+	}
+	var out []*Message
+	for i, part := range parts {
+		p, err := a.prepare(o.thread, part)
+		if err != nil {
+			return out, err
+		}
+		if i == 0 {
+			p.reply = o.reply
+		}
+		msg, err := a.sendPart(ctx, o.thread, s, func() (*Message, error) { return a.sendText(ctx, p) })
+		if err != nil {
+			return out, err
+		}
+		out = append(out, msg)
+	}
+	return out, nil
+}
+
+// sendText sends the text of o once, again as plain text when Telegram
 // cannot parse its MarkdownV2.
-func (a *Adapter) sendText(ctx context.Context, thread ThreadID, b bodies, mode parseMode, keyboard *InlineKeyboard, reply *replyParameters) (*Message, error) {
+func (a *Adapter) sendText(ctx context.Context, o outgoing) (*Message, error) {
 	var out Message
-	err := withMarkdownFallback(mode, b, func(mode parseMode, text string) error {
-		p := thread.target()
+	err := withMarkdownFallback(o.mode, o.text, func(mode parseMode, text string) error {
+		p := o.thread.target()
 		p["text"] = text
 		if pm := mode.botAPI(); pm != "" {
 			p["parse_mode"] = pm
 		}
-		if keyboard != nil {
-			p["reply_markup"] = keyboard
-		}
-		if reply != nil {
-			p["reply_parameters"] = reply
-		}
+		o.addOptions(p)
 		return a.call(ctx, "sendMessage", p, &out)
 	})
 	if err != nil {
@@ -301,12 +313,16 @@ type splitState struct {
 	sent      []string // the Markdown of each message delivered
 }
 
-// sendPart sends one message of a split post. After the first, it waits
-// out the chat's pacing interval.
-func (a *Adapter) sendPart(ctx context.Context, threadID string, s *splitState, op func() (*Message, error)) (*Message, error) {
+// sendPart sends one message with op. When it is one of a split post, after
+// the first, sendPart waits out the chat's pacing interval. s is nil for a
+// message that is not split.
+func (a *Adapter) sendPart(ctx context.Context, thread ThreadID, s *splitState, op func() (*Message, error)) (*Message, error) {
+	if s == nil {
+		return op()
+	}
 	if s.delivered > 0 {
 		interval := groupInterval
-		if a.IsDM(threadID) {
+		if a.IsDM(thread.String()) {
 			interval = privateInterval
 		}
 		if err := a.sleep(ctx, interval-a.now().Sub(s.lastAt)); err != nil {
@@ -507,89 +523,113 @@ func (a *Adapter) editMessage(ctx context.Context, threadID, msgID string, m cha
 	if err != nil {
 		return nil, false, err
 	}
-	keyboard, err := a.keyboard(m)
+	o, err := a.prepare(thread, m)
 	if err != nil {
 		return nil, false, err
 	}
-	if keyboard == nil {
-		keyboard = &InlineKeyboard{Rows: [][]InlineButton{}}
+	if o.keyboard == nil {
+		o.keyboard = &InlineKeyboard{Rows: [][]InlineButton{}}
 	}
-	mode := modeOf(m)
-	full := a.bodies(m)
-	b := bodies{truncate(full.text, MessageLimit, mode), truncatePlain(full.plain, MessageLimit)}
-	if strings.TrimSpace(b.text) == "" {
+	if strings.TrimSpace(o.text.text) == "" {
 		return nil, false, ErrEmptyMessage
 	}
-	rich := a.richContent(m)
+	e := &edit{a: a, outgoing: o, id: id}
+	if err := e.send(ctx); err != nil {
+		return nil, false, err
+	}
+	sent, err := e.sent()
+	return sent, e.cut && !e.asRich, err
+}
 
-	var result json.RawMessage
-	unchanged := false
-	edit := func(method string, fields map[string]any) error {
-		p := thread.target()
-		p["message_id"] = id
-		p["reply_markup"] = keyboard
-		for k, v := range fields {
-			p[k] = v
-		}
-		err := a.call(ctx, method, p, &result)
-		if notModified(err) {
-			unchanged = true // as good as edited
-			return nil
-		}
+// edit is the edit of one message.
+type edit struct {
+	a *Adapter
+	outgoing
+	id int64
+
+	asRich    bool            // whether Telegram took the rich message
+	unchanged bool            // whether the message had this content already
+	result    json.RawMessage // the edited message, or true
+}
+
+// send replaces the message's text, or its caption when it has no text.
+func (e *edit) send(ctx context.Context) error {
+	err := e.sendText(ctx)
+	if !noText(err) {
 		return err
 	}
+	e.asRich, e.rich = false, nil
+	e.text.plain = truncatePlain(e.text.plain, CaptionLimit)
+	return withMarkdownFallback(e.mode, e.text, func(mode parseMode, text string) error {
+		fields := map[string]any{}
+		addCaption(fields, text, mode)
+		return e.call(ctx, "editMessageCaption", fields)
+	})
+}
+
+// sendText replaces the text with the rich message, when there is one, or
+// else with the regular text.
+func (e *edit) sendText(ctx context.Context) error {
 	regular := func() ([]*Message, error) {
-		cut = !fitsRegular(full)
-		return nil, withMarkdownFallback(mode, b, func(mode parseMode, text string) error {
+		e.asRich = false
+		return nil, withMarkdownFallback(e.mode, e.text, func(mode parseMode, text string) error {
 			fields := map[string]any{"text": text}
 			if pm := mode.botAPI(); pm != "" {
 				fields["parse_mode"] = pm
 			}
-			return edit("editMessageText", fields)
+			return e.call(ctx, "editMessageText", fields)
 		})
 	}
-	if rich != nil {
-		_, err = a.withRichFallback("editMessageText", func() ([]*Message, error) {
-			return nil, edit("editMessageText", map[string]any{"rich_message": map[string]any{"markdown": rich.markdown}})
-		}, regular)
-	} else {
-		_, err = regular()
+	if e.rich == nil {
+		_, err := regular()
+		return err
 	}
-	if noText(err) {
-		rich = nil
-		b.plain = truncatePlain(full.plain, CaptionLimit)
-		err = withMarkdownFallback(mode, b, func(mode parseMode, text string) error {
-			fields := map[string]any{}
-			addCaption(fields, text, mode)
-			return edit("editMessageCaption", fields)
-		})
-	}
-	if err != nil {
-		return nil, false, err
-	}
+	e.asRich = true
+	_, err := e.a.withRichFallback("editMessageText", func() ([]*Message, error) {
+		return nil, e.call(ctx, "editMessageText", map[string]any{"rich_message": map[string]any{"markdown": e.rich.markdown}})
+	}, regular)
+	return err
+}
 
-	var content *sentContent
-	if rich != nil {
-		content = &sentContent{text: rich.text, formatted: rich.formatted}
+// call makes one edit request.
+func (e *edit) call(ctx context.Context, method string, fields map[string]any) error {
+	p := e.thread.target()
+	p["message_id"] = e.id
+	e.addOptions(p)
+	maps.Copy(p, fields)
+	err := e.a.call(ctx, method, p, &e.result)
+	if notModified(err) {
+		e.unchanged = true // as good as edited
+		return nil
 	}
-	if unchanged || string(result) == "true" { // Telegram did not return the message
+	return err
+}
+
+// sent returns the message as edited and updates the cached copy.
+func (e *edit) sent() (*chat.SentMessage, error) {
+	var content *sentContent
+	if e.rich != nil {
+		content = &sentContent{text: e.rich.text, formatted: e.rich.formatted}
+	}
+	if e.unchanged {
+		return e.a.editCached(e.thread, e.id, nil), nil
+	}
+	if string(e.result) == "true" { // Telegram did not return the message
+		plain := e.text.plain
 		switch {
-		case unchanged:
-			content = nil
-		case content == nil && mode == modePlain:
-			content = &sentContent{text: b.plain, formatted: markdown.Doc(markdown.P(markdown.T(b.plain)))}
-		case content == nil:
-			content = &sentContent{text: b.plain, formatted: parseIncoming(b.plain)}
+		case content != nil:
+		case e.mode == modePlain:
+			content = &sentContent{text: plain, formatted: markdown.Doc(markdown.P(markdown.T(plain)))}
+		default:
+			content = &sentContent{text: plain, formatted: parseIncoming(plain)}
 		}
-		return a.editCached(thread, id, content), cut, nil
+		return e.a.editCached(e.thread, e.id, content), nil
 	}
 	var raw Message
-	if err := json.Unmarshal(result, &raw); err != nil {
-		return nil, false, &chat.PlatformError{Adapter: "telegram", Op: "editMessageText", Err: err}
+	if err := json.Unmarshal(e.result, &raw); err != nil {
+		return nil, &chat.PlatformError{Adapter: "telegram", Op: "editMessageText", Err: err}
 	}
-	parsed := a.parseMessage(&raw, threadOf(&raw, &thread).String(), content)
-	a.cache.put(parsed)
-	return &chat.SentMessage{ID: parsed.ID, ThreadID: parsed.ThreadID, Raw: &raw}, cut, nil
+	return e.a.sent(&raw, e.thread, content), nil
 }
 
 // editCached gives the cached copy of an edited message its new content, or
@@ -706,20 +746,15 @@ var uploadMethods = map[chat.AttachmentType][2]string{
 }
 
 // sendDocument uploads a file as a document, with the text as its caption.
-func (a *Adapter) sendDocument(ctx context.Context, thread ThreadID, f chat.FileUpload, b bodies, mode parseMode, keyboard *InlineKeyboard, reply *replyParameters) (*Message, error) {
+func (a *Adapter) sendDocument(ctx context.Context, o outgoing, f chat.FileUpload) (*Message, error) {
 	if len(f.Data) > maxUpload {
 		return nil, fmt.Errorf("telegram: file %q is over the 50 MiB upload limit", f.Filename)
 	}
 	var out Message
-	err := withMarkdownFallback(mode, b, func(mode parseMode, text string) error {
-		fields := formTarget(thread)
+	err := withMarkdownFallback(o.mode, o.text, func(mode parseMode, text string) error {
+		fields := formTarget(o.thread)
 		addCaption(fields, text, mode)
-		if keyboard != nil {
-			fields["reply_markup"] = keyboard
-		}
-		if reply != nil {
-			fields["reply_parameters"] = reply
-		}
+		o.addOptions(fields)
 		return a.callForm(ctx, "sendDocument", fields, []formFile{{"document", cmp.Or(f.Filename, "file"), f.MIMEType, f.Data}}, &out)
 	})
 	if err != nil {
@@ -730,7 +765,7 @@ func (a *Adapter) sendDocument(ctx context.Context, thread ThreadID, f chat.File
 
 // sendAttachment sends an attachment by its type: uploaded when it can be
 // downloaded, else by URL, which Telegram fetches itself.
-func (a *Adapter) sendAttachment(ctx context.Context, thread ThreadID, att chat.Attachment, b bodies, mode parseMode, keyboard *InlineKeyboard, reply *replyParameters) (*Message, error) {
+func (a *Adapter) sendAttachment(ctx context.Context, o outgoing, att chat.Attachment) (*Message, error) {
 	upload, ok := uploadMethods[att.Type]
 	if !ok {
 		upload = uploadMethods[chat.AttachmentFile]
@@ -741,8 +776,8 @@ func (a *Adapter) sendAttachment(ctx context.Context, thread ThreadID, att chat.
 		return nil, err
 	}
 	var out Message
-	err = withMarkdownFallback(mode, b, func(mode parseMode, text string) error {
-		fields := formTarget(thread)
+	err = withMarkdownFallback(o.mode, o.text, func(mode parseMode, text string) error {
+		fields := formTarget(o.thread)
 		addCaption(fields, text, mode)
 		if att.Type == chat.AttachmentVideo {
 			if att.Width > 0 {
@@ -752,12 +787,7 @@ func (a *Adapter) sendAttachment(ctx context.Context, thread ThreadID, att chat.
 				fields["height"] = att.Height
 			}
 		}
-		if keyboard != nil {
-			fields["reply_markup"] = keyboard
-		}
-		if reply != nil {
-			fields["reply_parameters"] = reply
-		}
+		o.addOptions(fields)
 		if data == nil {
 			fields[field] = att.URL
 			return a.call(ctx, method, fields, &out)
@@ -779,7 +809,7 @@ type groupItem struct {
 }
 
 // sendDocumentGroup sends 2 to 10 files as an album of documents.
-func (a *Adapter) sendDocumentGroup(ctx context.Context, thread ThreadID, files []chat.FileUpload, b bodies, mode parseMode, keyboard *InlineKeyboard, reply *replyParameters) ([]*Message, error) {
+func (a *Adapter) sendDocumentGroup(ctx context.Context, o outgoing, files []chat.FileUpload) ([]*Message, error) {
 	items := make([]groupItem, len(files))
 	for i, f := range files {
 		if len(f.Data) > maxUpload {
@@ -788,12 +818,12 @@ func (a *Adapter) sendDocumentGroup(ctx context.Context, thread ThreadID, files 
 		name := "media" + strconv.Itoa(i)
 		items[i] = groupItem{kind: "document", media: "attach://" + name, file: &formFile{name, cmp.Or(f.Filename, "file-"+strconv.Itoa(i)), f.MIMEType, f.Data}}
 	}
-	return a.sendGroup(ctx, thread, items, b, mode, keyboard, reply)
+	return a.sendGroup(ctx, o, items)
 }
 
 // sendAttachmentGroup sends 2 to 10 attachments as an album. Photos and
 // videos mix; documents and audio only go with their own kind.
-func (a *Adapter) sendAttachmentGroup(ctx context.Context, thread ThreadID, atts []chat.Attachment, b bodies, mode parseMode, keyboard *InlineKeyboard, reply *replyParameters) ([]*Message, error) {
+func (a *Adapter) sendAttachmentGroup(ctx context.Context, o outgoing, atts []chat.Attachment) ([]*Message, error) {
 	category := func(t chat.AttachmentType) string {
 		switch t {
 		case chat.AttachmentFile, chat.AttachmentAudio:
@@ -827,20 +857,20 @@ func (a *Adapter) sendAttachmentGroup(ctx context.Context, thread ThreadID, atts
 		}
 		items[i] = item
 	}
-	return a.sendGroup(ctx, thread, items, b, mode, keyboard, reply)
+	return a.sendGroup(ctx, o, items)
 }
 
 // sendGroup sends an album, with the text as the caption of its first item,
 // which Telegram shows for the whole album.
-func (a *Adapter) sendGroup(ctx context.Context, thread ThreadID, items []groupItem, b bodies, mode parseMode, keyboard *InlineKeyboard, reply *replyParameters) ([]*Message, error) {
+func (a *Adapter) sendGroup(ctx context.Context, o outgoing, items []groupItem) ([]*Message, error) {
 	if len(items) < 2 || len(items) > maxMediaGroup {
 		return nil, fmt.Errorf("%w: albums hold 2 to 10 files, not %d", ErrMediaGroup, len(items))
 	}
-	if keyboard != nil {
+	if o.keyboard != nil {
 		return nil, fmt.Errorf("%w: albums cannot have buttons", ErrMediaGroup)
 	}
 	var out []*Message
-	err := withMarkdownFallback(mode, b, func(mode parseMode, text string) error {
+	err := withMarkdownFallback(o.mode, o.text, func(mode parseMode, text string) error {
 		media := make([]map[string]any, len(items))
 		var files []formFile
 		for i, it := range items {
@@ -861,11 +891,9 @@ func (a *Adapter) sendGroup(ctx context.Context, thread ThreadID, items []groupI
 				files = append(files, *it.file)
 			}
 		}
-		fields := formTarget(thread)
+		fields := formTarget(o.thread)
 		fields["media"] = media
-		if reply != nil {
-			fields["reply_parameters"] = reply
-		}
+		o.addOptions(fields)
 		return a.callForm(ctx, "sendMediaGroup", fields, files, &out)
 	})
 	return out, err

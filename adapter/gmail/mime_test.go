@@ -1,13 +1,18 @@
 package gmail
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReplyAllSkipsTheMailboxAndHiddenRecipients(t *testing.T) {
@@ -456,6 +461,221 @@ func TestParseLimits(t *testing.T) {
 	allocated := after.TotalAlloc - before.TotalAlloc
 	if allocated > 100*maxHeaderSize {
 		t.Errorf("a folded header of 64 KiB allocated %d MiB", allocated>>20)
+	}
+}
+
+func TestParsingAtTheLimits(t *testing.T) {
+	parse := func(src string) error {
+		_, err := ParseMessage(&Message{Raw: base64.RawURLEncoding.EncodeToString([]byte(src))})
+		return err
+	}
+	nested := func(depth int) string {
+		var b strings.Builder
+		for i := range depth {
+			fmt.Fprintf(&b, "Content-Type: multipart/mixed; boundary=b%d\n\n--b%d\n", i, i)
+		}
+		return b.String() + "\nhi"
+	}
+	header := func(size int) string { return "X: " + strings.Repeat("a", size-len("X: ")) }
+	tests := []struct {
+		name       string
+		fits, over string
+	}{
+		{"header", header(maxHeaderSize) + "\n\nhi", header(maxHeaderSize+1) + "\n\nhi"},
+		{"header without a body", header(maxHeaderSize), header(maxHeaderSize + 1)},
+		// The email itself is the first part.
+		{"parts", "Content-Type: multipart/mixed; boundary=b\n\n" + strings.Repeat("--b\n\n", maxParts-1), "Content-Type: multipart/mixed; boundary=b\n\n" + strings.Repeat("--b\n\n", maxParts)},
+		{"nesting", nested(maxNesting), nested(maxNesting + 1)},
+	}
+	for _, tt := range tests {
+		if err := parse(tt.fits); err != nil {
+			t.Errorf("%s at the limit: %v", tt.name, err)
+		}
+		if err := parse(tt.over); !errors.Is(err, ErrFormat) {
+			t.Errorf("%s over the limit: %v", tt.name, err)
+		}
+	}
+	largest := strings.Repeat("A", base64.RawURLEncoding.EncodedLen(MaxMessageSize))
+	if src, err := decodeRaw(largest); err != nil || len(src) != MaxMessageSize {
+		t.Errorf("a message of 25 MiB: %d bytes, %v", len(src), err)
+	}
+}
+
+func TestContinuationIsChecked(t *testing.T) {
+	people := func(n int) []Address { return slices.Repeat([]Address{{Address: "a@example.com"}}, n) }
+	references := func(n int) []string { return slices.Repeat([]string{"<r@example.com>"}, n) }
+	long := func(size int) string { return "<" + strings.Repeat("a", size-2) + ">" }
+	tests := []struct {
+		name   string
+		change func(*Continuation)
+		ok     bool
+	}{
+		{"as it is", func(*Continuation) {}, true},
+		{"most recipients", func(c *Continuation) { c.To, c.Cc = people(maxRecipients), people(maxRecipients) }, true},
+		{"most references", func(c *Continuation) { c.References = references(maxReferences) }, true},
+		{"longest IDs", func(c *Continuation) { c.InReplyTo, c.References = long(maxHeaderLen), []string{long(maxHeaderLen)} }, true},
+		{"longest subject", func(c *Continuation) { c.Subject = strings.Repeat("é", maxHeaderLen) }, true},
+		{"mailbox", func(c *Continuation) { c.Mailbox = "me" }, false},
+		{"no thread", func(c *Continuation) { c.ThreadID = "" }, false},
+		{"no message", func(c *Continuation) { c.MessageID = "" }, false},
+		{"no recipient", func(c *Continuation) { c.To = nil }, false},
+		{"too many recipients", func(c *Continuation) { c.To = people(maxRecipients + 1) }, false},
+		{"too many copies", func(c *Continuation) { c.Cc = people(maxRecipients + 1) }, false},
+		{"invalid recipient", func(c *Continuation) { c.Cc = []Address{{Address: "ann"}} }, false},
+		{"line break in a name", func(c *Continuation) { c.To[0].Name = "Ann\nBcc: b@example.com" }, false},
+		{"too many references", func(c *Continuation) { c.References = references(maxReferences + 1) }, false},
+		{"invalid reference", func(c *Continuation) { c.References = []string{"r@example.com"} }, false},
+		{"long reference", func(c *Continuation) { c.References = []string{long(maxHeaderLen + 1)} }, false},
+		{"no Message-ID", func(c *Continuation) { c.InReplyTo = "" }, false},
+		{"long Message-ID", func(c *Continuation) { c.InReplyTo = long(maxHeaderLen + 1) }, false},
+		{"line break in the subject", func(c *Continuation) { c.Subject = "a\rb" }, false},
+		{"long subject", func(c *Continuation) { c.Subject = strings.Repeat("a", maxHeaderLen+1) }, false},
+	}
+	for _, tt := range tests {
+		c := &Continuation{Mailbox: "agent@example.com", ThreadID: "t", MessageID: "m", InReplyTo: "<m@example.com>", To: people(1)}
+		tt.change(c)
+		if _, err := Compose(Outgoing{From: "agent@example.com", Continuation: c, Text: "x"}); (err == nil) != tt.ok {
+			t.Errorf("%s: %v", tt.name, err)
+		}
+	}
+	for _, out := range []Outgoing{{To: people(maxRecipients + 1)}, {To: people(1), Cc: people(maxRecipients + 1)}} {
+		out.From = "agent@example.com"
+		if _, err := Compose(out); err == nil {
+			t.Errorf("an email to %d and %d people was composed", len(out.To), len(out.Cc))
+		}
+	}
+}
+
+// A long conversation keeps its newest references, up to the email answered.
+func TestReplyKeepsTheNewestReferences(t *testing.T) {
+	for _, n := range []int{maxReferences - 1, maxReferences, 3 * maxReferences} {
+		var ids []string
+		for i := range n {
+			ids = append(ids, fmt.Sprintf("<%d@example.com>", i))
+		}
+		source := mustParse(t, "From: ann@example.com", "Message-ID: <last@example.com>", "References: "+strings.Join(ids, "\r\n "), "", "hi")
+		c, err := ExtractContinuation(source, "agent@example.com", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := slices.Concat(ids[n-(maxReferences-1):], []string{"<last@example.com>"}); !slices.Equal(c.References, want) {
+			t.Errorf("of %d references, the reply has %d: %.80v…", n, len(c.References), c.References)
+		}
+	}
+}
+
+func TestComposedHeaders(t *testing.T) {
+	c := &Continuation{Mailbox: "agent@example.com", ThreadID: "t", MessageID: "m", Subject: "Hi", InReplyTo: "<m@example.com>",
+		References: []string{"<l@example.com>", "<m@example.com>"}, To: []Address{{Address: "ann@example.com"}}}
+	raw, err := Compose(Outgoing{From: "Agent@example.com", Continuation: c, Text: strings.Repeat("a", 57) + strings.Repeat("b", 57)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := decodeRaw(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := regexp.MustCompile(`(?m)^Date: .*\r$`).ReplaceAllString(string(src), "Date: *\r")
+	want := strings.Join([]string{
+		"From: agent@example.com", "To: <ann@example.com>", "Subject: Hi", "In-Reply-To: <m@example.com>",
+		"References: <l@example.com>", " <m@example.com>", "Date: *", "MIME-Version: 1.0",
+		"Content-Transfer-Encoding: base64", "Content-Type: text/plain; charset=UTF-8", "",
+		// 57 bytes fill a line of 76 characters, the most RFC 2045 allows.
+		strings.Repeat("YWFh", 19), strings.Repeat("YmJi", 19), "",
+	}, "\r\n")
+	if got != want {
+		t.Errorf("composed\n%s\nwant\n%s", got, want)
+	}
+	if e := mustCompose(t, Outgoing{From: "agent@example.com", Continuation: c, Text: "x"}); time.Since(e.Date).Abs() > time.Minute {
+		t.Errorf("dated %v", e.Date)
+	}
+}
+
+func TestDecodeBase64WithJunk(t *testing.T) {
+	// Every character of the alphabet, with one between them that is not.
+	var data []byte
+	for i := range 48 {
+		data = append(data, byte(i*4), byte(i*7), byte(255-i))
+	}
+	data = append(data, 0x00, 0x10, 0x83, 0x10, 0x51, 0x87, 0x20, 0x92, 0x8b, 0x30, 0xd3, 0x8f, 0x41, 0x14, 0x93, 0x51, 0x55, 0x97, 0x61, 0x96, 0x9b, 0x71, 0xd7, 0x9f,
+		0x82, 0x18, 0xa3, 0x92, 0x59, 0xa7, 0xa2, 0x9a, 0xab, 0xb2, 0xdb, 0xaf, 0xc3, 0x1c, 0xb3, 0xd3, 0x5d, 0xb7, 0xe3, 0x9e, 0xbb, 0xf3, 0xdf, 0xbf)
+	encoded := base64.StdEncoding.EncodeToString(data)
+	for _, junk := range "*@[`{:,-_ " {
+		if got := decodeBase64([]byte(strings.Join(strings.Split(encoded, ""), string(junk)))); !bytes.Equal(got, data) {
+			t.Errorf("with %q between the characters: %d bytes, want %d", junk, len(got), len(data))
+		}
+	}
+	if got := decodeBase64([]byte("*aGk")); string(got) != "hi" {
+		t.Errorf("unpadded: %q", got)
+	}
+	if got := decodeBase64([]byte("aGVsbG8hY")); string(got) != "hello!" {
+		t.Errorf("with a character left over: %q", got)
+	}
+}
+
+func TestDecodeEscapes(t *testing.T) {
+	for in, want := range map[string]string{"=41": "A", "a=41b": "aAb", "=4": "=4", "=": "=", "=4x": "=4x", "==41": "=A"} {
+		if got := string(decodeEscapes(in, '=')); got != want {
+			t.Errorf("decodeEscapes(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestReadHeader(t *testing.T) {
+	tests := []struct{ name, src, subject, body string }{
+		{"LF", "Subject: a\n\nb\r\n\r\nc", "a", "b\r\n\r\nc"},
+		{"CRLF", "Subject: a\r\n\r\nb\n\nc", "a", "b\n\nc"},
+		{"no header", "\nSubject: a\n\nb", "", "Subject: a\n\nb"},
+		{"no header, CRLF", "\r\nSubject: a\r\n\r\nb", "", "Subject: a\r\n\r\nb"},
+		{"no body", "Subject: a", "a", ""},
+		{"tab before a folded line", "Subject: a\n\tb\n\nc", "a b", "c"},
+		{"nothing", "", "", ""},
+	}
+	for _, tt := range tests {
+		h, body, err := readHeader([]byte(tt.src))
+		if err != nil || h.Get("Subject") != tt.subject || string(body) != tt.body {
+			t.Errorf("%s: subject %q, body %q, %v", tt.name, h.Get("Subject"), body, err)
+		}
+	}
+}
+
+// scanAddresses reads the lists that net/mail refuses.
+func TestScanAddresses(t *testing.T) {
+	ann, bob := Address{Address: "ann@example.com"}, Address{Address: "bob@example.com"}
+	tests := []struct {
+		in   string
+		want []Address
+	}{
+		{"<ann@example.com>", []Address{ann}},
+		{"<ann@example.com>, <bob@example.com>", []Address{ann, bob}},
+		{"<ann@example.com> <bob@example.com>", []Address{ann, bob}},
+		{"<ann@example.com", []Address{ann}},
+		{"Ann <ann@example.com", []Address{{ann.Address, "Ann"}}},
+		{"ann@example.com;bob@example.com", []Address{ann, bob}},
+		{"ann@example.com,", []Address{ann}},
+		{",ann@example.com", []Address{ann}},
+		{">ann@example.com", nil},
+		{"Team:ann@example.com;", []Address{ann}},
+		{"Lee, Ann <ann@example.com>, bob@example.com", []Address{{ann.Address, "Lee, Ann"}, bob}},
+		{"ann@example.com, Bob <bob@example.com>", []Address{ann, {bob.Address, "Bob"}}},
+		{`"Ann \"A\" Lee\\" <ann@example.com>`, []Address{{ann.Address, `Ann "A" Lee\`}}},
+		{"ann@example.com (Ann (Lee) x", []Address{{ann.Address, "x Ann (Lee"}}},
+		{"ann@example.com (Ann", []Address{{ann.Address, "Ann"}}},
+		{"(Ann) ann@example.com (Lee)", []Address{{ann.Address, "Ann Lee"}}},
+		{"@example.com, ann@, a@b@c", nil},
+	}
+	for _, tt := range tests {
+		if got := scanAddresses(tt.in); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: %+v, want %+v", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestInvalidTextIsReplaced(t *testing.T) {
+	for _, charset := range []string{"utf-8", "UTF8", " utf-8 ", "utf-8*en"} {
+		if got := toUTF8([]byte("a\xffb"), charset); got != "a\uFFFDb" {
+			t.Errorf("%q: %q", charset, got)
+		}
 	}
 }
 

@@ -62,23 +62,30 @@ const (
 	asEvents                 // ImpersonateUser, with eventsScopes
 )
 
-// call makes a JSON request to base + path and decodes the response into
-// out, when out is not nil.
-func (a *Adapter) call(ctx context.Context, as identity, op, method, base, path string, query url.Values, body, out any) error {
-	token := func(ctx context.Context) (string, error) { return a.accessToken(ctx, as) }
-	return a.callWith(ctx, token, op, method, base, path, query, body, out)
+// request is a call to one of Google's JSON APIs.
+type request struct {
+	op          string // the API method's name, for errors
+	method, url string
+	query       url.Values
+	body        any // sent as JSON, unless nil
+}
+
+// call makes a request and decodes the response into out, when out is not
+// nil.
+func (a *Adapter) call(ctx context.Context, as identity, r request, out any) error {
+	return a.callWith(ctx, func(ctx context.Context) (string, error) { return a.accessToken(ctx, as) }, r, out)
 }
 
 // callWith is call with the access token that token returns. It waits out
 // rate limits, and asks for the token again after each wait.
-func (a *Adapter) callWith(ctx context.Context, token func(context.Context) (string, error), op, method, base, path string, query url.Values, body, out any) error {
+func (a *Adapter) callWith(ctx context.Context, token func(context.Context) (string, error), r request, out any) error {
 	var data []byte
 	err := retry.Do(ctx, func(ctx context.Context) error {
 		t, err := token(ctx)
 		if err != nil {
 			return err
 		}
-		data, err = a.request(ctx, t, op, method, base, path, query, body)
+		data, err = a.request(ctx, t, r)
 		return err
 	})
 	if err != nil {
@@ -88,45 +95,45 @@ func (a *Adapter) callWith(ctx context.Context, token func(context.Context) (str
 		return nil
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return &chat.PlatformError{Adapter: "gchat", Op: op, Err: fmt.Errorf("response is not valid JSON: %w", err)}
+		return &chat.PlatformError{Adapter: "gchat", Op: r.op, Err: fmt.Errorf("response is not valid JSON: %w", err)}
 	}
 	return nil
 }
 
 // request makes a request once and returns its response body, or an error for
 // a response that is not a success.
-func (a *Adapter) request(ctx context.Context, token, op, method, base, path string, query url.Values, body any) ([]byte, error) {
-	target := base + path
-	if len(query) > 0 {
-		target += "?" + query.Encode()
+func (a *Adapter) request(ctx context.Context, token string, r request) ([]byte, error) {
+	target := r.url
+	if len(r.query) > 0 {
+		target += "?" + r.query.Encode()
 	}
 	var reader io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
+	if r.body != nil {
+		b, err := json.Marshal(r.body)
 		if err != nil {
-			return nil, fmt.Errorf("gchat: %s: %w", op, err)
+			return nil, fmt.Errorf("gchat: %s: %w", r.op, err)
 		}
 		reader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	req, err := http.NewRequestWithContext(ctx, r.method, target, reader)
 	if err != nil {
-		return nil, fmt.Errorf("gchat: %s: %w", op, err)
+		return nil, fmt.Errorf("gchat: %s: %w", r.op, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	if body != nil {
+	if r.body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return nil, &chat.PlatformError{Adapter: "gchat", Op: op, Err: err}
+		return nil, &chat.PlatformError{Adapter: "gchat", Op: r.op, Err: err}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
 	if err != nil {
-		return nil, &chat.PlatformError{Adapter: "gchat", Op: op, StatusCode: resp.StatusCode, Err: err}
+		return nil, &chat.PlatformError{Adapter: "gchat", Op: r.op, StatusCode: resp.StatusCode, Err: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, responseError(op, resp, data)
+		return nil, responseError(r.op, resp, data)
 	}
 	return data, nil
 }

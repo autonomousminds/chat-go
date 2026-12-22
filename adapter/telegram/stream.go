@@ -327,11 +327,11 @@ func (d *draft) send(ctx context.Context) (*chat.SentMessage, error) {
 		}
 	}
 	plain := d.plain()
-	b, mode := bodies{plain, plain}, modePlain
+	o := outgoing{thread: thread, text: bodies{plain, plain}, mode: modePlain}
 	if d.mode != draftPlain {
-		b.text, mode = d.markdownV2(final), modeMarkdownV2
+		o.text.text, o.mode = d.markdownV2(final), modeMarkdownV2
 	}
-	raw, err := a.sendText(ctx, thread, b, mode, nil, nil)
+	raw, err := a.sendText(ctx, o)
 	if err != nil {
 		return nil, err
 	}
