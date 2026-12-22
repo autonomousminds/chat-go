@@ -110,6 +110,33 @@ func TestMessageSurvivesAnOutageBeforeItsHandlers(t *testing.T) {
 	}
 }
 
+// An outage does not make a message live longer than QueueEntryTTL: nobody
+// expects the answer any more.
+func TestMessageExpiresInALongOutage(t *testing.T) {
+	for _, strategy := range queueing {
+		for _, op := range []string{"IsSubscribed", ""} { // "" is all of them
+			t.Run(string(strategy)+" "+op, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := chattest.New("test")
+					state := &downStore{StateStore: memory.New(), failing: op}
+					bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: strategy, Debounce: time.Second}})
+					state.subscribed = sync.OnceFunc(func() {
+						state.down.Store(true)
+						time.AfterFunc(100*time.Second, func() { state.down.Store(false) })
+					})
+					turns := recordTurns(bot)
+					a.Receive(t.Context(), "test:C1:T1", "one")
+					time.Sleep(5 * time.Minute)
+					if got := turns.all(); len(got) != 0 {
+						t.Errorf("turns = %q, want none after the message expired", got)
+					}
+					shutdown(t, bot)
+				})
+			})
+		}
+	}
+}
+
 // A process that crashes leaves its lock behind until it expires. A message
 // that comes in before that is answered once it has.
 func TestMessageBehindACrashedHolderIsAnswered(t *testing.T) {
