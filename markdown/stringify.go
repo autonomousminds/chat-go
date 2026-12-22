@@ -46,8 +46,8 @@ type Writer struct {
 	opts StringifyOptions
 	// Whether the node being written is, or may be put, in one.
 	strong, emphasis, deleted, link bool
-	// Whether the node is in a table, where no line of text starts a block.
-	cell bool
+	// Whether the node is in a heading or table cell, which take one line.
+	oneLine bool
 	// Whether the text around has more than one "~", which could pair up.
 	tildes bool
 	// How many bold and italic nodes were written with each marker.
@@ -79,7 +79,7 @@ func (w *Writer) Node(n Node) string {
 	case *HTML:
 		return n.Value
 	case *Text:
-		return escapeText(n.Value, true, w.deleted || w.tildes || strings.Count(n.Value, "~") > 1)
+		return w.text(n.Value, true, w.deleted || w.tildes || strings.Count(n.Value, "~") > 1)
 	case *Emphasis:
 		defer set(&w.emphasis)()
 		return w.emphasise(n.Children, 1)
@@ -92,6 +92,9 @@ func (w *Writer) Node(n Node) string {
 	case *InlineCode:
 		return codeSpan(n.Value)
 	case *Break:
+		if w.oneLine {
+			return " "
+		}
 		return "\\\n"
 	case *Link:
 		if address, ok := autolink(n); ok {
@@ -100,7 +103,7 @@ func (w *Writer) Node(n Node) string {
 		defer set(&w.link)()
 		return "[" + dropBlankLines(w.Inline(n.Children)) + "](" + destination(n.URL) + title(n.Title) + ")"
 	case *Image:
-		return "![" + dropBlankLines(escapeText(n.Alt, false, true)) + "](" + destination(n.URL) + title(n.Title) + ")"
+		return "![" + dropBlankLines(w.text(n.Alt, false, true)) + "](" + destination(n.URL) + title(n.Title) + ")"
 	case *Table:
 		return w.table(n)
 	case *TableRow, *TableCell:
@@ -213,14 +216,10 @@ func (w *Writer) inline(nodes []Node, lineStart bool) string {
 	bang := false // whether a "!" is held back
 	for i, n := range nodes {
 		s := written[i]
-		startsLine := !w.cell && (lineStart && b.Len() == 0 || strings.HasSuffix(last, "\n"))
+		startsLine := lineStart && b.Len() == 0 || strings.HasSuffix(last, "\n")
 		switch t, isText := n.(*Text); {
 		case isText && !w.custom(n):
-			value := t.Value
-			if w.cell {
-				value = oneLine(unixLines.Replace(value))
-			}
-			s = escapeText(value, startsLine, w.tildes || w.deleted)
+			s = w.text(t.Value, startsLine, w.tildes || w.deleted)
 			s = w.besideEmphasis(s, nodes, written, i)
 		case n.Kind() == "break" && isBlank(nodes[i+1:]):
 			s = "" // with nothing after it, a break would read as a backslash
@@ -547,6 +546,7 @@ func (w *Writer) custom(n Node) bool {
 
 // heading writes the content of a heading, which must stay on one line.
 func (w *Writer) heading(n *Heading) string {
+	defer set(&w.oneLine)()
 	s := strings.TrimSpace(oneLine(w.Inline(n.Children)))
 	// "#"s that end the line would read as the heading's closing sequence.
 	if text := strings.TrimRight(s, "#"); text != s && (text == "" || isSpace(text[len(text)-1])) {
@@ -586,9 +586,12 @@ func (w *Writer) list(n *List, alternate bool) string {
 				// "* ***" would be a rule outside the list.
 				content = "___" + strings.TrimPrefix(content, "***")
 			}
-			if li.Checked != nil && (len(children) == 0 || children[0].Kind() == "paragraph") {
-				// Before any other block, the checkbox would keep the
-				// block's own markup from starting a line.
+			if li.Checked != nil {
+				if len(children) > 0 && children[0].Kind() != "paragraph" {
+					// A checkbox needs text on its line, and the block a
+					// line of its own.
+					content = "&#32;\n\n" + content
+				}
 				content = map[bool]string{true: "[x] ", false: "[ ] "}[*li.Checked] + content
 			}
 		} else {
@@ -612,7 +615,7 @@ func (w *Writer) dropBlank(children []Node) []Node {
 }
 
 func (w *Writer) table(n *Table) string {
-	defer set(&w.cell)()
+	defer set(&w.oneLine)()
 	rows := make([][]string, 0, len(n.Children))
 	cols := len(n.Align)
 	for _, row := range n.Children {
@@ -751,9 +754,9 @@ func blocksMarker(outside rune, marker string, inside rune) bool {
 	return marker == "_" || isPunct(inside)
 }
 
-// oneLine joins the lines of written inline content with spaces.
+// oneLine joins the lines of s with spaces.
 func oneLine(s string) string {
-	return strings.NewReplacer("\\\n", " ", "\n", " ").Replace(s)
+	return strings.ReplaceAll(unixLines.Replace(s), "\n", " ")
 }
 
 // codeSpan wraps value in enough backticks that none inside close it early.
@@ -781,6 +784,14 @@ func codeSpan(value string) string {
 		value = " " + value + " "
 	}
 	return ticks + value + ticks
+}
+
+// text escapes s as escapeText does, for where the writer is.
+func (w *Writer) text(s string, lineStart, strikes bool) string {
+	if w.oneLine {
+		return escapeText(oneLine(s), false, strikes)
+	}
+	return escapeText(s, lineStart, strikes)
 }
 
 // escapeText escapes the characters of a text node that Markdown would

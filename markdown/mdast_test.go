@@ -131,7 +131,14 @@ func TestString(t *testing.T) {
 			in: markdown.Doc(&markdown.List{Container: markdown.Container{Children: []markdown.Node{&markdown.ListItem{
 				Checked: new(true), Container: markdown.Container{Children: []markdown.Node{markdown.CodeBlock("x", "")}},
 			}}}}),
-			want: "* ```\n  x\n  ```\n",
+			want: "* [x] &#32;\n\n  ```\n  x\n  ```\n",
+		},
+		{
+			name: "backslash before a line break in a cell and a heading",
+			in: markdown.Doc(&markdown.Table{Container: markdown.Container{Children: []markdown.Node{&markdown.TableRow{Container: markdown.Container{Children: []markdown.Node{
+				&markdown.TableCell{Container: markdown.Container{Children: []markdown.Node{markdown.T("a\\\nb"), &markdown.Break{}, markdown.C("c\\\nd"), &markdown.Image{Alt: "\n|-", URL: "u"}}}},
+			}}}}}}, &markdown.Heading{Depth: 1, Container: markdown.Container{Children: []markdown.Node{markdown.C("e\\\nf")}}}),
+			want: "| a\\ b `c\\ d`![ \\|-](u) |\n| --------------------- |\n\n# `e\\ f`\n",
 		},
 		{
 			name: "footnote",
@@ -175,7 +182,7 @@ func TestString(t *testing.T) {
 				&markdown.ListItem{Container: markdown.Container{Children: []markdown.Node{markdown.P(markdown.T(" ")), &markdown.ThematicBreak{}}}},
 				&markdown.ListItem{Checked: new(bool), Container: markdown.Container{Children: []markdown.Node{markdown.P(), &markdown.Heading{Depth: 2, Container: markdown.Container{Children: []markdown.Node{markdown.T("c")}}}}}},
 			}}}),
-			want: "* \\- a\n* \\- b\n* ___\n* ## c\n",
+			want: "* \\- a\n* \\- b\n* ___\n* [ ] &#32;\n\n  ## c\n",
 		},
 		{
 			name: "GitHub alert",
