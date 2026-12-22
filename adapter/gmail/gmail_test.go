@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -229,6 +230,32 @@ func TestSyncAfterShutdownKeepsTheEmail(t *testing.T) {
 	}
 	if cursor, delivered := b.state(t, "cursor"), b.state(t, "delivered:m1"); cursor != `"100"` || delivered != "" {
 		t.Errorf("cursor %s, delivered %q", cursor, delivered)
+	}
+}
+
+// An email the Chat could not record is not marked as delivered.
+func TestSyncRepeatsAnEmailTheChatRefused(t *testing.T) {
+	store := &refusingStore{Store: memory.New()}
+	store.refuse.Store(true)
+	b := newTestBot(t, nil, func(c *chat.Config) {
+		c.State = store
+		c.OnError = func(context.Context, error) {}
+	})
+	b.store = store.Store
+	b.api.addEmail("m1", "t1", []string{"INBOX", "Label_1"}, "Message-ID: <m1@example.com>", "From: a@example.com", "", "hi")
+	b.api.history = []History{{History: []HistoryRecord{{ID: "101", MessagesAdded: []MessageChange{{Message: Reference{ID: "m1", ThreadID: "t1"}}}}}, HistoryID: "101"}}
+	b.seedCursor(t, "100")
+	handled := 0
+	b.chat.OnMention(func(context.Context, *chat.Thread, *chat.Message) error { handled++; return nil })
+	if err := b.adapter.Sync(t.Context()); !errors.Is(err, errRefused) {
+		t.Errorf("Sync = %v, want the store's error", err)
+	}
+	store.refuse.Store(false)
+	if err := b.adapter.Sync(t.Context()); err != nil {
+		t.Error(err)
+	}
+	if handled != 1 {
+		t.Errorf("email handled %d times", handled)
 	}
 }
 
@@ -953,6 +980,21 @@ func (s *lockStore) ExtendLock(ctx context.Context, lock *chat.Lock, ttl time.Du
 		return s.extend(ctx)
 	}
 	return s.Store.ExtendLock(ctx, lock, ttl)
+}
+
+var errRefused = errors.New("store refused the record")
+
+// refusingStore is a store that can refuse the Chat's record of a message.
+type refusingStore struct {
+	*memory.Store
+	refuse atomic.Bool
+}
+
+func (s *refusingStore) SetIfNotExists(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) (bool, error) {
+	if s.refuse.Load() && strings.HasPrefix(key, "dedupe:") {
+		return false, errRefused
+	}
+	return s.Store.SetIfNotExists(ctx, key, value, ttl)
 }
 
 type roundTripper func(*http.Request) (*http.Response, error)

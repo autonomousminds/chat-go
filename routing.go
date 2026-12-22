@@ -6,23 +6,26 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"time"
 
 	"github.com/autonomousminds/chat-go/internal/pause"
 )
 
-func (c *Chat) processMessage(ctx context.Context, a Adapter, threadID string, m *Message, dedupe bool) error {
-	var d delivery
-	attrs := append(platformAttrs(a), slog.String(AttrEvent, "message"), slog.String(AttrConcurrency, string(c.strategy(a))))
-	return c.trace(ctx, "chat.processMessage", attrs,
-		func(ctx context.Context) error { return c.route(ctx, a, threadID, m, dedupe, &d) },
-		func(err error) []slog.Attr {
+// messageSpan is the span of handling one incoming message, of which d
+// tells what became.
+func (c *Chat) messageSpan(a Adapter, d *delivery) spanOf {
+	return spanOf{
+		name:  "chat.processMessage",
+		attrs: append(platformAttrs(a), slog.String(AttrEvent, "message"), slog.String(AttrConcurrency, string(c.strategy(a)))),
+		describe: func(err error) []slog.Attr {
 			if d.dropped || errors.Is(err, ErrLocked) {
 				return []slog.Attr{slog.String(AttrOutcome, "dropped")}
 			}
 			return nil
-		})
+		},
+	}
 }
 
 // delivery is what became of one incoming message.
@@ -31,16 +34,9 @@ type delivery struct {
 	dropped bool
 }
 
-// route handles one incoming message synchronously.
-func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message, dedupe bool, d *delivery) error {
-	if m.Author.IsMe {
-		return nil
-	}
-	if dedupe {
-		if seen, err := c.seen(ctx, a, threadID, m); err != nil || seen {
-			return err
-		}
-	}
+// route handles one incoming message, which is not the bot's own and not a
+// duplicate, synchronously.
+func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message, d *delivery) error {
 	traits := c.traits(a)
 	if traits.PersistThreadHistory {
 		if err := c.recordHistory(ctx, a, threadID, m); err != nil {
@@ -61,24 +57,23 @@ func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message
 	}
 }
 
-// eventSeen records the delivery of an event other than a message and
-// reports whether it had been delivered before. An event without an ID is
-// always new.
-func (c *Chat) eventSeen(ctx context.Context, a Adapter, kind, deliveryID string) (bool, error) {
+// isNewEvent records the delivery of an event other than a message and
+// reports whether it is the first. An event without an ID is always new.
+func (c *Chat) isNewEvent(ctx context.Context, a Adapter, kind, deliveryID string) (bool, error) {
 	if deliveryID == "" {
-		return false, nil
+		return true, nil
 	}
 	first, err := c.state.SetIfNotExists(ctx, "dedupe:"+adapterName(a)+":"+kind+":"+deliveryID, json.RawMessage("true"), c.cfg.DedupeTTL)
 	if err != nil {
 		return false, fmt.Errorf("chat: deduplicating %s %s: %w", kind, deliveryID, err)
 	}
-	return !first, nil
+	return first, nil
 }
 
-// seen records m as delivered and reports whether it had been already. On
-// some platforms (Slack, Teams) an ID is unique in its channel only; the
-// thread does not count, as two events of one message may name it differently.
-func (c *Chat) seen(ctx context.Context, a Adapter, threadID string, m *Message) (bool, error) {
+// isNewMessage records m as delivered and reports whether this is the first
+// time. On some platforms (Slack, Teams) an ID is unique in its channel only;
+// the thread does not count, as two events of one message may name it differently.
+func (c *Chat) isNewMessage(ctx context.Context, a Adapter, threadID string, m *Message) (bool, error) {
 	channelID, err := a.ChannelID(threadID)
 	if err != nil {
 		return false, err
@@ -100,7 +95,7 @@ func (c *Chat) seen(ctx context.Context, a Adapter, threadID string, m *Message)
 	if !first {
 		c.log.DebugContext(ctx, "chat: skipping duplicate message", "adapter", a.Name(), "message", m.ID)
 	}
-	return !first, nil
+	return first, nil
 }
 
 func (c *Chat) lockKey(ctx context.Context, a Adapter, threadID string, traits Traits) (string, error) {
@@ -144,6 +139,7 @@ func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey stri
 
 func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey string, m *Message, s Strategy, d *delivery) error {
 	cc := c.cfg.Concurrency
+	started := time.Now()
 	lock, err := c.acquireLock(ctx, a, lockKey)
 	if err != nil {
 		return fmt.Errorf("chat: locking %s: %w", lockKey, err)
@@ -161,7 +157,7 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 				return nil
 			}
 		}
-		if _, err := c.enqueue(ctx, a, s, lockKey, m); err != nil {
+		if _, err := c.enqueue(ctx, a, s, lockKey, m, cc.MaxQueueSize); err != nil {
 			return err
 		}
 		// The holder may have found the queue empty and let go between our
@@ -175,37 +171,53 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 		})
 	}
 	return c.withQueue(ctx, a, s, lock, func(hb *heartbeat) error {
-		return c.startQueue(ctx, hb, a, s, lockKey, m)
+		return c.startQueue(ctx, hb, a, s, lockKey, m, started)
 	})
 }
 
 // startQueue handles m, the first message of a new lock holder, and the
 // messages queued after it. Messages that an earlier holder left behind, such
-// as one that Shutdown stopped, are older than m and go first. They leave the
-// queue before m enters it, so that a full queue does not drop them.
-func (c *Chat) startQueue(ctx context.Context, hb *heartbeat, a Adapter, s Strategy, lockKey string, m *Message) error {
-	left, err := c.dequeueAll(ctx, a, lockKey, s != Queue)
+// as one that Shutdown stopped, go first. Started is a time before the lock
+// was taken, which tells them from those that came in since.
+func (c *Chat) startQueue(ctx context.Context, hb *heartbeat, a Adapter, s Strategy, lockKey string, m *Message, started time.Time) error {
+	if s != Queue {
+		// A limit here would drop the messages left behind, which this
+		// holder is about to handle.
+		if _, err := c.enqueue(ctx, a, s, lockKey, m, math.MaxInt32); err != nil {
+			return err
+		}
+		if s == Debounce {
+			return c.debounceLoop(ctx, hb, a, lockKey)
+		}
+		if err := sleep(ctx, c.cfg.Concurrency.Debounce); err != nil {
+			return err
+		}
+		return c.drainQueue(ctx, hb, a, lockKey, nil, true)
+	}
+	queued, err := c.dequeueEntries(ctx, a, lockKey, false)
 	if err != nil {
 		c.reportError(ctx, err) // m can still be handled
 	}
-	if s == Queue {
-		if c.dispatchBatch(ctx, hb, a, append(left, m)); len(hb.unhandled) > 0 {
-			return nil
-		}
-		return c.drainQueue(ctx, hb, a, lockKey, nil, false)
+	i := slices.IndexFunc(queued, func(e *QueueEntry) bool {
+		return !e.EnqueuedAt.Before(started.Truncate(time.Millisecond)) // stores keep milliseconds
+	})
+	if i < 0 {
+		i = len(queued)
 	}
-	if _, err := c.enqueue(ctx, a, s, lockKey, m); err != nil {
-		hb.unhandled = left
-		return err
+	left, since := messagesOf(queued[:i]), queued[i:]
+	// The messages left behind have a turn of their own, as they would have
+	// had before m came in.
+	if c.dispatchBatch(ctx, hb, a, left); len(hb.unhandled) > 0 || hb.lost() {
+		hb.unhandled = append(append(hb.unhandled, m), messagesOf(since)...)
+		return nil
 	}
-	if s == Debounce {
-		return c.debounceLoop(ctx, hb, a, lockKey, left)
+	if c.dispatchBatch(ctx, hb, a, []*Message{m}); len(hb.unhandled) > 0 {
+		hb.unhandled = append(hb.unhandled, messagesOf(since)...)
+		return nil
 	}
-	if err := sleep(ctx, c.cfg.Concurrency.Debounce); err != nil {
-		hb.unhandled = left
-		return err
-	}
-	return c.drainQueue(ctx, hb, a, lockKey, left, true)
+	// Those that came in since waited for m's turn, like any in the queue.
+	since = slices.DeleteFunc(since, func(e *QueueEntry) bool { return c.expired(ctx, e, false) })
+	return c.drainQueue(ctx, hb, a, lockKey, messagesOf(since), false)
 }
 
 // withQueue is withLock for a lock whose queue fn empties. A message that is
@@ -330,7 +342,7 @@ func (c *Chat) waitForLock(ctx context.Context, lockKey string) (*Lock, error) {
 // drain handles the messages in the queue the way s does.
 func (c *Chat) drain(ctx context.Context, hb *heartbeat, a Adapter, s Strategy, lockKey string) error {
 	if s == Debounce {
-		return c.debounceLoop(ctx, hb, a, lockKey, nil)
+		return c.debounceLoop(ctx, hb, a, lockKey)
 	}
 	return c.drainQueue(ctx, hb, a, lockKey, nil, false)
 }
@@ -351,7 +363,7 @@ func (c *Chat) acquireLock(ctx context.Context, a Adapter, lockKey string) (*Loc
 	return lock, err
 }
 
-func (c *Chat) enqueue(ctx context.Context, a Adapter, s Strategy, lockKey string, m *Message) (int, error) {
+func (c *Chat) enqueue(ctx context.Context, a Adapter, s Strategy, lockKey string, m *Message, maxSize int) (int, error) {
 	now := time.Now()
 	ttl := c.cfg.Concurrency.QueueEntryTTL
 	if s != Queue {
@@ -359,7 +371,7 @@ func (c *Chat) enqueue(ctx context.Context, a Adapter, s Strategy, lockKey strin
 		// this off again for a message that had no wait.
 		ttl += c.cfg.Concurrency.Debounce
 	}
-	depth, err := c.state.Enqueue(ctx, lockKey, QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(ttl)}, c.cfg.Concurrency.MaxQueueSize)
+	depth, err := c.state.Enqueue(ctx, lockKey, QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(ttl)}, maxSize)
 	if err == nil {
 		c.record(ctx, TelemetryEvent{Type: EventMessageEnqueued, Platform: a.Name(), Strategy: s, Depth: depth})
 	}
@@ -392,9 +404,9 @@ func (c *Chat) drainQueue(ctx context.Context, hb *heartbeat, a Adapter, lockKey
 }
 
 // debounceLoop handles queued messages until the queue is empty, waiting for
-// the debounce period before each batch. The first batch starts with the
-// messages in batch, which are already out of the queue.
-func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockKey string, batch []*Message) error {
+// the debounce period before each batch.
+func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockKey string) error {
+	var batch []*Message
 	for {
 		if err := sleep(ctx, c.cfg.Concurrency.Debounce); err != nil {
 			hb.unhandled = batch
@@ -466,7 +478,13 @@ func (c *Chat) dispatchBatch(ctx context.Context, hb *heartbeat, a Adapter, batc
 // whether the messages had the wait of Debounce or Burst, which their time to
 // live does not count.
 func (c *Chat) dequeueAll(ctx context.Context, a Adapter, lockKey string, waited bool) ([]*Message, error) {
-	var out []*Message
+	entries, err := c.dequeueEntries(ctx, a, lockKey, waited)
+	return messagesOf(entries), err
+}
+
+// dequeueEntries is dequeueAll with the time each message was queued.
+func (c *Chat) dequeueEntries(ctx context.Context, a Adapter, lockKey string, waited bool) ([]*QueueEntry, error) {
+	var out []*QueueEntry
 	for {
 		e, err := c.state.Dequeue(ctx, lockKey)
 		if err != nil {
@@ -483,12 +501,30 @@ func (c *Chat) dequeueAll(ctx context.Context, a Adapter, lockKey string, waited
 		if e.Message == nil {
 			continue
 		}
-		if now := time.Now(); now.After(e.ExpiresAt) || !waited && now.Sub(e.EnqueuedAt) > c.cfg.Concurrency.QueueEntryTTL {
-			c.log.InfoContext(ctx, "chat: queued message expired", "thread", e.Message.ThreadID, "message", e.Message.ID)
+		if c.expired(ctx, e, waited) {
 			continue
 		}
-		out = append(out, c.rehydrate(a, e.Message))
+		e.Message = c.rehydrate(a, e.Message)
+		out = append(out, e)
 	}
+}
+
+// expired reports whether e has waited too long to be handled, and logs it.
+func (c *Chat) expired(ctx context.Context, e *QueueEntry, waited bool) bool {
+	now := time.Now()
+	if !now.After(e.ExpiresAt) && (waited || now.Sub(e.EnqueuedAt) <= c.cfg.Concurrency.QueueEntryTTL) {
+		return false
+	}
+	c.log.InfoContext(ctx, "chat: queued message expired", "thread", e.Message.ThreadID, "message", e.Message.ID)
+	return true
+}
+
+func messagesOf(entries []*QueueEntry) []*Message {
+	out := make([]*Message, len(entries))
+	for i, e := range entries {
+		out[i] = e.Message
+	}
+	return out
 }
 
 func (c *Chat) handleConcurrent(ctx context.Context, a Adapter, threadID string, m *Message) error {

@@ -218,15 +218,17 @@ func (a *Adapter) messageEvent(ctx context.Context, host chat.Host, ev *event) {
 		if err != nil {
 			return err
 		}
+		taken := true
 		switch delivery, err := a.aliasMention(ctx, host, ev, threadID); {
 		case err != nil:
 			return err
 		case delivery == deliverAgain:
 			return host.HandleMessage(ctx, a, threadID, m)
 		case delivery == deliverOnce:
-			host.ProcessMessage(ctx, a, threadID, m)
+			// A failure went to Config.OnError.
+			taken = host.ProcessMessage(ctx, a, threadID, m) == nil
 		}
-		if a.cfg.AgentView && ev.ChannelType == "im" && ev.ThreadTS == "" {
+		if taken && a.cfg.AgentView && ev.ChannelType == "im" && ev.ThreadTS == "" {
 			return a.titleSession(ctx, ev, m)
 		}
 		return nil
@@ -324,7 +326,7 @@ func (a *Adapter) reactionEvent(ctx context.Context, host chat.Host, ev *event) 
 			user.IsBot = chat.Bot
 		}
 	}
-	host.ProcessReaction(ctx, chat.ReactionEvent{
+	_ = host.ProcessReaction(ctx, chat.ReactionEvent{
 		Adapter:    a,
 		ThreadID:   ThreadID{Channel: ev.Item.Channel, ThreadTS: parent}.String(),
 		MessageID:  ev.Item.TS,
@@ -334,7 +336,7 @@ func (a *Adapter) reactionEvent(ctx context.Context, host chat.Host, ev *event) 
 		User:       user,
 		Raw:        ev.raw,
 		DeliveryID: ev.deliveryID,
-	})
+	}) // a failure went to Config.OnError
 	return nil
 }
 

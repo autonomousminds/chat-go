@@ -81,7 +81,7 @@ func (a *Adapter) ReceiveFrom(ctx context.Context, threadID string, author chat.
 	a.mu.Unlock()
 	// The Chat owns what it is given, so it gets its own copy.
 	delivered := *m
-	host.ProcessMessage(ctx, a, threadID, &delivered)
+	_ = host.ProcessMessage(ctx, a, threadID, &delivered) // a failure goes to Config.OnError
 	return m
 }
 
@@ -92,7 +92,7 @@ func (a *Adapter) Redeliver(ctx context.Context, m *chat.Message) {
 	host := a.host
 	a.mu.Unlock()
 	delivered := *m
-	host.ProcessMessage(ctx, a, m.ThreadID, &delivered)
+	_ = host.ProcessMessage(ctx, a, m.ThreadID, &delivered) // a failure goes to Config.OnError
 }
 
 // Host returns the Host the adapter was initialised with, to deliver other
