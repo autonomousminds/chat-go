@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -46,6 +47,62 @@ func TestStreamKeepsOneModeForTextAndTasks(t *testing.T) {
 	}
 	if got := b.api.streamedText(); got != long+long+"Done." {
 		t.Errorf("streamed %q", got)
+	}
+}
+
+// The text a model writes before it calls a tool seldom ends its line.
+func TestTextBeforeACardStaysAboveIt(t *testing.T) {
+	card := func(id string, status chat.TaskStatus) chat.StreamChunk {
+		return chat.StreamChunk{Task: &chat.TaskUpdate{ID: id, Title: "Search", Status: status}}
+	}
+	open := card("1", chat.TaskInProgress)
+	tests := []struct {
+		name   string
+		chunks []chat.StreamChunk
+		want   []string // the text and the cards, in order
+	}{
+		{"line", []chat.StreamChunk{chat.TextChunk("Let me look."), open, chat.TextChunk("\n\nFound it.")}, []string{"Let me look.", "1", "\n\nFound it."}},
+		{"blank at the end", []chat.StreamChunk{chat.TextChunk("Let me look: "), open, chat.TextChunk("Found it.")}, []string{"Let me look: ", "1", "Found it."}},
+		{"after a paragraph", []chat.StreamChunk{chat.TextChunk("One.\n\nTwo *b*:"), open, chat.TextChunk("\n\nThree.")}, []string{"One.\n\nTwo *b*:", "1", "\n\nThree."}},
+		{"plan", []chat.StreamChunk{chat.TextChunk("My plan:"), {PlanTitle: "P"}, chat.TextChunk("\nDone.")}, []string{"My plan:", "P", "\nDone."}},
+		{"second card", []chat.StreamChunk{open, chat.TextChunk("Now B."), card("2", chat.TaskInProgress), chat.TextChunk("\nDone.")}, []string{"1", "Now B.", "2", "\nDone."}},
+		{"change of a card", []chat.StreamChunk{open, chat.TextChunk("Half a wo"), card("1", chat.TaskComplete), chat.TextChunk("rd.")}, []string{"1", "1", "Half a word."}},
+		{"open emphasis", []chat.StreamChunk{chat.TextChunk("so **bo"), open, chat.TextChunk("ld** it")}, []string{"1", "so **bold** it"}},
+		{"open name", []chat.StreamChunk{chat.TextChunk("ask @al"), open, chat.TextChunk("ice")}, []string{"1", "ask <@U1>"}},
+		{"open table", []chat.StreamChunk{chat.TextChunk("| a |"), open, chat.TextChunk("\n|---|\n| b |")}, []string{"1", "| a |\n|---|\n| b |"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			b.chat.OnMention(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+				_, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+					for _, c := range tt.chunks {
+						if !yield(c, nil) {
+							return
+						}
+					}
+				}, chat.StreamOptions{})
+				return err
+			})
+			b.mustServe(b.signedJSON(mentionEvent("Ev1", "<@UBOT> hello")))
+			var got []string
+			for _, method := range []string{"chat.startStream", "chat.appendStream", "chat.stopStream"} {
+				for _, call := range b.api.callsTo(method) {
+					var chunks []struct{ Type, Text, ID, Title string }
+					if doc := call.Args.Get("chunks"); doc != "" {
+						if err := json.Unmarshal([]byte(doc), &chunks); err != nil {
+							t.Fatal(err)
+						}
+					}
+					for _, c := range chunks {
+						got = append(got, cmp.Or(c.Text, c.ID, c.Title))
+					}
+				}
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got  %q\nwant %q", got, tt.want)
+			}
+		})
 	}
 }
 

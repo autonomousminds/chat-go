@@ -476,7 +476,13 @@ func (s *nativeStream) flushCommitted(ctx context.Context, force bool) error {
 	if !force {
 		committed = withoutPartialFence(committed)
 	}
-	if err := s.resolveCommitted(ctx, committed, force); err != nil {
+	return s.flushText(ctx, committed, force)
+}
+
+// flushText is flushCommitted for committed, the text to have sent. If atEnd is
+// set, its last line goes out although it is not complete.
+func (s *nativeStream) flushText(ctx context.Context, committed string, atEnd bool) error {
+	if err := s.resolveCommitted(ctx, committed, atEnd); err != nil {
 		return err
 	}
 	delta := s.resolved[s.appended:]
@@ -488,9 +494,23 @@ func (s *nativeStream) flushCommitted(ctx context.Context, force bool) error {
 			return err
 		}
 		s.switchToFallback(ctx, err)
-		return s.flushFallback(ctx, force)
+		return s.flushFallback(ctx, atEnd)
 	}
 	return nil
+}
+
+// flushLine sends the line being written, which a new card would otherwise end
+// up above. It leaves the line for later if more text could change what it
+// means, such as by closing its emphasis or finishing a name.
+func (s *nativeStream) flushLine(ctx context.Context) error {
+	text := s.renderer.Text()
+	if len(text) == s.sourceDone || s.renderer.Render() != text || withoutPartialFence(text) != text {
+		return nil
+	}
+	if word := text[strings.LastIndexAny(text, " \t\n")+1:]; strings.Contains(word, "@") {
+		return nil
+	}
+	return s.flushText(ctx, text, true)
 }
 
 // withoutPartialFence leaves out a last line that may be the start of a code
@@ -512,6 +532,11 @@ func (s *nativeStream) sendStructured(ctx context.Context, chunk map[string]any)
 	}
 	if s.fallback || !s.structured {
 		return nil
+	}
+	if s.opensCard(chunk) {
+		if err := s.flushLine(ctx); err != nil || s.fallback {
+			return err
+		}
 	}
 	// A task card is a block boundary, so a segment past its max age is
 	// rotated here rather than waiting for a paragraph break.
@@ -544,6 +569,15 @@ func (s *nativeStream) sendStructured(ctx context.Context, chunk map[string]any)
 	s.flushed = s.appended
 	s.remember(chunk)
 	return nil
+}
+
+// opensCard reports whether chunk adds a card to the message, rather than
+// changing one that is there.
+func (s *nativeStream) opensCard(chunk map[string]any) bool {
+	if id, ok := chunk["id"].(string); ok {
+		return !s.seg.tasks[id]
+	}
+	return s.plan == nil
 }
 
 // sendDelta appends resolved text to the current segment, rotating it first

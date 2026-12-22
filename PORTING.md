@@ -190,6 +190,12 @@ Slack differs from the TypeScript adapter in these ways:
   opens it in a list item.
 - A list cut before a line that is indented by four columns or more goes on in
   list items, as the line would be code by itself.
+- The text before a new task card or plan is sent first, even if its line is not
+  complete, so that it stays above the card.
+- Pins, reminders and changes of who can see or post in a channel are notices,
+  not messages, and reach no handler.
+- Markdown sent with files or as an edit of an ephemeral message has its `&`,
+  `<` and `>` escaped, except in Slack's own tokens such as `<@U1>`.
 - A disabled button is left out, as Slack would let it be pressed.
 - Buttons that share an action ID go in separate rows, table rows are filled up
   to the same length, and a table may have 200 rows and 20,000 characters, as

@@ -61,7 +61,9 @@ func renderMrkdwn(root *markdown.Root, emoji *chat.EmojiResolver) string {
 func nodeToMrkdwn(n markdown.Node) string {
 	switch n := n.(type) {
 	case *markdown.Text:
-		return linkBareMentions(n.Value)
+		return linkBareMentions(escapeText(n.Value))
+	case *markdown.HTML:
+		return escapeText(n.Value) // Slack has no HTML, but <!here> is read as such
 	case *markdown.Strong:
 		return "*" + markdown.RenderChildren(n, nodeToMrkdwn) + "*"
 	case *markdown.Emphasis:
@@ -90,6 +92,20 @@ func nodeToMrkdwn(n markdown.Node) string {
 	}
 	return markdown.RenderChildren(n, nodeToMrkdwn)
 }
+
+// escapeText is Escape for text that may hold Slack's own tokens, such as
+// <@U123>, which stay as they are.
+func escapeText(text string) string {
+	var b strings.Builder
+	start := 0
+	for _, m := range outgoingToken.FindAllStringIndex(text, -1) {
+		b.WriteString(Escape(text[start:m[0]]) + text[m[0]:m[1]])
+		start = m[1]
+	}
+	return b.String() + Escape(text[start:])
+}
+
+var outgoingToken = regexp.MustCompile(`<(?:[@#][A-Z0-9_]+|!(?:here|channel|everyone|subteam\^|date\^)|https?://|mailto:|tel:)[^<>\n]*>`)
 
 // linkLabel is nodeToMrkdwn for the label of a link, which holds no mentions.
 func linkLabel(n markdown.Node) string {
@@ -136,9 +152,9 @@ const codeFence = "```"
 
 var (
 	labeledUserPattern    = regexp.MustCompile(`<@([A-Z0-9_]+)\|([^<>]+)>`)
-	userPattern           = regexp.MustCompile(`<@([A-Z0-9_]+)>`)
+	userPattern           = regexp.MustCompile(`<@([A-Z0-9_]+)\|?>`)
 	labeledChannelPattern = regexp.MustCompile(`<#([A-Z0-9_]+)\|([^<>]+)>`)
-	channelPattern        = regexp.MustCompile(`<#([A-Z0-9_]+)>`)
+	channelPattern        = regexp.MustCompile(`<#([A-Z0-9_]+)\|?>`)
 	swappedLinkPattern    = regexp.MustCompile(`<([^<>|]+)\|(https?://[^|<>]+)>`)
 	labeledLinkPattern    = regexp.MustCompile(`<(https?://[^|<>]+)\|([^<>]+)>`)
 	bareLinkPattern       = regexp.MustCompile(`<(https?://[^<>]+)>`)
@@ -148,7 +164,7 @@ var (
 
 	specialMentionPattern = regexp.MustCompile(`^<!(here|channel|everyone)(?:\|[^<>]*)?>$`)
 	labeledGroupPattern   = regexp.MustCompile(`^<!subteam\^([A-Z0-9_]+)\|@?([^<>]+)>$`)
-	groupPattern          = regexp.MustCompile(`^<!subteam\^([A-Z0-9_]+)>$`)
+	groupPattern          = regexp.MustCompile(`^<!subteam\^([A-Z0-9_]+)\|?>$`)
 	datePattern           = regexp.MustCompile(`^<!date\^[^|<>]*\|([^<>]+)>$`)
 
 	blockMarkerPattern   = regexp.MustCompile("^(?:&gt;|&lt;|#{1,6}(?:[ \t\n]|$)|[-+*](?:[ \t\n]|$)|`{3,}|~{3,})")
@@ -597,6 +613,7 @@ type controlToken struct {
 var (
 	specialTokenPattern = regexp.MustCompile(`^!(here|channel|everyone)(?:\|[^<>]*)?$`)
 	groupTokenPattern   = regexp.MustCompile(`^!subteam\^([A-Z0-9_]+)(?:\|@?(.+))?$`)
+	namelessPattern     = regexp.MustCompile(`^(?:[@#]|!subteam\^)[A-Z0-9_]+$`)
 	slackIDPattern      = regexp.MustCompile(`^[A-Z0-9_]+$`)
 	webURLPattern       = regexp.MustCompile(`^https?://[^|]+$`)
 	schemePattern       = regexp.MustCompile(`^(?:https?://|mailto:|tel:)`)
@@ -612,6 +629,10 @@ func controlTokenText(token string) (controlToken, bool) {
 	}
 	if m := specialTokenPattern.FindStringSubmatch(token); m != nil {
 		return controlToken{text: "@" + m[1]}, true
+	}
+	if hasLabel && label == "" && namelessPattern.MatchString(target) {
+		// Slack leaves out names it does not want to tell.
+		token, hasLabel = target, false
 	}
 	if hasLabel && label == "" {
 		return controlToken{}, false

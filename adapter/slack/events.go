@@ -187,15 +187,17 @@ func handlesEvent(typ string) bool {
 	return false
 }
 
-// ignoredSubtypes are message subtypes that carry no content: joins,
-// topic changes and the like.
+// ignoredSubtypes are message subtypes that nobody wrote: joins,
+// topic changes, pins and the like.
 var ignoredSubtypes = map[string]bool{
 	"message_replied": true, "channel_join": true, "channel_leave": true,
 	"channel_topic": true, "channel_purpose": true, "channel_name": true,
 	"channel_archive": true, "channel_unarchive": true, "group_join": true,
 	"group_leave": true, "group_topic": true, "group_purpose": true,
 	"group_name": true, "group_archive": true, "group_unarchive": true,
-	"ekm_access_denied": true, "tombstone": true,
+	"channel_convert_to_private": true, "channel_convert_to_public": true,
+	"channel_posting_permissions": true, "pinned_item": true, "unpinned_item": true,
+	"reminder_add": true, "ekm_access_denied": true, "tombstone": true,
 }
 
 func (a *Adapter) messageEvent(ctx context.Context, host chat.Host, ev *event) {
