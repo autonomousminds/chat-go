@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -499,6 +500,18 @@ func TestEditsReachTheUpdateHandler(t *testing.T) {
 	}
 }
 
+// Polling waits for the record of an edit, so a store that hangs must not
+// hold it up for good.
+func TestRecordingAnEditHasALimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		_, err := New(Config{}).isNewEdit(t.Context(), hangingHost{}, 1)
+		if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > editRecordTimeout {
+			t.Errorf("isNewEdit = %v after %v, want a timeout within %v", err, took, editRecordTimeout)
+		}
+	})
+}
+
 func TestCacheKeepsABusinessChatApartFromTheBotChat(t *testing.T) {
 	c := newMessageCache(10, 100)
 	direct := ThreadID{ChatID: "800"}.String()
@@ -642,6 +655,18 @@ func (b *testBot) mustPost(body []byte) {
 	if w := b.post(body, secret); w.Code != http.StatusOK {
 		b.t.Fatalf("status %d: %s", w.Code, w.Body.String())
 	}
+}
+
+// hangingHost has a state store that never answers a write.
+type hangingHost struct{ chat.Host }
+
+func (hangingHost) State() chat.StateStore { return hangingStore{} }
+
+type hangingStore struct{ chat.StateStore }
+
+func (hangingStore) SetIfNotExists(ctx context.Context, _ string, _ json.RawMessage, _ time.Duration) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
 }
 
 // groupMessage is a message from Alice in supergroup -100.

@@ -24,6 +24,9 @@ const (
 	mediaGroupLockWait = 50 * time.Millisecond
 	maxMediaGroup      = 10
 
+	// editRecordTimeout is how long an edit waits for the state store.
+	editRecordTimeout = 10 * time.Second
+
 	// businessConnectionTTL bounds how stale a cached business connection
 	// gets if Telegram's update about a change of rights is lost.
 	businessConnectionTTL = time.Hour
@@ -84,6 +87,9 @@ func (a *Adapter) isNewEdit(ctx context.Context, host chat.Host, updateID int64)
 	if updateID == 0 {
 		return true, nil
 	}
+	// The poller waits for this, and has no deadline of its own.
+	ctx, cancel := context.WithTimeout(ctx, editRecordTimeout)
+	defer cancel()
 	key := "telegram:edit:" + a.webhookScope() + ":" + strconv.FormatInt(updateID, 10)
 	first, err := host.State().SetIfNotExists(ctx, key, json.RawMessage("true"), updateTTL)
 	if err != nil {
