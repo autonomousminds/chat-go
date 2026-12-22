@@ -831,6 +831,43 @@ func TestAnEditReplacesThePost(t *testing.T) {
 	}
 }
 
+func TestAnEditDropsNoOtherPost(t *testing.T) {
+	b := newTestBot(t, Config{})
+	ctx := t.Context()
+	var last *chat.SentMessage
+	for range defaultCachePerThread {
+		var err error
+		if last, err = b.adapter.PostMessage(ctx, "x:post:500", chat.Text("hi")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.adapter.EditMessage(ctx, "x:post:500", last.ID, chat.Text("fixed")); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.adapter.cache.thread("x:post:500")); n != defaultCachePerThread {
+		t.Errorf("%d posts left of %d", n, defaultCachePerThread)
+	}
+}
+
+func TestTheFirstReplyAnswersTheEditedPost(t *testing.T) {
+	b := newTestBot(t, Config{})
+	ctx := t.Context()
+	post, err := b.adapter.PostChannelMessage(ctx, PublicChannel, chat.Text("draft"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited, err := b.adapter.EditMessage(ctx, post.ThreadID, post.ID, chat.Text("final"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.adapter.PostMessage(ctx, post.ThreadID, chat.Text("more")); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.api.callsTo("POST /2/tweets")[2].body(); !strings.Contains(got, `"in_reply_to_tweet_id":"`+edited.ID+`"`) {
+		t.Errorf("the reply does not answer the edited post: %s", got)
+	}
+}
+
 func TestDeleteReportsARefusal(t *testing.T) {
 	b := newTestBot(t, Config{})
 	if err := b.adapter.DeleteMessage(t.Context(), "x:post:500", "kept"); !errors.Is(err, ErrNotDeleted) {

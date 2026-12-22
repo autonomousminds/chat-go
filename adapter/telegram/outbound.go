@@ -481,6 +481,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	rich := a.richContent(m)
 
 	var result json.RawMessage
+	unchanged := false
 	edit := func(fields map[string]any) error {
 		p := thread.target()
 		p["message_id"] = id
@@ -490,7 +491,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 		}
 		err := a.call(ctx, "editMessageText", p, &result)
 		if notModified(err) {
-			result = json.RawMessage("true") // as good as edited
+			unchanged = true // as good as edited
 			return nil
 		}
 		return err
@@ -519,12 +520,15 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	if rich != nil {
 		content = &sentContent{text: rich.text, formatted: rich.formatted}
 	}
-	if string(result) == "true" {
-		// Telegram confirmed the edit without returning the message.
+	if unchanged || string(result) == "true" {
+		// Telegram did not return the message.
 		composite := messageID(thread.ChatID, id)
 		existing := a.cache.get(thread.String(), composite)
 		if existing == nil {
 			return &chat.SentMessage{ID: composite, ThreadID: thread.String()}, nil
+		}
+		if unchanged {
+			return &chat.SentMessage{ID: existing.ID, ThreadID: existing.ThreadID, Raw: existing.Raw}, nil
 		}
 		if content == nil {
 			content = &sentContent{text: b.plain, formatted: parseIncoming(b.plain)}

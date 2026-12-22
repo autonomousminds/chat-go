@@ -230,6 +230,10 @@ func newRecent(limit int) *recent {
 func (r *recent) set(key, value string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.setLocked(key, value)
+}
+
+func (r *recent) setLocked(key, value string) {
 	if e, ok := r.items[key]; ok {
 		r.order.MoveToBack(e)
 	} else {
@@ -250,12 +254,17 @@ func (r *recent) get(key string) (string, bool) {
 	return v, ok
 }
 
-// replace sets key to value when it holds old.
-func (r *recent) replace(key, old, value string) {
+// replace sets key to value when it holds old. A key that is not there
+// counts as holding missing.
+func (r *recent) replace(key, old, value, missing string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if v, ok := r.value[key]; ok && v == old {
-		r.value[key] = value
+	current, ok := r.value[key]
+	if !ok {
+		current = missing
+	}
+	if current == old {
+		r.setLocked(key, value)
 	}
 }
 

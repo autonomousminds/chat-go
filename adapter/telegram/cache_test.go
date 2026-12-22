@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -19,21 +20,20 @@ func TestPagingEndsWhenTheCursorIsForgotten(t *testing.T) {
 	}
 }
 
-// An edit that changes nothing is confirmed without the message, so its
-// content comes from what was sent, not from its MarkdownV2 escapes.
-func TestAnUnchangedEditKeepsItsText(t *testing.T) {
+func TestAnUnchangedEditLeavesTheMessageAlone(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.adapter.richOff.Store(true)
-	sent, err := b.adapter.PostMessage(t.Context(), "telegram:5", chat.Markdown("Version 1.2!"))
+	sent, err := b.adapter.PostMessage(t.Context(), "telegram:5", chat.Markdown("**Approved**"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	before, _ := b.adapter.FetchMessage(t.Context(), sent.ThreadID, sent.ID)
 	b.api.failOnce("editMessageText", http.StatusBadRequest, "Bad Request: message is not modified")
-	if _, err := b.adapter.EditMessage(t.Context(), sent.ThreadID, sent.ID, chat.Markdown("Version 1.2!")); err != nil {
+	if _, err := b.adapter.EditMessage(t.Context(), sent.ThreadID, sent.ID, chat.Markdown("**Approved**")); err != nil {
 		t.Fatal(err)
 	}
-	if m, _ := b.adapter.FetchMessage(t.Context(), sent.ThreadID, sent.ID); m == nil || m.Text != "Version 1.2!" {
-		t.Errorf("remembered %+v", m)
+	if m, _ := b.adapter.FetchMessage(t.Context(), sent.ThreadID, sent.ID); !reflect.DeepEqual(m, before) {
+		t.Errorf("remembered %+v, want %+v", m, before)
 	}
 }
 
