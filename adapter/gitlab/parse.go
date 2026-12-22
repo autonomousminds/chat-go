@@ -29,7 +29,7 @@ func (a *Adapter) message(raw *RawMessage, id string) *chat.Message {
 		// turns a comment into a thread, and the API has no edit time, so
 		// edits cannot be told.
 		Metadata:       chat.MessageMetadata{DateSent: raw.Note.CreatedAt.Time},
-		IsMention:      mdcard.MentionsGitLabUser(formatted, a.UserName()),
+		IsMention:      mdcard.MentionsUser(formatted, a.UserName()),
 		MentionChecked: true,
 	}
 }
@@ -71,10 +71,10 @@ var emojiOfAward = func() map[string]chat.Emoji {
 }()
 
 // awardName is GitLab's name for e. A name the resolver does not know is
-// read as a Slack alias first, such as "+1".
+// read as a character, such as "👍", or a Slack alias, such as "+1".
 func (a *Adapter) awardName(e chat.Emoji) string {
 	if a.emoji.Unicode(e) == string(e) {
-		e = a.emoji.FromSlack(string(e))
+		e = a.emoji.FromSlack(string(a.emoji.FromUnicode(string(e))))
 	}
 	if name, ok := awardNames[e]; ok {
 		return name

@@ -24,14 +24,14 @@ func TestRender(t *testing.T) {
 				card.Section{card.Text{Content: "See **details**"}, card.Link{Label: "Run *1*", URL: "https://example.com/a_(b)"}},
 				card.Fields{{Label: "run_id", Value: `a\b`}},
 			}},
-			"**\\[build\\_1\\]**\n\nSee **details**  \n[Run \\*1\\*](https://example.com/a_(b))\n\n**run\\_id:** a\\\\b",
+			"**\\[build_1\\]**\n\nSee **details**  \n[Run \\*1\\*](https://example.com/a_(b))\n\n**run_id:** a\\b",
 		},
 		{
 			"table and form input",
 			&card.Card{Children: []card.Child{card.Table{Headers: []string{"Command"}, Rows: [][]string{{"a | b"}}}, card.TextInput{ID: "notes", Label: "Notes"}}},
 			"| Command |\n| --- |\n| a \\| b |\n\nNotes",
 		},
-		{"emoji placeholder in a title", &card.Card{Title: "{{emoji:thumbs_up}} my_job"}, `**{{emoji:thumbs_up}} my\_job**`},
+		{"emoji placeholder in a title", &card.Card{Title: "{{emoji:thumbs_up}} my_job"}, `**{{emoji:thumbs_up}} my_job**`},
 		{
 			"HTML and code in a value",
 			&card.Card{Children: []card.Child{card.Fields{{Label: "Type", Value: "List<T> `x`"}}}},
@@ -69,9 +69,62 @@ func TestRender(t *testing.T) {
 			"\\/close\n\n**Log:** a/b\n\\/merge",
 		},
 		{
+			"block markers in literal text",
+			&card.Card{Title: "Issues", Subtitle: "# 5 open", Children: []card.Child{card.Fields{{Label: "Log", Value: "1. a\n- b\n---"}}}},
+			"**Issues**  \n\\# 5 open\n\n**Log:** 1. a\n\\- b\n\\---",
+		},
+		{
+			"no underline in a subtitle",
+			&card.Card{Title: "T", Subtitle: "==="},
+			"**T**  \n\\===",
+		},
+		{
+			"strikethrough, entities and addresses in a value",
+			&card.Card{Children: []card.Child{card.Fields{{Label: "a", Value: "~~x~~ &copy; https://a.b/x_y_z"}}}},
+			"**a:** \\~\\~x\\~\\~ \\&copy; https://a.b/x_y_z",
+		},
+		{
+			"labels on one line",
+			&card.Card{Title: " a\n\nb ", Children: []card.Child{card.Link{Label: "c\n\nd", URL: "u"}}},
+			"**a b**\n\n[c d](u)",
+		},
+		{
+			"space, blank lines and markup in styled text",
+			&card.Card{Children: []card.Child{
+				card.Text{Content: "Total: ", Style: card.Bold},
+				card.Text{Content: "a\n\nb", Style: card.Bold},
+				card.Text{Content: "*a*", Style: card.Bold},
+				card.Text{Content: "_a_", Style: card.Muted},
+				card.Text{Content: "1. a", Style: card.Bold},
+			}},
+			"**Total:**\n\n**a**\n\n**b**\n\n***a***\n\n_a_\n\n**1. a**",
+		},
+		{
+			// Markers around a list or a code block would show as they are.
+			"blocks in styled text",
+			&card.Card{Children: []card.Child{
+				card.Text{Content: "- a\n- b", Style: card.Bold},
+				card.Text{Content: "```\na\n\nb\n```", Style: card.Muted},
+			}},
+			"- a\n- b\n\n```\na\n\nb\n```",
+		},
+		{
+			"nothing for empty elements",
+			&card.Card{Children: []card.Child{card.Text{Style: card.Bold}, card.Actions{}, card.Table{}, card.Text{Content: "a"}}},
+			"a",
+		},
+		{
+			"alignment and cells beyond the header",
+			&card.Card{Children: []card.Child{
+				card.Table{Headers: []string{"a", "b"}, Align: []card.Alignment{card.AlignLeft, card.AlignRight}, Rows: [][]string{{"1", "2", "3"}}},
+				card.Table{Rows: [][]string{{"x"}}, Align: []card.Alignment{card.AlignCenter}},
+			}},
+			"| a | b |  |\n| :--- | ---: | --- |\n| 1 | 2 | 3 |\n\n|  |\n| :---: |\n| x |",
+		},
+		{
 			"URLs that would end the link",
-			&card.Card{Children: []card.Child{card.Section{card.Link{Label: "a", URL: "https://example.com/a b"}, card.Link{Label: "b", URL: "https://example.com/b)c"}}}},
-			"[a](https://example.com/a%20b)  \n[b](https://example.com/b%29c)",
+			&card.Card{Children: []card.Child{card.Section{card.Link{Label: "a", URL: "https://example.com/a b"}, card.Link{Label: "b", URL: "https://example.com/b)c"}, card.Link{Label: "c", URL: "https://example.com/)c("}, card.Link{Label: "d", URL: "https://example.com/\t\\"}}}},
+			"[a](https://example.com/a%20b)  \n[b](https://example.com/b%29c)  \n[c](https://example.com/%29c%28)  \n[d](https://example.com/%09%5C)",
 		},
 		{
 			"everything else",
@@ -112,6 +165,8 @@ func TestRenderKeepsBlocksApart(t *testing.T) {
 		{"quote", card.Section{card.Text{Content: "> a"}, card.Text{Content: "after"}}, "blockquote paragraph"},
 		{"table in text", card.Section{card.Text{Content: "| H |\n| --- |\n| r |"}, card.Text{Content: "after"}}, "table paragraph"},
 		{"numbered list after text", card.Section{card.Text{Content: "Steps"}, card.Text{Content: "2. b"}}, "paragraph list"},
+		{"rule in text", card.Section{card.Text{Content: "Above"}, card.Text{Content: "---"}, card.Text{Content: "after"}}, "paragraph rule paragraph"},
+		{"HTML in text", card.Section{card.Text{Content: "<details>"}, card.Text{Content: "after"}}, "html paragraph"},
 		{"nested section", card.Section{card.Section{table}, card.Text{Content: "after"}}, "table paragraph"},
 		{"chart without an axis label", card.Chart{Title: "Sales", Kind: card.Bar, Categories: []string{"Jan"}, Series: series}, "paragraph table"},
 		{"pie chart", card.Chart{Title: "Sales", Kind: card.Pie, Segments: []card.Point{{Label: "x", Value: 3}}}, "paragraph table"},
@@ -127,7 +182,7 @@ func TestRenderKeepsBlocksApart(t *testing.T) {
 		}
 	}
 	got := Render(&card.Card{Children: []card.Child{card.Chart{Title: "a_b*", Kind: card.Bar, Categories: []string{"Jan"}, Series: series}}}, nil)
-	if want := "a\\_b\\*\n\n|     | Sales |\n| ----|------ |\n| Jan | 1 |"; got != want {
+	if want := "a_b\\*\n\n|     | Sales |\n| ----|------ |\n| Jan | 1 |"; got != want {
 		t.Errorf("chart %q, want %q", got, want)
 	}
 	pipes := card.Chart{Kind: card.Bar, Categories: []string{"Jan | EU"}, Series: []card.Series{{Name: "A|B", Data: []card.Point{{Label: "Jan | EU", Value: 42}}}}}
@@ -171,25 +226,25 @@ func TestMentionsUser(t *testing.T) {
 	}
 }
 
-func TestMentionsGitLabUser(t *testing.T) {
+func TestMentionsUserNotALongerName(t *testing.T) {
 	for body, want := range map[string]bool{
 		"@milo":                 true,
 		"cc @Milo, please":      true,
 		"thanks @milo.":         true,
 		"@milo/@alice":          true,
-		"@milo.smith please":    false, // another user
-		"@milo/backend please":  false, // a group
+		"@milo.smith please":    false, // another GitLab user
+		"@milo/backend please":  false, // a team or group
 		"@milo-2":               false,
 		"@milo.smith and @milo": true,
 		"@milo @milo.smith":     true,
 		"jane@milo.com":         false,
 		"`@milo`":               false,
 	} {
-		if got := MentionsGitLabUser(markdown.Parse(body), "milo"); got != want {
-			t.Errorf("MentionsGitLabUser(%q) = %v", body, got)
+		if got := MentionsUser(markdown.Parse(body), "milo"); got != want {
+			t.Errorf("MentionsUser(%q) = %v", body, got)
 		}
 	}
-	if MentionsGitLabUser(markdown.Parse("@ x"), "") {
+	if MentionsUser(markdown.Parse("@ x"), "") {
 		t.Error("an empty name is mentioned")
 	}
 }
@@ -205,6 +260,10 @@ func kind(n markdown.Node) string {
 		return "blockquote"
 	case *markdown.Table:
 		return "table"
+	case *markdown.ThematicBreak:
+		return "rule"
+	case *markdown.HTML:
+		return "html"
 	}
 	return "other"
 }

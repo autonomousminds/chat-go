@@ -267,12 +267,14 @@ GitHub, not yet ported or different on purpose:
 - `FetchUser` in multi-tenant mode acts as the installation whose webhook is
   being handled; outside a handler it returns `ErrNoInstallation`, where
   TypeScript returns null.
-- An App named `x[bot]` is also mentioned as `@x`.
+- An App named `x[bot]` is also mentioned as `@x`. `@name/team` is not a
+  mention of `name`.
 - Markdown messages are posted as written, not parsed and printed again, so
   alerts and footnotes survive.
 - Cards, here and for GitLab and Linear, end their lines with hard breaks and
-  escape literal text further: HTML, code, and a slash that would start a
-  GitLab quick action.
+  escape literal text further: HTML, code, whatever would start a heading,
+  list or quote, and a slash that would start a GitLab quick action. Tables
+  keep their column alignment, and cells beyond the header.
 
 GitLab, not yet ported or different on purpose:
 
@@ -287,6 +289,7 @@ GitLab, not yet ported or different on purpose:
   without public comments are skipped.
 - A message of only quick actions (`/close`) returns `ErrNoComment`.
 - `@name.other` and `@name/group` are not mentions of `name`.
+- `FetchMessage` in a discussion thread finds only that discussion's notes.
 - Skin tones are dropped from a reaction's emoji; `RawEmoji` keeps them.
 
 Linear, not yet ported or different on purpose:
@@ -307,6 +310,14 @@ Linear, not yet ported or different on purpose:
 - Comments by an external user or a deleted account (author "unknown") are
   returned, where TypeScript fails the fetch. A fetched comment counts as
   edited only when Linear reports `editedAt`.
+- `FetchUser` and fetched comments say when a user is an app; TypeScript
+  always says it is a person. A reaction from an integration such as Slack
+  has the external user's ID.
+- As in TypeScript, the first message of an agent session is
+  `agentSession.comment`. Linear's schema calls that the thread's root
+  comment, so when the agent is mentioned in a reply it may not be the reply;
+  `AgentSessionPromptContext` in the raw message has the whole thread. Not
+  checked against a live workspace.
 - Signed webhooks without a `webhookTimestamp` are refused, and every
   credential type retries learning the bot user on the next webhook.
 - When a stream into an agent session fails, the text that arrived is sent

@@ -1,6 +1,7 @@
 package linear
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -52,6 +53,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.cfg.VerifyWebhook != nil {
+		r.Body = io.NopCloser(bytes.NewReader(body))
 		if err := a.cfg.VerifyWebhook(r, body); err != nil {
 			http.Error(w, "Invalid webhook", http.StatusUnauthorized)
 			return
@@ -331,7 +333,8 @@ func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEve
 	if d.CommentID == "" || (e.Action != "create" && e.Action != "remove") {
 		return
 	}
-	user := chat.Author{UserID: d.UserID, UserName: d.UserID, FullName: d.UserID, IsBot: chat.BotUnknown}
+	id := firstNonEmpty(d.UserID, d.ExternalUserID)
+	user := chat.Author{UserID: id, UserName: id, FullName: id, IsBot: chat.BotUnknown}
 	if d.User != nil {
 		actor := webhookActor(*d.User)
 		user = chat.Author{UserID: actor.ID, UserName: actor.DisplayName, FullName: actor.FullName, Email: actor.Email, IsBot: chat.NotBot}
