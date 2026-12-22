@@ -104,6 +104,16 @@ func TestButtonPressBecomesAnAction(t *testing.T) {
 	}
 }
 
+func TestAClearedSelectHasNoValue(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got *chat.ActionEvent
+	b.chat.OnAction("tags", func(_ context.Context, e *chat.ActionEvent) error { got = e; return nil })
+	b.serveSigned(interaction(InteractionMessageComponent, `{"custom_id":"tags","component_type":3,"values":[]}`))
+	if got == nil || got.Value != "" || len(got.MultiValues["tags"]) != 0 {
+		t.Errorf("action %+v", got)
+	}
+}
+
 func TestSlashCommandIsAnsweredThroughTheInteraction(t *testing.T) {
 	b := newTestBot(t, Config{InteractionFlags: func(c InteractionContext) int {
 		if c.Command == "/project issue create" {

@@ -188,6 +188,17 @@ func TestServiceMessagesAreIgnored(t *testing.T) {
 	}
 }
 
+func TestAChecklistIsAnswered(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got *chat.Message
+	b.chat.OnDirectMessage(func(_ context.Context, _ *chat.Thread, m *chat.Message) error { got = m; return nil })
+	b.mustPost([]byte(`{"update_id":1,"message":{"message_id":5,"date":1,"chat":{"id":500,"type":"private"},` +
+		`"from":{"id":500,"first_name":"Alice"},"checklist":{"title":"Trip","tasks":[{"id":1,"text":"pack"}]}}}`))
+	if got == nil || got.Text != "☑️ Trip\n\n- [ ] pack" {
+		t.Errorf("message %+v", got)
+	}
+}
+
 func TestReactionsReachTheTopicAndNameTheActor(t *testing.T) {
 	b := newTestBot(t, Config{})
 	topic := strings.Replace(groupMessage(10, "hi"), `"message_id":10`, `"message_id":10,"message_thread_id":7,"is_topic_message":true`, 1)

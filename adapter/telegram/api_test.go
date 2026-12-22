@@ -343,18 +343,20 @@ func TestDownloadFile(t *testing.T) {
 // Messages without text say what they are.
 func TestMessagesWithoutText(t *testing.T) {
 	for want, content := range map[string]string{
-		"📍 Cafe, Main St 1":        `"venue":{"title":"Cafe","address":"Main St 1","location":{}},"location":{"latitude":1,"longitude":2}`,
-		"📍 52.5, 13.25":            `"location":{"latitude":52.5,"longitude":13.25}`,
-		"👤 Ann Lee +491":           `"contact":{"first_name":"Ann","last_name":"Lee","phone_number":"+491"}`,
-		"📊 Lunch?":                 `"poll":{"question":"Lunch?"}`,
-		"🎲 4":                      `"dice":{"emoji":"🎲","value":4}`,
-		"🎮 Chess":                  `"game":{"title":"Chess"}`,
-		"🧾 Pro plan — 12.50 EUR":   `"invoice":{"title":"Pro plan","currency":"EUR","total_amount":1250}`,
-		"🧾 Pro plan — 1250 JPY":    `"invoice":{"title":"Pro plan","currency":"JPY","total_amount":1250}`,
-		"🧾 Pro plan — 1.250 JOD":   `"invoice":{"title":"Pro plan","currency":"JOD","total_amount":1250}`,
-		"📖 Story":                  `"story":{"id":1}`,
-		"👍":                        `"sticker":{"file_id":"s","emoji":"👍"}`,
-		"from a rich message here": `"rich_message":{"blocks":[{"type":"paragraph","text":"from a rich message here"}]}`,
+		"📍 Cafe, Main St 1":               `"venue":{"title":"Cafe","address":"Main St 1","location":{}},"location":{"latitude":1,"longitude":2}`,
+		"📍 52.5, 13.25":                   `"location":{"latitude":52.5,"longitude":13.25}`,
+		"👤 Ann Lee +491":                  `"contact":{"first_name":"Ann","last_name":"Lee","phone_number":"+491"}`,
+		"📊 Lunch?":                        `"poll":{"question":"Lunch?"}`,
+		"🎲 4":                             `"dice":{"emoji":"🎲","value":4}`,
+		"🎮 Chess":                         `"game":{"title":"Chess"}`,
+		"🧾 Pro plan — 12.50 EUR":          `"invoice":{"title":"Pro plan","currency":"EUR","total_amount":1250}`,
+		"🧾 Pro plan — 1250 JPY":           `"invoice":{"title":"Pro plan","currency":"JPY","total_amount":1250}`,
+		"🧾 Pro plan — 1.250 JOD":          `"invoice":{"title":"Pro plan","currency":"JOD","total_amount":1250}`,
+		"📖 Story":                         `"story":{"id":1}`,
+		"☑️ Trip\n\n- [x] pack\n- [ ] go": `"checklist":{"title":"Trip","tasks":[{"id":1,"text":"pack","completion_date":5},{"id":2,"text":"go","completion_date":0}]}`,
+		"⭐ Paid media":                    `"paid_media":{"star_count":5,"paid_media":[{"type":"preview"}]}`,
+		"👍":                               `"sticker":{"file_id":"s","emoji":"👍"}`,
+		"from a rich message here":        `"rich_message":{"blocks":[{"type":"paragraph","text":"from a rich message here"}]}`,
 	} {
 		var m Message
 		if err := json.Unmarshal([]byte(`{"message_id":1,"chat":{"id":1,"type":"private"},`+content+`}`), &m); err != nil {
@@ -366,24 +368,43 @@ func TestMessagesWithoutText(t *testing.T) {
 	}
 }
 
+func TestAChecklistKeepsItsFormatting(t *testing.T) {
+	var raw Message
+	if err := json.Unmarshal([]byte(`{"message_id":1,"chat":{"id":1,"type":"private"},"checklist":{
+		"title":"🏝 Trip","title_entities":[{"type":"bold","offset":3,"length":4}],
+		"tasks":[{"id":3,"text":"🎒 pack"},{"id":7,"text":"Read the brief","text_entities":[{"type":"text_link","offset":9,"length":5,"url":"https://x.dev/brief"}]}]}}`), &raw); err != nil {
+		t.Fatal(err)
+	}
+	m := New(Config{}).parseMessage(&raw, "telegram:1", nil)
+	if want := "☑️ 🏝 **Trip**\n\n- [ ] 🎒 pack\n- [ ] Read the [brief](https://x.dev/brief)"; m.Text != want {
+		t.Errorf("text = %q, want %q", m.Text, want)
+	}
+	if id := raw.Checklist.Tasks[1].ID; id != 7 {
+		t.Errorf("task ID = %d, want 7", id)
+	}
+}
+
 func TestIncomingAttachments(t *testing.T) {
 	a := New(Config{})
 	for content, want := range map[string]chat.Attachment{
-		`"photo":[{"file_id":"s"},{"file_id":"l","width":9,"height":8}]`:                                              {Type: chat.AttachmentImage, MIMEType: "image/jpeg", Width: 9, Height: 8},
-		`"video":{"file_id":"v","file_name":"a.mp4","mime_type":"video/mp4"}`:                                         {Type: chat.AttachmentVideo, Name: "a.mp4", MIMEType: "video/mp4"},
-		`"audio":{"file_id":"v","mime_type":"audio/mpeg"}`:                                                            {Type: chat.AttachmentAudio, MIMEType: "audio/mpeg"},
-		`"voice":{"file_id":"v","mime_type":"audio/ogg"}`:                                                             {Type: chat.AttachmentAudio, MIMEType: "audio/ogg"},
-		`"document":{"file_id":"v","file_name":"a.pdf"}`:                                                              {Type: chat.AttachmentFile, Name: "a.pdf"},
-		`"video_note":{"file_id":"v","length":240}`:                                                                   {Type: chat.AttachmentVideo, Width: 240, Height: 240},
-		`"animation":{"file_id":"v","mime_type":"video/mp4"},"document":{"file_id":"v"}`:                              {Type: chat.AttachmentVideo, MIMEType: "video/mp4"},
-		`"sticker":{"file_id":"v"}`:                                                                                   {Type: chat.AttachmentImage, MIMEType: "image/webp"},
-		`"sticker":{"file_id":"v","is_video":true}`:                                                                   {Type: chat.AttachmentVideo, MIMEType: "video/webm"},
-		`"sticker":{"file_id":"v","is_animated":true}`:                                                                {Type: chat.AttachmentFile, MIMEType: "application/x-tgsticker"},
-		`"rich_message":{"blocks":[{"type":"details","blocks":[{"type":"photo","photo":[{"file_id":"p"}]}]}]}`:        {Type: chat.AttachmentImage, MIMEType: "image/jpeg"},
-		`"rich_message":{"blocks":[{"type":"list","items":[{"blocks":[{"type":"audio","audio":{"file_id":"p"}}]}]}]}`: {Type: chat.AttachmentAudio},
-		`"rich_message":{"blocks":[{"type":"video","video":{"file_id":"p"}}]}`:                                        {Type: chat.AttachmentVideo},
-		`"rich_message":{"blocks":[{"type":"voice_note","voice_note":{"file_id":"p"}}]}`:                              {Type: chat.AttachmentAudio},
-		`"rich_message":{"blocks":[{"type":"animation","animation":{"file_id":"p","mime_type":"image/gif"}}]}`:        {Type: chat.AttachmentImage, MIMEType: "image/gif"},
+		`"photo":[{"file_id":"s"},{"file_id":"l","width":9,"height":8}]`:                                                                             {Type: chat.AttachmentImage, MIMEType: "image/jpeg", Width: 9, Height: 8},
+		`"video":{"file_id":"v","file_name":"a.mp4","mime_type":"video/mp4"}`:                                                                        {Type: chat.AttachmentVideo, Name: "a.mp4", MIMEType: "video/mp4"},
+		`"audio":{"file_id":"v","mime_type":"audio/mpeg"}`:                                                                                           {Type: chat.AttachmentAudio, MIMEType: "audio/mpeg"},
+		`"voice":{"file_id":"v","mime_type":"audio/ogg"}`:                                                                                            {Type: chat.AttachmentAudio, MIMEType: "audio/ogg"},
+		`"document":{"file_id":"v","file_name":"a.pdf"}`:                                                                                             {Type: chat.AttachmentFile, Name: "a.pdf"},
+		`"video_note":{"file_id":"v","length":240}`:                                                                                                  {Type: chat.AttachmentVideo, Width: 240, Height: 240},
+		`"animation":{"file_id":"v","mime_type":"video/mp4"},"document":{"file_id":"v"}`:                                                             {Type: chat.AttachmentVideo, MIMEType: "video/mp4"},
+		`"sticker":{"file_id":"v"}`:                                                                                                                  {Type: chat.AttachmentImage, MIMEType: "image/webp"},
+		`"sticker":{"file_id":"v","is_video":true}`:                                                                                                  {Type: chat.AttachmentVideo, MIMEType: "video/webm"},
+		`"sticker":{"file_id":"v","is_animated":true}`:                                                                                               {Type: chat.AttachmentFile, MIMEType: "application/x-tgsticker"},
+		`"rich_message":{"blocks":[{"type":"details","blocks":[{"type":"photo","photo":[{"file_id":"p"}]}]}]}`:                                       {Type: chat.AttachmentImage, MIMEType: "image/jpeg"},
+		`"rich_message":{"blocks":[{"type":"list","items":[{"blocks":[{"type":"audio","audio":{"file_id":"p"}}]}]}]}`:                                {Type: chat.AttachmentAudio},
+		`"rich_message":{"blocks":[{"type":"expandable_blockquote","blocks":[{"type":"document","document":{"file_id":"p","file_name":"a.pdf"}}]}]}`: {Type: chat.AttachmentFile, Name: "a.pdf"},
+		`"paid_media":{"paid_media":[{"type":"photo","photo":[{"file_id":"p","width":9}]}]}`:                                                         {Type: chat.AttachmentImage, MIMEType: "image/jpeg", Width: 9},
+		`"paid_media":{"paid_media":[{"type":"video","video":{"file_id":"p","mime_type":"video/mp4"}}]}`:                                             {Type: chat.AttachmentVideo, MIMEType: "video/mp4"},
+		`"rich_message":{"blocks":[{"type":"video","video":{"file_id":"p"}}]}`:                                                                       {Type: chat.AttachmentVideo},
+		`"rich_message":{"blocks":[{"type":"voice_note","voice_note":{"file_id":"p"}}]}`:                                                             {Type: chat.AttachmentAudio},
+		`"rich_message":{"blocks":[{"type":"animation","animation":{"file_id":"p","mime_type":"image/gif"}}]}`:                                       {Type: chat.AttachmentImage, MIMEType: "image/gif"},
 	} {
 		var m Message
 		if err := json.Unmarshal([]byte("{"+content+"}"), &m); err != nil {
@@ -426,7 +447,7 @@ func TestEveryRichBlock(t *testing.T) {
 		{`{"type":"paragraph","text":{"type":"mathematical_expression","expression":"x^2"}}`, "$x^2$", "x^2"},
 		{`{"type":"mathematical_expression","expression":"x^2"}`, "$$x^2$$", "x^2"},
 		{`{"type":"divider"}`, "---", ""},
-		{`{"type":"list","items":[{"label":"1.","blocks":[{"type":"paragraph","text":"one"},{"type":"paragraph","text":"more"}]},{"label":"-","has_checkbox":true,"is_checked":true,"blocks":[{"type":"paragraph","text":"done"}]},{"label":"-","has_checkbox":true,"blocks":[{"type":"paragraph","text":"open"}]}]}`, "1. one\n  \n  more\n- [x] done\n- [ ] open", "1. one\n  more\n- [x] done\n- [ ] open"},
+		{`{"type":"list","items":[{"label":"1.","blocks":[{"type":"paragraph","text":"one"},{"type":"paragraph","text":"more"}]},{"label":"-","has_checkbox":true,"is_checked":true,"blocks":[{"type":"paragraph","text":"done"}]},{"label":"-","has_checkbox":true,"blocks":[{"type":"paragraph","text":"open"}]}]}`, "1. one\n   \n   more\n- [x] done\n- [ ] open", "1. one\n  more\n- [x] done\n- [ ] open"},
 		{`{"type":"blockquote","blocks":[{"type":"paragraph","text":"wise"}],"credit":"Me"}`, "> wise\n> \n> Me", "wise\n\nMe"},
 		{`{"type":"pullquote","text":"wise","credit":"Me"}`, "> wise\n> \n> Me", "wise\n\nMe"},
 		{`{"type":"collage","blocks":[{"type":"photo","caption":{"text":"left"}}],"caption":{"text":"both","credit":"Ann"}}`, "left\n\nboth\nAnn", "left\n\nboth\nAnn"},
@@ -434,6 +455,12 @@ func TestEveryRichBlock(t *testing.T) {
 		{`{"type":"map","caption":{"text":"here"}}`, "here", "here"},
 		{`{"type":"table","caption":"Builds","cells":[[{"text":"a"},{"text":"b"}]]}`, "Builds\n\n| a | b |\n| --- | --- |", "Builds\n\na\tb"},
 		{`{"type":"table","caption":"Empty"}`, "Empty", "Empty"},
+		{`{"type":"list","items":[{"label":"•","blocks":[{"type":"paragraph","text":"a"}]},{"label":"•","blocks":[{"type":"paragraph","text":"b"}]}]}`, "- a\n- b", "• a\n• b"},
+		{`{"type":"expandable_blockquote","blocks":[{"type":"paragraph","text":"wise"}],"credit":"Me"}`, "> wise\n> \n> Me", "wise\n\nMe"},
+		{`{"type":"expandable_blockquote","text":"wise"}`, "> wise", "wise"},
+		{`{"type":"document","document":{"file_id":"d"},"caption":{"text":"the report"}}`, "the report", "the report"},
+		{`{"type":"buttons","buttons":[{"text":"Yes","callback_data":"y"},{"text":"No","callback_data":"n"}]}`, "Yes / No", "Yes / No"},
+		{`{"type":"paragraph","text":["Press ",{"type":"button","button":{"text":"Start","callback_data":"s"}}]}`, "Press Start", "Press Start"},
 		{`{"type":"from the future","text":"?"}`, "", ""},
 	}
 	for _, tt := range tests {

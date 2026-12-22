@@ -25,6 +25,31 @@ func TestRichToMarkdown(t *testing.T) {
 	}
 }
 
+func TestRichListsKeepTheirContent(t *testing.T) {
+	m := richMessage(t, `{"blocks":[{"type":"list","items":[
+		{"label":"10.","blocks":[{"type":"paragraph","text":"one"},{"type":"pre","text":"x"},
+			{"type":"list","items":[{"label":"•","blocks":[{"type":"paragraph","text":"sub"}]}]}]},
+		{"label":"11.","blocks":[{"type":"paragraph","text":"two"}]}]}]}`)
+	root := markdown.Parse(RichToMarkdown(m))
+	if len(root.Children) != 1 {
+		t.Fatalf("parsed as %q", markdown.String(root))
+	}
+	if items := markdown.Children(root.Children[0]); len(items) != 2 || len(markdown.Children(items[0])) != 3 {
+		t.Errorf("list parsed as %q", markdown.String(root))
+	}
+}
+
+func TestRichButtonsRoundTrip(t *testing.T) {
+	const text = `{"button":{"text":"Start","callback_data":"s"},"type":"button"}`
+	var b RichText
+	if err := json.Unmarshal([]byte(text), &b); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := json.Marshal(b); err != nil || string(got) != text {
+		t.Errorf("encoded as %s, error %v", got, err)
+	}
+}
+
 func TestRichEntitiesKeepTheirText(t *testing.T) {
 	m := richMessage(t, `{"blocks":[{"type":"paragraph","text":[
 		{"type":"mention","text":"@chat_sdk","username":"chat_sdk"}," ",{"type":"hashtag","hashtag":"release","text":"#release"}]}]}`)
