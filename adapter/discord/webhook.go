@@ -138,6 +138,10 @@ func (a *Adapter) handleComponent(ctx context.Context, host chat.Host, in *Inter
 		return nil
 	}
 	actionID, value := DecodeCustomID(data.CustomID)
+	value = cmp.Or(value, actionID)
+	if data.isSelect() {
+		value = ""
+	}
 	if len(data.Values) > 0 {
 		value = data.Values[0]
 	}
@@ -146,13 +150,13 @@ func (a *Adapter) handleComponent(ctx context.Context, host chat.Host, in *Inter
 		ThreadID:   a.interactionThreadID(in),
 		MessageID:  in.Message.ID,
 		ActionID:   actionID,
-		Value:      cmp.Or(value, actionID),
+		Value:      value,
 		User:       a.author(user),
 		Raw:        in,
 		DeliveryID: in.ID,
 	}
-	if len(data.Values) > 0 {
-		ev.Values = map[string]string{actionID: data.Values[0]}
+	if len(data.Values) > 0 || data.isSelect() {
+		ev.Values = map[string]string{actionID: value}
 		ev.MultiValues = map[string][]string{actionID: data.Values}
 	}
 	return host.ProcessAction(ctx, ev)

@@ -9,6 +9,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/linktext"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 )
 
@@ -104,16 +105,18 @@ type MediaItem struct {
 
 // Component types.
 const (
-	ComponentActionRow    = 1
-	ComponentButton       = 2
-	ComponentStringSelect = 3
-	ComponentSection      = 9
-	ComponentTextDisplay  = 10
-	ComponentThumbnail    = 11
-	ComponentMediaGallery = 12
-	ComponentFile         = 13
-	ComponentSeparator    = 14
-	ComponentContainer    = 17
+	ComponentActionRow     = 1
+	ComponentButton        = 2
+	ComponentStringSelect  = 3
+	componentUserSelect    = 5 // followed by those for roles, both, and channels
+	componentChannelSelect = 8
+	ComponentSection       = 9
+	ComponentTextDisplay   = 10
+	ComponentThumbnail     = 11
+	ComponentMediaGallery  = 12
+	ComponentFile          = 13
+	ComponentSeparator     = 14
+	ComponentContainer     = 17
 )
 
 // Button styles.
@@ -410,9 +413,16 @@ func (r *cardRenderer) v2Fields(fields card.Fields) []Component {
 	}
 	parts := make([]string, len(fields))
 	for i, f := range fields {
-		parts[i] = "**" + r.text(f.Label) + "**\n" + r.text(f.Value)
+		parts[i] = r.text(f.Value)
+		if label := strings.TrimSpace(r.text(f.Label)); label != "" {
+			parts[i] = "**" + label + "**\n" + parts[i]
+		}
 	}
-	return []Component{textDisplay(strings.Join(parts, "\n\n"))}
+	content := strings.Join(parts, "\n\n")
+	if strings.TrimSpace(content) == "" {
+		content = emptyText
+	}
+	return []Component{textDisplay(content)}
 }
 
 // loneButton returns the button of actions that hold exactly one.
@@ -512,23 +522,25 @@ func (r *cardRenderer) customID(actionID, value string) string {
 
 func (r *cardRenderer) textElement(t card.Text) string {
 	s := r.text(t.Content)
-	if strings.TrimSpace(s) == "" {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
 		return ""
 	}
 	switch t.Style {
 	case card.Bold:
-		return "**" + s + "**"
+		return "**" + trimmed + "**"
 	case card.Muted:
-		return "*" + s + "*"
+		return "*" + trimmed + "*" // "* a*" would be a list item
 	}
 	return s
 }
 
 func (r *cardRenderer) link(l card.Link) string {
-	if strings.TrimSpace(l.Label) == "" {
+	// Discord shows [url](url) literally outside embeds.
+	if label := strings.TrimSpace(l.Label); label == "" || label == l.URL {
 		return l.URL
 	}
-	return "[" + r.text(l.Label) + "](" + l.URL + ")"
+	return "[" + r.text(l.Label) + "](" + linktext.Destination(l.URL) + ")"
 }
 
 // fieldText cuts the name or value of an embed field to limit. Neither may

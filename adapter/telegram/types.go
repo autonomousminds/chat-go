@@ -176,7 +176,9 @@ type Message struct {
 		ID       string `json:"id"`
 		Question string `json:"question"`
 	} `json:"poll,omitempty"`
-	Dice *struct {
+	Checklist *Checklist `json:"checklist,omitempty"`
+	PaidMedia *PaidMedia `json:"paid_media,omitempty"`
+	Dice      *struct {
 		Emoji string `json:"emoji"`
 		Value int    `json:"value"`
 	} `json:"dice,omitempty"`
@@ -191,6 +193,29 @@ type Message struct {
 	Story *struct {
 		ID int64 `json:"id,omitempty"`
 	} `json:"story,omitempty"`
+}
+
+// Checklist is a list of tasks to tick off.
+type Checklist struct {
+	Title         string          `json:"title"`
+	TitleEntities []MessageEntity `json:"title_entities,omitempty"`
+	Tasks         []struct {
+		ID           int64           `json:"id"`
+		Text         string          `json:"text"`
+		TextEntities []MessageEntity `json:"text_entities,omitempty"`
+		// CompletionDate is when the task was done, or zero.
+		CompletionDate int64 `json:"completion_date,omitempty"`
+	} `json:"tasks"`
+}
+
+// PaidMedia are photos and videos to pay for. Those not paid for have
+// neither field set.
+type PaidMedia struct {
+	Media []struct {
+		Type  string      `json:"type"`
+		Photo []PhotoSize `json:"photo,omitempty"`
+		Video *Media      `json:"video,omitempty"`
+	} `json:"paid_media"`
 }
 
 // CallbackQuery is a press of an inline keyboard button.
@@ -279,7 +304,7 @@ type RichMessage struct {
 type RichBlock struct {
 	Type string `json:"type"`
 	// Text is the text of a paragraph, footer, thinking, heading, pre or
-	// pullquote block.
+	// pullquote block, and from older servers of an expandable_blockquote.
 	Text *RichText `json:"text,omitempty"`
 	// Size is a heading's level.
 	Size int `json:"size,omitempty"`
@@ -289,8 +314,10 @@ type RichBlock struct {
 	Expression string `json:"expression,omitempty"`
 	// Items are a list's items.
 	Items []RichItem `json:"items,omitempty"`
-	// Blocks are the content of a blockquote, collage, slideshow or details
-	// block.
+	// Buttons are the buttons of a buttons block.
+	Buttons []RichButton `json:"buttons,omitempty"`
+	// Blocks are the content of a blockquote, expandable_blockquote, collage,
+	// slideshow or details block.
 	Blocks []RichBlock `json:"blocks,omitempty"`
 	// Credit is the attribution of a blockquote or pullquote.
 	Credit *RichText `json:"credit,omitempty"`
@@ -306,6 +333,7 @@ type RichBlock struct {
 	Photo     []PhotoSize `json:"photo,omitempty"`
 	Animation *Media      `json:"animation,omitempty"`
 	Audio     *Media      `json:"audio,omitempty"`
+	Document  *Media      `json:"document,omitempty"`
 	Video     *Media      `json:"video,omitempty"`
 	VoiceNote *Media      `json:"voice_note,omitempty"`
 }
@@ -364,6 +392,14 @@ type RichCell struct {
 	Rowspan  int       `json:"rowspan,omitempty"`
 }
 
+// RichButton is a button in a rich message.
+type RichButton struct {
+	Text         RichText `json:"text"`
+	Style        string   `json:"style,omitempty"`
+	URL          string   `json:"url,omitempty"`
+	CallbackData string   `json:"callback_data,omitempty"`
+}
+
 // RichItem is a list item.
 type RichItem struct {
 	// Label is the item's marker, such as "•" or "1.".
@@ -386,7 +422,7 @@ type RichText struct {
 
 	// Type is the kind of a formatted object, or "" for a string or array.
 	Type string
-	// Text is a formatted object's content.
+	// Text is a formatted object's content; for a "button", its label.
 	Text *RichText
 	// URL is the address of a "url" object.
 	URL string
@@ -396,6 +432,8 @@ type RichText struct {
 	Value string
 	// User is the user of a "text_mention".
 	User *User
+	// Button is the button of a "button".
+	Button *RichButton
 }
 
 // UnmarshalJSON decodes the three shapes of rich text.
@@ -411,19 +449,23 @@ func (t *RichText) UnmarshalJSON(data []byte) error {
 		return json.Unmarshal(data, &t.Parts)
 	case data[0] == '{':
 		var v struct {
-			Type            string    `json:"type"`
-			Text            *RichText `json:"text"`
-			URL             string    `json:"url"`
-			EmailAddress    string    `json:"email_address"`
-			PhoneNumber     string    `json:"phone_number"`
-			Expression      string    `json:"expression"`
-			AlternativeText string    `json:"alternative_text"`
-			User            *User     `json:"user"`
+			Type            string      `json:"type"`
+			Text            *RichText   `json:"text"`
+			URL             string      `json:"url"`
+			EmailAddress    string      `json:"email_address"`
+			PhoneNumber     string      `json:"phone_number"`
+			Expression      string      `json:"expression"`
+			AlternativeText string      `json:"alternative_text"`
+			User            *User       `json:"user"`
+			Button          *RichButton `json:"button"`
 		}
 		if err := json.Unmarshal(data, &v); err != nil {
 			return err
 		}
 		t.Type, t.Text, t.URL, t.User = v.Type, v.Text, v.URL, v.User
+		if v.Button != nil {
+			t.Text, t.Button = &v.Button.Text, v.Button
+		}
 		t.Value = cmp.Or(v.EmailAddress, v.PhoneNumber, v.Expression, v.AlternativeText)
 		return nil
 	case string(data) == "null":
@@ -437,7 +479,7 @@ func (t RichText) MarshalJSON() ([]byte, error) {
 	switch {
 	case t.Type != "":
 		v := map[string]any{"type": t.Type}
-		if t.Text != nil {
+		if t.Text != nil && t.Button == nil {
 			v["text"] = t.Text
 		}
 		switch t.Type {
@@ -451,6 +493,8 @@ func (t RichText) MarshalJSON() ([]byte, error) {
 			v["expression"] = t.Value
 		case "custom_emoji":
 			v["alternative_text"] = t.Value
+		case "button":
+			v["button"] = t.Button
 		case "text_mention":
 			v["user"] = t.User
 		}
