@@ -58,8 +58,16 @@ func element(child card.Child, f func(string) string) card.Child {
 			c.Rows[i] = texts(row, f)
 		}
 		return c
+	case card.Chart:
+		c.Title, c.XLabel, c.YLabel = f(c.Title), f(c.XLabel), f(c.YLabel)
+		c.Segments, c.Categories = points(c.Segments, f), texts(c.Categories, f)
+		c.Series = slices.Clone(c.Series)
+		for i, s := range c.Series {
+			c.Series[i].Name, c.Series[i].Data = f(s.Name), points(s.Data, f)
+		}
+		return c
 	case card.TextInput:
-		c.Label = f(c.Label)
+		c.Label, c.Placeholder = f(c.Label), f(c.Placeholder)
 		return c
 	}
 	return child
@@ -74,19 +82,35 @@ func action(a card.Action, f func(string) string) card.Action {
 		b.Label = f(b.Label)
 		return b
 	case card.Select:
-		b.Label = f(b.Label)
+		b.Label, b.Placeholder, b.Options = f(b.Label), f(b.Placeholder), options(b.Options, f)
 		return b
 	case card.RadioSelect:
-		b.Label = f(b.Label)
+		b.Label, b.Options = f(b.Label), options(b.Options, f)
 		return b
 	case card.Checkboxes:
-		b.Label = f(b.Label)
+		b.Label, b.Options = f(b.Label), options(b.Options, f)
 		return b
 	case card.MultiSelect:
-		b.Label = f(b.Label)
+		b.Label, b.Placeholder, b.Options = f(b.Label), f(b.Placeholder), options(b.Options, f)
 		return b
 	}
 	return a
+}
+
+func options(in []card.Option, f func(string) string) []card.Option {
+	out := slices.Clone(in)
+	for i, o := range out {
+		out[i].Label, out[i].Description = f(o.Label), f(o.Description)
+	}
+	return out
+}
+
+func points(in []card.Point, f func(string) string) []card.Point {
+	out := slices.Clone(in)
+	for i, p := range out {
+		out[i].Label = f(p.Label)
+	}
+	return out
 }
 
 func texts(in []string, f func(string) string) []string {

@@ -114,7 +114,8 @@ func ParseMessage(m *Message) (*Email, error) {
 }
 
 // ExtractContinuation returns what a reply to e needs. The reply goes to
-// the Reply-To addresses, or else to the sender. With replyAll, it also
+// the Reply-To addresses, or else to the sender; when the mailbox itself sent
+// e, to the people it went to, as in Gmail. With replyAll, it also
 // goes to the original To and Cc, without mailbox and without duplicates.
 // Malformed addresses are left out. Bcc is never copied, and aliases and
 // mailing lists are not expanded.
@@ -127,6 +128,9 @@ func ExtractContinuation(e *Email, mailbox string, replyAll bool) (*Continuation
 		return slices.DeleteFunc(slices.Clone(list), func(a Address) bool { return checkAddress(a) != nil })
 	}
 	recipients := usable(e.ReplyTo)
+	if to := usable(e.To); len(to) > 0 && e.Message.hasLabel([]string{sentLabel}) {
+		recipients = to
+	}
 	if len(recipients) == 0 && e.From != nil {
 		recipients = []Address{*e.From}
 	}

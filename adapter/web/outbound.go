@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/cardmap"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -41,6 +43,7 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	case m.AST != nil:
 		text = markdown.String(m.AST)
 	}
+	text = a.unicodeEmoji(text)
 	sent := &chat.SentMessage{ID: id, ThreadID: threadID, Raw: assistantText(id, text)}
 	if text == "" {
 		return sent, nil
@@ -77,7 +80,7 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	if err != nil {
 		return nil, err
 	}
-	s := &stream{turn: t, id: newID(), started: map[string]int{}, partial: map[string]string{}}
+	s := &stream{turn: t, id: newID(), emoji: a.unicodeEmoji, started: map[string]int{}, partial: map[string]string{}}
 	for c, err := range chunks {
 		if err == nil && ctx.Err() != nil {
 			err = context.Cause(ctx)
@@ -108,6 +111,11 @@ type stream struct {
 	// partial holds, for each kind, the start of a character whose other
 	// bytes are still to come: JSON cannot carry half of one.
 	partial map[string]string
+	// emoji replaces the emoji placeholders of a text. held is the end of the
+	// open text part that may be the start of one: it is written once more
+	// text shows that it is not, or before the part ends.
+	emoji func(string) string
+	held  string
 }
 
 // add writes one chunk.
@@ -156,7 +164,26 @@ func (s *stream) delta(kind, text string) error {
 			return err
 		}
 	}
-	if err := s.emit(event{Type: kind + "-delta", ID: s.openID, Delta: text}); err != nil {
+	if kind == "text" {
+		text, s.held = cutPartialEmoji(s.held + text)
+		text = s.emoji(text)
+	}
+	return s.write(text)
+}
+
+// release writes the text held back, which was no placeholder after all.
+func (s *stream) release() error {
+	text := s.held
+	s.held = ""
+	return s.write(text)
+}
+
+// write writes text to the open part.
+func (s *stream) write(text string) error {
+	if text == "" {
+		return nil
+	}
+	if err := s.emit(event{Type: s.open.Type + "-delta", ID: s.openID, Delta: text}); err != nil {
 		return err
 	}
 	s.open.Text += text
@@ -190,6 +217,7 @@ func (s *stream) end() {
 	if s.open == nil {
 		return
 	}
+	_ = s.release()                                             // a client that left fails the next event too
 	_ = s.emit(event{Type: s.open.Type + "-end", ID: s.openID}) // the turn is open while its stream is
 	s.open, s.closeOpen = nil, nil
 }
@@ -223,6 +251,9 @@ func (s *stream) data(kind, id string, v any) error {
 func (s *stream) finish(err error) (*chat.SentMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if releaseErr := s.release(); err == nil {
+		err = releaseErr
+	}
 	if len(s.parts) == 0 && !s.closed {
 		if startErr := s.start("text"); err == nil {
 			err = startErr
@@ -269,7 +300,7 @@ func (t *turn) endOpenPart() {
 // what the user may not see, and records its controls so that an action
 // on it can be checked.
 func (a *Adapter) writeCard(ctx context.Context, t *turn, id string, c *card.Card) (*chat.SentMessage, error) {
-	c = cardFor(c, t.userID)
+	c = cardmap.Text(cardFor(c, t.userID), a.unicodeEmoji)
 	data, err := json.Marshal(c)
 	if err != nil {
 		return nil, fmt.Errorf("web: encoding a card: %w", err)
@@ -288,6 +319,23 @@ func (a *Adapter) writeCard(ctx context.Context, t *turn, id string, c *card.Car
 	}
 	return &chat.SentMessage{ID: id, ThreadID: t.threadID, Raw: &Message{ID: id, Role: "assistant", Parts: []Part{{Type: e.Type, ID: id, Data: data}}}}, nil
 }
+
+// unicodeEmoji replaces the emoji placeholders in s.
+func (a *Adapter) unicodeEmoji(s string) string {
+	return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode)
+}
+
+// cutPartialEmoji splits s before an emoji placeholder it ends in the middle
+// of.
+func cutPartialEmoji(s string) (whole, partial string) {
+	if i := partialEmoji.FindStringIndex(s); i != nil {
+		return s[:i[0]], s[i[0]:]
+	}
+	return s, ""
+}
+
+// partialEmoji matches the start of "{{emoji:name}}" at the end of a text.
+var partialEmoji = regexp.MustCompile(`(?i)\{(\{(e(m(o(j(i(:([a-z0-9_]{1,64}\}?)?)?)?)?)?)?)?)?$`)
 
 // cutPartialRune splits s before a character it ends in the middle of.
 func cutPartialRune(s string) (whole, partial string) {
