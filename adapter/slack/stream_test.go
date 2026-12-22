@@ -170,6 +170,20 @@ func TestFallbackStreamSplitsALongReply(t *testing.T) {
 	}
 }
 
+func TestFallbackLeavesNoEmptyStream(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("chat.stopStream", func(url.Values) any { return map[string]any{"ok": false, "error": "invalid_blocks"} })
+	opts := chat.StreamOptions{EndWith: []Block{{"type": "nonsense"}}}
+	sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words("Hello"), opts)
+	if err != nil || sent.ID != "1700000000.000500" {
+		t.Fatalf("sent %+v, %v; want the posted message", sent, err)
+	}
+	deleted := b.api.callsTo("chat.delete")
+	if len(deleted) != 1 || deleted[0].Args.Get("ts") != "1700000000.000900" {
+		t.Errorf("deleted %v, want the empty stream", deleted)
+	}
+}
+
 func TestStreamingIsUnavailablePerWorkspace(t *testing.T) {
 	b := newMultiWorkspaceBot(t, installations{"T1": {BotToken: "xoxb-t1"}, "T2": {BotToken: "xoxb-t2"}})
 	b.api.respond("chat.startStream", func(url.Values) any { return map[string]any{"ok": false, "error": "feature_not_enabled"} })

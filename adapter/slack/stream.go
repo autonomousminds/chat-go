@@ -738,8 +738,17 @@ func (s *nativeStream) fallbackResult(ctx context.Context) (*chat.SentMessage, e
 	return &chat.SentMessage{ID: last.ID, ThreadID: s.threadID, Raw: &StreamResult{MessageIDs: ids, Raw: last.Raw}}, nil
 }
 
+// switchToFallback goes on with posting and editing, as Slack refused the
+// stream with err before it showed any text.
 func (s *nativeStream) switchToFallback(ctx context.Context, err error) {
 	s.fallback = true
+	if s.seg.ts != "" {
+		// Slack accepted the start of the stream, so there is an empty
+		// message that would look as if it were still being written.
+		if err := s.a.DeleteMessage(ctx, s.threadID, s.seg.ts); err != nil {
+			s.log.WarnContext(ctx, "slack: deleting an empty stream", "channel", s.thread.Channel, "error", err)
+		}
+	}
 	if slices.Contains(streamingUnavailable, platformCode(err)) {
 		s.a.noNativeStreaming.Store(cacheScope(ctx), true)
 	}
