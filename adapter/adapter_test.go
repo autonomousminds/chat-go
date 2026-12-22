@@ -333,6 +333,7 @@ const everything = `{
 	"ok": true, "id": "1", "user_id": "U1", "bot_id": "B1", "team_id": "T1", "username": "bot", "access_token": "t", "token": "t",
 	"expires_in": 3600, "login": "bot", "name": "bot", "client_id": "c", "scopes": [], "emailAddress": "bot@example.com", "historyId": "1",
 	"result": {"id": 1, "is_bot": true, "username": "bot"},
+	"discussion_id": "22222222-2222-2222-2222-222222222222", "created_by": {"id": "u"}, "rich_text": [{"plain_text": "hi @bot"}],
 	"data": {"viewer": {"id": "1", "displayName": "bot", "organization": {"id": "o"}}}
 }`
 

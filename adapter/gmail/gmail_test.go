@@ -727,6 +727,50 @@ func TestHistoryPages(t *testing.T) {
 	}
 }
 
+func TestFetchThread(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "", "hi")
+	info, err := b.adapter.FetchThread(t.Context(), b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"}))
+	if err != nil || info.IsDM || info.Metadata["threadId"] != "t1" || info.Metadata["mailbox"] != "agent@example.com" {
+		t.Errorf("thread %+v, %v", info, err)
+	}
+	dm, _ := b.adapter.OpenDM(t.Context(), "ann@example.com")
+	info, err = b.adapter.FetchThread(t.Context(), dm)
+	if err != nil || !info.IsDM || info.Metadata["recipient"] != "ann@example.com" {
+		t.Errorf("route %+v, %v", info, err)
+	}
+	if _, err := b.adapter.FetchThread(t.Context(), b.adapter.ThreadIDString(ThreadID{ThreadID: "gone"})); err == nil {
+		t.Error("a deleted thread was found")
+	}
+}
+
+func TestClientCallsBeyondTheAdapter(t *testing.T) {
+	b := newTestBot(t, nil)
+	c := b.adapter.client
+	labels, err := c.Labels(t.Context())
+	if err != nil || len(labels) != 1 || labels[0].ID != "Label_1" || labels[0].Name != "Support" {
+		t.Errorf("Labels = %+v, %v", labels, err)
+	}
+	draft, err := c.CreateDraft(t.Context(), Outgoing{To: []Address{{Address: "ann@example.com"}}, Subject: "Hello", Text: "Later"})
+	if err != nil || draft.ID != "draft1" {
+		t.Fatalf("CreateDraft = %+v, %v", draft, err)
+	}
+	var body struct{ Message struct{ Raw string } }
+	if err := json.Unmarshal([]byte(b.api.bodiesTo("POST drafts")[0]), &body); err != nil {
+		t.Fatal(err)
+	}
+	e, err := ParseMessage(&Message{Reference: Reference{ID: "d", ThreadID: "t"}, Raw: body.Message.Raw})
+	if err != nil || e.Subject != "Hello" || !slices.Equal(addresses(e.To), []string{"ann@example.com"}) {
+		t.Errorf("draft %+v, %v", e, err)
+	}
+	if n := len(b.api.sent()); n != 0 {
+		t.Errorf("creating a draft sent %d emails", n)
+	}
+	if err := c.Stop(t.Context()); err != nil || len(b.api.bodiesTo("POST stop")) != 1 {
+		t.Errorf("Stop = %v after %v", err, b.api.calls())
+	}
+}
+
 func TestAttachmentsAreRestoredFromGmail(t *testing.T) {
 	b := newTestBot(t, nil)
 	raw, err := Compose(Outgoing{From: "ann@example.com", To: []Address{{Address: "agent@example.com"}}, Text: "see file",
@@ -1109,6 +1153,12 @@ func (f *fakeGmail) serve(w http.ResponseWriter, r *http.Request) {
 		reply(f.profile)
 	case call == "POST watch":
 		reply(f.watch)
+	case call == "POST stop":
+		w.WriteHeader(http.StatusNoContent)
+	case call == "GET labels":
+		reply(map[string]any{"labels": []Label{{ID: "Label_1", Name: "Support"}}})
+	case call == "POST drafts":
+		reply(map[string]any{"id": "draft1", "message": Reference{ID: "m", ThreadID: "t"}})
 	case call == "GET history":
 		if f.historyStatus != 0 {
 			w.Header().Set("Retry-After", f.retryAfter)
