@@ -20,7 +20,7 @@ func TestFinishFollowsTheBlocksOfParse(t *testing.T) {
 		for i := range lines {
 			prefix, text := prefixes[r.IntN(len(prefixes))], texts[r.IntN(len(texts))]
 			if text == "" && strings.ContainsAny(prefix, "-.") {
-				text = "a" // goldmark indents the text of an item with an empty first line by one more
+				text = "a" // goldmark strays from CommonMark after an item with an empty first line
 			}
 			lines[i] = prefix + text
 		}
