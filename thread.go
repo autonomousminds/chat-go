@@ -514,7 +514,11 @@ func (p *PostedMessage) RemoveReaction(ctx context.Context, e Emoji) error {
 
 // Posted wraps a message from the thread so the bot can edit or delete it,
 // such as one restored from JSON.
-func (t *Thread) Posted(m *Message) *PostedMessage { return &PostedMessage{Message: *m, thread: t} }
+func (t *Thread) Posted(m *Message) *PostedMessage {
+	p := &PostedMessage{Message: *m, thread: t}
+	p.ThreadID = cmp.Or(m.ThreadID, t.id)
+	return p
+}
 
 // prepare checks m and makes the callbacks of its buttons work.
 func (t *Thread) prepare(ctx context.Context, m PostableMessage) (PostableMessage, error) {

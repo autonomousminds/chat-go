@@ -101,7 +101,7 @@ func (q *threadQueue) hold(ctx context.Context, lock *Lock, w work) error {
 // lockAgain takes the lock when there are messages in the queue. It returns no
 // lock when there are none, or when a new holder handles them.
 func (q *threadQueue) lockAgain(ctx context.Context) (*Lock, error) {
-	depth, err := q.c.state.QueueDepth(ctx, q.key)
+	depth, err := q.depth(ctx)
 	if err != nil || depth == 0 {
 		return nil, err
 	}
@@ -293,8 +293,13 @@ func (q *threadQueue) full(ctx context.Context) (bool, error) {
 	if q.strategy == Debounce || !cc.DropNewestWhenFull {
 		return false, nil
 	}
-	depth, err := q.c.state.QueueDepth(ctx, q.key)
+	depth, err := q.depth(ctx)
 	return depth >= cc.MaxQueueSize, err
+}
+
+// depth returns the number of messages in the queue.
+func (q *threadQueue) depth(ctx context.Context) (int, error) {
+	return insist(ctx, q.c, func() (int, error) { return q.c.state.QueueDepth(ctx, q.key) })
 }
 
 // waiting reports whether there are messages in the queue.
@@ -308,7 +313,14 @@ func (q *threadQueue) waiting(ctx context.Context) bool {
 
 // enqueue puts e at the end of the queue.
 func (q *threadQueue) enqueue(ctx context.Context, e QueueEntry, maxSize int) error {
-	depth, err := q.c.state.Enqueue(ctx, q.key, e, maxSize)
+	size := maxSize
+	depth, err := insist(ctx, q.c, func() (int, error) {
+		depth, err := q.c.state.Enqueue(ctx, q.key, e, size)
+		// The store may have queued e before the call failed. The second one
+		// must not push another message out.
+		size = min(size+1, math.MaxInt32)
+		return depth, err
+	})
 	if err != nil {
 		return err
 	}
@@ -384,7 +396,7 @@ func (q *threadQueue) take(ctx context.Context, batch []*Message, own *ownEntry,
 // entries it has.
 func (q *threadQueue) dequeue(ctx context.Context, left int, waited bool) (before, after []*QueueEntry, err error) {
 	for n := 0; ; n++ {
-		e, err := q.c.state.Dequeue(ctx, q.key)
+		e, err := q.dequeueOne(ctx)
 		if err != nil {
 			err = fmt.Errorf("chat: dequeueing %s: %w", q.key, err)
 			if len(before)+len(after) == 0 {
@@ -399,6 +411,9 @@ func (q *threadQueue) dequeue(ctx context.Context, left int, waited bool) (befor
 		if e.Message == nil || q.expired(ctx, e, waited) {
 			continue
 		}
+		if slices.ContainsFunc(before, e.same) || slices.ContainsFunc(after, e.same) {
+			continue // queued by a call that seemed to fail and was made again
+		}
 		e.Message = q.c.rehydrate(q.a, e.Message)
 		if n < left || e.EnqueuedAt.Equal(putBack) {
 			before = append(before, e)
@@ -406,6 +421,24 @@ func (q *threadQueue) dequeue(ctx context.Context, left int, waited bool) (befor
 			after = append(after, e)
 		}
 	}
+}
+
+// dequeueOne takes the first entry from the queue, or returns nil when there is
+// none.
+func (q *threadQueue) dequeueOne(ctx context.Context) (*QueueEntry, error) {
+	failed := false
+	return insist(ctx, q.c, func() (*QueueEntry, error) {
+		if failed {
+			// The store may have removed an entry before the call failed. Do
+			// not risk another before it answers again.
+			if depth, err := q.c.state.QueueDepth(ctx, q.key); err != nil || depth == 0 {
+				return nil, err
+			}
+		}
+		e, err := q.c.state.Dequeue(ctx, q.key)
+		failed = err != nil
+		return e, err
+	})
 }
 
 // expired reports whether e has waited too long to be handled, and logs it.
@@ -453,6 +486,11 @@ var putBack = time.UnixMilli(0)
 func newEntry(m *Message, ttl time.Duration) QueueEntry {
 	now := time.Now()
 	return QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(ttl)}
+}
+
+// same reports whether o is the entry of the same message, queued twice.
+func (e *QueueEntry) same(o *QueueEntry) bool {
+	return e.Message.ID != "" && e.Message.ID == o.Message.ID && e.Message.ThreadID == o.Message.ThreadID && e.EnqueuedAt.Equal(o.EnqueuedAt)
 }
 
 func messagesOf(entries []*QueueEntry) []*Message {

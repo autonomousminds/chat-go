@@ -71,6 +71,7 @@ func TestTextBeforeACardStaysAboveIt(t *testing.T) {
 		{"open name", []chat.StreamChunk{chat.TextChunk("ask @al"), open, chat.TextChunk("ice")}, []string{"1", "ask <@U1>"}},
 		{"whole token", []chat.StreamChunk{chat.TextChunk("ask <@U1>"), open, chat.TextChunk("\nDone.")}, []string{"ask <@U1>", "1", "\nDone."}},
 		{"whole name", []chat.StreamChunk{chat.TextChunk("ask @alice:"), open, chat.TextChunk("\nDone.")}, []string{"ask <@U1>:", "1", "\nDone."}},
+		{"rest of an address", []chat.StreamChunk{chat.TextChunk("write to joe"), open, chat.TextChunk("@example.com or @alice")}, []string{"write to joe", "1", "@example.com or <@U1>"}},
 		{"open token", []chat.StreamChunk{chat.TextChunk("see <#C1|my ch"), open, chat.TextChunk("an>")}, []string{"1", "see <#C1|my chan>"}},
 		{"open table", []chat.StreamChunk{chat.TextChunk("| a |"), open, chat.TextChunk("\n|---|\n| b |")}, []string{"1", "| a |\n|---|\n| b |"}},
 	}

@@ -488,8 +488,8 @@ func nodeToHTML(n markdown.Node) string {
 	case *markdown.Blockquote:
 		return blocksToHTML(n.Children)
 	case *markdown.List:
-		if n.Ordered && n.Start != 1 {
-			return numberedLines(n) // <ol> always starts at 1
+		if isNumberedLines(n) {
+			return numberedLines(n)
 		}
 		if n.Ordered {
 			return "<ol>" + children() + "</ol>"
@@ -504,7 +504,8 @@ func nodeToHTML(n markdown.Node) string {
 }
 
 // itemToHTML renders the blocks of a list item. Lists and code start on a
-// line of their own; any two other blocks need a line break between them.
+// line of their own, unless the list is written as numbered lines; any two
+// other blocks need a line break between them.
 func itemToHTML(item *markdown.ListItem) string {
 	var b strings.Builder
 	if item.Checked != nil {
@@ -517,8 +518,10 @@ func itemToHTML(item *markdown.ListItem) string {
 	afterText := false
 	for _, child := range item.Children {
 		isText := true
-		switch child.(type) {
-		case *markdown.List, *markdown.Code, *markdown.Table:
+		switch c := child.(type) {
+		case *markdown.List:
+			isText = isNumberedLines(c)
+		case *markdown.Code, *markdown.Table:
 			isText = false
 		}
 		if isText && afterText {
@@ -529,6 +532,10 @@ func itemToHTML(item *markdown.ListItem) string {
 	}
 	return b.String()
 }
+
+// isNumberedLines reports whether l is rendered by numberedLines, since <ol>
+// always starts at 1.
+func isNumberedLines(l *markdown.List) bool { return l.Ordered && l.Start != 1 }
 
 // numberedLines renders an ordered list as a line of text for each item, with
 // its number.

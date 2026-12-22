@@ -12,7 +12,6 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
-	"github.com/autonomousminds/chat-go/markdown"
 )
 
 const (
@@ -161,7 +160,7 @@ func (a *Adapter) render(ctx context.Context, m chat.PostableMessage, attach boo
 	case chat.TextBody:
 		body = flattenMarkdown(string(b))
 	case chat.MarkdownBody:
-		body = a.RenderMarkdown(markdown.Parse(string(b)))
+		body = a.renderSource(string(b))
 	case chat.ASTBody:
 		body = a.RenderMarkdown(b.Root)
 	}

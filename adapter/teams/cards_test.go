@@ -209,6 +209,32 @@ func TestCardTable(t *testing.T) {
 	}
 }
 
+// Teams joins lines that only one line break keeps apart, except in a list.
+func TestCardTextKeepsItsLines(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"one", "one"},
+		{"one\ntwo\r\nthree", "one\n\ntwo\n\nthree"},
+		{"one\n\ntwo\n", "one\n\ntwo\n"},
+		{"Items:\n- a\n  more\n- b\nEnd", "Items:\n\n- a\n  more\n- b\n\nEnd"},
+		{"See [Deployment\nlogs](https://x.y)\nnow", "See [Deployment\nlogs](https://x.y)\n\nnow"},
+		{"**a\nb\nc**\n**d**\ne", "**a\nb\nc**\n\n**d**\n\ne"},
+		{"1. a\n2. b\n\ntext\n  indented", "1. a\n2. b\n\ntext\n\n  indented"},
+	}
+	for _, tt := range tests {
+		c, err := CardToAdaptiveCard(&card.Card{Children: []card.Child{
+			card.Text{Content: tt.in}, card.Fields{{Label: "Note", Value: tt.in}},
+		}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := c["body"].([]Object)
+		fact := body[1]["facts"].([]Object)[0]
+		if body[0]["text"] != tt.want || fact["value"] != tt.want {
+			t.Errorf("%q is drawn as %q, and in a field as %q, want %q", tt.in, body[0]["text"], fact["value"], tt.want)
+		}
+	}
+}
+
 func TestCardTextInput(t *testing.T) {
 	got := render(t, &card.Card{Children: []card.Child{
 		card.TextInput{ID: "comment", Label: "Comment {{emoji:wave}}", Multiline: true, Placeholder: "Say", MaxLength: 200, InitialValue: "hi"},

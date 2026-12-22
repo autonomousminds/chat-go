@@ -15,7 +15,6 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
-	"github.com/autonomousminds/chat-go/markdown"
 )
 
 const (
@@ -401,6 +400,8 @@ func TestIncomingAttachments(t *testing.T) {
 		`"rich_message":{"blocks":[{"type":"list","items":[{"blocks":[{"type":"audio","audio":{"file_id":"p"}}]}]}]}`:                                {Type: chat.AttachmentAudio},
 		`"rich_message":{"blocks":[{"type":"expandable_blockquote","blocks":[{"type":"document","document":{"file_id":"p","file_name":"a.pdf"}}]}]}`: {Type: chat.AttachmentFile, Name: "a.pdf"},
 		`"paid_media":{"paid_media":[{"type":"photo","photo":[{"file_id":"p","width":9}]}]}`:                                                         {Type: chat.AttachmentImage, MIMEType: "image/jpeg", Width: 9},
+		`"paid_media":{"paid_media":[{"type":"live_photo","live_photo":{"file_id":"v","photo":[{"file_id":"p","width":9}]}}]}`:                       {Type: chat.AttachmentImage, MIMEType: "image/jpeg", Width: 9},
+		`"paid_media":{"paid_media":[{"type":"live_photo","live_photo":{"file_id":"p","mime_type":"video/mp4"}}]}`:                                   {Type: chat.AttachmentVideo, MIMEType: "video/mp4"},
 		`"paid_media":{"paid_media":[{"type":"video","video":{"file_id":"p","mime_type":"video/mp4"}}]}`:                                             {Type: chat.AttachmentVideo, MIMEType: "video/mp4"},
 		`"rich_message":{"blocks":[{"type":"video","video":{"file_id":"p"}}]}`:                                                                       {Type: chat.AttachmentVideo},
 		`"rich_message":{"blocks":[{"type":"voice_note","voice_note":{"file_id":"p"}}]}`:                                                             {Type: chat.AttachmentAudio},
@@ -453,6 +454,7 @@ func TestEveryRichBlock(t *testing.T) {
 		{`{"type":"collage","blocks":[{"type":"photo","caption":{"text":"left"}}],"caption":{"text":"both","credit":"Ann"}}`, "left\n\nboth\nAnn", "left\n\nboth\nAnn"},
 		{`{"type":"details","summary":"More","blocks":[{"type":"paragraph","text":"inside"}]}`, "More\n\ninside", "More\n\ninside"},
 		{`{"type":"map","caption":{"text":"here"}}`, "here", "here"},
+		{`{"type":"map","location":{"latitude":52.5,"longitude":13.4},"zoom":3}`, "📍 52.5, 13.4", "📍 52.5, 13.4"},
 		{`{"type":"table","caption":"Builds","cells":[[{"text":"a"},{"text":"b"}]]}`, "Builds\n\n| a | b |\n| --- | --- |", "Builds\n\na\tb"},
 		{`{"type":"table","caption":"Empty"}`, "Empty", "Empty"},
 		{`{"type":"list","items":[{"label":"•","blocks":[{"type":"paragraph","text":"a"}]},{"label":"•","blocks":[{"type":"paragraph","text":"b"}]}]}`, "- a\n- b", "• a\n• b"},
@@ -471,13 +473,6 @@ func TestEveryRichBlock(t *testing.T) {
 		if got := RichToText(m); got != strings.TrimSpace(tt.text) {
 			t.Errorf("%s\nas text %q\n   want %q", tt.block, got, tt.text)
 		}
-	}
-}
-
-func TestParseMessage(t *testing.T) {
-	bold := []MessageEntity{{Type: "bold", Offset: 0, Length: 2}}
-	if got := markdown.String(ParseMessage("hi *there*", bold)); strings.TrimSpace(got) != "**hi** *there*" {
-		t.Errorf("ParseMessage = %q", got)
 	}
 }
 

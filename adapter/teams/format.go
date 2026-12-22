@@ -68,34 +68,15 @@ func nodeToTeams(n markdown.Node) string {
 	case *markdown.Text:
 		return literalText(n.Value, false)
 	case *markdown.Paragraph:
-		var b strings.Builder
-		for i, child := range n.Children {
-			switch c := child.(type) {
-			case *markdown.Text:
-				s := literalText(c.Value, i == 0)
-				if i+1 < len(n.Children) && strings.HasSuffix(s, "!") && !strings.HasSuffix(s, `\!`) {
-					if _, ok := n.Children[i+1].(*markdown.Link); ok {
-						s = s[:len(s)-1] + `\!` // or the link would be an image
-					}
-				}
-				b.WriteString(s)
-			case *markdown.Emphasis:
-				s := nodeToTeams(c)
-				if insideWord(n.Children, i) {
-					s = "*" + s[1:len(s)-1] + "*" // "_" does nothing inside a word
-				}
-				b.WriteString(s)
-			default:
-				b.WriteString(nodeToTeams(c))
-			}
-		}
-		return b.String()
+		return inlineToTeams(n.Children, true)
 	case *markdown.Strong:
-		return "**" + markdown.RenderChildren(n, nodeToTeams) + "**"
+		return "**" + inlineToTeams(n.Children, false) + "**"
 	case *markdown.Emphasis:
-		return "_" + markdown.RenderChildren(n, nodeToTeams) + "_"
+		return "_" + inlineToTeams(n.Children, false) + "_"
 	case *markdown.Delete:
-		return "~~" + markdown.RenderChildren(n, nodeToTeams) + "~~"
+		return "~~" + inlineToTeams(n.Children, false) + "~~"
+	case *markdown.Heading:
+		return inlineToTeams(n.Children, false)
 	case *markdown.InlineCode, *markdown.Code, *markdown.Image:
 		// Written so that a backtick or a bracket inside can't end it early.
 		return strings.TrimSuffix(markdown.String(n), "\n")
@@ -113,6 +94,33 @@ func nodeToTeams(n markdown.Node) string {
 		return tableToGFM(n)
 	}
 	return markdown.RenderChildren(n, nodeToTeams)
+}
+
+// inlineToTeams renders the inline nodes of a block or of formatted text.
+// blockStart is whether they start a block.
+func inlineToTeams(nodes []markdown.Node, blockStart bool) string {
+	var b strings.Builder
+	for i, child := range nodes {
+		switch c := child.(type) {
+		case *markdown.Text:
+			s := literalText(c.Value, blockStart && i == 0)
+			if i+1 < len(nodes) && strings.HasSuffix(s, "!") && !strings.HasSuffix(s, `\!`) {
+				if _, ok := nodes[i+1].(*markdown.Link); ok {
+					s = s[:len(s)-1] + `\!` // or the link would be an image
+				}
+			}
+			b.WriteString(s)
+		case *markdown.Emphasis:
+			s := nodeToTeams(c)
+			if insideWord(nodes, i) {
+				s = "*" + s[1:len(s)-1] + "*" // "_" does nothing inside a word
+			}
+			b.WriteString(s)
+		default:
+			b.WriteString(nodeToTeams(c))
+		}
+	}
+	return b.String()
 }
 
 // literalText returns text as Markdown that shows it as it is. It adds
@@ -214,7 +222,7 @@ func tableToGFM(t *markdown.Table) string {
 	for i, row := range t.Children {
 		var cells []string
 		for _, cell := range markdown.Children(row) {
-			cells = append(cells, escapeTableCell(markdown.RenderChildren(cell, nodeToTeams)))
+			cells = append(cells, escapeTableCell(inlineToTeams(markdown.Children(cell), false)))
 		}
 		lines = append(lines, "| "+strings.Join(cells, " | ")+" |")
 		if i == 0 {

@@ -150,6 +150,22 @@ func TestCardText(t *testing.T) {
 	}
 }
 
+func TestTablesAreDrawnAroundTheirEmoji(t *testing.T) {
+	const table = "| A | B |\n|---|---|\n| {{emoji:thumbs_up}} | 1 |"
+	for _, m := range []chat.PostableMessage{
+		chat.Markdown(table),
+		chat.FromAST(markdown.Parse(table)),
+		chat.CardMessage(&card.Card{Children: []card.Child{
+			card.Table{Headers: []string{"A", "B"}, Rows: [][]string{{"{{emoji:thumbs_up}}", "1"}}},
+		}}),
+	} {
+		got, err := New(Config{}).render(m)
+		if want := "A | B\n--|--\n👍 | 1"; err != nil || got != want {
+			t.Errorf("table = %q, %v, want %q", got, err, want)
+		}
+	}
+}
+
 func TestCRC(t *testing.T) {
 	b := newTestBot(t, Config{})
 	get := func(query string) *httptest.ResponseRecorder {

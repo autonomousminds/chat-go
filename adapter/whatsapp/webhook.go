@@ -120,10 +120,15 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p *webhookPayloa
 // receive delivers one inbound message: a reaction, a button press or a
 // message.
 func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID string, in *InboundMessage, contact *Contact) error {
-	user, ok := a.resolve(ctx, host, phoneNumberID, in, contact)
+	sender, ok := identityOf(in, contact)
 	if !ok {
 		host.Logger().WarnContext(ctx, "whatsapp: message has no user identifier", "messageId", in.ID)
 		return nil
+	}
+	user, err := a.resolve(ctx, host, phoneNumberID, in, sender)
+	if err != nil {
+		host.Logger().WarnContext(ctx, "whatsapp: resolving user identity", "messageId", in.ID, "error", err)
+		return fmt.Errorf("whatsapp: resolving the user of message %s: %w", in.ID, err)
 	}
 	if in.Type == "system" {
 		return nil // resolve has linked the user's new identifiers
@@ -159,13 +164,17 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 		if !ok {
 			value = title
 		}
-		a.rememberPress(ctx, host, in)
+		if err := a.rememberPress(ctx, host, in); err != nil {
+			return err
+		}
 		return host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: repliedTo(in),
 			ActionID: actionID, Value: value, User: author, Raw: in, DeliveryID: in.ID,
 		})
 	case in.Type == "button" && in.Button != nil:
-		a.rememberPress(ctx, host, in)
+		if err := a.rememberPress(ctx, host, in); err != nil {
+			return err
+		}
 		return host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: repliedTo(in),
 			ActionID: in.Button.Payload, Value: in.Button.Text, User: author, Raw: in, DeliveryID: in.ID,
@@ -338,16 +347,11 @@ func identityOf(in *InboundMessage, contact *Contact) (identity, bool) {
 	return u, u.userID != ""
 }
 
-// resolve finds the canonical user of a message, so a conversation keeps
-// its thread when the user changes number or user ID, and stores the
-// identifiers to reach them by. When the state store fails it falls back to
-// the message's own identifiers and logs the failure: the message itself
-// is still delivered.
-func (a *Adapter) resolve(ctx context.Context, host chat.Host, phoneNumberID string, in *InboundMessage, contact *Contact) (identity, bool) {
-	u, ok := identityOf(in, contact)
-	if !ok {
-		return identity{}, false
-	}
+// resolve finds the canonical user of a message from u, so a conversation
+// keeps its thread when the user changes number or user ID, and stores the
+// identifiers to reach them by. Without the state store it fails: a number may
+// have a new user by now, who must not land in the thread of the last one.
+func (a *Adapter) resolve(ctx context.Context, host chat.Host, phoneNumberID string, in *InboundMessage, u identity) (identity, error) {
 	changed := in.Type == "system"
 	// A system message's From is the identifier from before the change:
 	// prefer it, so a thread that predates the alias records keeps its key.
@@ -361,7 +365,7 @@ func (a *Adapter) resolve(ctx context.Context, host chat.Host, phoneNumberID str
 	if changed && source != u.phone {
 		retire = source
 	}
-	linked, err := a.link(ctx, host.State(), phoneNumberID, nonEmpty(source, u.bsuid, u.parent, u.phone), fallback, retire, func(r route) route {
+	return a.link(ctx, host.State(), phoneNumberID, nonEmpty(source, u.bsuid, u.parent, u.phone), fallback, retire, func(r route) route {
 		next := route{BSUID: cmp.Or(u.bsuid, r.BSUID), Parent: cmp.Or(u.parent, r.Parent), Phone: cmp.Or(u.phone, r.Phone)}
 		if changed {
 			// A changed number without a new one means the user hides it now.
@@ -369,12 +373,6 @@ func (a *Adapter) resolve(ctx context.Context, host chat.Host, phoneNumberID str
 		}
 		return next
 	})
-	if err != nil {
-		host.Logger().WarnContext(ctx, "whatsapp: storing user identity", "messageId", in.ID, "error", err)
-		u.userID = fallback
-		return u, true
-	}
-	return linked, true
 }
 
 // applyUserIDUpdates links the old and new user IDs of users whose phone
@@ -514,37 +512,38 @@ type recipient struct {
 var bsuidPattern = regexp.MustCompile(`^[A-Z]{2}\.(?:ENT\.)?[A-Za-z0-9]{1,128}$`)
 
 // recipientOf returns how to address the user of a thread: by the route
-// stored for them, or else by the thread's user ID itself. A failure to read
-// the route is logged and the thread's user ID used.
-func (a *Adapter) recipientOf(ctx context.Context, t ThreadID) recipient {
+// stored for them, or else by the thread's user ID itself. When the route
+// cannot be read it fails, as the thread's number may be someone else's by now.
+func (a *Adapter) recipientOf(ctx context.Context, t ThreadID) (recipient, error) {
 	if host, err := a.hostOf(); err == nil {
 		var r route
-		err := getJSON(ctx, host.State(), identityKey("route", t.PhoneNumberID, t.UserID), &r)
-		if err != nil {
-			host.Logger().WarnContext(ctx, "whatsapp: reading recipient", "threadId", t.String(), "error", err)
-		} else if r.Phone != "" || r.BSUID != "" || r.Parent != "" {
-			return recipient{To: r.Phone, Recipient: cmp.Or(r.BSUID, r.Parent)}
+		if err := getJSON(ctx, host.State(), identityKey("route", t.PhoneNumberID, t.UserID), &r); err != nil {
+			return recipient{}, fmt.Errorf("whatsapp: reading the recipient of %s: %w", t, err)
+		}
+		if r.Phone != "" || r.BSUID != "" || r.Parent != "" {
+			return recipient{To: r.Phone, Recipient: cmp.Or(r.BSUID, r.Parent)}, nil
 		}
 	}
 	if bsuidPattern.MatchString(t.UserID) {
-		return recipient{Recipient: t.UserID}
+		return recipient{Recipient: t.UserID}, nil
 	}
-	return recipient{To: t.UserID}
+	return recipient{To: t.UserID}, nil
 }
 
 // rememberPress records the ID of a button press under the ID of the card
 // it answers, which the action carries: typing can only be shown on a
-// message from the user. A failure is logged, as typing is optional and
-// the press is still delivered.
-func (a *Adapter) rememberPress(ctx context.Context, host chat.Host, in *InboundMessage) {
+// message from the user.
+func (a *Adapter) rememberPress(ctx context.Context, host chat.Host, in *InboundMessage) error {
 	card := repliedTo(in)
 	if card == "" || card == in.ID {
-		return
+		return nil
 	}
 	id, _ := json.Marshal(in.ID) // a string always marshals
 	if err := host.State().Set(ctx, pressKey(card), id, pressTTL); err != nil {
 		host.Logger().WarnContext(ctx, "whatsapp: recording a button press", "messageId", in.ID, "error", err)
+		return fmt.Errorf("whatsapp: recording button press %s: %w", in.ID, err)
 	}
+	return nil
 }
 
 // pressKey keys the latest press of a card's buttons.

@@ -594,6 +594,7 @@ func TestTablesAreDrawnAroundTheirEmoji(t *testing.T) {
 	table := card.Table{Headers: []string{"A", "B"}, Rows: [][]string{{"{{emoji:thumbs_up}}", "1"}}}
 	for _, m := range []chat.PostableMessage{
 		chat.Markdown("| A | B |\n|---|---|\n| {{emoji:thumbs_up}} | 1 |"),
+		chat.FromAST(markdown.Parse("| A | B |\n|---|---|\n| {{emoji:thumbs_up}} | 1 |")),
 		chat.CardMessage(&card.Card{Children: []card.Child{card.Text{Content: "```"}, table, card.Text{Content: "```"}}}),
 	} {
 		if got := New(Config{}).renderText(ThreadID{Sender: "+1", Recipient: "+2"}, m); got != want {

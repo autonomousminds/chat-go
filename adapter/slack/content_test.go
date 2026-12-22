@@ -34,6 +34,27 @@ func TestMessageContent(t *testing.T) {
 			want: "Deploy \\*failed\\*\n\nby @alice\n\n**Env**\nprod\n\nat noon\n\ngraph",
 		},
 		{
+			name: "rich text among layout blocks",
+			event: `{"text":"fallback <@U1|al>","blocks":[
+				{"type":"header","text":{"type":"plain_text","text":"Deal"}},
+				{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"user","user_id":"U1"},{"type":"text","text":" won","style":{"bold":true}}]}]},
+				{"type":"section","text":{"type":"mrkdwn","text":"by *us*"}}]}`,
+			want: "Deal\n\n@al **won**\n\nby **us**",
+		},
+		{
+			name: "rich text above buttons",
+			event: `{"text":"a_b_","blocks":[
+				{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"a"},{"type":"text","text":" b","style":{"bold":true}}]}]},
+				{"type":"divider"},{"type":"actions","elements":[]},{"type":"context_actions","elements":[{"type":"feedback_buttons"}]}]}`,
+			want: "a **b**",
+		},
+		{
+			name: "a divider above a table is not the text",
+			event: `{"text":"after","blocks":[{"type":"divider"},{"type":"table","rows":[[{"type":"raw_text","text":"x"}]]},
+				{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"after"}]}]}]}`,
+			want: "|     |\n| --- |\n| x   |\n\nafter",
+		},
+		{
 			name:  "a block of an unknown kind leaves the text",
 			event: `{"text":"fallback","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"shown"}},{"type":"new"}]}`,
 			want:  "fallback",
@@ -105,6 +126,7 @@ func TestRichTextBody(t *testing.T) {
 		{"nested lists", nested("ordered", 0, 9, "one") + "," + nested("bullet", 1, 0, "two") + "," + nested("bullet", 2, 0, "three"),
 			"10. one\n    - two\n      - three", "one\ntwo\nthree"},
 		{"indent without a parent", nested("bullet", 3, 0, "a"), "- a", "a"},
+		{"blank first lines", item(`{"type":"text","text":"\n\none*"}`), "- one&#42;", "one*"},
 		{"two lines", item(`{"type":"text","text":"one\ntwo"}`), "- one\n  two", "one\ntwo"},
 		{"text around a list", `{"type":"rich_text_section","elements":[{"type":"text","text":"before"}]},` + item(`{"type":"text","text":"x"}`) +
 			`,{"type":"rich_text_quote","elements":[{"type":"text","text":"q\nr"}]},{"type":"rich_text_section","elements":[{"type":"text","text":"after"}]}`,
@@ -246,6 +268,21 @@ func TestLongListIsReadable(t *testing.T) {
 	}
 }
 
+// Text too long to parse as Markdown reads as it was typed, also among blocks.
+func TestLongRichTextAmongBlocksIsReadable(t *testing.T) {
+	line := strings.TrimSpace(strings.Repeat("a.b-c ", 1500))
+	event, _ := json.Marshal(map[string]any{"text": "fallback", "blocks": []any{
+		map[string]any{"type": "header", "text": map[string]any{"type": "plain_text", "text": "Log"}},
+		map[string]any{"type": "rich_text", "elements": []any{
+			map[string]any{"type": "rich_text_section", "elements": []any{map[string]any{"type": "text", "text": line}}},
+		}},
+	}})
+	got := markdown.PlainText(messageContent(parseEvent(t, string(event)), func(s string) string { return s }))
+	if want := "Log\n\n" + line; got != want {
+		t.Errorf("text = %.60q, want %.60q", got, want)
+	}
+}
+
 func TestMentionsBot(t *testing.T) {
 	const (
 		user     = `{"type":"user","user_id":"UBOT"}`
@@ -304,6 +341,7 @@ func TestLinks(t *testing.T) {
 		{"text", `{"text":"<https://a.com|A> <https://b.com?x=1&amp;y=2> <https://a.com>"}`, []string{"https://a.com", "https://b.com?x=1&y=2"}},
 		{"rich text list", `{"text":"x","blocks":[{"type":"rich_text","elements":[{"type":"rich_text_list","elements":[{"type":"rich_text_section","elements":[{"type":"link","url":"https://a.com"}]}]}]}]}`, []string{"https://a.com"}},
 		{"layout blocks, not the fallback", `{"text":"<https://no.com>","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com>"}}]}`, []string{"https://a.com"}},
+		{"rich text among layout blocks", `{"text":"<https://no.com>","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com>"}},{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"link","url":"mailto:a@b.com","text":"B"}]}]},{"type":"section","text":{"type":"mrkdwn","text":"<https://c.com>"}}]}`, []string{"https://a.com", "mailto:a@b.com", "https://c.com"}},
 		{"attachment title", `{"text":"x","attachments":[{"title":"T","title_link":"https://a.com"}]}`, []string{"https://a.com"}},
 	}
 	for _, tt := range tests {
@@ -387,6 +425,7 @@ func TestRichTextThatLooksLikeMarkup(t *testing.T) {
 		{"backtick in code", "{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"a ` b\",\"style\":{\"code\":true}},{\"type\":\"text\",\"text\":\" c\"}]}", "a ` b c"},
 		{"link that cannot be code", `{"type":"rich_text_section","elements":[{"type":"link","url":"https://x.com","text":"a*b* c","style":{"code":true,"bold":true}},
 			{"type":"text","text":"d","style":{"italic":true}}]}`, "a*b* cd"},
+		{"backtick in the label of code", "{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"link\",\"url\":\"https://x.com\",\"text\":\"a ` b\",\"style\":{\"code\":true}},{\"type\":\"text\",\"text\":\" c\"}]}", "a ` b c"},
 		{"fence in code", "{\"type\":\"rich_text_preformatted\",\"elements\":[{\"type\":\"text\",\"text\":\"# a\\n```\\n*b*\\n```\"}]}", "# a\n```\n*b*\n```"},
 	}
 	for _, tt := range tests {

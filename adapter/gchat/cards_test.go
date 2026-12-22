@@ -135,6 +135,12 @@ func TestListItemBlocksAreKeptApart(t *testing.T) {
 	}
 }
 
+func TestNumberedLinesInAListItemStartOnTheirOwnLine(t *testing.T) {
+	if got, want := cardHTML(markdown.Parse("- a\n\n  2. x\n  3. y\n\n  b")), "<ul><li>a<br>2. x<br>3. y<br>b</li></ul>"; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
 func TestEmptySectionIsLeftOut(t *testing.T) {
 	got := renderJSON(t, &card.Card{Children: []card.Child{card.Section{}, card.Text{Content: "x"}}}, CardOptions{})
 	if got != `{"card":{"sections":[{"widgets":[{"textParagraph":{"text":"x"}}]}]}}` {

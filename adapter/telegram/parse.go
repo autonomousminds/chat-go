@@ -27,10 +27,6 @@ type sentContent struct {
 // parseMessage converts a Telegram message in the thread to a chat.Message.
 // content, when not nil, replaces the text Telegram echoes.
 func (a *Adapter) parseMessage(raw *Message, threadID string, content *sentContent) *chat.Message {
-	richMarkdown := ""
-	if raw.RichMessage != nil {
-		richMarkdown = RichToMarkdown(raw.RichMessage)
-	}
 	plain := messageText(raw)
 	entities := messageEntities(raw)
 
@@ -57,12 +53,26 @@ func (a *Adapter) parseMessage(raw *Message, threadID string, content *sentConte
 		m.Text, m.Formatted = content.text, content.formatted
 	default:
 		m.Text = ApplyEntities(plain, entities)
-		m.Formatted = parseIncoming(cmp.Or(richMarkdown, m.Text))
+		m.Formatted = parseFormatted(raw, plain, entities)
 	}
 	if raw.ReplyToMessage != nil && !repliesToTopic(raw) {
 		m.ReplyTo = a.parseMessage(raw.ReplyToMessage, threadID, nil)
 	}
 	return m
+}
+
+// parseFormatted returns the tree of a message whose text is text, formatted
+// by entities.
+func parseFormatted(raw *Message, text string, entities []MessageEntity) *markdown.Root {
+	if raw.RichMessage != nil {
+		if md := RichToMarkdown(raw.RichMessage); md != "" {
+			return parseIncoming(md)
+		}
+	}
+	if raw.Checklist != nil && raw.Text == "" && raw.Caption == "" {
+		return parseChecklist(raw.Checklist)
+	}
+	return ParseMessage(text, entities)
 }
 
 // messageText is a message's text: its text or caption, or a short
@@ -106,7 +116,7 @@ func describeContent(raw *Message) string {
 	case raw.Venue != nil:
 		return "📍 " + raw.Venue.Title + ", " + raw.Venue.Address
 	case raw.Location != nil:
-		return "📍 " + formatFloat(raw.Location.Latitude) + ", " + formatFloat(raw.Location.Longitude)
+		return describeLocation(raw.Location)
 	case raw.Contact != nil:
 		name := strings.TrimSpace(raw.Contact.FirstName + " " + raw.Contact.LastName)
 		return strings.TrimSpace("👤 " + name + " " + raw.Contact.PhoneNumber)
@@ -155,6 +165,10 @@ func checklistText(c *Checklist) (string, []MessageEntity) {
 		write(task.Text, task.TextEntities)
 	}
 	return b.String(), entities
+}
+
+func describeLocation(l *Location) string {
+	return "📍 " + formatFloat(l.Latitude) + ", " + formatFloat(l.Longitude)
 }
 
 func formatFloat(f float64) string { return strconv.FormatFloat(f, 'f', -1, 64) }
@@ -296,6 +310,13 @@ func (a *Adapter) attachments(raw *Message) []chat.Attachment {
 	}
 	if raw.PaidMedia != nil {
 		for _, m := range raw.PaidMedia.Media {
+			if live := m.LivePhoto; live != nil {
+				// Its still image, as for a live photo that is free.
+				m.Photo = live.Photo
+				if len(live.Photo) == 0 {
+					m.Video = &live.Media
+				}
+			}
 			if n := len(m.Photo); n > 0 {
 				p := m.Photo[n-1]
 				out = append(out, a.attachment(chat.AttachmentImage, p.File, "", "image/jpeg", p.Width, p.Height))

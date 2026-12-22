@@ -116,6 +116,14 @@ The core differs from the TypeScript SDK in these ways:
 - Messages delivered right after each other keep their order: each waits until
   the one before it in its channel has the lock or its place in the queue, for
   at most 10 seconds.
+- Reactions, button presses and slash commands of one user, and edits and the
+  deletion of one message, are handled in the order they came in: each waits
+  for the handlers of the one before it, for at most a second. Other events
+  start in order, 10 milliseconds apart when their handlers take longer.
+- A call to the state store that a message depends on is made up to three times
+  before the message counts as failed. If the store queued a message but its
+  answer got lost, and another handler takes the message before the second try,
+  it is handled twice.
 - A message whose history cannot be recorded is still handled; the failure goes
   to `Config.OnError`.
 - A `Shutdown` that is cut short waits two seconds more for the handlers it
@@ -165,7 +173,8 @@ Slack differs from the TypeScript adapter in these ways:
 - `ListThreads` pages by timestamp, so threads beyond a page's limit are on
   the next one, and paging a channel forward starts at its beginning, whether
   Slack answers with the oldest or the newest messages first.
-- `FetchMessage` returns nil for a message that is gone.
+- `FetchMessage` returns nil for a message that is gone, also when Slack keeps
+  a stand-in for it because it has replies.
 - Cards split fields and actions over as many blocks as Slack's limits need,
   leave out empty texts, and refuse a menu with too many options.
 - An edit, ephemeral or scheduled message with more text than Slack takes is
@@ -189,6 +198,8 @@ Slack differs from the TypeScript adapter in these ways:
 - `MemberJoinedChannelEvent.ChannelID` is a channel ID, `slack:C1`.
 - A message typed in Slack is read from its rich text blocks, so punctuation
   that looks like Markdown, such as `__init__` or `2.`, stays in its text.
+- Rich text between other blocks, such as a header and buttons, is read with
+  them, where the TypeScript adapter falls back to the notification text.
 - Addresses that Slack links inside code are read as the text Slack shows, and
   a date token as its fallback.
 - `@names` in any fenced code block stay as they are, and names may have
@@ -239,9 +250,10 @@ WhatsApp differs from the TypeScript adapter in these ways:
   WebP is sent as an image, which Meta now takes. A MIME type that says
   nothing, `application/octet-stream`, counts as none.
 - Incoming text that is markup only to Markdown, such as "# 1", a line of
-  dashes or a backslash, stays text in `Message.Formatted`.
+  dashes or tildes, or a backslash, stays text in `Message.Formatted`.
 - A fence inside a code block has a zero-width space between its backticks,
-  since it would end the block.
+  since it would end the block. Inline code that holds a backtick is sent as
+  text.
 - A code block that is split over two messages is closed and opened again.
 - Links are written "label (url)", since WhatsApp shows `[label](url)` as it
   is.
@@ -257,6 +269,10 @@ WhatsApp differs from the TypeScript adapter in these ways:
   conversation of their own (keyed by their business-scoped user ID, or the
   number with a suffix) instead of the previous owner's. A message still in
   flight from the old number therefore starts a new conversation.
+- When the state store fails, a message is not delivered under the number it
+  came from, nor sent to that of the thread, which may be someone else's by
+  now: the webhook is answered 503, so WhatsApp sends it again, and sending
+  returns the error. TypeScript logs the failure and carries on.
 - `OpenDM` follows a known identifier to the user's existing conversation,
   and refuses a retired number with `ErrNumberRetired`.
 
@@ -283,6 +299,8 @@ Teams, different on purpose:
 - Backslashes, entities, lines of dashes and number signs that someone typed
   stay text, and a comparison such as `1 < 2 and 3 > 2` is not a tag. In a
   sent message, text that would read as Markdown is escaped.
+- A single line break in card text is sent as an empty line, outside lists,
+  since Teams would join the two lines.
 - A card select can't have an ID that a button's own data uses.
 - Formatted HTML text reads the same as in Teams: nested formatting, spaces
   inside `<b>` and code blocks survive, and formatting Markdown can't express
@@ -417,12 +435,15 @@ Discord, not yet ported or different on purpose:
   invisible description, as Discord refuses an empty embed.
 - Characters escaped in Markdown stay escaped, code that holds backticks stays
   code, images become links, and bold in bold stays bold.
-- Code in an incoming message is kept as written: `a || b || c` in it is no
-  spoiler, and `<@id>` no mention. A code block ends where Discord ends it, also
-  in the middle of a line.
-- What Markdown would read in an incoming message and Discord does not, such as
-  `2.` alone, `---`, `1) x`, `&amp;` or a code fence that is never closed, stays
-  text.
+- Incoming messages are read by a parser that follows Discord's own rules, not
+  Markdown's: a quote or a list ends where Discord ends it, `**Note:**text` is
+  bold, links lead to http(s) only, code is kept as written, and what Discord
+  shows as typed, such as `2.` alone, `---`, `| a |`, `&amp;` or a code fence
+  that is never closed, stays text.
+- A message with only stickers or a poll is described in its text, and sticker
+  images are attachments.
+- Emoji placeholders in tables become emoji before the table is laid out, here
+  and on the other platforms that draw tables in ASCII.
 - A select that the user cleared has an empty `Value`, not its action ID.
 - Neither `@name` nor an image in a link's label becomes a mention or a link.
 - A reply sets `ReplyTo` to the message Discord sends with it.
@@ -682,7 +703,9 @@ Notion, not yet ported or different on purpose:
   comment with the text that arrived.
 - Code blocks keep their content when flattened, with the characters Notion
   would read as formatting escaped; thematic breaks are dropped. Dollar signs
-  that do not enclose an equation are escaped in Markdown and cards.
+  that do not enclose an equation are escaped in Markdown and cards. An
+  equation keeps its LaTeX as written, and one between `$$`, also on lines of
+  its own, goes between single dollar signs, which is all a comment takes.
 - A mention picked from Notion's menu is recognized by the bot's user ID, not
   only by its name in the text.
 - The stream edits as chunks arrive once the interval has passed, with no
@@ -724,7 +747,9 @@ Telegram, not yet ported or different on purpose:
   for a business account.
 - A streamed reply that turns out blank deletes the placeholder and returns
   `ErrEmptyMessage`.
-- Formatting in incoming messages is written so that Markdown reads it: line by
+- `Formatted` is built from a message's entities, as Telegram formats only by
+  them: marks that a person typed, such as `__init__` or `- a`, are text.
+- `Text` holds the formatting so that Markdown reads it: line by
   line, with code blocks on lines of their own and without punctuation between
   the marks and a word. Nested formats in rich messages are written in one
   fixed order, and marks that would run into others are left out.
@@ -735,7 +760,8 @@ Telegram, not yet ported or different on purpose:
 - Reactions are sent without a trailing variation selector, as Telegram writes
   them.
 - With `LongMessagesSplit`, a stream whose first text needs several messages is
-  sent when it ends, not edited into the last of them.
+  sent when it ends, not edited into the last of them. One that outgrows its
+  message, or its draft, continues in further messages when it ends.
 - A disabled button is left out: Telegram has none, and TypeScript sends one
   that can be pressed.
 - Tables in cards are code blocks, and a button without a label shows its ID or
