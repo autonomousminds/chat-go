@@ -141,7 +141,7 @@ func TestInitialize(t *testing.T) {
 	}
 	api := newFakeAPI(t)
 	a := New(Config{ClientID: "client", ClientSecret: "secret", WebhookSecret: webhookSecret, UserName: "nobody", APIURL: api.srv.URL, AuthURL: api.srv.URL})
-	if err := a.Initialize(t.Context(), newTestBot(t, Config{}).chat); err == nil {
+	if err := a.Initialize(t.Context(), newTestBot(t, Config{}).adapter.host); err == nil {
 		t.Error("no error for an unknown login")
 	}
 }
@@ -409,7 +409,7 @@ func TestAppToken(t *testing.T) {
 	}
 	// Another instance shares the saved token.
 	other := New(b.adapter.cfg)
-	if err := other.Initialize(ctx, b.chat); err != nil {
+	if err := other.Initialize(ctx, b.adapter.host); err != nil {
 		t.Fatal(err)
 	}
 	if token, err := other.token(ctx, appToken); token != "app-2" || err != nil {
@@ -447,7 +447,7 @@ func TestManagedUserToken(t *testing.T) {
 	if got := b.api.callsTo("POST /whispers")[0].Auth; got != "Bearer user-1" {
 		t.Errorf("auth %s", got)
 	}
-	raw, _ := b.chat.State().Get(t.Context(), "twitch:oauth:client:999")
+	raw, _ := b.adapter.host.State().Get(t.Context(), "twitch:oauth:client:999")
 	var stored map[string]any
 	_ = json.Unmarshal(raw, &stored)
 	seed := sha256.Sum256([]byte("initial-refresh"))
@@ -480,7 +480,7 @@ func TestTheConfiguredRefreshTokenReplacesARefusedOne(t *testing.T) {
 	b.api.deadRefresh = "revoked"
 	seed := sha256.Sum256([]byte("configured"))
 	saved := mustJSON(map[string]any{"accessToken": "stale", "expiresAt": 0, "refreshToken": "revoked", "seed": hex.EncodeToString(seed[:])})
-	if err := b.chat.State().Set(t.Context(), "twitch:oauth:client:999", json.RawMessage(saved), 0); err != nil {
+	if err := b.adapter.host.State().Set(t.Context(), "twitch:oauth:client:999", json.RawMessage(saved), 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), "twitch:whisper:5678", chat.Text("hi")); err != nil {

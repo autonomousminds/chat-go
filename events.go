@@ -174,98 +174,10 @@ type SlashCommandEvent struct {
 // An Event is a platform event other than messages, reactions, actions,
 // modals and slash commands. Handle one with On:
 //
-//	chat.On(bot, func(ctx context.Context, e *chat.AssistantThreadStartedEvent) error { … })
+//	chat.On(bot, func(ctx context.Context, e *chat.InstallationEvent) error { … })
 type Event interface {
 	// EventAdapter returns the adapter that received the event.
 	EventAdapter() Adapter
-}
-
-// AssistantThreadStartedEvent is a user opening a Slack assistant thread.
-type AssistantThreadStartedEvent struct {
-	Adapter   Adapter
-	ThreadID  string
-	ChannelID string
-	ThreadTS  string
-	UserID    string
-	Context   AssistantContext
-}
-
-// AssistantContextChangedEvent is a user moving to another channel with a
-// Slack assistant thread open.
-type AssistantContextChangedEvent struct {
-	Adapter   Adapter
-	ThreadID  string
-	ChannelID string
-	ThreadTS  string
-	UserID    string
-	Context   AssistantContext
-}
-
-// AssistantContext is where a Slack assistant thread was opened from.
-type AssistantContext struct {
-	ChannelID        string
-	TeamID           string
-	EnterpriseID     string
-	ThreadEntryPoint string
-	ForceSearch      bool
-}
-
-// AgentSessionStoppedEvent is a user pressing Stop on an agent's streaming
-// reply.
-type AgentSessionStoppedEvent struct {
-	Adapter   Adapter
-	ThreadID  string
-	ChannelID string
-	ThreadTS  string
-	UserID    string
-	// StreamingMessageTS lists the messages that were streaming.
-	StreamingMessageTS []string
-}
-
-// AgentSessionTitleChangedEvent is a user renaming an agent session.
-type AgentSessionTitleChangedEvent struct {
-	Adapter       Adapter
-	ThreadID      string
-	ChannelID     string
-	ThreadTS      string
-	UserID        string
-	Title         string
-	PreviousTitle string
-}
-
-// AppHomeOpenedEvent is a user opening the app's home or messages tab.
-type AppHomeOpenedEvent struct {
-	Adapter   Adapter
-	ChannelID string
-	UserID    string
-	// Tab is "home" or "messages" on Slack.
-	Tab      string
-	Entities []AppContextEntity
-}
-
-// AppContextChangedEvent is a change of what the user is looking at while
-// the app is open beside it.
-type AppContextChangedEvent struct {
-	Adapter   Adapter
-	ChannelID string
-	UserID    string
-	Entities  []AppContextEntity
-	Raw       any
-}
-
-// AppContextEntity is something the user has open: a channel, canvas, list
-// or message. Kind says which ID is set.
-type AppContextEntity struct {
-	Kind         string
-	ChannelID    string
-	CanvasID     string
-	ListID       string
-	MessageTS    string
-	TeamID       string
-	EnterpriseID string
-	// Type and Value hold an entity of a kind this package does not know.
-	Type  string
-	Value any
 }
 
 // InstallationAction is what happened to an app installation.
@@ -305,24 +217,6 @@ type MemberJoinedChannelEvent struct {
 	UserID    string
 	InviterID string
 }
-
-// EventAdapter implements Event.
-func (e *AssistantThreadStartedEvent) EventAdapter() Adapter { return e.Adapter }
-
-// EventAdapter implements Event.
-func (e *AssistantContextChangedEvent) EventAdapter() Adapter { return e.Adapter }
-
-// EventAdapter implements Event.
-func (e *AgentSessionStoppedEvent) EventAdapter() Adapter { return e.Adapter }
-
-// EventAdapter implements Event.
-func (e *AgentSessionTitleChangedEvent) EventAdapter() Adapter { return e.Adapter }
-
-// EventAdapter implements Event.
-func (e *AppHomeOpenedEvent) EventAdapter() Adapter { return e.Adapter }
-
-// EventAdapter implements Event.
-func (e *AppContextChangedEvent) EventAdapter() Adapter { return e.Adapter }
 
 // EventAdapter implements Event.
 func (e *InstallationEvent) EventAdapter() Adapter { return e.Adapter }
