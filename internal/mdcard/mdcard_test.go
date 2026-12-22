@@ -115,13 +115,62 @@ func TestRender(t *testing.T) {
 		{
 			"punctuation at either end of an address",
 			&card.Card{Title: "[https://_a.b]", Subtitle: "https://a.b([c]) [http://...]"},
-			`**\[<https://_a.b>\]**` + "  \n" + `<https://a.b>(\[c\]) \[http://...\]`,
+			`**\[<https://_a.b>\]**` + "  \n" + `<https://a.b>(\[c\]) \[http&#58;//...\]`,
+		},
+		{
+			// GitHub would link "www.\*.a.b", with the backslash.
+			"prefix of what is no address",
+			&card.Card{Title: "www.*.a.b", Subtitle: "www.a.b and www. or awww.*"},
+			`**www&#46;\*.a.b**` + "  \n" + `www.a.b and www. or awww.\*`,
+		},
+		{
+			"address with a host to fill in",
+			&card.Card{Title: "https://$HOST/a", Subtitle: "https://api.${HOST}/_b https://a.b/?c=$D https://$u@a.b"},
+			`**https&#58;//\$HOST/a**` + "  \n" + `https&#58;//api.\${HOST}/\_b <https://a.b/?c=$D> <https://$u@a.b>`,
+		},
+		{
+			// GitLab would link "www.a.b\]".
+			"address without a scheme in brackets",
+			&card.Card{Subtitle: "[www.a.b]"},
+			`\[[www.a.b](http://www.a.b)\]`,
+		},
+		{
+			"entity in an address",
+			&card.Card{Subtitle: "https://a.b/?c=1&amp;d=2"},
+			`[https://a.b/?c=1\&amp;d=2](https://a.b/?c=1\&amp;d=2)`,
+		},
+		{
+			// GitLab would show "HOME/" as a formula.
+			"dollar signs in literal text",
+			&card.Card{Title: "$HOME/$USER", Children: []card.Child{card.Fields{{Label: "Cost", Value: "$5 or 10$"}}, card.Text{Content: "$a$"}}},
+			`**\$HOME/\$USER**` + "\n\n" + `**Cost:** \$5 or 10\$` + "\n\n$a$",
+		},
+		{
+			// GitLab would hide a line that reads as a footnote's definition.
+			"caret at the start of a link's label",
+			&card.Card{Children: []card.Child{card.Link{Label: "^1]: a", URL: "u"}}},
+			`[\^1\]: a](u)`,
 		},
 		{
 			// GitHub does not show "**~ 5 min**" in bold.
 			"tilde at the start of a label",
 			&card.Card{Title: "~ 5 min", Children: []card.Child{card.Text{Content: "~ 5 min", Style: card.Muted}}},
 			"**\\~ 5 min**\n\n_\\~ 5 min_",
+		},
+		{
+			// GitHub does not show "**✅**a****" in bold.
+			"emoji next to markup in styled text",
+			&card.Card{Children: []card.Child{
+				card.Text{Content: "{{emoji:check}}**a**", Style: card.Bold},
+				card.Text{Content: "✅**a**", Style: card.Bold},
+				card.Text{Content: "✅ a", Style: card.Bold},
+			}},
+			"{{emoji:check}}**a**\n\n✅**a**\n\n**✅ a**",
+		},
+		{
+			"tilde at either end of styled text",
+			&card.Card{Children: []card.Child{card.Text{Content: "~\n5 min", Style: card.Bold}, card.Text{Content: "a ~", Style: card.Muted}}},
+			"**\\~\n5 min**\n\n_a \\~_",
 		},
 		{
 			"label of a form input",
@@ -212,6 +261,7 @@ func TestRenderKeepsBlocksApart(t *testing.T) {
 		{"numbered list after text", card.Section{card.Text{Content: "Steps"}, card.Text{Content: "2. b"}}, "paragraph list"},
 		{"rule in text", card.Section{card.Text{Content: "Above"}, card.Text{Content: "---"}, card.Text{Content: "after"}}, "paragraph rule paragraph"},
 		{"HTML in text", card.Section{card.Text{Content: "<details>"}, card.Text{Content: "after"}}, "html paragraph"},
+		{"underline of a table's header in text", card.Section{card.Text{Content: "Above"}, card.Text{Content: ":---"}, card.Text{Content: "after"}}, "paragraph paragraph paragraph"},
 		{"nested section", card.Section{card.Section{table}, card.Text{Content: "after"}}, "table paragraph"},
 		{"chart without an axis label", card.Chart{Title: "Sales", Kind: card.Bar, Categories: []string{"Jan"}, Series: series}, "paragraph table"},
 		{"pie chart", card.Chart{Title: "Sales", Kind: card.Pie, Segments: []card.Point{{Label: "x", Value: 3}}}, "paragraph table"},
@@ -226,7 +276,11 @@ func TestRenderKeepsBlocksApart(t *testing.T) {
 			t.Errorf("%s: %q reads as %v, want %s", tt.name, got, kinds, tt.want)
 		}
 	}
-	got := Render(&card.Card{Children: []card.Child{card.Chart{Title: "a_b*", Kind: card.Bar, Categories: []string{"Jan"}, Series: series}}}, nil)
+	got := Render(&card.Card{Children: []card.Child{card.Section{card.Text{Content: "a[^1]"}, card.Text{Content: "[^1]: b"}}}}, nil)
+	if want := "a[^1]\n\n[^1]: b"; got != want {
+		t.Errorf("footnote %q, want %q", got, want)
+	}
+	got = Render(&card.Card{Children: []card.Child{card.Chart{Title: "a_b*", Kind: card.Bar, Categories: []string{"Jan"}, Series: series}}}, nil)
 	if want := "a_b\\*\n\n|     | Sales |\n| ----|------ |\n| Jan | 1 |"; got != want {
 		t.Errorf("chart %q, want %q", got, want)
 	}

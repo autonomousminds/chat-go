@@ -173,16 +173,23 @@ func emphasize(content, marker string) string {
 	}
 	for i, p := range paragraphs {
 		p = strings.TrimSpace(p)
-		if strings.HasPrefix(p, "~ ") {
-			p = `\` + p // see tilde
-		}
+		p = tildeAtEdge.ReplaceAllString(p, `$1$3\~$2$4`) // see unescaped
 		styled := marker + p + marker
-		if isStyled(markdown.Parse(styled), marker) {
+		// Next to a marker an emoji counts as punctuation in CommonMark, but as
+		// a letter on GitHub, where "**✅**a****" is not all bold.
+		letters := emoji.ReplaceAllString(styled, "x")
+		if isStyled(markdown.Parse(styled), marker) && isStyled(markdown.Parse(letters), marker) {
 			paragraphs[i] = styled
 		}
 	}
 	return strings.Join(paragraphs, "\n\n")
 }
+
+// emoji matches emoji, other symbols and emoji placeholders.
+var emoji = regexp.MustCompile(`\{\{emoji:[^{}]+\}\}|[\p{So}\x{FE0F}]+`)
+
+// tildeAtEdge matches a "~" on its own that marker would touch.
+var tildeAtEdge = regexp.MustCompile(`^()~(\s|$)|(\s)~()$`)
 
 var blankLines = regexp.MustCompile(`\n(?:[ \t]*\n)+`)
 
@@ -224,9 +231,9 @@ func isBlock(child card.Child) bool {
 }
 
 // blockText matches Markdown that may be more than a line of text: several
-// lines, a list item, a quote, a rule or the underline of a heading, or an
-// HTML block, which ends at a blank line.
-var blockText = regexp.MustCompile(`\n|^ {0,3}(?:>|(?:[-*+]|\d+[.)])\s|[-=][-= \t]*$|<(?:[/!?]|[A-Za-z][\w-]*[\s/>]))`)
+// lines, a list item, a quote, a rule, the underline of a heading or of a
+// table's header, a footnote, or an HTML block, which ends at a blank line.
+var blockText = regexp.MustCompile(`\n|^ {0,3}(?:>|(?:[-*+]|\d+[.)])\s|[-=:|][-=:| \t]*$|\[\^[^\]\s]+\]:|<(?:[/!?]|[A-Za-z][\w-]*[\s/>]))`)
 
 // actionLabel is how an action reads in a comment: a link for a link
 // button, the bold label of anything else.
@@ -383,7 +390,11 @@ func escapeLabel(s string) string {
 func escapeLinkLabel(s string) string {
 	var c markdown.Container
 	c.Children = appendText(nil, oneLine(s))
-	return literal(&markdown.TableCell{Container: c})
+	label := literal(&markdown.TableCell{Container: c})
+	if strings.HasPrefix(label, "^") {
+		label = `\` + label // GitLab can take "[^" for a footnote
+	}
+	return label
 }
 
 // keepLines ends each line of a paragraph but the last with a hard break.
@@ -405,9 +416,9 @@ var unixLines = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 // literal writes n, which holds text and the addresses in it.
 func literal(n markdown.Node) string {
 	s := strings.TrimSuffix(markdown.String(n), "\n")
-	s = tilde.ReplaceAllStringFunc(s, func(m string) string {
-		if m == "~" {
-			return `\~`
+	s = unescaped.ReplaceAllStringFunc(s, func(m string) string {
+		if m == "~" || m == "$" {
+			return `\` + m
 		}
 		return m
 	})
@@ -417,34 +428,52 @@ func literal(n markdown.Node) string {
 
 // textIn holds s as text. The platforms make a link of a bare address, up to
 // the next space or "<", and take the backslash of an escape in there as part
-// of it. So an address with an escape in it or right after it becomes a link.
+// of it. So an address with an escape in it or right after it becomes a link,
+// and the prefix of one that is no address, as in "www.*.com", is written so
+// that it does not read as a prefix.
 func textIn(s string) markdown.Container {
 	var c markdown.Container
 	done := 0
 	for from := 0; ; {
-		at := address.FindStringIndex(s[from:])
+		at := addressPrefix.FindStringIndex(s[from:])
 		if at == nil {
 			break
 		}
-		start, end := from+at[0], from+at[1]
-		url := trimAddress(s[start:end])
+		start, prefixEnd := from+at[0], from+at[1]
+		url := s[start:prefixEnd]
+		isAddress := false
+		if tail := addressTail.FindString(s[prefixEnd:]); tail != "" && !templateHost.MatchString(tail) {
+			url, isAddress = trimAddress(url+tail), true
+		}
 		from = start + len(url)
 		run, _, _ := strings.Cut(s[start:], " ")
 		run, _, _ = strings.Cut(run, "\n")
 		if !strings.Contains(escapeLinkLabel(run), `\`) {
 			continue
 		}
+		www := strings.EqualFold(url[:4], "www.")
+		if www && start > 0 && !strings.ContainsRune(" \t\n*_~([", rune(s[start-1])) {
+			from = prefixEnd
+			continue // it is no link after a letter
+		}
+		if !isAddress {
+			c.Children = appendText(c.Children, s[done:start])
+			c.Children = append(c.Children, &markdown.HTML{Value: prefixEntity.Replace(url)})
+			done = from
+			continue
+		}
 		target := url
-		if www := strings.EqualFold(url[:4], "www."); www {
-			if start > 0 && !strings.ContainsRune(" \t\n*_~(", rune(s[start-1])) {
-				from = start + len("www.")
-				continue // it is no link after a letter
-			}
+		if www {
 			target = "http://" + url
 		}
 		c.Children = appendText(c.Children, s[done:start])
 		link := &markdown.Link{URL: target}
 		link.Children = []markdown.Node{&markdown.Text{Value: url}}
+		if at := entity.FindStringIndex(url); at != nil {
+			// "<https://a.b?c&amp;d>" would show "&". Text in two parts is
+			// written as a link with a label, which can hold an escape.
+			link.Children = []markdown.Node{&markdown.Text{Value: url[:at[0]]}, &markdown.Text{Value: url[at[0]:]}}
+		}
 		c.Children = append(c.Children, link)
 		done = from
 	}
@@ -477,15 +506,24 @@ func trimAddress(url string) string {
 }
 
 var (
-	// address may end in what is not part of it, for trimAddress to cut off,
-	// but has more than that after its prefix.
-	address     = regexp.MustCompile("(?i)(?:(?:https?|ftp)://|www\\.)[^\\s<>*`\\[\\]\\\\]*[^\\s<>*`\\[\\]\\\\?!.,:;_~'\")(][^\\s<>*`\\[\\]\\\\]*")
+	addressPrefix = regexp.MustCompile(`(?i)(?:https?|ftp)://|www\.`)
+	// addressTail is the rest of an address. It may end in what is not part of
+	// it, for trimAddress to cut off, but has more than that.
+	addressTail = regexp.MustCompile("^[^\\s<>*`\\[\\]\\\\]*[^\\s<>*`\\[\\]\\\\?!.,:;_~'\")(][^\\s<>*`\\[\\]\\\\]*")
+	// templateHost matches a tail whose host is yet to be filled in, as in
+	// "https://$HOST/api". What is before an "@" is the user, not the host.
+	templateHost = regexp.MustCompile(`^[^/?#]*[${}][^/?#@]*(?:[/?#]|$)`)
+	// prefixEntity writes the character that makes a prefix one as an entity.
+	prefixEntity = strings.NewReplacer(":", "&#58;", ".", "&#46;")
+	entity       = regexp.MustCompile(`&#?[[:alnum:]]+;`)
+
 	placeholder = regexp.MustCompile(`\{\{emoji:[^{}]+\}\}`)
 	quickAction = regexp.MustCompile(`(?m)^/`)
-	// tilde matches a "~" that the writer left alone, and what to pass over: an
-	// escape or an address. GitHub can take a lone "~" for the end of a
-	// strikethrough, and then "**~ 5 min**" is not bold.
-	tilde = regexp.MustCompile(`\\.|<[^>]*>|~`)
+	// unescaped matches a "~" or "$" that the writer left alone, and what to
+	// pass over: an escape or an address. GitHub can take a lone "~" for the end
+	// of a strikethrough, and then "**~ 5 min**" is not bold. GitLab shows what
+	// is between two "$" as a formula, as in "$HOME/$USER".
+	unescaped = regexp.MustCompile(`\\.|<[^>]*>|[~$]`)
 )
 
 // mentionableText is a document's text without code, quotes and HTML,
