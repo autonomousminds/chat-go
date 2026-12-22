@@ -66,7 +66,7 @@ var (
 	// part boundary stands in for the newline.
 	codeBreaks = breakRules{0, []string{"\n"}}
 
-	emojiPlaceholder = regexp.MustCompile(`(?i)\{\{emoji:[a-z0-9_]+\}\}`)
+	emojiPlaceholder = regexp.MustCompile(`(?i)\{\{emoji:[^{}\s]+\}\}`)
 )
 
 // wrapFunc wraps a piece of a node in copies of its ancestors. first is set

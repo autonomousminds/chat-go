@@ -2,9 +2,12 @@ package telegram
 
 import (
 	"fmt"
+	"math/rand/v2"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -102,10 +105,74 @@ func TestApplyEntities(t *testing.T) {
 		{"hello big world", []MessageEntity{{Type: "bold", Offset: 0, Length: 15}, {Type: "italic", Offset: 6, Length: 3}}, "**hello *big* world**"},
 		{"a b c d", []MessageEntity{{Type: "italic", Offset: 0, Length: 5}, {Type: "bold", Offset: 2, Length: 1}, {Type: "code", Offset: 6, Length: 1}}, "*a **b** c* `d`"},
 		{"x [y]", []MessageEntity{{Type: "text_link", Offset: 0, Length: 5, URL: "https://d.io"}, {Type: "bold", Offset: 2, Length: 3}}, `[x **\[y\]**](https://d.io)`},
+		// A code block's fences get lines of their own.
+		{"code what does this do?", []MessageEntity{{Type: "pre", Offset: 0, Length: 4}}, "```\ncode\n```\n what does this do?"},
+		{"see: a\n\nb end", []MessageEntity{{Type: "code", Offset: 5, Length: 4}}, "see: \n```\na\n\nb\n```\n end"},
+		// Emphasis and links are marked line by line.
+		{"a\n\n- b", []MessageEntity{{Type: "bold", Offset: 0, Length: 6}}, "**a**\n\n**- b**"},
+		{"a\nb", []MessageEntity{{Type: "text_link", Offset: 0, Length: 3, URL: "https://d.io"}}, "[a](https://d.io)\n[b](https://d.io)"},
+		// Punctuation between a word and the marks would hide them.
+		{"Note:text", []MessageEntity{{Type: "bold", Offset: 0, Length: 5}}, "**Note**:text"},
+		{"注意：请", []MessageEntity{{Type: "bold", Offset: 0, Length: 3}}, "**注意**：请"},
+		{"a(b)c", []MessageEntity{{Type: "bold", Offset: 1, Length: 3}}, "a(**b**)c"},
+		{"Note: text", []MessageEntity{{Type: "bold", Offset: 0, Length: 5}}, "**Note:** text"},
+		{"go!here", []MessageEntity{{Type: "text_link", Offset: 3, Length: 4, URL: "https://d.io"}}, `go\![here](https://d.io)`},
+		// So would other markup: a link goes outside, other emphasis is dropped.
+		{"看文档吧", []MessageEntity{{Type: "text_link", Offset: 1, Length: 2, URL: "https://d.io"}, {Type: "bold", Offset: 1, Length: 2}}, "看[**文档**](https://d.io)吧"},
+		{"abc", []MessageEntity{{Type: "strikethrough", Offset: 1, Length: 1}, {Type: "bold", Offset: 1, Length: 1}}, "a~~b~~c"},
 	}
 	for _, tt := range tests {
 		if got := ApplyEntities(tt.text, tt.entities); got != tt.want {
 			t.Errorf("ApplyEntities(%q, %v) = %q, want %q", tt.text, tt.entities, got, tt.want)
+		}
+	}
+}
+
+func TestLongLinkOverManyLinesKeepsTheFormatting(t *testing.T) {
+	text := "bold\n" + strings.Repeat("a\n", 100) + "[b](https://other.io)"
+	md := ApplyEntities(text, []MessageEntity{
+		{Type: "bold", Offset: 0, Length: 4},
+		{Type: "text_link", Offset: 5, Length: 221, URL: "https://d.io/" + strings.Repeat("x", 500)},
+	})
+	if len(md) > 3000 || !strings.HasPrefix(md, "**bold**\n[a](https://d.io/xxx") {
+		t.Errorf("%d bytes: %.60q", len(md), md)
+	}
+	if got := markdown.PlainText(markdown.Parse(md)); got != text {
+		t.Errorf("reads %q", got)
+	}
+}
+
+// TestEntitiesReadBackAsTheText formats random stretches of random text and
+// reads the result as Markdown, which must show the text and nothing else.
+func TestEntitiesReadBackAsTheText(t *testing.T) {
+	fragments := []string{"word", "a", "请", "：", ".", ":", "(", ")", "!", "\"", " ", "  ", "\n", "\n\n", "😀", "é"}
+	kinds := []string{"bold", "italic", "strikethrough", "text_link", "code", "pre"}
+	indents := regexp.MustCompile(` {4,}`)
+	words := func(s string) string { return strings.Join(strings.Fields(s), "") }
+	r := rand.New(rand.NewPCG(3, 4))
+	for range 50000 {
+		text := ""
+		for range 1 + r.IntN(10) {
+			text += fragments[r.IntN(len(fragments))]
+		}
+		text = indents.ReplaceAllString(text, " ") // Markdown reads that indent as code
+		var entities []MessageEntity
+		from, to := 0, utf16.Len(text) // entities nest inside this range
+		for i, k := range r.Perm(4)[:1+r.IntN(3)] {
+			from += r.IntN(to - from + 1)
+			to = from + r.IntN(to-from+1)
+			kind := kinds[k]
+			if i == 0 && r.IntN(3) == 0 {
+				kind = kinds[4+r.IntN(2)]
+			}
+			entities = append(entities, MessageEntity{Type: kind, Offset: from, Length: to - from, URL: "https://d.io"})
+			if kind == "code" || kind == "pre" {
+				break // which nests with nothing
+			}
+		}
+		md := ApplyEntities(text, entities)
+		if got := markdown.PlainText(markdown.Parse(md)); words(got) != words(text) {
+			t.Fatalf("%q with %v became %q, which reads %q", text, entities, md, got)
 		}
 	}
 }

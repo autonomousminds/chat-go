@@ -390,10 +390,15 @@ func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockK
 // dispatchBatch runs a turn for each thread that has messages in batch,
 // which is not empty: the thread's newest message, with its others as
 // Skipped. Under LockChannel a queue holds the messages of several threads;
-// if one thread's turn outlives the lock or ctx, it leaves the others' messages
-// in hb.unhandled.
+// if one thread's turn outlives the lock, it leaves the others' messages in
+// hb.unhandled. When ctx ends it leaves all that have not had their turn.
 func (c *Chat) dispatchBatch(ctx context.Context, hb *heartbeat, a Adapter, batch []*Message) {
 	for len(batch) > 0 {
+		if ctx.Err() != nil {
+			// A handler would fail at once, and nobody would answer.
+			hb.unhandled = batch
+			return
+		}
 		newest := slices.IndexFunc(batch, func(m *Message) bool {
 			all := sameThread(batch, m.ThreadID)
 			return m == all[len(all)-1]
@@ -403,7 +408,7 @@ func (c *Chat) dispatchBatch(ctx context.Context, hb *heartbeat, a Adapter, batc
 			c.reportError(ctx, err)
 		}
 		batch = slices.DeleteFunc(batch, func(o *Message) bool { return o.ThreadID == m.ThreadID })
-		if len(batch) > 0 && (hb.lost() || ctx.Err() != nil) {
+		if len(batch) > 0 && hb.lost() {
 			hb.unhandled = batch
 			return
 		}

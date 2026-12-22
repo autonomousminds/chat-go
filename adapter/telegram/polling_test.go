@@ -3,7 +3,9 @@ package telegram
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -218,6 +220,56 @@ func TestStreamThatFailsBeforeAnyTextLeavesNoPlaceholder(t *testing.T) {
 	}
 }
 
+func TestBlankStreamLeavesNoPlaceholder(t *testing.T) {
+	b := newTestBot(t, Config{})
+	sent, err := b.adapter.Stream(t.Context(), "telegram:-100", chat.TextChunks(textStream("\n")), chat.StreamOptions{})
+	if sent != nil || !errors.Is(err, ErrEmptyMessage) {
+		t.Errorf("got %+v, %v", sent, err)
+	}
+	if deleted := b.api.callsTo("deleteMessage"); len(deleted) != 1 {
+		t.Errorf("deleted %v, want the placeholder", deleted)
+	}
+}
+
+func TestStreamWaitsForMoreThanMarkup(t *testing.T) {
+	none := ""
+	for _, start := range []string{"\n", "#", "```", "> ", "- "} {
+		for _, rich := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%q rich=%v", start, rich), func(t *testing.T) {
+				chunks := chat.TextChunks(textStream(start, start+"\nHi", " there"))
+				b := newTestBot(t, Config{StreamingEditInterval: -1})
+				b.api.richOK = rich
+				if _, err := b.adapter.Stream(t.Context(), "telegram:-100", chunks, chat.StreamOptions{Placeholder: &none}); err != nil {
+					t.Error(err)
+				}
+				b = newTestBot(t, Config{NativeStreaming: true})
+				b.api.richOK = rich
+				if !rich {
+					b.adapter.richOff.Store(true)
+				}
+				if _, err := b.adapter.Stream(t.Context(), "telegram:500", chunks, chat.StreamOptions{UpdateInterval: time.Nanosecond}); err != nil {
+					t.Error(err)
+				}
+				if n := len(b.api.callsTo("sendRichMessageDraft")) + len(b.api.callsTo("sendMessageDraft")); n < 2 {
+					t.Errorf("%d drafts: they stopped", n)
+				}
+			})
+		}
+	}
+}
+
+func TestBusinessChatsStreamByEditing(t *testing.T) {
+	b := newTestBot(t, Config{NativeStreaming: true, BusinessMode: true, StreamingEditInterval: -1})
+	if _, err := b.adapter.Stream(t.Context(), "telegram:biz:conn:800", chat.TextChunks(textStream("Hi", " there")), chat.StreamOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range b.api.calls {
+		if c.Method != "getMe" && c.JSON["business_connection_id"] != "conn" {
+			t.Errorf("called %s with %v", c.Method, c.JSON)
+		}
+	}
+}
+
 func TestStreamErrorKeepsTheTextThatArrived(t *testing.T) {
 	broken := errors.New("model overloaded")
 	chunks := func(yield func(chat.StreamChunk, error) bool) {
@@ -267,5 +319,16 @@ func TestOpenDMNeedsAUserID(t *testing.T) {
 	}
 	if a.IsDM("telegram:@news") {
 		t.Error("a public channel counts as a direct message")
+	}
+}
+
+// textStream returns a stream of the parts.
+func textStream(parts ...string) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		for _, p := range parts {
+			if !yield(p, nil) {
+				return
+			}
+		}
 	}
 }

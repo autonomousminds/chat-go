@@ -25,7 +25,8 @@ const abandonTimeout = 30 * time.Second
 // most once per Config.StreamingEditInterval, then a last time with the
 // whole reply. A reply too long for one comment stays at the first while it
 // streams, and the rest is posted in the discussion at the end. Task, plan
-// and reasoning chunks are not shown.
+// and reasoning chunks are not shown, and a reply without text leaves no
+// comment.
 //
 // An edit that fails along the way is logged and made up for by the next
 // one; a failure of the last is returned. When chunks fails, the reply ends
@@ -78,6 +79,12 @@ type stream struct {
 // finish shows the whole reply. When only part of it could be, finish
 // returns the last comment of that part with the error.
 func (s *stream) finish(ctx context.Context) (*chat.SentMessage, error) {
+	if s.blank() {
+		if err := s.remove(ctx); err != nil {
+			return nil, err
+		}
+		return &chat.SentMessage{ThreadID: s.thread.String()}, nil
+	}
 	bodies := s.a.streamedBodies(s.renderer.Finish())
 	if s.sent == nil {
 		err := s.post(ctx, bodies)
@@ -115,8 +122,8 @@ func (s *stream) abandon(ctx context.Context, cause error) (*chat.SentMessage, e
 	// cause is often that ctx was cancelled.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeout)
 	defer cancel()
-	if strings.TrimSpace(s.renderer.Text()) == "" {
-		return nil, errors.Join(cause, s.a.request(ctx, http.MethodDelete, "/comments/"+s.sent.ID, nil, nil))
+	if s.blank() {
+		return nil, errors.Join(cause, s.remove(ctx))
 	}
 	sent, err := s.finish(ctx)
 	if err == nil {
@@ -124,6 +131,17 @@ func (s *stream) abandon(ctx context.Context, cause error) (*chat.SentMessage, e
 		sent.Delivered = new(s.renderer.Finish())
 	}
 	return sent, errors.Join(cause, err)
+}
+
+// blank reports whether the reply has no text so far.
+func (s *stream) blank() bool { return strings.TrimSpace(s.renderer.Text()) == "" }
+
+// remove deletes the first comment, if it was posted.
+func (s *stream) remove(ctx context.Context) error {
+	if s.sent == nil {
+		return nil
+	}
+	return s.a.request(ctx, http.MethodDelete, "/comments/"+s.sent.ID, nil, nil)
 }
 
 // post posts the first comment, and more when bodies has them.

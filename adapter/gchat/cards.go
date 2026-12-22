@@ -256,7 +256,7 @@ func childText(child card.Child, convert func(string) string) string {
 	case card.Divider:
 		return "---"
 	}
-	return card.ChildFallbackText(child)
+	return convert(card.ChildFallbackText(child))
 }
 
 type cardRenderer struct {
@@ -289,7 +289,7 @@ func (r cardRenderer) widgets(child card.Child) []Widget {
 		if alt == "" {
 			alt = "Image"
 		}
-		return []Widget{{Image: &Image{ImageURL: c.URL, AltText: alt}}}
+		return []Widget{{Image: &Image{ImageURL: c.URL, AltText: r.text(alt)}}}
 	case card.Divider:
 		return []Widget{{Divider: &struct{}{}}}
 	case card.Actions:
@@ -309,7 +309,7 @@ func (r cardRenderer) widgets(child card.Child) []Widget {
 	case card.Link:
 		return []Widget{{TextParagraph: &TextParagraph{Text: htmlLink(c.URL, escapeHTML(r.text(c.Label)))}}}
 	case card.Table:
-		return []Widget{{TextParagraph: &TextParagraph{Text: htmlCode(markdown.GridASCII(c.Headers, c.Rows))}}}
+		return []Widget{{TextParagraph: &TextParagraph{Text: htmlCode(r.grid(c))}}}
 	case card.TextInput:
 		kind := "SINGLE_LINE"
 		if c.Multiline {
@@ -318,9 +318,25 @@ func (r cardRenderer) widgets(child card.Child) []Widget {
 		return []Widget{{TextInput: &TextInput{Name: c.ID, Label: r.text(c.Label), Type: kind, Value: c.InitialValue, HintText: r.text(c.Placeholder)}}}
 	}
 	if text := card.ChildFallbackText(child); text != "" {
-		return []Widget{{TextParagraph: &TextParagraph{Text: htmlCode(text)}}}
+		return []Widget{{TextParagraph: &TextParagraph{Text: htmlCode(r.text(text))}}}
 	}
 	return nil
+}
+
+// grid draws a table with its columns aligned, emoji included.
+func (r cardRenderer) grid(t card.Table) string {
+	row := func(cells []string) []string {
+		out := make([]string, len(cells))
+		for i, cell := range cells {
+			out[i] = r.text(cell)
+		}
+		return out
+	}
+	rows := make([][]string, len(t.Rows))
+	for i, cells := range t.Rows {
+		rows[i] = row(cells)
+	}
+	return markdown.GridASCII(row(t.Headers), rows)
 }
 
 // paragraph renders a text element. Google Chat has no muted text, so a
@@ -475,11 +491,31 @@ func nodeToHTML(n markdown.Node) string {
 		}
 		return "<ul>" + children() + "</ul>"
 	case *markdown.ListItem:
-		return "<li>" + children() + "</li>"
+		return "<li>" + itemToHTML(n) + "</li>"
 	case *markdown.Table:
 		return htmlCode(markdown.TableASCII(n))
 	}
 	return children()
+}
+
+// itemToHTML renders the blocks of a list item. Lists and code start on a
+// line of their own; any two other blocks need a line break between them.
+func itemToHTML(item *markdown.ListItem) string {
+	var b strings.Builder
+	afterText := false
+	for _, child := range item.Children {
+		isText := true
+		switch child.(type) {
+		case *markdown.List, *markdown.Code, *markdown.Table:
+			isText = false
+		}
+		if isText && afterText {
+			b.WriteString("<br>")
+		}
+		b.WriteString(nodeToHTML(child))
+		afterText = isText
+	}
+	return b.String()
 }
 
 // htmlCode is a monospaced block, in which line breaks and runs of spaces

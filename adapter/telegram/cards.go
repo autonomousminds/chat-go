@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/callback"
@@ -29,6 +30,34 @@ func RenderKeyboard(c *card.Card, unicode func(string) string) (*InlineKeyboard,
 	return &InlineKeyboard{Rows: rows}, nil
 }
 
+// cardMarkdown renders the text of a card as Markdown. Tables become code
+// blocks: read as Markdown, the rule under the header of one with a single
+// column would make a heading of the text above it.
+func cardMarkdown(c *card.Card) string {
+	shown := *c
+	shown.Children = fenceTables(c.Children)
+	return card.FallbackText(&shown)
+}
+
+func fenceTables(children []card.Child) []card.Child {
+	out := make([]card.Child, len(children))
+	for i, child := range children {
+		switch c := child.(type) {
+		case card.Table:
+			child = card.Text{Content: codeBlock(card.ChildFallbackText(c), "")}
+		case card.Chart:
+			title := c.Title
+			c.Title = ""
+			table := strings.TrimPrefix(card.ChartFallbackText(c), "\n")
+			child = card.Text{Content: strings.TrimPrefix(title+"\n", "\n") + codeBlock(table, "")}
+		case card.Section:
+			child = card.Section(fenceTables(c))
+		}
+		out[i] = child
+	}
+	return out
+}
+
 func keyboardRows(children []card.Child, unicode func(string) string, rows *[][]InlineButton) error {
 	for _, child := range children {
 		switch c := child.(type) {
@@ -37,13 +66,16 @@ func keyboardRows(children []card.Child, unicode func(string) string, rows *[][]
 			for _, action := range c {
 				switch a := action.(type) {
 				case card.Button:
+					if a.Disabled {
+						continue // Telegram would let it be pressed
+					}
 					data, err := EncodeCallbackData(a.ID, a.Value)
 					if err != nil {
 						return err
 					}
-					row = append(row, InlineButton{Text: unicode(a.Label), CallbackData: data, Style: buttonStyle(a.Style)})
+					row = append(row, InlineButton{Text: buttonText(unicode(a.Label), a.ID), CallbackData: data, Style: buttonStyle(a.Style)})
 				case card.LinkButton:
-					row = append(row, InlineButton{Text: unicode(a.Label), URL: a.URL, Style: buttonStyle(a.Style)})
+					row = append(row, InlineButton{Text: buttonText(unicode(a.Label), a.URL), URL: a.URL, Style: buttonStyle(a.Style)})
 				}
 			}
 			*rows = append(*rows, wrapRow(row)...)
@@ -54,6 +86,15 @@ func keyboardRows(children []card.Child, unicode func(string) string, rows *[][]
 		}
 	}
 	return nil
+}
+
+// buttonText returns a button's label, or other when it is blank, which
+// Telegram refuses.
+func buttonText(label, other string) string {
+	if strings.TrimSpace(label) == "" {
+		return other
+	}
+	return label
 }
 
 func buttonStyle(s card.ButtonStyle) string {

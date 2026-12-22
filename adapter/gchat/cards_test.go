@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/markdown"
 )
 
 func TestRenderCard(t *testing.T) {
@@ -113,6 +114,22 @@ func TestCardTextIsHTML(t *testing.T) {
 	fields := RenderCard(&card.Card{Children: []card.Child{card.Fields{{Label: "**Sum**", Value: "**5** < 6"}}}}, CardOptions{})
 	if d := fields.Card.Sections[0].Widgets[0].DecoratedText; d.TopLabel != "Sum" || d.Text != "<b>5</b> &lt; 6" {
 		t.Errorf("field = %+v", d)
+	}
+}
+
+func TestEmojiPlaceholdersInEveryLabel(t *testing.T) {
+	got := renderJSON(t, &card.Card{Children: []card.Child{
+		card.Table{Headers: []string{"{{emoji:rocket}}"}, Rows: [][]string{{"{{emoji:fire}}"}}},
+		card.Image{URL: "https://example.com/i.png", Alt: "{{emoji:rocket}}"},
+	}}, CardOptions{})
+	if strings.Contains(got, "{{emoji") || !strings.Contains(got, "🔥") {
+		t.Errorf("card has a placeholder left: %s", got)
+	}
+}
+
+func TestListItemBlocksAreKeptApart(t *testing.T) {
+	if got, want := cardHTML(markdown.Parse("- a\n\n  b\n  - c")), "<ul><li>a<br>b<ul><li>c</li></ul></li></ul>"; got != want {
+		t.Errorf("got %s, want %s", got, want)
 	}
 }
 
