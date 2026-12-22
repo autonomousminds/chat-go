@@ -170,6 +170,75 @@ func TestFallbackStreamSplitsALongReply(t *testing.T) {
 	}
 }
 
+// However the end of a stream fails, the end of the text must arrive, or the
+// caller must learn that it did not.
+func TestStreamThatFailsToEndKeepsItsText(t *testing.T) {
+	const theEnd = "The end."
+	text := strings.Repeat("Some words. ", 55) + "\n\n" + theEnd
+	feedback := chat.StreamOptions{FeedbackButtons: true}
+	tests := []struct {
+		name     string
+		opts     chat.StreamOptions
+		stop     func(call int, v url.Values) string // Slack's error, or ""
+		post     string                              // the error of chat.postMessage
+		wantErr  string
+		streamed bool // the end is in the stream, not in a new message
+		lost     bool
+	}{
+		{"once", feedback, func(call int, _ url.Values) string {
+			if call == 1 {
+				return "internal_error"
+			}
+			return ""
+		}, "", "", true, false},
+		{"because of its blocks", feedback, func(_ int, v url.Values) string {
+			if v.Has("blocks") {
+				return "invalid_blocks"
+			}
+			return ""
+		}, "", "invalid_blocks", true, false},
+		{"always", chat.StreamOptions{}, func(int, url.Values) string { return "internal_error" }, "", "internal_error", false, false},
+		{"as does posting", chat.StreamOptions{}, func(int, url.Values) string { return "internal_error" }, "is_archived", "internal_error", false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			calls, streamed := 0, ""
+			b.api.respond("chat.stopStream", func(v url.Values) any {
+				calls++
+				if code := tt.stop(calls, v); code != "" {
+					return map[string]any{"ok": false, "error": code}
+				}
+				streamed += v.Get("chunks")
+				return map[string]any{"ok": true, "ts": "1700000000.000900"}
+			})
+			if tt.post != "" {
+				b.api.respond("chat.postMessage", func(url.Values) any { return map[string]any{"ok": false, "error": tt.post} })
+			}
+			sent, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(text), tt.opts)
+			if platformCode(err) != tt.wantErr {
+				t.Errorf("err = %v, want %q", err, tt.wantErr)
+			}
+			if sent == nil {
+				t.Fatal("no message")
+			}
+			if got := strings.Count(streamed, theEnd) == 1; got != tt.streamed {
+				t.Errorf("the end is in the stream: %v, want %v", got, tt.streamed)
+			}
+			posts := b.api.callsTo("chat.postMessage")
+			if got := len(posts) == 1 && strings.HasSuffix(posts[0].Args.Get("markdown_text"), theEnd); got == tt.streamed {
+				t.Errorf("posted %v", posts)
+			}
+			if tt.lost != (sent.Delivered != "") || strings.Contains(sent.Delivered, theEnd) || !strings.HasPrefix(text, sent.Delivered) {
+				t.Errorf("Delivered = %q", sent.Delivered)
+			}
+			if !tt.lost && !tt.streamed && sent.ID != "1700000000.000500" {
+				t.Errorf("ID = %s, want the last message's", sent.ID)
+			}
+		})
+	}
+}
+
 func TestFallbackLeavesNoEmptyStream(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.respond("chat.stopStream", func(url.Values) any { return map[string]any{"ok": false, "error": "invalid_blocks"} })

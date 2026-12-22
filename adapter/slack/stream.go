@@ -208,11 +208,11 @@ func (s *nativeStream) run(ctx context.Context, chunks iter.Seq2[chat.StreamChun
 	if s.opts.FeedbackButtons {
 		blocks = append(blocks, feedbackButtons())
 	}
-	sent, err := s.finish(ctx, blocks)
-	if sent == nil {
-		sent = s.shown()
+	sent, err := s.end(ctx, blocks)
+	if err != nil {
+		return s.shown(), err
 	}
-	return sent, err
+	return sent, nil
 }
 
 func (s *nativeStream) consume(ctx context.Context, chunks iter.Seq2[chat.StreamChunk, error]) error {
@@ -254,28 +254,81 @@ func (s *nativeStream) abandon(ctx context.Context, cause error) (*chat.SentMess
 		if err := s.flushCommitted(ctx, true); err != nil {
 			s.log.WarnContext(ctx, "slack: sending the rest of a failed stream", "channel", s.thread.Channel, "error", err)
 		}
-		sent, err := s.finish(ctx, nil)
-		if platformCode(err) != errStreamStopped {
-			if sent == nil {
-				sent = s.shown()
-			}
-			return sent, errors.Join(cause, err)
+		if _, err := s.end(ctx, nil); platformCode(err) != errStreamStopped {
+			return s.shown(), errors.Join(cause, err)
 		}
 	}
 	// The user stopped the reply, which ended the stream too.
 	return s.shown(), cause
 }
 
-// shown returns the last message of the reply that Slack has, or nil.
+// shown returns the last message of a failed reply that Slack has, or nil. If
+// some of the text did not arrive, Delivered is what did.
 func (s *nativeStream) shown() *chat.SentMessage {
+	var sent *chat.SentMessage
 	switch {
 	case s.fallback:
-		return s.fallbackReply()
+		if sent = s.fallbackReply(); sent != nil {
+			texts := make([]string, len(s.fallbackMsgs))
+			for i, m := range s.fallbackMsgs {
+				texts[i] = m.text
+			}
+			sent.Delivered = strings.Join(texts, "\n")
+		}
+		return sent
 	case s.seg.ts != "":
-		return s.result(s.seg.ts, nil)
+		sent = s.result(s.seg.ts, nil)
 	case len(s.finalized) > 0:
-		return s.result(s.finalized[len(s.finalized)-1], nil)
+		last := len(s.finalized) - 1
+		sent = &chat.SentMessage{ID: s.finalized[last], ThreadID: s.threadID, Raw: &StreamResult{MessageIDs: s.finalized}}
+	default:
+		return nil
 	}
+	if s.flushed < len(s.resolved) {
+		sent.Delivered = s.resolved[:s.flushed]
+	}
+	return sent
+}
+
+// end finishes the reply, with blocks under it. If Slack does not let it, end
+// still sees to it that the rest of the text arrives, in a new message if need
+// be. Slack may have applied a call that failed, so the last piece may then
+// show twice, which is better than not at all.
+func (s *nativeStream) end(ctx context.Context, blocks []Block) (*chat.SentMessage, error) {
+	sent, err := s.finish(ctx, blocks)
+	code := platformCode(err)
+	if err == nil || s.fallback || code == errStreamStopped {
+		return sent, err
+	}
+	// err may be that ctx was cancelled.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeout)
+	defer cancel()
+	if code == "" || slices.Contains(maybeApplied, code) {
+		if sent, retryErr := s.finish(ctx, blocks); retryErr == nil {
+			return sent, nil
+		}
+	} else if len(blocks) > 0 {
+		if sent, retryErr := s.finish(ctx, nil); retryErr == nil {
+			return sent, err
+		}
+	}
+	return nil, errors.Join(err, s.postRest(ctx))
+}
+
+// postRest posts the text that is not in the stream as a new message.
+func (s *nativeStream) postRest(ctx context.Context) error {
+	if s.flushed == len(s.resolved) {
+		return nil
+	}
+	s.nextSegment(s.resolved[:s.flushed])
+	for _, args := range splitArgs(Args{"markdown_text": s.withSegmentPrefix(s.resolved[s.flushed:])}) {
+		sent, err := s.a.post(ctx, s.thread, args)
+		if err != nil {
+			return err
+		}
+		s.finalized = append(s.finalized, sent.ID)
+	}
+	s.flushed, s.appended = len(s.resolved), len(s.resolved)
 	return nil
 }
 
@@ -320,6 +373,7 @@ func (s *nativeStream) finish(ctx context.Context, blocks []Block) (*chat.SentMe
 			return nil, err
 		}
 	}
+	s.flushed = s.appended
 	return s.result(firstNonEmpty(res.TS, s.seg.ts), res), nil
 }
 
@@ -510,15 +564,7 @@ func (s *nativeStream) rotate(ctx context.Context, delta string, cut int) (strin
 // startNextSegment opens a new segment that continues sent, the text Slack
 // holds so far, and replays the plan title and open tasks into it.
 func (s *nativeStream) startNextSegment(ctx context.Context, sent string) {
-	if s.seg.ts != "" {
-		s.finalized = append(s.finalized, s.seg.ts)
-	}
-	s.seg = segment{flushNext: true}
-	if f := openFenceIn(sent); f != nil {
-		s.seg.reopenFence = f
-	} else if h := tableContinuation(sent); utf16.Len(h) <= segmentTextMax/repeatedPart {
-		s.seg.tableHeader = h
-	}
+	s.nextSegment(sent)
 	var replay []map[string]any
 	if s.plan != nil {
 		replay = append(replay, s.plan)
@@ -534,6 +580,19 @@ func (s *nativeStream) startNextSegment(ctx context.Context, sent string) {
 		return
 	}
 	s.markStarted()
+}
+
+// nextSegment leaves the current segment for one that continues sent.
+func (s *nativeStream) nextSegment(sent string) {
+	if s.seg.ts != "" {
+		s.finalized = append(s.finalized, s.seg.ts)
+	}
+	s.seg = segment{flushNext: true}
+	if f := openFenceIn(sent); f != nil {
+		s.seg.reopenFence = f
+	} else if h := tableContinuation(sent); utf16.Len(h) <= segmentTextMax/repeatedPart {
+		s.seg.tableHeader = h
+	}
 }
 
 // withSegmentPrefix puts before text what a rotation queued for the
