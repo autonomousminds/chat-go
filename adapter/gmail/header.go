@@ -248,23 +248,27 @@ func plausibleAddress(s string) bool {
 }
 
 // cutComments splits s into its text and its comments, without parentheses.
-// A comment that is not closed runs to the end.
+// A parenthesis in a quoted string starts none, and a comment that is not
+// closed runs to the end.
 func cutComments(s string) (text string, comments []string) {
 	var b strings.Builder
-	for {
-		before, _, found := strings.Cut(s, "(")
-		b.WriteString(before + " ")
-		if !found {
-			return b.String(), comments
+	quotes := quoteSkipper{s: s}
+	start := 0 // of the text after the last comment
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			i = quotes.skip(i)
+		case '(':
+			b.WriteString(s[start:i] + " ")
+			end := closing(s, i)
+			if end < 0 {
+				return b.String(), append(comments, s[i+1:])
+			}
+			comments = append(comments, s[i+1:end])
+			i, start = end, end+1
 		}
-		s = s[len(before):]
-		end := closing(s, 0)
-		if end < 0 {
-			return b.String(), append(comments, s[1:])
-		}
-		comments = append(comments, s[1:end])
-		s = s[end+1:]
 	}
+	return b.String() + s[start:], comments
 }
 
 // quoteSkipper skips quoted strings and comments. Once one is not closed,

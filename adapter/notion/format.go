@@ -18,6 +18,8 @@ const listSeparator = "<!---->"
 
 var (
 	quotePrefix    = regexp.MustCompile(`^(?:[\t ]*>[\t ]?)+`)
+	quoteMarker    = regexp.MustCompile(`^[\t ]*>[\t ]?`)
+	indentedCode   = regexp.MustCompile(`^(?: {4}| {0,3}\t)`)
 	headingLine    = regexp.MustCompile(`^#{1,6}\s+(.+)$`)
 	boldOrCode     = regexp.MustCompile("`[^`]*`|\\*\\*((?:[^*`]|`[^`]*`)+)\\*\\*")
 	thematicBreak  = regexp.MustCompile(`^[\t ]*(?:(?:-[\t ]*){3,}|(?:\*[\t ]*){3,}|(?:_[\t ]*){3,})$`)
@@ -33,11 +35,24 @@ var (
 // take: headings become bold, quote and list markers, list separators and
 // thematic breaks are dropped, and table rows become their cells joined by
 // " — ". A short one-line code block becomes inline code; any other is left as
-// its lines.
+// its lines, as indented code is.
 func flattenMarkdown(md string) string {
 	var out []string
 	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
+	// A line indented like code is code after a blank line or other code,
+	// unless it goes on a list item.
+	inList, codeCanStart := false, true
 	for i := 0; i < len(lines); i++ {
+		blank := strings.TrimSpace(lines[i]) == ""
+		if !inList && codeCanStart && !blank && indentedCode.MatchString(lines[i]) {
+			out = append(out, lines[i])
+			continue
+		}
+		codeCanStart = blank
+		if !blank && strings.TrimLeft(lines[i], "\t ") == lines[i] {
+			inList = false
+		}
+		inList = inList || listMarker.MatchString(strings.TrimLeft(lines[i], "\t "))
 		if m := fenceOpen.FindStringSubmatch(lines[i]); m != nil {
 			code, end := codeBlock(lines[i+1:], m[1], m[2])
 			out = append(out, code)
@@ -86,10 +101,14 @@ func flattenLine(line string) string {
 // lines it read, up to the closing fence or the end.
 func codeBlock(lines []string, prefix, fence string) (code string, read int) {
 	var body []string
+	quotes := strings.Count(prefix, ">")
 	for _, line := range lines {
 		read++
-		if strings.Contains(prefix, ">") {
-			line = quotePrefix.ReplaceAllString(line, "")
+		if quotes > 0 {
+			// Any further ">" is the code's.
+			for range quotes {
+				line = line[len(quoteMarker.FindString(line)):]
+			}
 		} else if indent := len(line) - len(strings.TrimLeft(line, "\t ")); indent > 0 {
 			line = line[min(indent, len(prefix)):]
 		}

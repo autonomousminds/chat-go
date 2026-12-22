@@ -918,6 +918,22 @@ func TestRemoveReactionByLinearName(t *testing.T) {
 	}
 }
 
+func TestRemoveReactionPrefersTheExactOne(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.addComment("reply", "issue-123", "root", "user-456", "Hi")
+	bot := map[string]any{"id": "bot-user-id"}
+	b.api.reactions["reply"] = []any{
+		map[string]any{"id": "partying", "emoji": "🥳", "user": bot},
+		map[string]any{"id": "tada", "emoji": "🎉", "user": bot},
+	}
+	if err := b.adapter.RemoveReaction(t.Context(), "linear:issue-123:c:root", "reply", "hooray"); err != nil {
+		t.Fatal(err)
+	}
+	if calls := b.api.calls("ChatReactionDelete"); len(calls) != 1 || calls[0].vars["id"] != "tada" {
+		t.Errorf("deletions %+v", calls)
+	}
+}
+
 func TestRemoveReactionWithoutIdentity(t *testing.T) {
 	b := newTestBot(t, Config{}, func(f *fakeLinear) {
 		f.failNext("ChatViewer", gqlError(http.StatusBadGateway, "", "", "down"))

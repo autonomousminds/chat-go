@@ -5,6 +5,7 @@ package mdcard
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/autonomousminds/chat-go/card"
@@ -213,11 +214,33 @@ func chartTable(c card.Chart) []string {
 	if c.Title != "" {
 		lines = append(lines, escape(c.Title), "")
 	}
-	data := strings.TrimPrefix(card.ChartFallbackText(c), c.Title+"\n")
+	data := strings.TrimPrefix(card.ChartFallbackText(escapeCells(c)), c.Title+"\n")
 	for row := range strings.SplitSeq(data, "\n") {
 		lines = append(lines, "| "+row+" |")
 	}
 	return lines
+}
+
+// escapeCells returns c with its names and labels escaped as table cells.
+func escapeCells(c card.Chart) card.Chart {
+	points := func(ps []card.Point) []card.Point {
+		out := slices.Clone(ps)
+		for i := range out {
+			out[i].Label = tableCell.Replace(out[i].Label)
+		}
+		return out
+	}
+	c.XLabel = tableCell.Replace(c.XLabel)
+	c.Segments = points(c.Segments)
+	c.Categories = slices.Clone(c.Categories)
+	for i, category := range c.Categories {
+		c.Categories[i] = tableCell.Replace(category)
+	}
+	c.Series = slices.Clone(c.Series)
+	for i, s := range c.Series {
+		c.Series[i] = card.Series{Name: tableCell.Replace(s.Name), Data: points(s.Data)}
+	}
+	return c
 }
 
 var tableCell = strings.NewReplacer(`\`, `\\`, `|`, `\|`, "\r\n", " ", "\r", " ", "\n", " ")

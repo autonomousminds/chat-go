@@ -154,12 +154,25 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string
 		return errors.New("linear: cannot tell the bot's reactions: its user is not known")
 	}
 	stored, _ := a.reactionNames.Load(e)
+	id := ""
 	for _, r := range c.Reactions {
-		if r.User.id() == bot && (r.Emoji == sent || r.Emoji == stored || a.fromReaction(r.Emoji) == a.fromReaction(sent)) {
-			return a.mutate(ctx, "reactionDelete", `mutation ChatReactionDelete($id: String!) { reactionDelete(id: $id) { success } }`, map[string]any{"id": r.ID})
+		if r.User.id() != bot {
+			continue
+		}
+		if r.Emoji == sent || r.Emoji == stored {
+			id = r.ID
+			break
+		}
+		// Several reactions can stand for one emoji: the exact one is
+		// better.
+		if id == "" && a.fromReaction(r.Emoji) == a.fromReaction(sent) {
+			id = r.ID
 		}
 	}
-	return nil
+	if id == "" {
+		return nil
+	}
+	return a.mutate(ctx, "reactionDelete", `mutation ChatReactionDelete($id: String!) { reactionDelete(id: $id) { success } }`, map[string]any{"id": id})
 }
 
 // render is a message's comment body.

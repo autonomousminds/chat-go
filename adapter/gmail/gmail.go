@@ -433,8 +433,13 @@ func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
 		if err != nil {
 			return nil, err
 		}
-		if i >= len(e.Attachments) {
-			return nil, fmt.Errorf("gmail: message %s has no attachment %d", meta["messageId"], i)
+		if i >= len(e.Attachments) || e.Attachments[i].Filename != att.Name {
+			// A version that counted other parts as attachments saved the
+			// index. Another file must not pass for this one.
+			i = slices.IndexFunc(e.Attachments, func(f File) bool { return f.Filename == att.Name })
+		}
+		if i < 0 {
+			return nil, fmt.Errorf("gmail: message %s has no attachment %q", meta["messageId"], att.Name)
 		}
 		return io.NopCloser(bytes.NewReader(e.Attachments[i].Data)), nil
 	}

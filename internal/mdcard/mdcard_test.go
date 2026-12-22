@@ -130,6 +130,18 @@ func TestRenderKeepsBlocksApart(t *testing.T) {
 	if want := "a\\_b\\*\n\n|     | Sales |\n| ----|------ |\n| Jan | 1 |"; got != want {
 		t.Errorf("chart %q, want %q", got, want)
 	}
+	pipes := card.Chart{Kind: card.Bar, Categories: []string{"Jan | EU"}, Series: []card.Series{{Name: "A|B", Data: []card.Point{{Label: "Jan | EU", Value: 42}}}}}
+	got = Render(&card.Card{Children: []card.Child{pipes}}, nil)
+	rows := markdown.Parse(got).Children[0].(*markdown.Table).Children
+	for i, want := range []string{"|A|B", "Jan | EU|42"} {
+		var cells []string
+		for _, c := range rows[i].(*markdown.TableRow).Children {
+			cells = append(cells, markdown.PlainText(c))
+		}
+		if strings.Join(cells, "|") != want {
+			t.Errorf("row %d is %q, want %q", i, cells, want)
+		}
+	}
 }
 
 func TestMentionsUser(t *testing.T) {

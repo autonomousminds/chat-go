@@ -626,6 +626,16 @@ func TestAttachmentsAreRestoredFromGmail(t *testing.T) {
 	if data := readAll(t, restored); data != "%PDF" {
 		t.Errorf("restored %q", data)
 	}
+	// An index saved when another part counted as an attachment too.
+	old := att
+	old.FetchMetadata = map[string]string{"mailbox": "agent@example.com", "messageId": "m1", "index": "1"}
+	if data := readAll(t, b.adapter.RehydrateAttachment(old)); data != "%PDF" {
+		t.Errorf("restored %q by name", data)
+	}
+	old.Name, old.FetchMetadata["index"] = "notes.txt", "0"
+	if _, err := b.adapter.RehydrateAttachment(old).Fetch(t.Context()); err == nil {
+		t.Error("another file was returned as notes.txt")
+	}
 	att.FetchMetadata = map[string]string{"mailbox": "other@example.com", "messageId": "m1", "index": "0"}
 	if _, err := b.adapter.RehydrateAttachment(att).Fetch(t.Context()); !errors.Is(err, ErrOtherMailbox) {
 		t.Errorf("other mailbox: %v", err)

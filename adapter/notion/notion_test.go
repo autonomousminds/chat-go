@@ -682,6 +682,10 @@ func TestFlattenMarkdown(t *testing.T) {
 		"- a\n  ```\n  # b\n    c\n  ```":    "a\n# b\n  c",
 		"> ```\n> # a\n>\n> b\n> ```\n> end": "# a\n\nb\nend",
 		"```\nnot closed":                    "`not closed`",
+		"> ```\n> > out.txt\n> b\n> ```":     "> out.txt\nb",
+		"> > ```\n> > > c\n> > d\n> > ```":   "> c\nd",
+		"Run:\n\n    # Set it\n    - x\n\nb": "Run:\n\n    # Set it\n    - x\n\nb",
+		"- a\n\n    # b\n\nc\n\n    # d":     "a\n\n**b**\n\nc\n\n    # d",
 		"use ```x``` here":                   "use ```x``` here",
 
 		"## **Title**":                    "**Title**",

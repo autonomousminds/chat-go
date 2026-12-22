@@ -158,6 +158,7 @@ func TestAddressesMailClientsAccept(t *testing.T) {
 		{"unclosed quote", `"Bob <b@example.com>`, []Address{{"b@example.com", "Bob"}}},
 		{"at sign in a name", "Ann @ Acme ann@example.com", []Address{{"ann@example.com", "Ann @ Acme"}}},
 		{"comment as name", "b@example.com (Bob Lee), oops", []Address{{"b@example.com", "Bob Lee"}}},
+		{"parenthesis in quotes", `"Ops (On-call" ops@example.com`, []Address{{"ops@example.com", "Ops (On-call"}}},
 		{"dots phones allow", "a..b.@example.com", []Address{{Address: "a..b.@example.com"}}},
 		{"line break in a name", "=?utf-8?Q?a=0D=0ABcc:_x?= <a@example.com>", []Address{{"a@example.com", "a Bcc: x"}}},
 		{"no address", "<>", nil},
