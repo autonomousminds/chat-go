@@ -18,7 +18,6 @@ import (
 	"github.com/autonomousminds/chat-go/internal/cardmap"
 	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/utf16"
-	"github.com/autonomousminds/chat-go/internal/wamarkup"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -170,21 +169,14 @@ func (a *Adapter) sendAll(ctx context.Context, t ThreadID, forms []url.Values) (
 	return last, nil
 }
 
-// deliveredMarkdown returns the text of messages sent in thread t.
+// deliveredMarkdown returns the text of messages sent in thread t, without
+// formatting.
 func deliveredMarkdown(t ThreadID, forms []url.Values) string {
 	var parts []string
 	for _, form := range forms {
-		body := form.Get("Body")
-		if body == "" {
-			continue
-		}
-		if t.isWhatsApp() {
-			parts = append(parts, strings.TrimSpace(wamarkup.ToMarkdown(body)))
-		} else {
-			parts = append(parts, plaintext.ToMarkdown(body))
-		}
+		parts = append(parts, plainBody(t, form.Get("Body")))
 	}
-	return strings.Join(parts, "\n\n")
+	return plaintext.ToMarkdown(parts...)
 }
 
 func (a *Adapter) send(ctx context.Context, t ThreadID, form url.Values) (*chat.SentMessage, error) {

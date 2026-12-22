@@ -296,7 +296,7 @@ func escapeText(s string) string {
 			atLineStart = false
 		}
 	}
-	return orderedMarkerEscape(b.String())
+	return ruleEscape(orderedMarkerEscape(b.String()))
 }
 
 // orderedMarkerEscape stops a line such as "1. not a list" from becoming a
@@ -310,6 +310,22 @@ func orderedMarkerEscape(s string) string {
 		}
 		if j > 0 && j < len(line) && (line[j] == '.' || line[j] == ')') && (j+1 == len(line) || line[j+1] == ' ') {
 			lines[i] = line[:j] + `\` + line[j:]
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ruleEscape stops a line of dashes or equals signs from becoming a rule,
+// the underline of a heading or the second row of a table.
+func ruleEscape(s string) string {
+	if !strings.ContainsAny(s, "-=") {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if strings.ContainsAny(line, "-=") && strings.Trim(line, "-=|: \t") == "" {
+			start := len(line) - len(strings.TrimLeft(line, " \t"))
+			lines[i] = line[:start] + `\` + line[start:]
 		}
 	}
 	return strings.Join(lines, "\n")

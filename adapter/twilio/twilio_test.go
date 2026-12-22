@@ -308,8 +308,8 @@ func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
 	}
 	b.api.next, b.api.failSend = 0, 2
 	sent, err = b.adapter.PostMessage(t.Context(), "twilio:whatsapp%3A%2B1:whatsapp%3A%2B2",
-		chat.PostableMessage{Text: "*bold*", Attachments: []chat.Attachment{{URL: "https://x.dev/a.pdf"}}})
-	if err == nil || sent == nil || sent.Delivered != "**bold**" {
+		chat.PostableMessage{Text: "# *bold* 2*3", Attachments: []chat.Attachment{{URL: "https://x.dev/a.pdf"}}})
+	if err == nil || sent == nil || markdown.FromMarkdownToPlainText(sent.Delivered) != "# bold 2*3" {
 		t.Errorf("WhatsApp: sent %+v, error %v", sent, err)
 	}
 }

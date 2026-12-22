@@ -17,6 +17,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/streambuf"
 	"github.com/autonomousminds/chat-go/internal/utf16"
@@ -322,13 +323,14 @@ func (a *Adapter) sendText(ctx context.Context, thread ThreadID, to recipient, r
 	return sent, nil
 }
 
-// deliveredMarkdown returns the Markdown of texts that were sent.
+// deliveredMarkdown returns the Markdown of texts that were sent. It leaves
+// out their formatting, to keep what WhatsApp shows as it is, such as "# ".
 func deliveredMarkdown(texts ...string) string {
 	parts := make([]string, len(texts))
 	for i, text := range texts {
-		parts[i] = strings.TrimSpace(wamarkup.ToMarkdown(text))
+		parts[i] = wamarkup.PlainText(text)
 	}
-	return strings.Join(parts, "\n\n")
+	return plaintext.ToMarkdown(parts...)
 }
 
 // sendMessage sends one message of the given type, whose content goes in
