@@ -147,7 +147,7 @@ func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey stri
 		return fmt.Errorf("%w: %s", ErrLocked, threadID)
 	}
 	return c.withLock(ctx, lock, func(hb *heartbeat) error {
-		return c.dispatch(ctx, a, threadID, m, nil)
+		return c.dispatchLocked(ctx, hb, a, threadID, m, nil)
 	})
 }
 
@@ -202,7 +202,7 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 			}
 			return c.drainQueue(ctx, hb, a, lockKey)
 		default:
-			if err := c.dispatch(ctx, a, threadID, m, nil); err != nil {
+			if err := c.dispatchLocked(ctx, hb, a, threadID, m, nil); err != nil {
 				c.reportError(ctx, err)
 			}
 			return c.drainQueue(ctx, hb, a, lockKey)
@@ -245,8 +245,7 @@ func (c *Chat) drainQueue(ctx context.Context, hb *heartbeat, a Adapter, lockKey
 		}
 		latest := pending[len(pending)-1]
 		skipped := sameThread(pending[:len(pending)-1], latest.ThreadID)
-		hb.startTurn()
-		if err := c.dispatch(ctx, a, latest.ThreadID, latest, skipped); err != nil {
+		if err := c.dispatchLocked(ctx, hb, a, latest.ThreadID, latest, skipped); err != nil {
 			c.reportError(ctx, err)
 		}
 	}
@@ -281,8 +280,7 @@ func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockK
 			skipped = append(skipped, latest)
 			continue
 		}
-		hb.startTurn()
-		if err := c.dispatch(ctx, a, latest.ThreadID, latest, sameThread(skipped, latest.ThreadID)); err != nil {
+		if err := c.dispatchLocked(ctx, hb, a, latest.ThreadID, latest, sameThread(skipped, latest.ThreadID)); err != nil {
 			c.reportError(ctx, err)
 		}
 		skipped = nil
@@ -319,6 +317,14 @@ func (c *Chat) handleConcurrent(ctx context.Context, a Adapter, threadID string,
 	}
 	defer release()
 	return c.dispatch(ctx, a, threadID, m, nil)
+}
+
+// dispatchLocked is dispatch under a lock, which it keeps for no longer than
+// Concurrency.MaxLockLifetime.
+func (c *Chat) dispatchLocked(ctx context.Context, hb *heartbeat, a Adapter, threadID string, m *Message, skipped []*Message) error {
+	hb.startTurn()
+	defer hb.endTurn()
+	return c.dispatch(ctx, a, threadID, m, skipped)
 }
 
 // dispatch runs the message handlers for one turn, with a context that
