@@ -391,7 +391,8 @@ GitHub, not yet ported or different on purpose:
   alerts and footnotes survive.
 - Cards, here and for GitLab and Linear, end their lines with hard breaks and
   escape literal text further: HTML, code, whatever would start a heading,
-  list or quote, and a slash that would start a GitLab quick action. An
+  list or quote, a dollar sign, which GitLab reads as the start of a formula,
+  and a slash that would start a GitLab quick action. An
   address next to an escaped character is written as a link, since GitHub
   takes the backslash as part of a bare one. Tables keep their column
   alignment, and cells beyond the header; as in TypeScript, Markdown and HTML
