@@ -50,7 +50,9 @@ func htmlToText(src string) string {
 // htmlCharset returns the charset that an HTML document names in a meta
 // element, or "" when it names none or is UTF-8.
 func htmlCharset(src []byte) string {
-	if utf8.Valid(src) {
+	// Text that is UTF-8 may name another charset by mistake. Only the escape
+	// characters of iso-2022-jp, which is all ASCII, show that it is not.
+	if utf8.Valid(src) && !bytes.Contains(src, []byte("\x1b")) {
 		return ""
 	}
 	if _, name, _ := charset.DetermineEncoding(src, ""); name != "utf-8" {

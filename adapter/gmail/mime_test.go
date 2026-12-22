@@ -163,6 +163,8 @@ func TestUnusualCharsets(t *testing.T) {
 		{"undefined", "text/plain; charset=x-user-defined", "caf\xe9", "café"},
 		{"big-endian byte order mark", "text/plain; charset=utf-16", "\xfe\xff\x00h\x00i", "hi"},
 		{"named in the HTML", "text/html", "<meta charset=windows-1251><p>\xcf\xf0\xe8</p>", "При"},
+		{"seven-bit Japanese named in the HTML", "text/html", "<meta charset=iso-2022-jp><p>\x1b$BF|K\\\x1b(B</p>", "日本"},
+		{"UTF-8 under another name", "text/html", "<meta charset=windows-1251><p>é</p>", "é"},
 		{"named nowhere", "text/html", "<p>caf\xe9</p>", "café"},
 	}
 	for _, tt := range tests {

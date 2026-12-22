@@ -704,14 +704,15 @@ func TestHardLineBreaks(t *testing.T) {
 
 func TestFlattenMarkdown(t *testing.T) {
 	tests := map[string]string{
-		"# Title\n\nBody":                  "**Title**\n\nBody",
-		"```\nconst x = 1\n```":            "`const x = 1`",
-		"```go\na\nb\n```":                 "a\nb",
-		"~~~go `x`\na\n```\n~~~\n*b*":      "a\n\\`\\`\\`\n*b*",
-		"- one\n- two\n1. three":           "one\ntwo\nthree",
-		"> quoted":                         "quoted",
-		"| A | B |\n|---|---|\n| 1 | 2 |":  "A — B\n\n1 — 2",
-		"plain **bold** and _it_ [l](u)  ": "plain **bold** and _it_ [l](u)",
+		"# Title\n\nBody":                   "**Title**\n\nBody",
+		"```\nconst x = 1\n```":             "`const x = 1`",
+		"```go\na\nb\n```":                  "a\nb",
+		"~~~go `x`\na\n```\n~~~\n*b*":       "a\n\\`\\`\\`\n*b*",
+		"~~~sh\necho ~~~\n# next\n~~~~~\nb": "echo \\~\\~\\~\n# next\nb",
+		"- one\n- two\n1. three":            "one\ntwo\nthree",
+		"> quoted":                          "quoted",
+		"| A | B |\n|---|---|\n| 1 | 2 |":   "A — B\n\n1 — 2",
+		"plain **bold** and _it_ [l](u)  ":  "plain **bold** and _it_ [l](u)",
 
 		// Code is left as it is.
 		"a\n```sh\n# list\n- x\n> y\n```\nb": "a\n# list\n- x\n> y\nb",
@@ -1029,6 +1030,8 @@ func TestRichTextMarkdownIsParsed(t *testing.T) {
 		{"a mention in a bold sentence", []RichText{{PlainText: "Ask ", Annotations: bold}, {Type: "mention", PlainText: "@Pat", Annotations: bold}, {PlainText: "!", Annotations: bold}}, "**Ask @Pat!**"},
 		{"italic beside bold", []RichText{{PlainText: "Due", Annotations: bold}, {PlainText: ": today", Annotations: Annotations{Italic: true}}}, "**Due**_: today_"},
 		{"a mention after a bold colon", []RichText{{PlainText: "See:", Annotations: bold}, {Type: "mention", PlainText: "Roadmap"}}, "**See**:Roadmap"},
+		{"bold paragraphs", []RichText{{PlainText: "Title\n\n", Annotations: bold}, {PlainText: "Summary", Annotations: Annotations{Bold: true, Italic: true}}}, "**Title**\n\n**_Summary_**"},
+		{"a bold list", []RichText{{PlainText: "a\n\nb\nc", Annotations: bold}}, "**a**\n\n**b**\n**c**"},
 		{"parenthesis in a link", []RichText{{PlainText: "x", Href: "https://e.com/a)b"}}, "[x](<https://e.com/a)b>)"},
 	}
 	for _, tt := range tests {

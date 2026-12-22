@@ -168,9 +168,27 @@ func richTextPlain(spans []RichText) string {
 
 // richTextMarkdown is rich text as Markdown: code, bold, italic,
 // strikethrough and links, and equations between dollar signs. Mentions
-// are their plain text.
+// are their plain text. Each line has its own markers, which Markdown does
+// not match across paragraphs or list items.
 func richTextMarkdown(spans []RichText) string {
-	return styledMarkdown(mergeSpans(spans), 0, 0, 0)
+	var b strings.Builder
+	var line []RichText
+	for _, s := range mergeSpans(spans) {
+		if s.isText() {
+			for {
+				before, after, found := strings.Cut(s.PlainText, "\n")
+				if !found {
+					break
+				}
+				s.PlainText = before
+				b.WriteString(styledMarkdown(mergeSpans(append(line, s)), 0, 0, 0) + "\n")
+				line, s.PlainText = nil, after
+			}
+		}
+		line = append(line, s)
+	}
+	b.WriteString(styledMarkdown(mergeSpans(line), 0, 0, 0))
+	return b.String()
 }
 
 // emphasisStyles are the styles that Markdown writes with markers around the

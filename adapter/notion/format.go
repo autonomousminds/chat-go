@@ -133,8 +133,7 @@ func codeBlock(lines []string, prefix, fence string) (code string, read int) {
 		} else if indent := len(line) - len(strings.TrimLeft(line, "\t ")); indent > 0 {
 			line = line[min(indent, len(prefix)):]
 		}
-		if last, ok := strings.CutSuffix(strings.TrimRight(line, "\t "), fence); ok {
-			body = append(body, last)
+		if end := strings.Trim(line, "\t "); strings.HasPrefix(end, fence) && strings.Trim(end, fence[:1]) == "" {
 			break
 		}
 		body = append(body, line)
