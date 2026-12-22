@@ -581,7 +581,7 @@ func markdownToMrkdwn(s string) string {
 
 // markdownLinkPattern matches a Markdown link or image. Its first alternatives
 // match code, in which there are none.
-var markdownLinkPattern = regexp.MustCompile("(?s)```.*?```|`[^`\n]*`|" +
+var markdownLinkPattern = regexp.MustCompile("(?s)```.*?```|``(?:(?:`|`{3,})?[^`\n])+``|`[^`\n]*`|" +
 	`!?\[([^\[\]\n]+)\]\(((?:https?://|mailto:)(?:[^\s()<>]|\([^\s()<>]*\))+)\)`)
 
 // linksToMrkdwn turns Markdown links into Slack's.

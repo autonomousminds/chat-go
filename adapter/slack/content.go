@@ -89,19 +89,7 @@ func sharedParts(ev *event) []part {
 		if !isShare(att) {
 			continue
 		}
-		text := str(att["text"])
-		var shared []part
-		readable := true
-		for _, m := range list(att["message_blocks"]) {
-			m, _ := m.(Block)
-			message, _ := m["message"].(Block)
-			shown, ok := blockListParts(list(message["blocks"]), text)
-			shared = append(shared, shown...)
-			readable = readable && ok
-		}
-		if (shared == nil || !readable) && strings.TrimSpace(text) != "" {
-			shared = []part{{mrkdwn: text}}
-		}
+		shared := sharedMessage(att)
 		if author := strings.TrimSpace(str(att["author_name"])); author != "" && shared != nil {
 			shared = slices.Insert(shared, 0, part{literal: Escape(author) + ":"})
 		}
@@ -109,6 +97,24 @@ func sharedParts(ev *event) []part {
 			shared[i].quoted = true
 		}
 		parts = append(parts, shared...)
+	}
+	return parts
+}
+
+// sharedMessage returns the content of the message that an attachment forwards.
+func sharedMessage(att Block) []part {
+	text := str(att["text"])
+	var parts []part
+	readable := true
+	for _, m := range list(att["message_blocks"]) {
+		m, _ := m.(Block)
+		message, _ := m["message"].(Block)
+		shown, ok := blockListParts(list(message["blocks"]), text)
+		parts = append(parts, shown...)
+		readable = readable && ok
+	}
+	if (parts == nil || !readable) && strings.TrimSpace(text) != "" {
+		return []part{{mrkdwn: text}}
 	}
 	return parts
 }

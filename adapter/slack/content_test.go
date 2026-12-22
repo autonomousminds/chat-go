@@ -389,6 +389,10 @@ func TestLinks(t *testing.T) {
 		{"layout blocks, not the fallback", `{"text":"<https://no.com>","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com>"}}]}`, []string{"https://a.com"}},
 		{"rich text among layout blocks", `{"text":"<https://no.com>","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com>"}},{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"link","url":"mailto:a@b.com","text":"B"}]}]},{"type":"section","text":{"type":"mrkdwn","text":"<https://c.com>"}}]}`, []string{"https://a.com", "mailto:a@b.com", "https://c.com"}},
 		{"attachment title", `{"text":"x","attachments":[{"title":"T","title_link":"https://a.com"}]}`, []string{"https://a.com"}},
+		{"forwarded message", `{"text":"<https://a.com>","attachments":[
+			{"is_share":true,"from_url":"https://x.slack.com/archives/C7/p1","text":"<https://no.com>","message_blocks":[{"message":{"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[
+				{"type":"link","url":"https://b.com","text":"plan"},{"type":"link","url":"https://a.com"}]}]}]}}]},
+			{"is_share":true,"text":"<https://c.com|C>"}]}`, []string{"https://a.com", "https://x.slack.com/archives/C7/p1", "https://b.com", "https://c.com"}},
 		{"attachment blocks", `{"text":"x","attachments":[{"blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com|A>"}}]}]}`, []string{"https://a.com"}},
 	}
 	for _, tt := range tests {

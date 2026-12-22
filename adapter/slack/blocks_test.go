@@ -299,6 +299,7 @@ func TestCardTextStaysInItsMarkup(t *testing.T) {
 	}{
 		{card.Text{Content: "one\n\n two ", Style: card.Bold}, "*one*\n\n *two* "},
 		{card.Text{Content: "see [the **docs**](https://x.com/a_(b)) <https://y.com|y> `[a](https://z.com)` [x] (y)"}, "see <https://x.com/a_(b)|the *docs*> <https://y.com|y> `[a](https://z.com)` [x] (y)"},
+		{card.Text{Content: "`` `a` [a](https://z.com) `` [b](https://z.com) ``` [c](https://z.com) ```"}, "`` `a` [a](https://z.com) `` <https://z.com|b> ``` [c](https://z.com) ```"},
 		{card.Text{Content: "see [docs](https://x.com)", Style: card.Bold}, "*see <https://x.com|docs>*"},
 		{card.Link{Label: "Q1 > Q2 <new>", URL: "https://x.com/a|b"}, "<https://x.com/a%7Cb|Q1 &gt; Q2 &lt;new&gt;>"},
 		{card.Link{URL: "https://x.com"}, "<https://x.com>"},
