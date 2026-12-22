@@ -85,6 +85,10 @@ func TestReactionsUseTeamsNames(t *testing.T) {
 		chat.EmojiHundred:     "1f4af_hundredpointssymbol",
 		chat.EmojiLightbulb:   "idea",
 		chat.EmojiHeart:       "heart",
+		chat.EmojiWarning:     "26a0_warningsign",
+		chat.EmojiWorried:     "worry",
+		chat.EmojiMemo:        "1f4dd_memo",
+		chat.EmojiFire:        "fire",
 	} {
 		if got := reactionType(e); got != want {
 			t.Errorf("%s is sent as %q, want %q", e, got, want)

@@ -20,6 +20,7 @@ func TestRenderMarkdown(t *testing.T) {
 		{"+1555123456", "+1555123456"},
 		{"[+1555123456](tel:+1555123456)", "+1555123456"},
 		{"line1  \nline2", "line1\nline2"},
+		{"**one  \ntwo** _a\nb_", "*one*\n*two* _a_\n_b_"},
 		{"`code`", "`code`"},
 		{"[a|b](https://example.com)", "a|b (https://example.com)"},
 		{"[a > b](https://example.com)", "a > b (https://example.com)"},
@@ -62,6 +63,37 @@ func TestToMarkdown(t *testing.T) {
 		if got := ToMarkdown(tt.in); got != tt.want {
 			t.Errorf("ToMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
 		}
+	}
+}
+
+func TestLabelledLinksAreRead(t *testing.T) {
+	tests := []struct{ in, url, label string }{
+		{"<https://x.y/a_b?c=1&d=(2)|my label>", "https://x.y/a_b?c=1&d=(2)", "my label"},
+		{"*<https://x.y|[1] a>*", "https://x.y", "[1] a"},
+		{"<https://x.y/?a&amp;b|l>", "https://x.y/?a&amp;b", "l"},
+		{"<mailto:a@x.y|Ann>", "mailto:a@x.y", "Ann"},
+	}
+	for _, tt := range tests {
+		root := ParseMessage(tt.in)
+		p := root.Children[0].(*markdown.Paragraph)
+		if s, ok := p.Children[0].(*markdown.Strong); ok {
+			p.Children = s.Children
+		}
+		link, ok := p.Children[0].(*markdown.Link)
+		if !ok || len(p.Children) != 1 || link.URL != tt.url || markdown.PlainText(link) != tt.label {
+			t.Errorf("ParseMessage(%q) = %s, want a link to %s", tt.in, markdown.String(root), tt.url)
+		}
+	}
+	for in, want := range map[string]string{
+		"See this!<https://x.y|Docs>":  "See this\\![Docs](https://x.y)\n",
+		"<https://x.y|Run `make [a]`>": "[Run `make [a]`](https://x.y)\n",
+	} {
+		if got := markdown.String(ParseMessage(in)); got != want {
+			t.Errorf("ParseMessage(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := markdown.PlainText(ParseMessage("`<https://x.y|l>`")); got != "<https://x.y|l>" {
+		t.Errorf("a link in code became %q", got)
 	}
 }
 
