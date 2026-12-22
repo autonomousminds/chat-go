@@ -26,8 +26,8 @@ type checkboxParser struct{}
 func (checkboxParser) Trigger() []byte { return []byte{'['} }
 
 func (checkboxParser) Parse(parent gast.Node, block text.Reader, _ parser.Context) gast.Node {
-	// Only at the start of the item's first block.
-	if parent.HasChildren() || parent.PreviousSibling() != nil {
+	// Only at the start of the item's first block, and not in a heading.
+	if parent.HasChildren() || parent.PreviousSibling() != nil || parent.Kind() == gast.KindHeading {
 		return nil
 	}
 	if _, ok := parent.Parent().(*gast.ListItem); !ok {

@@ -21,19 +21,19 @@ type StreamRenderer struct {
 
 	// Every offset is into text. Lines before line are complete.
 	line int
-	// block is where the inline content that is still open to change starts:
-	// emphasis, code and links cannot reach back over it.
-	block int
-	// inline has read the complete lines from inlineBlock, which is block at
-	// the time.
+	// blocks has read the complete lines. Emphasis, code and links cannot
+	// reach back over the start of its last block.
+	blocks blockScanner
+	// inline has read the complete lines from inlineBlock, which is the start
+	// of the last block at the time.
 	inline      inlineScanner
 	inlineBlock int
-	// fence is the open code fence, if any.
-	fence openFence
 	// table is the state of the table rows that end the complete lines, and
 	// held where they start.
 	table tableState
 	held  int
+	// beforeHeld is what blocks was at held.
+	beforeHeld blockScanner
 	// committed is how much of the complete lines Committable returns.
 	committed int
 }
@@ -58,7 +58,7 @@ func (r *StreamRenderer) Push(chunk string) {
 			break
 		}
 		from += n + 1
-		r.scanLine(text[r.line:from], from)
+		r.scanLine(text[r.line:from])
 		r.line = from
 	}
 	if strings.Contains(chunk, "\n") {
@@ -72,23 +72,21 @@ func (r *StreamRenderer) Text() string { return r.text.String() }
 // Render returns the Markdown to show now.
 func (r *StreamRenderer) Render() string {
 	text := r.text.String()
-	if r.fence.marker != "" {
-		if line := text[r.line:]; line == "" || r.fence.holds(line) {
-			return r.fence.close(text, !r.finished)
+	line := text[r.line:]
+	if !r.finished && !r.blocks.holds(line) {
+		switch {
+		case r.table == tableHeld:
+			end := r.beforeHeld.clone()
+			return heal(text[:r.held], &end, true)
+		case r.table == noTable && strings.HasPrefix(strings.TrimLeft(line, " \t"), "|"):
+			text, line = text[:r.line], "" // the header row is arriving
 		}
 	}
-	if r.finished {
-		return text[:r.block] + closeMarkers(text[r.block:])
+	end := r.blocks.clone()
+	if line != "" {
+		end.scan(line, !r.finished)
 	}
-	switch {
-	case r.table == tableHeld:
-		text = text[:r.held]
-	case r.table == noTable && strings.HasPrefix(strings.TrimLeft(text[r.line:], " \t"), "|"):
-		text = text[:r.line] // the header row is arriving
-	}
-	// Everything before block is complete, so only the rest needs healing.
-	block := min(r.block, len(text))
-	return text[:block] + Heal(text[block:])
+	return heal(text, &end, !r.finished)
 }
 
 // Committable returns the Markdown that is safe to send to a platform that
@@ -102,7 +100,7 @@ func (r *StreamRenderer) Render() string {
 // everything pushed.
 func (r *StreamRenderer) Committable() string {
 	text := r.text.String()
-	if r.finished || r.fence.marker != "" && r.fence.holds(text[r.line:]) {
+	if r.finished || r.blocks.holds(text[r.line:]) {
 		return text
 	}
 	return text[:r.committed]
@@ -114,38 +112,22 @@ func (r *StreamRenderer) Finish() string {
 	return r.Render()
 }
 
-// scanLine takes in one complete line, which ends at offset end.
-func (r *StreamRenderer) scanLine(line string, end int) {
-	t := strings.TrimSpace(line)
-	if r.fence.marker != "" && r.fence.holds(line) {
-		if r.fence.closedBy(line) {
-			r.fence = openFence{}
-		}
-		r.block = end
-		return
+// scanLine takes in one complete line.
+func (r *StreamRenderer) scanLine(line string) {
+	text := strings.TrimSpace(line)
+	if r.table == noTable && tableRow.MatchString(text) {
+		r.beforeHeld = r.blocks.clone()
 	}
-	r.fence = openFence{}
-	if fence, ok := fenceIn(line, scanContainers(line)); ok {
-		r.fence, r.block, r.table = fence, end, noTable
-		return
-	}
+	fenced := r.blocks.scan(line, false)
 	switch {
-	case tableSeparator.MatchString(t):
-		r.table, r.block = tableConfirmed, end
-		return
-	case tableRow.MatchString(t):
-		if r.table == noTable {
-			r.table, r.held = tableHeld, r.line
-		}
-		r.block = end
-		return
-	}
-	r.table = noTable
-	switch {
-	case t == "" || strings.HasPrefix(t, "#"):
-		r.block = end
-	case startsBlock.MatchString(t):
-		r.block = r.line
+	case fenced:
+		r.table = noTable
+	case tableSeparator.MatchString(text):
+		r.table = tableConfirmed
+	case !tableRow.MatchString(text):
+		r.table = noTable
+	case r.table == noTable:
+		r.table, r.held = tableHeld, r.line
 	}
 }
 
@@ -155,13 +137,17 @@ func (r *StreamRenderer) commit() {
 	if r.table == tableHeld {
 		limit = r.held
 	}
-	if r.block < limit {
-		if r.inlineBlock != r.block {
-			r.inline, r.inlineBlock = inlineScanner{}, r.block
+	text := r.text.String()
+	start := r.blocks.start
+	// Text that ends with its line, such as a heading, only waits if Finish
+	// would close something in it.
+	if start < limit && (r.blocks.para || closeInline(text[start:limit], false) != text[start:limit]) {
+		if r.inlineBlock != start {
+			r.inline, r.inlineBlock = inlineScanner{}, start
 		}
-		r.inline.scan(r.text.String()[r.block:limit])
+		r.inline.scan(text[start:limit])
 		if open := r.inline.firstOpen(); open >= 0 {
-			limit = r.block + open
+			limit = start + open
 		}
 	}
 	// A line that starts a new block can only release text, never take
@@ -197,9 +183,6 @@ func leadingRun(s string) string {
 }
 
 func isSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
-
-// startsBlock matches a line that starts a new list item or quote.
-var startsBlock = regexp.MustCompile(`^(?:[-*+]|\d{1,9}[.)]|>)(?:\s|$)`)
 
 var (
 	tableRow       = regexp.MustCompile(`^\|.*\|$`)
