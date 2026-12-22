@@ -176,6 +176,8 @@ func TestStringKeepsContent(t *testing.T) {
 		want string
 	}{
 		{"address with an asterisk", []markdown.Node{T("https://a.b/?q=*x")}, "<https://a.b/?q=*x>"},
+		{"address with a character reference", []markdown.Node{T("https://a.b/?c&amp;d")}, `[https://a.b/?c\&amp;d](https://a.b/?c\&amp;d)`},
+		{"address in a cell of its own", []markdown.Node{&markdown.TableCell{Container: markdown.Container{Children: []markdown.Node{T("https://a.b/*c")}}}}, `https://a.b/\*c`},
 		{"italic code twice", []markdown.Node{I(C("a")), I(C("b"))}, "*`a`*_`b`_"},
 		{"bold label and italic code", []markdown.Node{B(T("a:")), I(C("b"))}, "**a:**_`b`_"},
 		{"code twice", []markdown.Node{C("a"), C("b")}, "`ab`"},

@@ -43,7 +43,7 @@ func String(n Node, opts ...StringifyOptions) string {
 // it.
 type Writer struct {
 	opts                  StringifyOptions
-	strong, deleted, link bool // whether the node being written is in one
+	strong, deleted, link bool // whether the node being written is, or may be put, in one
 }
 
 // Node returns the Markdown for n.
@@ -95,6 +95,8 @@ func (w *Writer) Node(n Node) string {
 	case *Table:
 		return w.table(n)
 	case *TableRow, *TableCell:
+		// Written on its own, a cell is text for anywhere, also for a label.
+		defer set(&w.link)()
 		return w.Inline(Children(n))
 	}
 	return ""
@@ -770,9 +772,10 @@ func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) 
 func isASCIIPunct(r rune) bool { return r < utf8.RuneSelf && isPunct(r) }
 
 // autolink returns what to write between "<" and ">" for a link that shows
-// its own address, and whether n is one.
+// its own address, and whether n is one. GitHub decodes the character
+// references in it, so an address with one is not.
 func autolink(n *Link) (string, bool) {
-	if n.Title != "" || len(n.Children) != 1 {
+	if n.Title != "" || len(n.Children) != 1 || reference.MatchString(n.URL) {
 		return "", false
 	}
 	label, ok := n.Children[0].(*Text)
@@ -783,9 +786,10 @@ func autolink(n *Link) (string, bool) {
 		"mailto:"+label.Value == n.URL && emailAutolink.MatchString(label.Value)
 }
 
-// The addresses CommonMark allows in an autolink.
+// The addresses CommonMark allows in an autolink, and a character reference.
 var (
 	uriAutolink   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20\x7f<>]*$`)
+	reference     = regexp.MustCompile(`&#?[0-9A-Za-z]+;`)
 	emailAutolink = regexp.MustCompile("^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*$")
 )
 
