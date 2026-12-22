@@ -385,15 +385,24 @@ func attachFilesV2(p *MessagePayload, files []upload) error {
 		return nil
 	}
 	var refs []Component
-	names := map[string]bool{}
+	// The first file of a name keeps it, as a native message's own
+	// components may refer to it.
+	taken := map[string]bool{}
+	for _, f := range files {
+		taken[attachmentName(f.name)] = true
+	}
+	used := map[string]bool{}
 	for i := range files {
 		f := &files[i]
 		title := f.name
 		f.name = attachmentName(f.name)
-		for base, n := f.name, 2; names[f.name]; n++ {
-			f.name = strconv.Itoa(n) + "-" + base
+		if used[f.name] {
+			for base, n := f.name, 2; taken[f.name]; n++ {
+				f.name = strconv.Itoa(n) + "-" + base
+			}
+			taken[f.name] = true
 		}
-		names[f.name] = true
+		used[f.name] = true
 		ref := Media{URL: "attachment://" + f.name}
 		if strings.HasPrefix(f.mimeType, "image/") || strings.HasPrefix(f.mimeType, "video/") {
 			refs = append(refs, Component{Type: ComponentMediaGallery, Items: []MediaItem{{Media: ref, Description: utf16.Truncate(title, maxAltLength)}}})
