@@ -47,7 +47,10 @@ type listEntry struct {
 	expires time.Time
 }
 
-var _ chat.StateStore = (*Store)(nil)
+var (
+	_ chat.StateStore    = (*Store)(nil)
+	_ chat.QueueRestorer = (*Store)(nil)
+)
 
 // New returns an empty Store.
 func New() *Store { return &Store{} }
@@ -239,6 +242,20 @@ func (s *Store) Enqueue(_ context.Context, id string, entry chat.QueueEntry, max
 	}
 	s.queues[id] = q
 	return len(q), nil
+}
+
+// RestoreQueue implements chat.QueueRestorer.
+func (s *Store) RestoreQueue(_ context.Context, id string, entries []chat.QueueEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.queues == nil {
+		s.queues = make(map[string][]chat.QueueEntry)
+	}
+	s.queues[id] = slices.Concat(entries, s.queues[id])
+	return nil
 }
 
 // Dequeue implements chat.StateStore.

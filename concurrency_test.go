@@ -221,13 +221,26 @@ func TestLapsedLockIsTakenAgain(t *testing.T) {
 // Shutdown gives up while a message that was taken from the queue waits for
 // its turn. Another process can still handle it.
 func TestShutdownPutsDequeuedMessagesBack(t *testing.T) {
-	for _, tt := range []string{"batch cut short", "lock held", "lock just taken"} {
-		t.Run(tt, func(t *testing.T) {
+	for _, name := range []string{"batch cut short", "lock held", "lock just taken", "store that only appends"} {
+		t.Run(name, func(t *testing.T) {
+			tt, want := name, []string{"c", "c2"}
+			appends := name == "store that only appends"
+			if appends {
+				tt, want = "batch cut short", []string{"c2", "c"}
+			}
 			synctest.Test(t, func(t *testing.T) {
 				a := chattest.New("test")
 				a.TraitsValue.LockScope = chat.LockChannel
-				state := &slowAcquire{StateStore: memory.New()}
-				bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{
+				store := memory.New()
+				state := &slowAcquire{StateStore: store}
+				var configured chat.StateStore = state
+				if !appends {
+					configured = struct {
+						*slowAcquire
+						chat.QueueRestorer
+					}{state, store}
+				}
+				bot, _ := newBotWith(t, a, chat.Config{State: configured, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{
 					Strategy: chat.Queue, MaxLockLifetime: time.Minute,
 				}})
 				var turns callLog
@@ -275,7 +288,7 @@ func TestShutdownPutsDequeuedMessagesBack(t *testing.T) {
 					}
 					queued = append(queued, e.Message.Text)
 				}
-				if want := []string{"c2", "c"}; !slices.Equal(queued, want) {
+				if !slices.Equal(queued, want) {
 					t.Errorf("the queue has %q, want %q", queued, want)
 				}
 				if got := turns.sorted(); !slices.Equal(got, []string{"a", "b"}) {

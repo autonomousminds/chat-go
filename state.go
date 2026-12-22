@@ -91,6 +91,16 @@ type QueueStore interface {
 	QueueDepth(ctx context.Context, id string) (int, error)
 }
 
+// A QueueRestorer is a StateStore that can put messages back at the front of a
+// queue. A Chat uses it when Shutdown gives up on messages it had already taken
+// from a queue; with a store that is not a QueueRestorer they go to the end.
+type QueueRestorer interface {
+	// RestoreQueue puts entries before those in the queue for id, in the
+	// order given and in one step. It drops none, whatever limit Enqueue was
+	// given before.
+	RestoreQueue(ctx context.Context, id string, entries []QueueEntry) error
+}
+
 // A Lock is a held handler lock.
 type Lock struct {
 	// ID is what is locked: a thread or channel ID.

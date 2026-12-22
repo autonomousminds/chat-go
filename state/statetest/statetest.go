@@ -42,6 +42,7 @@ func Run(t *testing.T, newStore func(t *testing.T) chat.StateStore) {
 		{"ListExpiry", testListExpiry},
 		{"ConcurrentAppends", testConcurrentAppends},
 		{"Queues", testQueues},
+		{"RestoreQueue", testRestoreQueue},
 		{"ConcurrentEnqueues", testConcurrentEnqueues},
 		{"ConcurrentDequeues", testConcurrentDequeues},
 		{"KeepsValues", testKeepsValues},
@@ -384,6 +385,31 @@ func testQueues(t *testing.T, s chat.StateStore) {
 	}
 	if d := val(s.QueueDepth(ctx, "q"))(t); d != 0 {
 		t.Fatalf("QueueDepth after draining = %d", d)
+	}
+}
+
+func testRestoreQueue(t *testing.T, s chat.StateStore) {
+	r, ok := s.(chat.QueueRestorer)
+	if !ok {
+		t.Skip("the store is not a chat.QueueRestorer")
+	}
+	ctx := context.Background()
+	val(s.Enqueue(ctx, "q", queueEntry("5"), 1))(t)
+	must(t, r.RestoreQueue(ctx, "q", []chat.QueueEntry{queueEntry("3"), queueEntry("4")}))
+	must(t, r.RestoreQueue(ctx, "q", nil))
+	must(t, r.RestoreQueue(ctx, "q", []chat.QueueEntry{queueEntry("1"), queueEntry("2")}))
+	must(t, r.RestoreQueue(ctx, "empty", []chat.QueueEntry{queueEntry("1"), queueEntry("2")}))
+	val(s.Enqueue(ctx, "q", queueEntry("6"), 0))(t)
+	val(s.Enqueue(ctx, "empty", queueEntry("3"), 0))(t)
+	for id, n := range map[string]int{"q": 6, "empty": 3} {
+		if d := val(s.QueueDepth(ctx, id))(t); d != n {
+			t.Errorf("QueueDepth(%s) = %d, want %d", id, d, n)
+		}
+		for i := range n {
+			if e := val(s.Dequeue(ctx, id))(t); e == nil || e.Message.ID != fmt.Sprint(i+1) {
+				t.Fatalf("Dequeue(%s) = %+v, want message %d", id, e, i+1)
+			}
+		}
 	}
 }
 

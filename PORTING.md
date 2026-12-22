@@ -107,6 +107,8 @@ The core differs from the TypeScript SDK in these ways:
 - `queueEntryTtlMs` does not count the wait of `debounce` and `burst`.
 - When a handler outlives its lock, the messages of other threads that were
   taken from the same queue wait until the lock is free again.
+- Messages that a cut-short `Shutdown` had taken from the queue go back to its
+  front, in stores that implement `QueueRestorer`, as all three here do.
 - A cancelled stream ends at once, not at the source's next chunk.
 - When the last edit of a streamed reply fails, other than for a rate limit,
   the reply is posted as a new message and the unfinished one deleted. Slack
