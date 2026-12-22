@@ -37,6 +37,9 @@ type delivery struct {
 	// placed reports that it has its place among the messages of its thread:
 	// it is in the queue, or its handlers are about to run.
 	placed bool
+	// copies is how many times it may be in the queue, because the state store
+	// failed to say.
+	copies int
 }
 
 // place marks the message as placed and lets the next one go on.
@@ -267,6 +270,9 @@ func (c *Chat) runTurn(ctx context.Context, a Adapter, threadID string, m *Messa
 		hasMention = c.flagMention(a, s) || hasMention
 	}
 	subscribed, err := insist(ctx, c, func() (bool, error) { return c.state.IsSubscribed(ctx, threadID) })
+	if err != nil && errors.Is(context.Cause(ctx), ErrTurnAborted) {
+		return false, ctx.Err() // and not errNotStarted, or it would start again
+	}
 	if err != nil {
 		return false, fmt.Errorf("%w: checking subscription of %s: %w", errNotStarted, threadID, err)
 	}

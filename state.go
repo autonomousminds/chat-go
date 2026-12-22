@@ -82,7 +82,10 @@ type ListStore interface {
 // A QueueStore keeps the messages that wait for a handler.
 type QueueStore interface {
 	// Enqueue appends entry to the queue for id, dropping the oldest entries
-	// beyond maxSize, and returns the queue's new depth.
+	// beyond maxSize, and returns the queue's new depth. A Chat calls it again
+	// with the same entry when it failed. A store that can tell that it had
+	// appended the entry then, even if it has been dequeued since, does not
+	// append it again.
 	Enqueue(ctx context.Context, id string, entry QueueEntry, maxSize int) (int, error)
 	// Dequeue removes and returns the oldest entry of the queue for id, or
 	// nil when the queue is empty.

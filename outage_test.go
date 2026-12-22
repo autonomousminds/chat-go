@@ -83,6 +83,77 @@ func TestMessageSurvivesAnOutageOnArrival(t *testing.T) {
 	}
 }
 
+// The store queues a message, but goes down before it says so. The next try finds
+// the lock free, or the queue full of messages that still wait for it.
+func TestMessageQueuedWithoutAnAnswerIsHandledOnce(t *testing.T) {
+	for _, strategy := range queueing {
+		for name, tt := range map[string]struct {
+			held    time.Duration // the lock, by another process
+			forgets bool          // the store, that it queued the message
+		}{
+			"free":                    {2 * time.Second, false},
+			"busy":                    {8 * time.Second, false},
+			"busy, and store forgets": {8 * time.Second, true},
+		} {
+			t.Run(string(strategy)+" "+name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := chattest.New("test")
+					state := &silentEnqueue{downStore: downStore{StateStore: memory.New()}, text: "two", forgets: tt.forgets}
+					bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: strategy, Debounce: time.Second, MaxQueueSize: 2}})
+					var mu sync.Mutex
+					var handled []string
+					bot.OnMessage(nil, func(_ context.Context, th *chat.Thread, m *chat.Message) error {
+						mu.Lock()
+						defer mu.Unlock()
+						for _, m := range append(slices.Clone(th.Skipped()), m) {
+							handled = append(handled, m.Text)
+						}
+						return nil
+					})
+					if _, err := state.AcquireLock(t.Context(), "test:C1:T1", tt.held); err != nil {
+						t.Fatal(err)
+					}
+					a.Receive(t.Context(), "test:C1:T1", "one")
+					a.Receive(t.Context(), "test:C1:T1", "two")
+					time.Sleep(time.Minute)
+					shutdown(t, bot)
+					if !slices.Equal(handled, []string{"one", "two"}) {
+						t.Errorf("handled %q, want each message once", handled)
+					}
+				})
+			})
+		}
+	}
+}
+
+// A stop that comes before the handlers have started, while the store fails,
+// stops the turn for good.
+func TestStoppedTurnDoesNotStartAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		state := &downStore{StateStore: memory.New(), failing: "IsSubscribed"}
+		errs := &errorLog{}
+		bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: errs.add, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		turns := recordTurns(bot)
+		state.down.Store(true)
+		a.Receive(t.Context(), "test:C1:T1", "one")
+		time.Sleep(100 * time.Millisecond)
+		if err := bot.AbortTurn(t.Context(), "test:C1:T1"); err != nil {
+			t.Fatal(err)
+		}
+		state.down.Store(false)
+		a.Receive(t.Context(), "test:C1:T1", "two")
+		time.Sleep(time.Minute)
+		if got := turns.all(); !slices.Equal(got, []string{"T1: two"}) {
+			t.Errorf("turns = %q, want only the one that was not stopped", got)
+		}
+		if !errors.Is(errors.Join(errs.all()...), chat.ErrTurnAborted) {
+			t.Error("the stop was not reported")
+		}
+		shutdown(t, bot)
+	})
+}
+
 // The store goes down when a message is out of the queue and has the lock, but
 // before its handlers have started.
 func TestMessageSurvivesAnOutageBeforeItsHandlers(t *testing.T) {
@@ -466,6 +537,29 @@ func (s *downStore) QueueDepth(ctx context.Context, id string) (int, error) {
 		return 0, err
 	}
 	return s.StateStore.QueueDepth(ctx, id)
+}
+
+// silentEnqueue is a downStore that queues the message with the given text and
+// goes down for four seconds before it answers. It knows the message again when
+// it gets it a second time, unless it forgets.
+type silentEnqueue struct {
+	downStore
+	text    string
+	forgets bool
+	queued  atomic.Bool
+}
+
+func (s *silentEnqueue) Enqueue(ctx context.Context, id string, e chat.QueueEntry, maxSize int) (int, error) {
+	if e.Message.Text == s.text && s.queued.Load() && !s.forgets {
+		return s.QueueDepth(ctx, id)
+	}
+	depth, err := s.downStore.Enqueue(ctx, id, e, maxSize)
+	if err == nil && e.Message.Text == s.text && s.queued.CompareAndSwap(false, true) {
+		s.down.Store(true)
+		time.AfterFunc(4*time.Second, func() { s.down.Store(false) })
+		return 0, errStoreDown
+	}
+	return depth, err
 }
 
 // deafLock is a state store that loses the answer to the first AcquireLock.
