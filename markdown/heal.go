@@ -24,7 +24,7 @@ func closeMarkers(s string) string { return heal(s, false) }
 func heal(s string, partial bool) string {
 	end := scanBlocks(s)
 	if end.fence.marker != "" {
-		return end.fence.close(s)
+		return end.fence.close(s, partial)
 	}
 	head, tail := s[:end.start], s[end.start:]
 	if partial {
@@ -207,22 +207,43 @@ func fenceIn(line string, c containers) (openFence, bool) {
 }
 
 func (f openFence) closedBy(line string) bool {
-	text := strings.Trim(line, "> \t\r\n")
+	text, ok := f.inside(line)
+	if !ok || len(text)-len(strings.TrimLeft(text, " ")) > len(f.prefix)+3 {
+		return false // indented too far, so it is code
+	}
+	text = strings.Trim(text, " \t\r\n")
 	return len(text) >= len(f.marker) && strings.Trim(text, f.marker[:1]) == ""
 }
 
 // holds reports whether line is still inside the block quotes around f.
 func (f openFence) holds(line string) bool {
-	return f.quotes == 0 || scanContainers(line).quotes >= f.quotes
+	_, ok := f.inside(line)
+	return ok
 }
 
-// close returns s, which ends inside f, with f closed.
-func (f openFence) close(s string) string {
+// inside returns line without the markers of the block quotes around f, and
+// whether it has them all.
+func (f openFence) inside(line string) (string, bool) {
+	for range f.quotes {
+		rest, ok := strings.CutPrefix(strings.TrimLeft(line, " \t"), ">")
+		if !ok {
+			return "", false
+		}
+		line = rest
+	}
+	return line, true
+}
+
+// close returns s, which ends inside f, with f closed. If s is partial, a last
+// line that could be the start of the closing fence is left out.
+func (f openFence) close(s string, partial bool) string {
 	line := strings.LastIndexByte(s, '\n') + 1
 	if f.closedBy(s[line:]) {
 		return s
 	}
-	if last := strings.Trim(s[line:], "> \t"); last != "" && len(last) < len(f.marker) && strings.Trim(last, f.marker[:1]) == "" {
+	last, _ := f.inside(s[line:])
+	last = strings.Trim(last, " \t")
+	if partial && last != "" && len(last) < len(f.marker) && strings.Trim(last, f.marker[:1]) == "" {
 		s = s[:line] // the closing fence is arriving
 	}
 	if !strings.HasSuffix(s, "\n") {

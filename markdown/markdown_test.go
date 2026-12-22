@@ -299,3 +299,17 @@ func TestRenderListIndentsByCharacters(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+// A footnote's lines are not definitions, but those before it are.
+func TestDefinitionsBeforeFootnote(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"[a][b]\n\n[b]: /c\n[^1]: note", "[a](/c)\n\n[^1]: note\n"},
+		{"[a][b]\n\n[b]: /c\ntext\n[^1]: note", "[a](/c)\n\ntext\n[^1]: note\n"},
+		{"[^1]: note\n[b]: /c", "[^1]: note\n\\[b\\]: /c\n"},
+	}
+	for _, tt := range tests {
+		if got := markdown.String(markdown.Parse(tt.in)); got != tt.want {
+			t.Errorf("Parse(%q).String() = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}

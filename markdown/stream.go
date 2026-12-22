@@ -70,7 +70,7 @@ func (r *StreamRenderer) Render() string {
 	text := r.text.String()
 	if r.fence.marker != "" {
 		if line := text[r.line:]; line == "" || r.fence.holds(line) {
-			return r.fence.close(text)
+			return r.fence.close(text, !r.finished)
 		}
 	}
 	if r.finished {
@@ -95,7 +95,7 @@ func (r *StreamRenderer) Render() string {
 // everything pushed.
 func (r *StreamRenderer) Committable() string {
 	text := r.text.String()
-	if r.finished || r.fence.marker != "" {
+	if r.finished || r.fence.marker != "" && r.fence.holds(text[r.line:]) {
 		return text
 	}
 	return text[:r.committed]

@@ -1,4 +1,6 @@
 [
+	{"markdown": "- [x] \n  foo", "mdast": {"type": "root", "children": [{"type": "list", "ordered": false, "spread": false, "children": [{"type": "listItem", "spread": false, "checked": true, "children": [{"type": "paragraph", "children": [{"type": "text", "value": "foo"}]}]}]}]}},
+	{"markdown": "- [x]\n  foo", "mdast": {"type": "root", "children": [{"type": "list", "ordered": false, "spread": false, "children": [{"type": "listItem", "spread": false, "checked": true, "children": [{"type": "paragraph", "children": [{"type": "text", "value": "foo"}]}]}]}]}},
 	{"markdown": "a &amp; b &amp;", "mdast": {"type": "root", "children": [{"type": "paragraph", "children": [{"type": "text", "value": "a & b &"}]}]}},
 	{"markdown": "&lt;b&gt; &copy;", "mdast": {"type": "root", "children": [{"type": "paragraph", "children": [{"type": "text", "value": "<b> ©"}]}]}},
 	{"markdown": "nul \u0000 here", "mdast": {"type": "root", "children": [{"type": "paragraph", "children": [{"type": "text", "value": "nul � here"}]}]}},

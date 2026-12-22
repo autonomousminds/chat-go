@@ -152,6 +152,10 @@ func TestFinishKeepsText(t *testing.T) {
 		{"**bold", "**bold**"},
 		{"```\na *b", "```\na *b\n```"},
 		{"a\n--", "a\n--"},
+		{"````\n```\nx\n```", "````\n```\nx\n```\n````"},
+		{"~~~\n> ~~~\n~~~\nafter", "~~~\n> ~~~\n~~~\nafter"},
+		{"> ~~~\n> > ~~~\n> ~~~\nafter", "> ~~~\n> > ~~~\n> ~~~\nafter"},
+		{"```\n    ```\n```\nafter", "```\n    ```\n```\nafter"},
 	}
 	for _, tt := range tests {
 		var r markdown.StreamRenderer

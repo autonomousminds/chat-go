@@ -38,8 +38,12 @@ func (checkboxParser) Parse(parent gast.Node, block text.Reader, _ parser.Contex
 	if m == nil {
 		return nil
 	}
-	block.Advance(len("[x]"))
+	if n := len(m[0]); m[0][n-1] == '\n' {
+		block.Advance(n) // the text starts on the next line
+	} else {
+		block.Advance(len("[x]"))
+	}
 	return east.NewTaskCheckBox(m[1][0]|0x20 == 'x')
 }
 
-var checkbox = regexp.MustCompile(`^\[([ \txX])\](?:[ \t]+[^ \t\n]|\n)`)
+var checkbox = regexp.MustCompile(`^\[([ \txX])\][ \t]*(?:[ \t][^ \t\n]|\n)`)
