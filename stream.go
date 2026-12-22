@@ -192,7 +192,9 @@ func (s *editedStream) consume(ctx context.Context, chunks iter.Seq2[StreamChunk
 		if s.msg != nil || !s.canEdit {
 			continue
 		}
-		if content := s.render(); strings.TrimSpace(content) != "" {
+		// A lone "#" or "```" is markup that shows nothing yet, which
+		// platforms refuse as an empty message.
+		if content := s.render(); strings.TrimSpace(markdown.PlainText(markdown.Parse(content))) != "" {
 			if err := s.post(ctx, s.message(content)); err != nil {
 				return err
 			}

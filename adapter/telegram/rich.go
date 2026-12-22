@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -66,7 +67,12 @@ var (
 	backtickRuns        = regexp.MustCompile("`+")
 )
 
-func richText(t *RichText) string {
+// richText renders t as inline Markdown.
+func richText(t *RichText) string { return richInline(t, 0, 0) }
+
+// richInline renders t as inline Markdown that stands between the characters
+// before and after, or 0 for none.
+func richInline(t *RichText, before, after rune) string {
 	if t == nil {
 		return ""
 	}
@@ -74,7 +80,10 @@ func richText(t *RichText) string {
 		if t.IsArray || t.Parts != nil {
 			var b strings.Builder
 			for i := range t.Parts {
-				b.WriteString(richText(&t.Parts[i]))
+				if b.Len() > 0 {
+					before, _ = utf8.DecodeLastRuneInString(b.String())
+				}
+				b.WriteString(richInline(&t.Parts[i], before, firstOf(t.Parts[i+1:], after)))
 			}
 			return b.String()
 		}
@@ -83,13 +92,16 @@ func richText(t *RichText) string {
 	inner := func() string { return richText(t.Text) }
 	switch t.Type {
 	case "bold":
-		return "**" + inner() + "**"
+		return richEmphasis("**", t.Text, before, after)
 	case "italic":
-		return "_" + inner() + "_"
+		if isWordRune(before) || isWordRune(after) {
+			return richEmphasis("*", t.Text, before, after) // "_" marks nothing inside a word
+		}
+		return richEmphasis("_", t.Text, before, after)
 	case "underline":
 		return "<u>" + inner() + "</u>"
 	case "strikethrough":
-		return "~~" + inner() + "~~"
+		return richEmphasis("~~", t.Text, before, after)
 	case "spoiler":
 		return "||" + inner() + "||"
 	case "subscript":
@@ -116,7 +128,58 @@ func richText(t *RichText) string {
 	// date_time, text_mention, mention, hashtag, cashtag, bot_command,
 	// bank_card_number, anchor_link, reference and reference_link show
 	// their text.
-	return inner()
+	return richInline(t.Text, before, after)
+}
+
+// richEmphasis renders t between marks. White space at its edges, and
+// punctuation there that touches a word outside, go outside the marks, which
+// would not count next to them. Where markup is in the way, t gets no marks.
+func richEmphasis(marks string, t *RichText, before, after rune) string {
+	inner := richText(t)
+	lead, trail := "", ""
+	for prev := before; inner != ""; {
+		r, size := utf8.DecodeRuneInString(inner)
+		escaped := r == '\\'
+		if escaped {
+			r, size = utf8.DecodeRuneInString(inner[1:])
+			size++
+		}
+		if canMark(r, prev) {
+			break
+		}
+		if !escaped && !unicode.IsSpace(r) && r < utf8.RuneSelf {
+			return lead + inner + trail
+		}
+		lead, inner, prev = lead+inner[:size], inner[size:], r
+	}
+	for next := after; inner != ""; {
+		r, size := utf8.DecodeLastRuneInString(inner)
+		escaped := endsWithOrphanBackslash(inner[:len(inner)-size])
+		if escaped {
+			size++
+		}
+		if canMark(r, next) {
+			break
+		}
+		if !escaped && !unicode.IsSpace(r) && r < utf8.RuneSelf {
+			return lead + inner + trail
+		}
+		trail, inner, next = inner[len(inner)-size:]+trail, inner[:len(inner)-size], r
+	}
+	if inner == "" {
+		return lead + trail
+	}
+	return lead + marks + inner + marks + trail
+}
+
+// firstOf returns the first character that parts show, or other.
+func firstOf(parts []RichText, other rune) rune {
+	for i := range parts {
+		if s := plainText(&parts[i]); s != "" {
+			return firstRune(s)
+		}
+	}
+	return other
 }
 
 func plainText(t *RichText) string {

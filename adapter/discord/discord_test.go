@@ -689,6 +689,9 @@ func refusal(call apiCall) string {
 			s     string
 			limit int
 		}{{e.Title, 256}, {e.Description, 4096}}
+		if strings.TrimSpace(e.Title+e.Description) == "" && e.Image == nil && len(e.Fields) == 0 {
+			return "embeds[0].description: this field is required"
+		}
 		if len(e.Fields) > 25 {
 			return "more than 25 fields"
 		}

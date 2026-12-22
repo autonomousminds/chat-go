@@ -419,7 +419,7 @@ func TestAuthorsWithoutAUser(t *testing.T) {
 
 func TestEveryRichBlock(t *testing.T) {
 	tests := []struct{ block, markdown, text string }{
-		{`{"type":"paragraph","text":[{"type":"italic","text":"a"},{"type":"underline","text":"b"},{"type":"strikethrough","text":"c"},{"type":"spoiler","text":"d"},{"type":"marked","text":"e"}]}`, "_a_<u>b</u>~~c~~||d||==e==", "abcde"},
+		{`{"type":"paragraph","text":[{"type":"italic","text":"a"},{"type":"underline","text":"b"},{"type":"strikethrough","text":"c"},{"type":"spoiler","text":"d"},{"type":"marked","text":"e"}]}`, "*a*<u>b</u>~~c~~||d||==e==", "abcde"},
 		{`{"type":"paragraph","text":["H",{"type":"subscript","text":"2"},"O",{"type":"superscript","text":"x"}]}`, "H<sub>2</sub>O<sup>x</sup>", "H2Ox"},
 		{`{"type":"paragraph","text":[{"type":"email_address","text":"mail","email_address":"a@x.test"},{"type":"phone_number","text":"call","phone_number":"+49"},{"type":"anchor","name":"top"}]}`, "[mail](<mailto:a@x.test>)[call](<tel:+49>)", "mailcall"},
 		{`{"type":"paragraph","text":{"type":"mathematical_expression","expression":"x^2"}}`, "$x^2$", "x^2"},
