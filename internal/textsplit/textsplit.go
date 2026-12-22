@@ -12,8 +12,9 @@ import (
 // unit WhatsApp, Twilio and Messenger count in.
 //
 // Each piece ends at a paragraph break in its second half if there is one,
-// else at a line break, else at a space, so words and URLs stay whole, and
-// at the limit only inside a longer word. Whitespace around a cut is dropped.
+// else at a line break, else at the last space, so words and URLs stay whole,
+// and at the limit only inside a word longer than it. Whitespace around a cut
+// is dropped, but not the indentation of the next line.
 // Text within the limit is one piece, even when empty.
 func UTF16(text string, limit int) []string {
 	return split(text, limit, func(r rune) int {
@@ -35,11 +36,14 @@ func split(text string, limit int, width func(rune) int) []string {
 		if end == len(text) {
 			break
 		}
-		cut := cutPoint(text, end, half)
+		cut := cutPoint(text, end, half, func(s string) bool {
+			n, _ := measure(s, limit, width)
+			return n == len(s)
+		})
 		if piece := strings.TrimRightFunc(text[:cut], unicode.IsSpace); piece != "" {
 			pieces = append(pieces, piece)
 		}
-		text = strings.TrimLeftFunc(text[cut:], unicode.IsSpace)
+		text = trimStart(text[cut:])
 	}
 	if text != "" || len(pieces) == 0 {
 		pieces = append(pieces, text)
@@ -65,9 +69,10 @@ func measure(text string, limit int, width func(rune) int) (end, half int) {
 }
 
 // cutPoint returns where to cut text, whose first end bytes fit. A break
-// before half would make too short a piece. A break right at end counts: the
-// whitespace is dropped, so it need not fit.
-func cutPoint(text string, end, half int) int {
+// before half would make too short a piece, unless the only other choice is
+// inside a word that would fit in a piece of its own. A break right at end
+// counts: the whitespace is dropped, so it need not fit.
+func cutPoint(text string, end, half int, fits func(string) bool) int {
 	for _, sep := range []string{"\n\n", "\n"} {
 		window := text[:min(len(text), end+len(sep))]
 		if i := strings.LastIndex(window, sep); i > half {
@@ -77,8 +82,29 @@ func cutPoint(text string, end, half int) int {
 	if r, _ := utf8.DecodeRuneInString(text[end:]); unicode.IsSpace(r) {
 		return end
 	}
-	if i := strings.LastIndexFunc(text[:end], unicode.IsSpace); i > half {
-		return i
+	space := strings.LastIndexFunc(text[:end], unicode.IsSpace)
+	if space > half {
+		return space
+	}
+	if space > 0 {
+		word := strings.TrimLeftFunc(text[space:], unicode.IsSpace)
+		if i := strings.IndexFunc(word, unicode.IsSpace); i >= 0 {
+			word = word[:i]
+		}
+		if fits(word) {
+			return space
+		}
 	}
 	return end
+}
+
+// trimStart drops the whitespace that starts s, except the indentation of
+// its first line with text.
+func trimStart(s string) string {
+	trimmed := strings.TrimLeftFunc(s, unicode.IsSpace)
+	blank := s[:len(s)-len(trimmed)]
+	if i := strings.LastIndexByte(blank, '\n'); i >= 0 && trimmed != "" {
+		return s[i+1:]
+	}
+	return trimmed
 }

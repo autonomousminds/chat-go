@@ -29,6 +29,11 @@ func TestCardText(t *testing.T) {
 		}}, "*Pic*\n\nhttps://example.com/a.png\n\nB: https://example.com/b.png\n\n---\n\n_end_"},
 		{"escaping", &card.Card{Title: "a*b", Children: []card.Child{card.Text{Content: "snake_case ~x~", Style: card.Bold}}},
 			"*a\\*b*\n\n*snake\\_case \\~x\\~*"},
+		{"link and table", &card.Card{Children: []card.Child{
+			card.Link{Label: "Docs", URL: "https://x.dev"}, card.Table{Headers: []string{"A"}, Rows: [][]string{{"1"}}},
+		}}, "Docs: https://x.dev\n\n```\n" + card.ChildFallbackText(card.Table{Headers: []string{"A"}, Rows: [][]string{{"1"}}}) + "\n```"},
+		{"select", &card.Card{Title: "Pick", Children: []card.Child{card.Actions{card.Select{ID: "s", Label: "S"}}, card.Text{Content: "end"}}},
+			"*Pick*\n\nend"},
 	}
 	for _, tt := range tests {
 		if got := CardText(tt.card); got != tt.want {
@@ -58,6 +63,10 @@ func TestRenderCard(t *testing.T) {
 			`{"type":"button","body":{"text":"Pick one\nDocs: https://example.com/docs"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"approve\"}","title":"Approve"}}]}}`},
 		{"buttons in a section", &card.Card{Children: []card.Child{card.Section{card.Text{Content: "Hi"}, yesNo}}}, CardOptions{},
 			`{"type":"button","body":{"text":"Hi"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"btn_yes\"}","title":"Yes"}},{"type":"reply","reply":{"id":"chat:{\"a\":\"btn_no\",\"v\":\"n\"}","title":"No"}}]}}`},
+		{"buttons of every row", &card.Card{ImageURL: "https://x.dev/a.png", Children: []card.Child{
+			card.Actions{card.Button{ID: "1", Label: "One"}}, card.Link{Label: "Docs", URL: "https://x.dev"}, card.Actions{card.Button{ID: "2", Label: "Two"}},
+		}}, CardOptions{},
+			`{"type":"button","body":{"text":"https://x.dev/a.png\nDocs (https://x.dev)"},"action":{"buttons":[{"type":"reply","reply":{"id":"chat:{\"a\":\"1\"}","title":"One"}},{"type":"reply","reply":{"id":"chat:{\"a\":\"2\"}","title":"Two"}}]}}`},
 		{"one link button", &card.Card{Title: "Links only", Children: []card.Child{visit}}, CardOptions{},
 			`{"type":"cta_url","header":{"type":"text","text":"Links only"},"body":{"text":"Open link"},"action":{"name":"cta_url","parameters":{"display_text":"Visit","url":"https://example.com"}}}`},
 		{"one link button with content", &card.Card{Children: []card.Child{card.Text{Content: "Dates"}, card.Fields{{Label: "When", Value: "May"}}, card.Section{visit}}}, CardOptions{},

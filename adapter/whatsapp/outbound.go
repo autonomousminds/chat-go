@@ -7,12 +7,17 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"net/http"
+	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/streambuf"
+	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -24,10 +29,13 @@ const (
 )
 
 // PostMessage sends m to the thread's user. Text over 4096 characters is
-// split into several messages, cut at paragraph or line breaks; a card
-// becomes reply buttons where it can; files are uploaded and sent as media,
-// the first captioned with the text. The returned message is the last one
-// sent.
+// split into several messages, at paragraph breaks, line breaks or spaces
+// where possible; a card becomes reply buttons where it can, after a message
+// with its text when that is too long to go with them; files are uploaded
+// and sent as media, the first captioned with the text.
+//
+// The last message sent is returned. When one of several fails, the last
+// one that was sent is returned with the error, or nil when none was.
 func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	return a.send(ctx, threadID, m, "")
 }
@@ -38,19 +46,10 @@ func (a *Adapter) Reply(ctx context.Context, threadID, messageID string, m chat.
 }
 
 // Stream sends a streamed reply once it is complete: WhatsApp messages
-// cannot be edited as text arrives.
+// cannot be edited as text arrives. When the stream fails, the text that had
+// arrived is sent and the SentMessage is returned with the error.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
-	var text strings.Builder
-	for c, err := range chunks {
-		if err != nil {
-			return nil, err
-		}
-		text.WriteString(c.Markdown)
-	}
-	if text.Len() == 0 {
-		return &chat.SentMessage{ThreadID: threadID}, nil
-	}
-	return a.PostMessage(ctx, threadID, chat.Markdown(text.String()))
+	return streambuf.Post(ctx, threadID, chunks, a.PostMessage)
 }
 
 // SendTemplate sends a pre-approved template message, the only kind
@@ -152,9 +151,10 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.Ty
 		return err
 	}
 	var latest string
-	for i := len(msgs) - 1; i >= 0 && latest == ""; i-- {
-		if !msgs[i].Author.IsMe {
-			latest = msgs[i].ID
+	for _, m := range slices.Backward(msgs) {
+		if !m.Author.IsMe {
+			latest = m.ID
+			break
 		}
 	}
 	if latest == "" {
@@ -204,9 +204,9 @@ func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMess
 		return a.sendWithMedia(ctx, thread, to, m, replyTo)
 	}
 	if m.Card != nil {
-		interactive, text := RenderCard(m.Card, CardOptions{Emoji: a.unicodeEmoji})
+		interactive, text := renderCard(m.Card, CardOptions{Emoji: a.unicodeEmoji})
 		if interactive != nil {
-			return a.sendMessage(ctx, thread, to, replyTo, "interactive", interactive, nil)
+			return a.sendInteractive(ctx, thread, to, replyTo, interactive)
 		}
 		return a.sendText(ctx, thread, to, replyTo, text)
 	}
@@ -224,7 +224,7 @@ func (a *Adapter) sendWithMedia(ctx context.Context, thread ThreadID, to recipie
 		// A card captioning media stays text: a call-to-action message would
 		// be a second send without the caption.
 		var cardText string
-		interactive, cardText = RenderCard(m.Card, CardOptions{NoCTAURL: true, Emoji: a.unicodeEmoji})
+		interactive, cardText = renderCard(m.Card, CardOptions{NoCTAURL: true, Emoji: a.unicodeEmoji})
 		if interactive == nil {
 			text = a.unicodeEmoji(captionText(m.Card))
 			if text == "" {
@@ -243,7 +243,7 @@ func (a *Adapter) sendWithMedia(ctx context.Context, thread ThreadID, to recipie
 	var sent *chat.SentMessage
 	if separate {
 		if sent, err = a.sendText(ctx, thread, to, replyTo, text); err != nil {
-			return nil, err
+			return sent, err
 		}
 		replyTo = ""
 	}
@@ -260,30 +260,62 @@ func (a *Adapter) sendWithMedia(ctx context.Context, thread ThreadID, to recipie
 		if md.kind == "document" && md.filename != "" {
 			body["filename"] = md.filename
 		}
-		if sent, err = a.sendMessage(ctx, thread, to, replyTo, md.kind, body, nil); err != nil {
-			return nil, err
+		next, err := a.sendMessage(ctx, thread, to, replyTo, md.kind, body, nil)
+		if err != nil {
+			return sent, fmt.Errorf("whatsapp: file %d of %d: %w", i+1, len(media), err)
 		}
-		replyTo = ""
+		sent, replyTo = next, ""
 	}
 	if interactive != nil {
-		return a.sendMessage(ctx, thread, to, replyTo, "interactive", interactive, nil)
+		next, err := a.sendInteractive(ctx, thread, to, replyTo, interactive)
+		if next != nil {
+			sent = next
+		}
+		return sent, err
+	}
+	return sent, nil
+}
+
+// sendInteractive sends a card's interactive message. A body over WhatsApp's
+// limit is sent first, as text, so none of it is lost.
+func (a *Adapter) sendInteractive(ctx context.Context, thread ThreadID, to recipient, replyTo string, in *Interactive) (*chat.SentMessage, error) {
+	if utf16.Len(in.Body.Text) <= maxInteractiveBody {
+		return a.sendMessage(ctx, thread, to, replyTo, "interactive", in, nil)
+	}
+	text, err := a.sendText(ctx, thread, to, replyTo, in.Body.Text)
+	if err != nil {
+		return text, err
+	}
+	short := *in
+	short.Body.Text = emptyBodies[in.Type]
+	sent, err := a.sendMessage(ctx, thread, to, "", "interactive", &short, nil)
+	if err != nil {
+		return text, err
 	}
 	return sent, nil
 }
 
 // sendText sends text, split into messages of at most 4096 characters, and
-// returns the last.
+// returns the last one sent.
 func (a *Adapter) sendText(ctx context.Context, thread ThreadID, to recipient, replyTo, text string) (*chat.SentMessage, error) {
+	if strings.TrimSpace(text) == "" {
+		return nil, ErrEmptyMessage
+	}
 	var sent *chat.SentMessage
-	for i, chunk := range SplitText(text) {
+	chunks := SplitText(text)
+	for i, chunk := range chunks {
 		if i > 0 {
 			replyTo = ""
 		}
 		body := map[string]any{"preview_url": false, "body": chunk}
-		var err error
-		if sent, err = a.sendMessage(ctx, thread, to, replyTo, "text", body, &TextBody{Body: chunk}); err != nil {
-			return nil, err
+		next, err := a.sendMessage(ctx, thread, to, replyTo, "text", body, &TextBody{Body: chunk})
+		if err != nil {
+			if len(chunks) > 1 {
+				err = fmt.Errorf("whatsapp: message %d of %d: %w", i+1, len(chunks), err)
+			}
+			return sent, err
 		}
+		sent = next
 	}
 	return sent, nil
 }
@@ -337,8 +369,8 @@ func (a *Adapter) sendMessage(ctx context.Context, thread ThreadID, to recipient
 
 // SplitText splits text into pieces of at most 4096 characters, WhatsApp's
 // limit, cutting at a paragraph break in the second half of a piece if
-// there is one, else at a line break, else at the limit.
-func SplitText(text string) []string { return utf16.Split(text, maxTextLength) }
+// there is one, else at a line break, else at a space, else at the limit.
+func SplitText(text string) []string { return textsplit.UTF16(text, maxTextLength) }
 
 // renderText renders the text of m in WhatsApp markup.
 func (a *Adapter) renderText(m chat.PostableMessage) string {
@@ -368,16 +400,17 @@ type media struct {
 func (m media) captionable() bool { return m.kind != "audio" }
 
 // MediaType returns the WhatsApp message type a file of the MIME type is
-// sent as: JPEG and PNG as "image", MP4 and 3GPP as "video", audio as
-// "audio", and anything else, other images included, as "document".
+// sent as: JPEG and PNG as "image", MP4 and 3GPP as "video", AAC, AMR, MP3,
+// MP4 and Ogg audio as "audio", and anything else, other images and sounds
+// included, as "document".
 func MediaType(mimeType string) string {
 	t, _, _ := strings.Cut(strings.ToLower(mimeType), ";")
-	switch t = strings.TrimSpace(t); {
-	case t == "image/jpeg" || t == "image/png":
+	switch strings.TrimSpace(t) {
+	case "image/jpeg", "image/png":
 		return "image"
-	case t == "video/mp4" || t == "video/3gpp":
+	case "video/mp4", "video/3gpp":
 		return "video"
-	case strings.HasPrefix(t, "audio/"):
+	case "audio/aac", "audio/amr", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/opus":
 		return "audio"
 	}
 	return "document"
@@ -407,7 +440,7 @@ func checkSize(kind string, size int64) error {
 func (a *Adapter) resolveMedia(ctx context.Context, phoneNumberID string, m chat.PostableMessage) ([]media, error) {
 	var out []media
 	for _, f := range m.Files {
-		mimeType := inferMIMEType(f.Filename, f.MIMEType)
+		mimeType := inferMIMEType(f.Filename, f.MIMEType, f.Data)
 		kind := MediaType(mimeType)
 		if len(f.Data) == 0 {
 			return nil, fmt.Errorf("whatsapp: file %q is empty", f.Filename)
@@ -423,14 +456,13 @@ func (a *Adapter) resolveMedia(ctx context.Context, phoneNumberID string, m chat
 	}
 	for _, att := range m.Attachments {
 		name := firstNonEmpty(att.Name, "attachment")
-		mimeType := inferMIMEType(name, att.MIMEType)
 		kind := attachmentMediaType(att)
 		if att.Fetch != nil {
 			data, err := readAll(ctx, att, kind)
 			if err != nil {
 				return nil, err
 			}
-			id, err := a.uploadMedia(ctx, phoneNumberID, name, mimeType, data)
+			id, err := a.uploadMedia(ctx, phoneNumberID, name, inferMIMEType(name, att.MIMEType, data), data)
 			if err != nil {
 				return nil, err
 			}
@@ -477,32 +509,56 @@ func attachmentMediaType(att chat.Attachment) string {
 		return "video"
 	case chat.AttachmentAudio:
 		return "audio"
+	case "":
+		name := att.Name
+		if u, err := url.Parse(att.URL); name == "" && err == nil {
+			name = u.Path
+		}
+		return MediaType(inferMIMEType(name, "", nil))
 	}
 	return "document"
 }
 
-// inferMIMEType returns mimeType, or the type of the file's extension.
-func inferMIMEType(filename, mimeType string) string {
+// inferMIMEType returns mimeType, or else the type of the file's extension,
+// or else what its first bytes show.
+func inferMIMEType(filename, mimeType string, data []byte) string {
 	if mimeType != "" {
 		return mimeType
 	}
 	if t, ok := extensionTypes[strings.ToLower(path.Ext(filename))]; ok {
 		return t
 	}
-	return "application/octet-stream"
+	if len(data) == 0 {
+		return "application/octet-stream"
+	}
+	t, _, _ := strings.Cut(http.DetectContentType(data), ";")
+	return t
 }
 
 // extensionTypes are the MIME types of the file extensions WhatsApp sends
 // as media. The table is fixed, unlike the system's, so a file is sent the
 // same way everywhere.
 var extensionTypes = map[string]string{
+	".3gp":  "video/3gpp",
+	".aac":  "audio/aac",
+	".amr":  "audio/amr",
+	".csv":  "text/plain", // WhatsApp takes no text type but this one
+	".doc":  "application/msword",
+	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 	".gif":  "image/gif",
 	".jpeg": "image/jpeg",
 	".jpg":  "image/jpeg",
+	".m4a":  "audio/mp4",
 	".mp3":  "audio/mpeg",
 	".mp4":  "video/mp4",
 	".ogg":  "audio/ogg",
+	".opus": "audio/ogg",
 	".pdf":  "application/pdf",
 	".png":  "image/png",
+	".ppt":  "application/vnd.ms-powerpoint",
+	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	".txt":  "text/plain",
 	".webp": "image/webp",
+	".xls":  "application/vnd.ms-excel",
+	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }

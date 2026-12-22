@@ -45,7 +45,7 @@ func Normalize(text string, convertText func(string) string) string {
 			continue
 		}
 		if !strings.HasPrefix(text[cursor:], fence) {
-			if end := inlineCodeEnd(text, cursor); end != -1 {
+			if end := InlineCodeEnd(text, cursor); end != -1 {
 				cursor = end
 			} else {
 				cursor++
@@ -86,9 +86,9 @@ func Normalize(text string, convertText func(string) string) string {
 	return out.String()
 }
 
-// inlineCodeEnd returns the index after the backtick closing the inline code
+// InlineCodeEnd returns the index after the backtick closing the inline code
 // span that opens at i, or -1 when it does not close on the same line.
-func inlineCodeEnd(text string, i int) int {
+func InlineCodeEnd(text string, i int) int {
 	end := strings.IndexByte(text[i+1:], '`')
 	if end == -1 {
 		return -1

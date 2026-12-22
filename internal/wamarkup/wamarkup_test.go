@@ -125,6 +125,11 @@ func TestParse(t *testing.T) {
 		{"```const x = 1;\nreturn x;```", "```\nconst x = 1;\nreturn x;\n```\n"},
 		{"```*a* ~b~```", "```\n*a* ~b~\n```\n"},
 		{"use ``` alone", "use \\`\\`\\` alone\n"},
+		{"2*3*4 and 1~2~3", "2\\*3\\*4 and 1~2~3\n"},
+		{"*2*3*", "**2\\*3**\n"},
+		{"5 * 3 * 2", "5 \\* 3 \\* 2\n"},
+		{"`*a* 2*3`", "`*a* 2*3`\n"},
+		{"**bold**", "**bold**\n"},
 		{"- one\n- two", "* one\n* two\n"},
 	}
 	for _, tt := range tests {

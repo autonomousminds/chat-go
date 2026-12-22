@@ -16,7 +16,6 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/callback"
 	"github.com/autonomousminds/chat-go/internal/meta"
-	"github.com/autonomousminds/chat-go/markdown"
 )
 
 // maxRequestSize caps the size of a webhook body.
@@ -86,7 +85,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p *webhookPayloa
 				a.applyUserIDUpdates(ctx, host, phoneNumberID, v.UserIDUpdate)
 			case "messages":
 				for i := range v.Messages {
-					a.receive(ctx, host, phoneNumberID, &v.Messages[i], findContact(v.Contacts, &v.Messages[i]))
+					a.receive(ctx, host, phoneNumberID, &v.Messages[i], findContact(v, &v.Messages[i]))
 				}
 				for _, s := range v.Statuses {
 					statuses = append(statuses, statusUpdate{phoneNumberID, s})
@@ -170,12 +169,11 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 		host.Logger().DebugContext(ctx, "whatsapp: ignoring unsupported message", "type", in.Type, "messageId", in.ID)
 		return
 	}
-	formatted := ParseMessage(text)
 	host.ProcessMessage(ctx, a, threadID, &chat.Message{
 		ID:          in.ID,
 		ThreadID:    threadID,
-		Text:        markdown.PlainText(formatted),
-		Formatted:   formatted,
+		Text:        text,
+		Formatted:   ParseMessage(text),
 		Raw:         &RawMessage{Message: *in, Contact: contact, PhoneNumberID: phoneNumberID, UserID: user.userID},
 		Author:      author,
 		Metadata:    chat.MessageMetadata{DateSent: unixTime(in.Timestamp)},
@@ -544,16 +542,18 @@ func identityKey(kind, phoneNumberID, id string) string {
 	return "whatsapp:identity:" + kind + ":" + phoneNumberID + ":" + id
 }
 
-// findContact returns the contact card of a message's sender.
-func findContact(contacts []Contact, in *InboundMessage) *Contact {
-	for i := range contacts {
-		c := &contacts[i]
+// findContact returns the contact card of the sender of in, one of v's
+// messages, or nil when the webhook does not say whose card is whose: a
+// guess could give one person's messages to another.
+func findContact(v *webhookValue, in *InboundMessage) *Contact {
+	for i := range v.Contacts {
+		c := &v.Contacts[i]
 		if (in.FromUserID != "" && c.UserID == in.FromUserID) || (in.From != "" && c.WaID == in.From) {
 			return c
 		}
 	}
-	if len(contacts) > 0 {
-		return &contacts[0]
+	if len(v.Contacts) == 1 && len(v.Messages) == 1 {
+		return &v.Contacts[0]
 	}
 	return nil
 }

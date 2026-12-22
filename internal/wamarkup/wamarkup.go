@@ -185,34 +185,63 @@ func escapeBlockStarts(value, before string) string {
 	}
 }
 
-// doubleMarkers turns each single-marker span such as *bold*, which does not
-// cross a line or touch another marker, into its standard **bold** form.
+// doubleMarkers turns each span that WhatsApp formats, such as *bold*, into
+// its standard **bold** form. A single marker inside a word, as in 2*3*4,
+// formats nothing on WhatsApp and is escaped. Doubled markers and inline
+// code are left alone.
 func doubleMarkers(s string, marker byte) string {
 	var b strings.Builder
 	last := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] != marker || (i > 0 && s[i-1] == marker) || (i+1 < len(s) && s[i+1] == marker) {
-			continue
-		}
-		j := i + 1
-		for j < len(s) && s[j] != marker && s[j] != '\n' {
-			j++
-		}
-		if j >= len(s) || s[j] != marker || (j+1 < len(s) && s[j+1] == marker) {
-			continue
-		}
+	replace := func(i int, with string) {
 		b.WriteString(s[last:i])
-		b.WriteByte(marker)
-		b.WriteString(s[i : j+1])
-		b.WriteByte(marker)
-		last = j + 1
-		i = j
+		b.WriteString(with)
+		last = i + 1
 	}
-	if last == 0 {
-		return s
+	double := string([]byte{marker, marker})
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			if end := codefence.InlineCodeEnd(s, i); end != -1 {
+				i = end - 1
+			}
+			continue
+		}
+		if !isSingle(s, i, marker) {
+			continue
+		}
+		if closing := closingMarker(s, i, marker); closing != -1 {
+			replace(i, double)
+			replace(closing, double)
+			i = closing
+		} else if isWordRuneBefore(s, i) && isWordRuneAt(s, i+1) {
+			replace(i, `\`+string(marker))
+		}
 	}
-	b.WriteString(s[last:])
-	return b.String()
+	return b.String() + s[last:]
+}
+
+// closingMarker returns the offset of the marker that closes the span opened
+// at i, or -1 when WhatsApp formats no span there.
+func closingMarker(s string, i int, marker byte) int {
+	if isWordRuneBefore(s, i) || i+1 >= len(s) || isSpaceByte(s[i+1]) {
+		return -1
+	}
+	for j := i + 1; j < len(s) && s[j] != '\n'; j++ {
+		if s[j] != marker {
+			continue
+		}
+		if !isSingle(s, j, marker) {
+			return -1
+		}
+		if !isSpaceByte(s[j-1]) && !isWordRuneAt(s, j+1) {
+			return j
+		}
+	}
+	return -1
+}
+
+// isSingle reports whether s[i] is a marker that touches no other.
+func isSingle(s string, i int, marker byte) bool {
+	return s[i] == marker && (i == 0 || s[i-1] != marker) && (i+1 == len(s) || s[i+1] != marker)
 }
 
 // boundary returns the context character c stands for in formsPair: the

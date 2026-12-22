@@ -24,6 +24,8 @@ func TestUTF16(t *testing.T) {
 		{"long word", "abcdefgh", 3, []string{"abc", "def", "gh"}},
 		{"surrogate pair kept", "a🙂🙂", 2, []string{"a", "🙂", "🙂"}},
 		{"character over the limit", "🙂🙂", 1, []string{"🙂", "🙂"}},
+		{"early space before a word that fits", "a https://x.y", 11, []string{"a", "https://x.y"}},
+		{"indentation kept", "if x {\n\n\treturn\n}", 9, []string{"if x {", "\treturn\n}"}},
 		{"leading space", "      abcdef", 6, []string{"abcdef"}},
 	}
 	for _, tt := range tests {

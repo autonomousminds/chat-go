@@ -48,7 +48,7 @@ func (a *Adapter) uploadMedia(ctx context.Context, phoneNumberID, filename, mime
 		return "", err
 	}
 	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename=%q`, filename))
+	h.Set("Content-Disposition", multipart.FileContentDisposition("file", filename))
 	h.Set("Content-Type", mimeType)
 	part, err := w.CreatePart(h)
 	if err != nil {
