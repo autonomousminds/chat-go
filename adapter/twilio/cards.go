@@ -248,7 +248,8 @@ func urlAction(l card.LinkButton) contentAction {
 // smsText is a card's text, never empty.
 func smsText(c *card.Card) string { return cmp.Or(CardText(c), emptyCardText) }
 
-// bodyText is the subtitle and the text of every element but the buttons.
+// bodyText is the subtitle and the text of every element but the buttons,
+// without the markers of bold and italic text, which RCS would show.
 func bodyText(c *card.Card) string {
 	var parts []string
 	if c.Subtitle != "" {
@@ -259,7 +260,7 @@ func bodyText(c *card.Card) string {
 			parts = append(parts, t)
 		}
 	}
-	return strings.Join(parts, "\n")
+	return stripStars(strings.Join(parts, "\n"))
 }
 
 // childText is the text of an element, with images as their URLs.

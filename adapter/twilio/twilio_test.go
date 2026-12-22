@@ -567,6 +567,27 @@ func TestSMSShowsNoMarkup(t *testing.T) {
 	}
 }
 
+func TestRichCardsShowNoMarkers(t *testing.T) {
+	c := &card.Card{Subtitle: "*Today*", Children: []card.Child{card.Text{Content: "**Total:** 2 * 3"}, card.Actions{card.Button{ID: "a", Label: "A"}}}}
+	got := RenderRichCard(c).Types["twilio/quick-reply"].(quickReplyContent).Body
+	if want := "Today\nTotal: 2 * 3"; got != want {
+		t.Errorf("body = %q, want %q", got, want)
+	}
+}
+
+func TestTablesAreDrawnAroundTheirEmoji(t *testing.T) {
+	want := "```\nA | B\n--|--\n👍 | 1\n```"
+	table := card.Table{Headers: []string{"A", "B"}, Rows: [][]string{{"{{emoji:thumbs_up}}", "1"}}}
+	for _, m := range []chat.PostableMessage{
+		chat.Markdown("| A | B |\n|---|---|\n| {{emoji:thumbs_up}} | 1 |"),
+		chat.CardMessage(&card.Card{Children: []card.Child{card.Text{Content: "```"}, table, card.Text{Content: "```"}}}),
+	} {
+		if got := New(Config{}).renderText(ThreadID{Sender: "+1", Recipient: "+2"}, m); got != want {
+			t.Errorf("table = %q, want %q", got, want)
+		}
+	}
+}
+
 func TestCardText(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"**Bold** and *soft*, ***both***", "Bold and soft, both"},

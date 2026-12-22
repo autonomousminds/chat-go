@@ -351,14 +351,14 @@ func attachmentKind(att chat.Attachment) string {
 		return mediaKind(string(att.Type))
 	case att.MIMEType != "":
 		return kindOfMIMEType(att.MIMEType)
-	case att.Name != "":
-		return kindOfMIMEType(mimeTypeOf(att.Name))
 	}
-	u, err := url.Parse(att.URL)
-	if err != nil {
-		return "file"
+	if t, ok := mimeTypes[strings.ToLower(path.Ext(att.Name))]; ok {
+		return kindOfMIMEType(t)
 	}
-	return kindOfMIMEType(mimeTypeOf(u.Path))
+	if u, err := url.Parse(att.URL); err == nil {
+		return kindOfMIMEType(mimeTypes[strings.ToLower(path.Ext(u.Path))])
+	}
+	return "file"
 }
 
 func kindOfMIMEType(mimeType string) string {
@@ -404,13 +404,6 @@ func inferMIMEType(filename string, data []byte) string {
 	}
 	t, _, _ := strings.Cut(http.DetectContentType(data), ";")
 	return t
-}
-
-func mimeTypeOf(filename string) string {
-	if t, ok := mimeTypes[strings.ToLower(path.Ext(filename))]; ok {
-		return t
-	}
-	return "application/octet-stream"
 }
 
 func extension(kind string) string {

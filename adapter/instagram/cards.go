@@ -280,7 +280,7 @@ func plain(md string) string {
 	if md == "" {
 		return ""
 	}
-	return strings.TrimSpace(markdown.PlainTextWithLinks(markdown.Parse(md)))
+	return plainText(markdown.Parse(md))
 }
 
 func joinNonEmpty(parts []string) string {

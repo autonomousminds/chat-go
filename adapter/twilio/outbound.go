@@ -245,11 +245,12 @@ func (a *Adapter) renderText(t ThreadID, m chat.PostableMessage) string {
 	var text string
 	switch b := m.Body.(type) {
 	case chat.CardBody:
-		text = smsText(b.Card)
+		text = smsText(cardmap.Text(b.Card, a.replaceEmoji))
 	case chat.TextBody:
 		text = string(b)
 	case chat.MarkdownBody:
-		text = renderBody(t, markdown.Parse(string(b)))
+		// Converted first, as a table is drawn to the width of its text.
+		text = renderBody(t, markdown.Parse(a.replaceEmoji(string(b))))
 	case chat.ASTBody:
 		text = renderBody(t, b.Root)
 	case chat.NativeBody: // PostMessage refuses it

@@ -476,6 +476,8 @@ Instagram, not yet ported or different on purpose:
 
 - Text over the limit is split instead of cut, and the text of a card goes
   first when a template would leave some of it out.
+- Lists keep their numbers and bullets, which TypeScript drops with the rest
+  of the formatting.
 - Link buttons go into the text when a template would otherwise drop reply
   buttons, which then become quick replies, or when it is not to a web page.
 - A person's picture is read from `profile_pic`; Instagram refuses

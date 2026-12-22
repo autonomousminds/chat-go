@@ -10,6 +10,7 @@
 package wamarkup
 
 import (
+	"iter"
 	"slices"
 	"strings"
 	"unicode"
@@ -58,10 +59,7 @@ func PlainText(text string) string {
 		case i%2 == 1:
 			b.WriteString(fence) // a fence that is never closed
 		}
-		for _, marker := range []byte("*_~") {
-			part = replaceMarkers(part, marker, "", string(marker))
-		}
-		b.WriteString(replaceInlineCode(part))
+		b.WriteString(dropMarkers(part))
 	}
 	return b.String()
 }
@@ -124,7 +122,7 @@ func Split(text string, limit int) []string {
 		seen += strings.Count(piece, fence)
 		open = seen%2 == 1 && seen < total // a fence that is never closed opens nothing
 		if inBlock {
-			if rest, ok := strings.CutPrefix(piece, fence); ok {
+			if rest, ok := strings.CutPrefix(strings.TrimLeft(piece, " \t"), fence); ok {
 				piece = strings.TrimSpace(rest) // the block ended at the cut
 			} else {
 				piece = opening + piece
@@ -161,16 +159,15 @@ func Escape(value, before, after string) string {
 	return value
 }
 
-// Wrap puts marker around each line of s: WhatsApp formats no span of several
-// lines, and shows its markers.
+// Wrap puts marker around the text of each line of s: WhatsApp shows the
+// markers around a span of several lines, a blank one, or one with white space
+// at an end.
 func Wrap(s, marker string) string {
-	if !strings.Contains(s, "\n") {
-		return marker + s + marker
-	}
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
 		if text := strings.TrimSpace(line); text != "" {
-			lines[i] = marker + text + marker
+			before, after, _ := strings.Cut(line, text)
+			lines[i] = before + marker + text + marker + after
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -183,16 +180,7 @@ var handlers = map[string]func(*markdown.Writer, markdown.Node) string{
 		return inline(w, markdown.Children(n), "\n", "\n")
 	},
 	"heading": func(w *markdown.Writer, n markdown.Node) string {
-		// A bold line; bold inside the heading is flattened to avoid "***".
-		var children []markdown.Node
-		for _, c := range markdown.Children(n) {
-			if s, ok := c.(*markdown.Strong); ok {
-				children = append(children, s.Children...)
-			} else {
-				children = append(children, c)
-			}
-		}
-		return w.Node(markdown.P(markdown.B(children...)))
+		return w.Node(markdown.P(markdown.B(markdown.Children(n)...)))
 	},
 	"thematicBreak": func(*markdown.Writer, markdown.Node) string { return "━━━" },
 	"table": func(w *markdown.Writer, n markdown.Node) string {
@@ -220,8 +208,33 @@ var handlers = map[string]func(*markdown.Writer, markdown.Node) string{
 // markers.
 func wrap(marker string) func(*markdown.Writer, markdown.Node) string {
 	return func(w *markdown.Writer, n markdown.Node) string {
-		return Wrap(inline(w, markdown.Children(n), marker, marker), marker)
+		return Wrap(inline(w, without(markdown.Children(n), n.Kind()), marker, marker), marker)
 	}
+}
+
+// without returns nodes with the formatting nodes of a kind, at any depth of
+// formatting, replaced by their children: a span inside one of its own kind
+// would end it.
+func without(nodes []markdown.Node, kind string) []markdown.Node {
+	var out []markdown.Node
+	for _, n := range nodes {
+		if !isFormatting(n) {
+			out = append(out, n)
+			continue
+		}
+		children := without(markdown.Children(n), kind)
+		switch {
+		case n.Kind() == kind:
+			out = append(out, children...)
+		case n.Kind() == "strong":
+			out = append(out, markdown.B(children...))
+		case n.Kind() == "emphasis":
+			out = append(out, markdown.I(children...))
+		default:
+			out = append(out, markdown.S(children...))
+		}
+	}
+	return out
 }
 
 func codeBlock(text string) string { return fence + "\n" + text + "\n" + fence }
@@ -323,7 +336,7 @@ func escapeText(value, before, after string) string {
 func escapeOutsideURLs(s string, marker byte) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
-		if end := urlEnd(s, i); end > i {
+		if end := literalEnd(s, i); end > i {
 			b.WriteString(s[i:end])
 			i = end - 1
 			continue
@@ -342,7 +355,7 @@ func escapeOutsideURLs(s string, marker byte) string {
 // the same line after a non-space and not followed by a letter or digit.
 func formsPair(s string, marker byte) bool {
 	for i := 0; i < len(s); i++ {
-		if end := urlEnd(s, i); end > i {
+		if end := literalEnd(s, i); end > i {
 			i = end - 1
 			continue
 		}
@@ -352,8 +365,8 @@ func formsPair(s string, marker byte) bool {
 		if i+1 >= len(s) || isSpaceByte(s[i+1]) {
 			continue
 		}
-		for j := max(i+2, urlEnd(s, i+1)); j < len(s) && s[j] != '\n'; j++ {
-			if end := urlEnd(s, j); end > j {
+		for j := max(i+2, literalEnd(s, i+1)); j < len(s) && s[j] != '\n'; j++ {
+			if end := literalEnd(s, j); end > j {
 				j = end - 1
 				continue
 			}
@@ -395,56 +408,81 @@ func escapeBlockStarts(value, before string) string {
 }
 
 // replaceMarkers replaces the markers around each span that WhatsApp formats,
-// such as *bold*, by span. A single marker inside a word, as in 2*3*4, formats
-// nothing on WhatsApp and is replaced by inWord. Doubled markers and inline
-// code are left alone.
+// such as *bold*, by span, and a single marker inside a word by inWord.
 func replaceMarkers(s string, marker byte, span, inWord string) string {
 	var b strings.Builder
 	last := 0
-	replace := func(i int, with string) {
+	for i, ofSpan := range markers(s, marker) {
 		b.WriteString(s[last:i])
-		b.WriteString(with)
+		if ofSpan {
+			b.WriteString(span)
+		} else {
+			b.WriteString(inWord)
+		}
 		last = i + 1
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] == '`' {
-			if end := codefence.InlineCodeEnd(s, i); end != -1 {
-				i = end - 1
-			}
-			continue
-		}
-		if end := urlEnd(s, i); end > i {
-			i = end - 1
-			continue
-		}
-		if !isSingle(s, i, marker) {
-			continue
-		}
-		if closing := closingMarker(s, i, marker); closing != -1 {
-			replace(i, span)
-			replace(closing, span)
-			i = closing
-		} else if isWordRuneBefore(s, i) && isWordRuneAt(s, i+1) {
-			replace(i, inWord)
-		}
 	}
 	return b.String() + s[last:]
 }
 
-// replaceInlineCode removes the backticks around inline code.
-func replaceInlineCode(s string) string {
-	var b strings.Builder
+// dropMarkers removes the markers of the spans that WhatsApp formats, and the
+// backticks around inline code. The spans of every marker are found before any
+// is removed: a marker keeps its neighbours apart, as in *a*_b_.
+func dropMarkers(s string) string {
+	dropped := make([]bool, len(s))
 	for i := 0; i < len(s); i++ {
 		if s[i] == '`' {
-			if end := codefence.InlineCodeEnd(s, i); end > i+2 {
-				b.WriteString(s[i+1 : end-1])
+			if end := codefence.InlineCodeEnd(s, i); end != -1 {
+				if end > i+2 {
+					dropped[i], dropped[end-1] = true, true
+				}
+				i = end - 1
+			}
+		}
+	}
+	for _, marker := range []byte("*_~") {
+		for i, ofSpan := range markers(s, marker) {
+			dropped[i] = ofSpan
+		}
+	}
+	var b strings.Builder
+	for i := range len(s) {
+		if !dropped[i] {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// markers iterates over the offsets of the markers around each span of s that
+// WhatsApp formats, with true, and of the single markers inside a word, as in
+// 2*3*4, which format nothing, with false. Doubled markers and those in inline
+// code or a web address are left out.
+func markers(s string, marker byte) iter.Seq2[int, bool] {
+	return func(yield func(int, bool) bool) {
+		for i := 0; i < len(s); i++ {
+			if s[i] == '`' {
+				if end := codefence.InlineCodeEnd(s, i); end != -1 {
+					i = end - 1
+				}
+				continue
+			}
+			if end := urlEnd(s, i); end > i {
 				i = end - 1
 				continue
 			}
+			if !isSingle(s, i, marker) {
+				continue
+			}
+			if closing := closingMarker(s, i, marker); closing != -1 {
+				if !yield(i, true) || !yield(closing, true) {
+					return
+				}
+				i = closing
+			} else if isWordRuneBefore(s, i) && isWordRuneAt(s, i+1) && !yield(i, false) {
+				return
+			}
 		}
-		b.WriteByte(s[i])
 	}
-	return b.String()
 }
 
 // closingMarker returns the offset of the marker that closes the span opened
@@ -475,6 +513,18 @@ func closingMarker(s string, i int, marker byte) int {
 		}
 	}
 	return -1
+}
+
+// literalEnd returns the end of the web address or emoji placeholder, such as
+// "{{emoji:thumbs_up}}", that starts at i, or i when none does.
+func literalEnd(s string, i int) int {
+	const opening, closing = "{{emoji:", "}}"
+	if len(s)-i >= len(opening) && strings.EqualFold(s[i:i+len(opening)], opening) {
+		if n := strings.Index(s[i:], closing); n >= 0 && !strings.ContainsAny(s[i:i+n], " \t\r\n") {
+			return i + n + len(closing)
+		}
+	}
+	return urlEnd(s, i)
 }
 
 // urlEnd returns the end of the web address that starts at i, or i when none

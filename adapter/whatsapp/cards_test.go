@@ -27,8 +27,13 @@ func TestCardText(t *testing.T) {
 		{"image and divider", &card.Card{Title: "Pic", ImageURL: "https://example.com/a.png", Children: []card.Child{
 			card.Image{URL: "https://example.com/b.png", Alt: "B"}, card.Divider{}, card.Text{Content: "end", Style: card.Muted},
 		}}, "*Pic*\n\nhttps://example.com/a.png\n\nB: https://example.com/b.png\n\n---\n\n_end_"},
-		{"escaping", &card.Card{Title: "a*b", Children: []card.Child{card.Text{Content: "snake_case ~x~", Style: card.Bold}}},
+		{"escaping", &card.Card{Title: "a*b", Children: []card.Child{card.Text{Content: "snake_case \\~x\\~", Style: card.Bold}}},
 			"*a*b*\n\n*snake_case \\~x\\~*"},
+		{"space around a title", &card.Card{Title: "Order ", Children: []card.Child{card.Text{Content: " ", Style: card.Bold}, card.Text{Content: "end"}}},
+			"*Order* \n\nend"},
+		{"styled markdown", &card.Card{Children: []card.Child{
+			card.Text{Content: "**Total:** 5", Style: card.Bold}, card.Text{Content: "See **the** [docs](https://x.dev)", Style: card.Muted},
+		}}, "*Total: 5*\n\n_See *the* docs (https://x.dev)_"},
 		{"markdown", &card.Card{Children: []card.Child{card.Text{Content: "**Total:** 5\n- [Docs](https://x.dev)"}}}, "*Total:* 5\n\n- Docs (https://x.dev)"},
 		{"bold lines", &card.Card{Children: []card.Child{card.Text{Content: "a\nb", Style: card.Bold}}}, "*a*\n*b*"},
 		{"link and table", &card.Card{Children: []card.Child{
@@ -137,6 +142,17 @@ func TestRenderCardConvertsEmojiBeforeCutting(t *testing.T) {
 		CardOptions{Emoji: func(s string) string { return strings.ReplaceAll(s, "{{emoji:thumbs_up}}", "👍") }})
 	if got := in.Action.Buttons[0].Reply.Title; got != "👍 Yes please, go o…" {
 		t.Errorf("title = %q", got)
+	}
+}
+
+func TestCardEmojiBesideLiteralMarkers(t *testing.T) {
+	c := &card.Card{Children: []card.Child{
+		card.Fields{{Label: "Status", Value: "_x_ {{emoji:thumbs_up}}"}},
+		card.Table{Headers: []string{"A", "B"}, Rows: [][]string{{"{{emoji:thumbs_up}}", "1"}}},
+	}}
+	_, got := RenderCard(c, CardOptions{Emoji: func(s string) string { return strings.ReplaceAll(s, "{{emoji:thumbs_up}}", "+1") }})
+	if want := "*Status:* \\_x\\_ +1\n\n```\nA  | B\n---|--\n+1 | 1\n```"; got != want {
+		t.Errorf("card = %q, want %q", got, want)
 	}
 }
 

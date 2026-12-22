@@ -8,6 +8,7 @@ import (
 
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/callback"
+	"github.com/autonomousminds/chat-go/internal/cardmap"
 	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/internal/wamarkup"
@@ -124,31 +125,30 @@ var emptyBodies = map[string]string{
 
 // renderCard is RenderCard without a limit on the body.
 func renderCard(c *card.Card, opts CardOptions) (*Interactive, string) {
-	conv := opts.Emoji
-	if conv == nil {
-		conv = func(s string) string { return s }
+	if opts.Emoji != nil {
+		c = cardmap.Text(c, opts.Emoji)
 	}
 	if buttons := replyButtons(c); len(buttons) > 0 {
 		body := joinNonEmpty("\n", append([]string{bodyText(c)}, linkButtonLines(c)...)...)
-		in := envelope(c, "button", conv(body), conv)
+		in := envelope(c, "button", body)
 		for _, b := range buttons {
 			var rb ReplyButton
 			rb.Type = "reply"
 			rb.Reply.ID = callback.Encode(b.ID, b.Value)
-			rb.Reply.Title = buttonTitle(conv(b.Label), in.Action.Buttons)
+			rb.Reply.Title = buttonTitle(b.Label, in.Action.Buttons)
 			in.Action.Buttons = append(in.Action.Buttons, rb)
 		}
 		return in, ""
 	}
 	if !opts.NoCTAURL {
 		if link, ok := promotableLink(c); ok {
-			in := envelope(c, "cta_url", conv(bodyText(c)), conv)
+			in := envelope(c, "cta_url", bodyText(c))
 			in.Action.Name = "cta_url"
-			in.Action.Parameters = &CTAURL{DisplayText: utf16.Truncate(conv(link.Label), maxButtonTitle), URL: link.URL}
+			in.Action.Parameters = &CTAURL{DisplayText: utf16.Truncate(link.Label, maxButtonTitle), URL: link.URL}
 			return in, ""
 		}
 	}
-	return nil, conv(CardText(c))
+	return nil, CardText(c)
 }
 
 // CardText renders a card as WhatsApp-formatted text: a bold title, then
@@ -184,13 +184,10 @@ func CardText(c *card.Card) string {
 func childText(child card.Child) []string {
 	switch c := child.(type) {
 	case card.Text:
-		switch c.Style {
-		case card.Bold:
-			return []string{bold(c.Content)}
-		case card.Muted:
-			return []string{wamarkup.Wrap(wamarkup.Escape(c.Content, "_", "_"), "_")}
+		if text := styledText(c); text != "" {
+			return []string{text}
 		}
-		return []string{RenderMarkdown(markdown.Parse(c.Content))}
+		return nil
 	case card.Fields:
 		lines := make([]string, len(c))
 		for i, f := range c {
@@ -232,6 +229,22 @@ func childText(child card.Child) []string {
 		return []string{escape(c.Label)}
 	}
 	return nil
+}
+
+// styledText renders the Markdown of a text element, its paragraphs in bold or
+// italics when it has a style.
+func styledText(t card.Text) string {
+	root := markdown.Parse(t.Content)
+	for i, n := range root.Children {
+		p, ok := n.(*markdown.Paragraph)
+		switch {
+		case ok && t.Style == card.Bold:
+			root.Children[i] = markdown.P(markdown.B(p.Children...))
+		case ok && t.Style == card.Muted:
+			root.Children[i] = markdown.P(markdown.I(p.Children...))
+		}
+	}
+	return RenderMarkdown(root)
 }
 
 // monospace renders a table or chart as a block of code, whose columns line
@@ -286,14 +299,13 @@ func bodyText(c *card.Card) string {
 
 // envelope starts an interactive message. A title over the header's limit is
 // cut there and whole in the body.
-func envelope(c *card.Card, kind, body string, conv func(string) string) *Interactive {
-	title := conv(c.Title)
-	if utf16.Len(title) > maxHeaderText {
-		body = joinNonEmpty("\n", title, body)
+func envelope(c *card.Card, kind, body string) *Interactive {
+	if utf16.Len(c.Title) > maxHeaderText {
+		body = joinNonEmpty("\n", c.Title, body)
 	}
 	in := &Interactive{Type: kind, Body: InteractiveText{Text: cmp.Or(body, emptyBodies[kind])}}
-	if title != "" {
-		in.Header = &InteractiveHeader{Type: "text", Text: utf16.Truncate(title, maxHeaderText)}
+	if c.Title != "" {
+		in.Header = &InteractiveHeader{Type: "text", Text: utf16.Truncate(c.Title, maxHeaderText)}
 	}
 	return in
 }

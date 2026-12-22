@@ -61,6 +61,20 @@ func TestRenderKeepsLiteralTextAndFormatting(t *testing.T) {
 	}
 }
 
+func TestRenderMakesNoMarkersThatShow(t *testing.T) {
+	for in, want := range map[string]string{
+		"# ":                                  "",
+		"# \n\ntext":                          "text",
+		"# *a **b***":                         "*_a b_*",
+		"**a _b **c** d_ e**":                 "*a _b c d_ e*",
+		"\\_a\\_ {{emoji:thumbs_up}} \\_b\\_": "\\_a\\_ {{emoji:thumbs_up}} \\_b\\_",
+	} {
+		if got := Render(markdown.Parse(in)); got != want {
+			t.Errorf("Render(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestRenderTablesBecomeCodeBlocks(t *testing.T) {
 	got := Render(markdown.Parse("| A | B |\n| --- | --- |\n| 1 | 2 |"))
 	if !strings.HasPrefix(got, "```\n") || strings.Contains(got, "| --- |") {
@@ -69,15 +83,17 @@ func TestRenderTablesBecomeCodeBlocks(t *testing.T) {
 }
 
 func TestRenderDeepNestingIsLinear(t *testing.T) {
-	md, want := "end", "end"
-	for depth := range 23 {
-		m := "*"
-		if depth%2 == 1 {
-			m = "~"
+	const depth = 23
+	md := "end"
+	for i := range depth {
+		m := "**"
+		if i%2 == 1 {
+			m = "~~"
 		}
-		md = "text " + m + m + md + " end" + m + m
-		want = "text " + m + want + " end" + m
+		md = "text " + m + md + " end" + m
 	}
+	// Bold in bold, and strikethrough in strikethrough, change nothing.
+	want := "text *text ~" + strings.Repeat("text ", depth-2) + "end" + strings.Repeat(" end", depth-1) + "~ end*"
 	if got := Render(markdown.Parse(md)); got != want {
 		t.Errorf("got %q\nwant %q", got, want)
 	}
@@ -139,6 +155,7 @@ func TestPlainText(t *testing.T) {
 		{"_see_ https://x.dev/_archive_/a, *https://x.dev/~me~/b*", "see https://x.dev/_archive_/a, https://x.dev/~me~/b"},
 		{"```*a* `b```` ok", "*a* `b` ok"},
 		{"*a* ``` *b*", "a ``` b"},
+		{"*Hello*_world_, _a_*b* ~c~`d`", "Helloworld, ab cd"},
 	}
 	for _, tt := range tests {
 		if got := PlainText(tt.in); got != tt.want {
@@ -190,6 +207,8 @@ func TestSplitKeepsCodeBlocks(t *testing.T) {
 		{"cut in a block", "```\n| 1 |\n| 2 |\n| 3 |\n```\nend", 24, []string{"```\n| 1 |\n| 2 |\n```", "```\n| 3 |\n```\nend"}},
 		{"cut before the end of a block", "```\n123456789012\n```\nend", 23, []string{"```\n123456789012\n```", "end"}},
 		{"cut after the start of a block", "some text here\n```\n1234567890\n```", 26, []string{"some text here", "```\n1234567890\n```"}},
+		{"cut after the start of an indented block", "- some text here\n  ```\n  1234567890\n  ```", 28, []string{"- some text here", "  ```\n  1234567890\n```"}},
+		{"cut before the end of an indented block", "  ```\n  12345678901\n  ```\nend", 27, []string{"  ```\n  12345678901\n```", "end"}},
 		{"a fence that is never closed", "type ``` to start, then some more text", 24, []string{"type ``` to", "start, then some", "more text"}},
 	}
 	for _, tt := range tests {
