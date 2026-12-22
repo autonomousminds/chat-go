@@ -55,34 +55,43 @@ var (
 // that do not accept markdown_text: response_url payloads and some Block
 // Kit text objects.
 func renderMrkdwn(root *markdown.Root, emoji *chat.EmojiResolver) string {
-	return emojiToSlack(markdown.RenderBlocks(root, nodeToMrkdwn), emoji)
+	return emojiToSlack(markdown.RenderBlocks(root, new(mrkdwnRenderer).node), emoji)
 }
 
-func nodeToMrkdwn(n markdown.Node) string {
+// mrkdwnRenderer renders the nodes of a tree, in order.
+type mrkdwnRenderer struct {
+	// inToken is set inside a <…> token that reaches over several nodes, as
+	// emphasis in its label makes it do.
+	inToken bool
+}
+
+func (r *mrkdwnRenderer) node(n markdown.Node) string {
 	switch n := n.(type) {
+	case *markdown.Paragraph:
+		r.inToken = false
 	case *markdown.Text:
-		return linkBareMentions(escapeText(n.Value))
+		return linkBareMentions(r.escape(n.Value))
 	case *markdown.HTML:
-		return escapeText(n.Value) // Slack has no HTML, but <!here> is read as such
+		return r.escape(n.Value) // Slack has no HTML, but <!here> is read as such
 	case *markdown.Strong:
-		return "*" + markdown.RenderChildren(n, nodeToMrkdwn) + "*"
+		return "*" + markdown.RenderChildren(n, r.node) + "*"
 	case *markdown.Emphasis:
-		return "_" + markdown.RenderChildren(n, nodeToMrkdwn) + "_"
+		return "_" + markdown.RenderChildren(n, r.node) + "_"
 	case *markdown.Delete:
-		return "~" + markdown.RenderChildren(n, nodeToMrkdwn) + "~"
+		return "~" + markdown.RenderChildren(n, r.node) + "~"
 	case *markdown.InlineCode:
 		return "`" + Escape(n.Value) + "`"
 	case *markdown.Code:
 		// mrkdwn has no language tag: it would show as the first line.
 		return codeFence + "\n" + Escape(n.Value) + "\n" + codeFence
 	case *markdown.Link:
-		return mrkdwnLink(n.URL, markdown.RenderChildren(n, linkLabel))
+		return mrkdwnLink(n.URL, markdown.RenderChildren(n, r.label))
 	case *markdown.Image:
 		return mrkdwnLink(n.URL, n.Alt)
 	case *markdown.Blockquote:
-		return markdown.RenderBlockquote(n, nodeToMrkdwn, ">")
+		return markdown.RenderBlockquote(n, r.node, ">")
 	case *markdown.List:
-		return markdown.RenderList(n, nodeToMrkdwn, markdown.ListStyle{Bullet: "•"})
+		return markdown.RenderList(n, r.node, markdown.ListStyle{Bullet: "•"})
 	case *markdown.Break:
 		return "\n"
 	case *markdown.ThematicBreak:
@@ -90,29 +99,43 @@ func nodeToMrkdwn(n markdown.Node) string {
 	case *markdown.Table:
 		return codeFence + "\n" + Escape(markdown.TableASCII(n)) + "\n" + codeFence
 	}
-	return markdown.RenderChildren(n, nodeToMrkdwn)
+	return markdown.RenderChildren(n, r.node)
 }
 
-// escapeText is Escape for text that may hold Slack's own tokens, such as
-// <@U123>, which stay as they are.
-func escapeText(text string) string {
+// escape is Escape for text that may hold Slack's own tokens, such as <@U123>,
+// which stay as they are.
+func (r *mrkdwnRenderer) escape(text string) string {
 	var b strings.Builder
+	if r.inToken {
+		end := strings.IndexAny(text, "<>\n")
+		if end < 0 {
+			return text
+		}
+		if text[end] == '>' {
+			end++
+		}
+		b.WriteString(text[:end])
+		text, r.inToken = text[end:], false
+	}
 	start := 0
 	for _, m := range outgoingToken.FindAllStringIndex(text, -1) {
 		b.WriteString(Escape(text[start:m[0]]) + text[m[0]:m[1]])
 		start = m[1]
+		r.inToken = text[m[1]-1] != '>'
 	}
 	return b.String() + Escape(text[start:])
 }
 
-var outgoingToken = regexp.MustCompile(`<(?:[@#][A-Z0-9_]+|!(?:here|channel|everyone|subteam\^|date\^)|https?://|mailto:|tel:)[^<>\n]*>`)
+// outgoingToken matches a token, or the start of one with a label up to the end
+// of the text.
+var outgoingToken = regexp.MustCompile(`<(?:[@#][A-Z0-9_]+|!(?:here|channel|everyone|subteam\^|date\^)|https?://|mailto:|tel:)(?:[^<>\n]*>|[^<>|\n]*\|[^<>\n]*$)`)
 
-// linkLabel is nodeToMrkdwn for the label of a link, which holds no mentions.
-func linkLabel(n markdown.Node) string {
+// label is node for the label of a link, which holds no mentions.
+func (r *mrkdwnRenderer) label(n markdown.Node) string {
 	if t, ok := n.(*markdown.Text); ok {
 		return t.Value
 	}
-	return nodeToMrkdwn(n)
+	return r.node(n)
 }
 
 // mrkdwnLink returns the token for a link. A < or > in the label, or a | in

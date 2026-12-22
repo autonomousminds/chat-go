@@ -507,11 +507,15 @@ func (s *nativeStream) flushLine(ctx context.Context) error {
 	if len(text) == s.sourceDone || s.renderer.Render() != text || withoutPartialFence(text) != text {
 		return nil
 	}
-	if word := text[strings.LastIndexAny(text, " \t\n")+1:]; strings.Contains(word, "@") {
+	if partialNamePattern.MatchString(text) {
 		return nil
 	}
 	return s.flushText(ctx, text, true)
 }
+
+// partialNamePattern matches text that ends in an @name or in one of Slack's
+// tokens, which may go on.
+var partialNamePattern = regexp.MustCompile(`(?:@[\pL\pM\d_]*|<(?:[@#!]|https?:|mailto:|tel:)[^<>\n]*)$`)
 
 // withoutPartialFence leaves out a last line that may be the start of a code
 // block's closing fence: a message that ended in the middle of the fence would
