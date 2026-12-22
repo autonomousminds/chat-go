@@ -86,7 +86,7 @@ type heartbeat struct {
 	lostFlag chan struct{}
 	overdue  chan struct{} // has a value when the lock should be extended at once
 	until    atomic.Int64  // when the lock lapses unless extended, in Unix nanoseconds
-	turn     atomic.Int64  // when the running handler started
+	turn     atomic.Int64  // when the running handler started, or 0 when none is
 }
 
 // startTurn restarts the clock of Concurrency.MaxLockLifetime, which limits
@@ -102,6 +102,8 @@ func (h *heartbeat) startTurn() {
 	default:
 	}
 }
+
+func (h *heartbeat) endTurn() { h.turn.Store(0) }
 
 // left returns how long the lock lasts unless it is extended.
 func (h *heartbeat) left() time.Duration { return time.Until(time.Unix(0, h.until.Load())) }
@@ -119,7 +121,6 @@ func (h *heartbeat) lost() bool {
 func (c *Chat) withLock(ctx context.Context, lock *Lock, fn func(*heartbeat) error) (err error) {
 	hb := &heartbeat{stop: make(chan struct{}), done: make(chan struct{}), lostFlag: make(chan struct{}), overdue: make(chan struct{}, 1)}
 	hb.until.Store(lock.ExpiresAt.UnixNano())
-	hb.startTurn()
 	go c.beat(ctx, lock, hb)
 	defer func() {
 		close(hb.stop)
@@ -143,7 +144,7 @@ func (c *Chat) beat(ctx context.Context, lock *Lock, hb *heartbeat) {
 		case <-hb.overdue:
 		case <-tick.C:
 		}
-		if turn := hb.turn.Load(); time.Since(time.Unix(0, turn)) >= c.cfg.Concurrency.MaxLockLifetime {
+		if turn := hb.turn.Load(); turn != 0 && time.Since(time.Unix(0, turn)) >= c.cfg.Concurrency.MaxLockLifetime {
 			if turn != warned {
 				c.log.WarnContext(ctx, "chat: handler outlived MaxLockLifetime; its lock will lapse", "lock", lock.ID)
 				warned = turn
