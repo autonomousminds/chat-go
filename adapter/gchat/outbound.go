@@ -73,7 +73,7 @@ func (a *Adapter) create(ctx context.Context, t ThreadID, threadID string, body 
 		query = url.Values{"messageReplyOption": {"REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"}}
 	}
 	var sent Message
-	if err := a.call(ctx, asBot, "spaces.messages.create", http.MethodPost, a.api, resourcePath(t.Space)+"/messages", query, body, &sent); err != nil {
+	if err := a.call(ctx, asBot, request{op: "spaces.messages.create", method: http.MethodPost, url: a.api + resourcePath(t.Space) + "/messages", query: query, body: body}, &sent); err != nil {
 		return nil, err
 	}
 	if sent.Thread != nil && sent.Thread.Name != "" && sent.Thread.Name != t.Thread {
@@ -104,7 +104,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	}
 	update := map[string]any{"text": body.Text, "cardsV2": cards}
 	var updated Message
-	if err := a.call(ctx, asBot, "spaces.messages.update", http.MethodPatch, a.api, resourcePath(messageID), url.Values{"updateMask": {"text,cardsV2"}}, update, &updated); err != nil {
+	if err := a.call(ctx, asBot, request{op: "spaces.messages.update", method: http.MethodPatch, url: a.api + resourcePath(messageID), query: url.Values{"updateMask": {"text,cardsV2"}}, body: update}, &updated); err != nil {
 		return nil, err
 	}
 	return &chat.SentMessage{ID: updated.Name, ThreadID: threadID, Raw: &updated}, nil
@@ -115,7 +115,7 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string)
 	if _, err := checkMessageInSpace(threadID, messageID); err != nil {
 		return err
 	}
-	return a.call(ctx, asBot, "spaces.messages.delete", http.MethodDelete, a.api, resourcePath(messageID), nil, nil, nil)
+	return a.call(ctx, asBot, request{op: "spaces.messages.delete", method: http.MethodDelete, url: a.api + resourcePath(messageID)}, nil)
 }
 
 // AddReaction implements chat.Reactor.
@@ -124,7 +124,7 @@ func (a *Adapter) AddReaction(ctx context.Context, threadID, messageID string, e
 		return err
 	}
 	body := map[string]any{"emoji": map[string]string{"unicode": a.emoji.Unicode(e)}}
-	return a.call(ctx, asBot, "spaces.messages.reactions.create", http.MethodPost, a.api, resourcePath(messageID)+"/reactions", nil, body, nil)
+	return a.call(ctx, asBot, request{op: "spaces.messages.reactions.create", method: http.MethodPost, url: a.api + resourcePath(messageID) + "/reactions", body: body}, nil)
 }
 
 // RemoveReaction implements chat.Reactor. Google Chat deletes a reaction by
@@ -141,13 +141,13 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string
 			Reactions     []Reaction `json:"reactions"`
 			NextPageToken string     `json:"nextPageToken"`
 		}
-		if err := a.call(ctx, asBot, "spaces.messages.reactions.list", http.MethodGet, a.api, resourcePath(messageID)+"/reactions", query, nil, &list); err != nil {
+		if err := a.call(ctx, asBot, request{op: "spaces.messages.reactions.list", method: http.MethodGet, url: a.api + resourcePath(messageID) + "/reactions", query: query}, &list); err != nil {
 			return err
 		}
 		for _, r := range list.Reactions {
 			mine := a.isSelf(r.User) || a.cfg.BotUserID == "" && (r.User == nil || r.User.Type != "HUMAN")
 			if r.Emoji.Unicode == unicode && r.Name != "" && mine {
-				return a.call(ctx, asBot, "spaces.messages.reactions.delete", http.MethodDelete, a.api, resourcePath(r.Name), nil, nil, nil)
+				return a.call(ctx, asBot, request{op: "spaces.messages.reactions.delete", method: http.MethodDelete, url: a.api + resourcePath(r.Name)}, nil)
 			}
 		}
 		if list.NextPageToken == "" {
@@ -164,7 +164,7 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string
 // a space the app is in; without them it returns ErrCannotOpenDM.
 func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
 	var found Space
-	err := a.call(ctx, asBot, "spaces.findDirectMessage", http.MethodGet, a.api, "/v1/spaces:findDirectMessage", url.Values{"name": {userID}}, nil, &found)
+	err := a.call(ctx, asBot, request{op: "spaces.findDirectMessage", method: http.MethodGet, url: a.api + "/v1/spaces:findDirectMessage", query: url.Values{"name": {userID}}}, &found)
 	switch {
 	case err == nil && found.Name != "":
 		return ThreadID{Space: found.Name, DM: true}.String(), nil
@@ -186,7 +186,7 @@ func (a *Adapter) OpenDM(ctx context.Context, userID string) (string, error) {
 	token := func(ctx context.Context) (string, error) { return a.tokens.token(ctx, userScopes, user.Email) }
 	body := map[string]any{"space": map[string]any{"spaceType": "DIRECT_MESSAGE", "singleUserBotDm": true}}
 	var created Space
-	if err := a.callWith(ctx, token, "spaces.setup", http.MethodPost, a.api, "/v1/spaces:setup", nil, body, &created); err != nil {
+	if err := a.callWith(ctx, token, request{op: "spaces.setup", method: http.MethodPost, url: a.api + "/v1/spaces:setup", body: body}, &created); err != nil {
 		return "", err
 	}
 	if created.Name == "" {

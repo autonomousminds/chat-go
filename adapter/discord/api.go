@@ -77,26 +77,34 @@ func hasStatus(err error, status int) bool {
 // call makes a JSON API call as the bot and decodes the response into out,
 // when out is not nil. op names the call in errors.
 func (a *Adapter) call(ctx context.Context, op, method, path string, body, out any) error {
-	return a.callJSON(ctx, op, method, path, true, body, out)
+	return a.callJSON(ctx, apiRequest{op: op, method: method, path: path, asBot: true}, body, out)
 }
 
 // callInteraction makes a call on an interaction's webhook, which the
 // interaction token authorises instead of the bot token.
 func (a *Adapter) callInteraction(ctx context.Context, op, method, path string, body, out any) error {
-	return a.callJSON(ctx, op, method, path, false, body, out)
+	return a.callJSON(ctx, apiRequest{op: op, method: method, path: path}, body, out)
 }
 
-func (a *Adapter) callJSON(ctx context.Context, op, method, path string, asBot bool, body, out any) error {
-	var data []byte
-	contentType := ""
+// apiRequest is a request to Discord's API.
+type apiRequest struct {
+	op           string // names the endpoint, for errors
+	method, path string
+	asBot        bool // whether to send the bot token
+	body         []byte
+	contentType  string // of body
+}
+
+// callJSON makes the request r with body as its JSON.
+func (a *Adapter) callJSON(ctx context.Context, r apiRequest, body, out any) error {
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("discord: %s: %w", op, err)
+			return fmt.Errorf("discord: %s: %w", r.op, err)
 		}
-		data, contentType = b, "application/json"
+		r.body, r.contentType = b, "application/json"
 	}
-	return a.do(ctx, op, method, path, asBot, data, contentType, out)
+	return a.do(ctx, r, out)
 }
 
 // upload is a file sent with a message.
@@ -105,11 +113,11 @@ type upload struct {
 	data           []byte
 }
 
-// callWithFiles sends payload and files as multipart/form-data, as Discord
-// takes messages with attachments.
+// callWithFiles makes the request r with payload and files as
+// multipart/form-data, as Discord takes messages with attachments.
 //
 // See https://discord.com/developers/docs/reference#uploading-files
-func (a *Adapter) callWithFiles(ctx context.Context, op, method, path string, asBot bool, payload any, files []upload, out any) error {
+func (a *Adapter) callWithFiles(ctx context.Context, r apiRequest, payload any, files []upload, out any) error {
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
 	part, err := w.CreatePart(textproto.MIMEHeader{
@@ -120,7 +128,7 @@ func (a *Adapter) callWithFiles(ctx context.Context, op, method, path string, as
 		return err
 	}
 	if err := json.NewEncoder(part).Encode(payload); err != nil {
-		return fmt.Errorf("discord: %s: %w", op, err)
+		return fmt.Errorf("discord: %s: %w", r.op, err)
 	}
 	for i, f := range files {
 		h := textproto.MIMEHeader{}
@@ -137,47 +145,48 @@ func (a *Adapter) callWithFiles(ctx context.Context, op, method, path string, as
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return a.do(ctx, op, method, path, asBot, buf.Bytes(), w.FormDataContentType(), out)
+	r.body, r.contentType = buf.Bytes(), w.FormDataContentType()
+	return a.do(ctx, r, out)
 }
 
 // do sends a request to the API and decodes a JSON response into out. A
 // request refused because of a rate limit is sent again after the wait
 // Discord asks for.
-func (a *Adapter) do(ctx context.Context, op, method, path string, asBot bool, body []byte, contentType string, out any) error {
+func (a *Adapter) do(ctx context.Context, r apiRequest, out any) error {
 	return retry.Do(ctx, func(ctx context.Context) error {
-		return a.doOnce(ctx, op, method, path, asBot, body, contentType, out)
+		return a.doOnce(ctx, r, out)
 	})
 }
 
-func (a *Adapter) doOnce(ctx context.Context, op, method, path string, asBot bool, body []byte, contentType string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, method, a.api+path, bytes.NewReader(body))
+func (a *Adapter) doOnce(ctx context.Context, r apiRequest, out any) error {
+	req, err := http.NewRequestWithContext(ctx, r.method, a.api+r.path, bytes.NewReader(r.body))
 	if err != nil {
-		return fmt.Errorf("discord: %s: %w", op, withoutURL(err))
+		return fmt.Errorf("discord: %s: %w", r.op, withoutURL(err))
 	}
-	if asBot {
+	if r.asBot {
 		req.Header.Set("Authorization", "Bot "+a.cfg.BotToken)
 	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
+	if r.contentType != "" {
+		req.Header.Set("Content-Type", r.contentType)
 	}
 	req.Header.Set("User-Agent", "DiscordBot (https://github.com/autonomousminds/chat-go, 1)")
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return &chat.PlatformError{Adapter: "discord", Op: op, Err: withoutURL(err)}
+		return &chat.PlatformError{Adapter: "discord", Op: r.op, Err: withoutURL(err)}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
 	if err != nil {
-		return &chat.PlatformError{Adapter: "discord", Op: op, StatusCode: resp.StatusCode, Err: err}
+		return &chat.PlatformError{Adapter: "discord", Op: r.op, StatusCode: resp.StatusCode, Err: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return responseError(op, resp, data)
+		return responseError(r.op, resp, data)
 	}
 	if out == nil || len(data) == 0 {
 		return nil
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return &chat.PlatformError{Adapter: "discord", Op: op, Err: fmt.Errorf("response is not valid JSON: %w", err)}
+		return &chat.PlatformError{Adapter: "discord", Op: r.op, Err: fmt.Errorf("response is not valid JSON: %w", err)}
 	}
 	return nil
 }
