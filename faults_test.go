@@ -34,15 +34,15 @@ func TestStoreFailuresAreReported(t *testing.T) {
 		"burst":    {chat.Config{Concurrency: chat.Concurrency{Strategy: chat.Burst, Debounce: 2 * time.Millisecond}}, receiveTwo},
 		"force": {chat.Config{OnLockConflict: func(context.Context, string, *chat.Message) chat.LockConflict { return chat.ForceLock }},
 			func(t *testing.T, bot *chat.Chat, a *fullAdapter) error {
-				if _, err := bot.State().AcquireLock(t.Context(), "test:C1:T1", time.Minute); err != nil {
+				if _, err := a.Host().State().AcquireLock(t.Context(), "test:C1:T1", time.Minute); err != nil {
 					return err
 				}
 				return receive(t, bot, a)
 			}},
 		"events": {chat.Config{}, func(t *testing.T, bot *chat.Chat, a *fullAdapter) error {
-			bot.ProcessReaction(t.Context(), chat.ReactionEvent{Adapter: a, DeliveryID: "1"})
-			bot.ProcessSlashCommand(t.Context(), chat.SlashCommandEvent{Adapter: a, DeliveryID: "1"})
-			bot.ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, DeliveryID: "1"})
+			a.Host().ProcessReaction(t.Context(), chat.ReactionEvent{Adapter: a, DeliveryID: "1"})
+			a.Host().ProcessSlashCommand(t.Context(), chat.SlashCommandEvent{Adapter: a, DeliveryID: "1"})
+			a.Host().ProcessAction(t.Context(), chat.ActionEvent{Adapter: a, DeliveryID: "1"})
 			return nil
 		}},
 		"callback": {chat.Config{}, func(t *testing.T, bot *chat.Chat, a *fullAdapter) error {
@@ -51,17 +51,17 @@ func TestStoreFailuresAreReported(t *testing.T) {
 				return err
 			}
 			press := chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "ok", Value: button(a.Posts()[0].Message.Card, 0, 0).Value}
-			return errors.Join(bot.HandleAction(t.Context(), press), bot.HandleAction(t.Context(), press))
+			return errors.Join(a.Host().HandleAction(t.Context(), press), a.Host().HandleAction(t.Context(), press))
 		}},
 		"modal": {chat.Config{}, func(t *testing.T, bot *chat.Chat, a *fullAdapter) error {
 			for _, submit := range []bool{true, false} {
-				if err := bot.HandleAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "open", TriggerID: "tr"}); err != nil {
+				if err := a.Host().HandleAction(t.Context(), chat.ActionEvent{Adapter: a, ThreadID: "test:C1:T1", ActionID: "open", TriggerID: "tr"}); err != nil {
 					return err
 				}
 				id := a.modals[len(a.modals)-1].contextID
 				if !submit {
-					bot.ProcessModalClose(t.Context(), chat.ModalCloseEvent{Adapter: a, ContextID: id})
-				} else if _, err := bot.ProcessModalSubmit(t.Context(), chat.ModalSubmitEvent{Adapter: a, ContextID: id}); err != nil {
+					a.Host().ProcessModalClose(t.Context(), chat.ModalCloseEvent{Adapter: a, ContextID: id})
+				} else if _, err := a.Host().ProcessModalSubmit(t.Context(), chat.ModalSubmitEvent{Adapter: a, ContextID: id}); err != nil {
 					return err
 				}
 			}

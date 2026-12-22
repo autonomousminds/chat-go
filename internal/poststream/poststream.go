@@ -57,7 +57,7 @@ func postPartial(ctx context.Context, threadID, text string, streamErr error, po
 	sent, err := post(ctx, threadID, chat.Markdown(text))
 	if sent != nil && err == nil {
 		// The Chat may have taken a chunk more from the stream.
-		sent.Delivered = text
+		sent.Delivered = &text
 	}
 	return sent, errors.Join(streamErr, err)
 }

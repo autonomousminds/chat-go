@@ -98,8 +98,9 @@ func (c *Chat) OnSlashCommand(command string, h func(ctx context.Context, e *Sla
 	addKeyed(c, &c.handlers.slash, command, h)
 }
 
-// On registers h for platform events of type E, such as
-// *AssistantThreadStartedEvent or *InstallationEvent.
+// On registers h for platform events of type E, such as *InstallationEvent.
+// Events of one platform are in its adapter's package, such as
+// *slack.AppHomeOpenedEvent.
 func On[E Event](c *Chat, h func(ctx context.Context, e E) error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
