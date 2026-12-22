@@ -367,7 +367,7 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	if err != nil {
 		return nil, err
 	}
-	all := append(outbound, inbound...)
+	all := slices.Concat(outbound, inbound)
 	slices.SortStableFunc(all, func(x, y Message) int { return x.sent().Compare(y.sent()) })
 	all = all[max(0, len(all)-limit):]
 

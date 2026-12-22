@@ -15,7 +15,7 @@ func TestCacheForgetsAfterAnHour(t *testing.T) {
 		if v, ok := c.Get("a"); !ok || v != "Ada" {
 			t.Errorf("Get = %q, %v before the hour is over", v, ok)
 		}
-		time.Sleep(1)
+		time.Sleep(time.Nanosecond)
 		if v, ok := c.Get("a"); ok {
 			t.Errorf("Get = %q after an hour", v)
 		}
