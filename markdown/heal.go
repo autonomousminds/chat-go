@@ -15,16 +15,16 @@ import (
 //
 // Only the end of the last block is touched, because inline Markdown does not
 // reach from one block into the next.
-func Heal(s string) string { return heal(s, true, 0) }
+func Heal(s string) string { return heal(s, true, nil) }
 
 // closeMarkers is Heal for a document that is complete, or for the end of one
-// that starts where the text of a list item is at column indent. It closes code fences
+// that starts inside items. It closes code fences
 // and emphasis, but keeps an unfinished link as it was written: no more of
 // it will come, and dropping its URL would lose text.
-func closeMarkers(s string, indent int) string { return heal(s, false, indent) }
+func closeMarkers(s string, items itemColumns) string { return heal(s, false, items) }
 
-func heal(s string, partial bool, indent int) string {
-	end := scanBlocks(s, partial, indent)
+func heal(s string, partial bool, items itemColumns) string {
+	end := scanBlocks(s, partial, items)
 	if end.fence.marker != "" {
 		return end.fence.close(s, partial)
 	}
@@ -72,8 +72,8 @@ type blockEnd struct {
 }
 
 // scanBlocks finds the last block of s, of which more may come if partial.
-// indent is as for containers.textColumn.
-func scanBlocks(s string, partial bool, indent int) blockEnd {
+// s starts inside items.
+func scanBlocks(s string, partial bool, items itemColumns) blockEnd {
 	var (
 		end    blockEnd
 		quotes int  // block quotes around the last line
@@ -99,24 +99,24 @@ func scanBlocks(s string, partial bool, indent int) blockEnd {
 		end.fence = openFence{}
 		if f, ok := fenceIn(line, c); ok {
 			end.fence = f
-			indent = c.textColumn(line, indent, false)
+			items = items.next(line, c, false)
 			pos = next
 			continue
 		}
 
 		cutOff := !strings.HasSuffix(line, "\n")
-		end.underline = cutOff && para && c.quotes == quotes && startsUnderline(line) && indentation(line) >= indent
+		end.underline = cutOff && para && c.quotes == quotes && startsUnderline(line) && indentation(line) >= items.at(c.quotes)
 		if !end.underline {
-			indent = c.textColumn(line, indent, para && c.quotes <= quotes)
+			items = items.next(line, c, para && c.quotes <= quotes)
 		}
 		switch {
 		case end.underline:
 		case partial && cutOff && para && saysNothing(line):
 			end.stop = pos
-		case !(partial && cutOff) && !c.indented(line, indent) &&
+		case !(partial && cutOff) && !c.indented(line, items) &&
 			(isRuleLine(text) || para && !cutOff && c.quotes == quotes && isUnderline(text)):
 			end.start, para = next, false
-		case text == "", !para && c.indented(line, indent): // or code
+		case text == "", !para && c.indented(line, items): // or code
 			end.start, para = next, false
 		case isHeadingLine(text):
 			end.start, para = pos+c.width, false
@@ -207,23 +207,53 @@ func saysNothing(line string) bool {
 	}
 }
 
-// textColumn returns the column at which the text of the list item that holds
-// line starts, or 0 outside of lists. indent is that of the line before, and
-// para whether line may go on with a paragraph.
-func (c containers) textColumn(line string, indent int, para bool) int {
-	switch {
-	case c.item:
-		return column(line[:c.width])
-	case para || strings.TrimSpace(line[c.width:]) == "":
-		return indent
+// itemColumns holds the columns at which the text of the innermost list items
+// starts. The first is outside of block quotes, the next inside one, and so on,
+// each counted as indentation does. 0 stands for no list item.
+type itemColumns []int
+
+// at returns the column inside the given number of quotes.
+func (cols itemColumns) at(quotes int) int {
+	if quotes < len(cols) {
+		return cols[quotes]
 	}
-	return min(indent, indentation(line))
+	return 0
 }
 
-// indented reports whether line is so far to the right of indent, the column
-// from textColumn, that it is code or goes on with a paragraph.
-func (c containers) indented(line string, indent int) bool {
-	return !c.item && indentation(line) >= indent+4
+// next returns the columns after line, whose containers are c. para is whether
+// line may go on with a paragraph. It leaves cols as it is.
+func (cols itemColumns) next(line string, c containers, para bool) itemColumns {
+	if !c.item {
+		if para {
+			return cols
+		}
+		if strings.TrimSpace(line[c.width:]) == "" {
+			return cols[:min(len(cols), c.quotes+1)] // the inner quotes end
+		}
+	}
+	var out itemColumns
+	for quotes, lead := range strings.Split(line[:c.width], ">") {
+		if quotes > 0 {
+			lead = strings.TrimPrefix(lead, " ")
+		}
+		col := columns(lead)
+		if strings.TrimSpace(lead) == "" { // no new item
+			col = min(col, cols.at(quotes))
+		}
+		out = append(out, col)
+	}
+	return out
+}
+
+// indented reports whether line is too far to the right for a rule or a
+// heading: it is code, or goes on with a paragraph. A line to the left of the
+// text of its list item belongs to what is around the item.
+func (c containers) indented(line string, items itemColumns) bool {
+	col, item := indentation(line), items.at(c.quotes)
+	if col >= item {
+		col -= item
+	}
+	return !c.item && col >= 4
 }
 
 // isRuleLine reports whether text, a line without the marks of its containers,
@@ -247,11 +277,7 @@ func isRule(line string) bool {
 // indentation returns the column at which the text of line starts, counted
 // from the marker of the innermost block quote.
 func indentation(line string) int {
-	return column(line[:len(line)-len(strings.TrimLeft(line, "> \t"))])
-}
-
-// column is indentation for a line whose text comes after lead.
-func column(lead string) int {
+	lead := line[:len(line)-len(strings.TrimLeft(line, "> \t"))]
 	if i := strings.LastIndexByte(lead, '>'); i >= 0 {
 		lead = strings.TrimPrefix(lead[i+1:], " ")
 	}
@@ -336,6 +362,13 @@ func (f openFence) holds(line string) bool {
 	}
 	quotes, code := len(line)-len(text), len(line)-len(strings.TrimLeft(text, " \t"))
 	return columns(line[:code])-columns(line[:quotes]) >= f.column
+}
+
+// mayEnd reports whether line, of which more may come, is still too short to
+// tell whether it is inside the list item around f.
+func (f openFence) mayEnd(line string) bool {
+	text, _ := f.inside(line)
+	return strings.TrimSpace(text) == "" && columns(line)-columns(line[:len(line)-len(text)]) < f.column
 }
 
 // inside returns line without the markers of the block quotes around f, and

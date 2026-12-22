@@ -55,6 +55,7 @@ func TestStringKeepsTrees(t *testing.T) {
 		"* a\n\n  b\n* c",
 		"- * a\n  * b\n- 1. c",
 		"- - -",
+		"- > a\n\n    **b**\n\n>     # **c\n> - d\n\n>     e *f*\n",
 		"> - a\n>\n> b",
 		"```a`b\nx\n```",
 		"~~~a`b\n```\n~~~",
