@@ -218,6 +218,56 @@ func TestLapsedLockIsTakenAgain(t *testing.T) {
 	}
 }
 
+// Shutdown gives up while a message that was taken from the queue waits for
+// its turn. Another process can still handle it.
+func TestShutdownPutsDequeuedMessagesBack(t *testing.T) {
+	for _, lapse := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			a := chattest.New("test")
+			a.TraitsValue.LockScope = chat.LockChannel
+			state := memory.New()
+			bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{
+				Strategy: chat.Queue, MaxLockLifetime: time.Minute,
+			}})
+			var turns callLog
+			bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, m *chat.Message) error {
+				turns.add(m.Text)
+				if m.Text == "a" {
+					time.Sleep(time.Second)
+					return nil
+				}
+				if lapse {
+					time.Sleep(3 * time.Minute)
+					if _, err := state.AcquireLock(ctx, "test:C1", time.Hour); err != nil {
+						t.Error(err)
+					}
+					return nil
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			for _, m := range []string{"a", "b", "c"} {
+				a.Receive(t.Context(), "test:C1:T"+m, m)
+				synctest.Wait()
+			}
+			time.Sleep(4 * time.Minute)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := bot.Shutdown(ctx); err == nil {
+				t.Error("Shutdown did not give up")
+			}
+			synctest.Wait()
+			e, err := state.Dequeue(t.Context(), "test:C1")
+			if err != nil || e == nil || e.Message.Text != "c" || time.Until(e.ExpiresAt) < time.Minute {
+				t.Errorf("lapse %v: the queue has %+v (%v), want message c", lapse, e, err)
+			}
+			if got := turns.sorted(); !slices.Equal(got, []string{"a", "b"}) {
+				t.Errorf("lapse %v: turns = %q", lapse, got)
+			}
+		})
+	}
+}
+
 func TestWaitDoesNotMakeAMessageStale(t *testing.T) {
 	for _, strategy := range []chat.Strategy{chat.Debounce, chat.Burst} {
 		synctest.Test(t, func(t *testing.T) {

@@ -231,13 +231,18 @@ func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock,
 			if err != nil {
 				c.reportError(ctx, err)
 			}
-			if lock, err = c.waitForLock(ctx, lockKey); err != nil {
+			lock, err = c.waitForLock(ctx, lockKey)
+			if ctx.Err() != nil {
+				return errors.Join(context.Cause(ctx), c.requeue(ctx, lockKey, left))
+			}
+			if err != nil {
 				// Better answered without the lock than not at all.
-				c.dispatchBatch(ctx, unlocked(), a, left)
-				return fmt.Errorf("chat: locking %s again: %w", lockKey, err)
+				hb := unlocked()
+				c.dispatchBatch(ctx, hb, a, left)
+				return errors.Join(fmt.Errorf("chat: locking %s again: %w", lockKey, err), c.requeue(ctx, lockKey, hb.unhandled))
 			}
 			fn = func(hb *heartbeat) error {
-				if c.dispatchBatch(ctx, hb, a, left); hb.lost() {
+				if c.dispatchBatch(ctx, hb, a, left); len(hb.unhandled) > 0 {
 					return nil
 				}
 				return c.drain(ctx, hb, a, s, lockKey)
@@ -258,9 +263,29 @@ func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock,
 	}
 }
 
+// requeue puts messages back in the queue when Shutdown has cancelled ctx,
+// for another process or the next start to handle.
+func (c *Chat) requeue(ctx context.Context, lockKey string, messages []*Message) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	cc := c.cfg.Concurrency
+	var errs []error
+	for _, m := range messages {
+		now := time.Now()
+		e := QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(cc.QueueEntryTTL + cc.Debounce)}
+		if _, err := c.state.Enqueue(ctx, lockKey, e, cc.MaxQueueSize+len(messages)); err != nil {
+			errs = append(errs, fmt.Errorf("chat: queueing message %s again: %w", m.ID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // waitForLock takes the lock on lockKey as soon as it is free.
 func (c *Chat) waitForLock(ctx context.Context, lockKey string) (*Lock, error) {
 	for {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		lock, err := c.state.AcquireLock(ctx, lockKey, lockTTL)
 		if err != nil || lock != nil {
 			return lock, err
@@ -318,7 +343,9 @@ func (c *Chat) drainQueue(ctx context.Context, hb *heartbeat, a Adapter, lockKey
 		if err != nil || len(pending) == 0 {
 			return err
 		}
-		c.dispatchBatch(ctx, hb, a, pending)
+		if c.dispatchBatch(ctx, hb, a, pending); len(hb.unhandled) > 0 {
+			return nil
+		}
 		waited = false
 	}
 	c.log.WarnContext(ctx, "chat: stopped draining the queue after losing the lock", "lock", lockKey)
@@ -331,6 +358,7 @@ func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockK
 	var batch []*Message
 	for {
 		if err := sleep(ctx, c.cfg.Concurrency.Debounce); err != nil {
+			hb.unhandled = batch
 			return err
 		}
 		if len(batch) == 0 && hb.lost() {
@@ -359,7 +387,7 @@ func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockK
 		}
 		c.dispatchBatch(ctx, hb, a, batch)
 		batch = nil
-		if hb.lost() {
+		if hb.lost() || len(hb.unhandled) > 0 {
 			return nil // without another wait, so that withQueue can go on
 		}
 	}
@@ -368,8 +396,8 @@ func (c *Chat) debounceLoop(ctx context.Context, hb *heartbeat, a Adapter, lockK
 // dispatchBatch runs a turn for each thread that has messages in batch,
 // which is not empty: the thread's newest message, with its others as
 // Skipped. Under LockChannel a queue holds the messages of several threads;
-// if one thread's turn outlives the lock, it leaves the others' messages in
-// hb.unhandled.
+// if one thread's turn outlives the lock or ctx, it leaves the others' messages
+// in hb.unhandled.
 func (c *Chat) dispatchBatch(ctx context.Context, hb *heartbeat, a Adapter, batch []*Message) {
 	for len(batch) > 0 {
 		newest := slices.IndexFunc(batch, func(m *Message) bool {
@@ -381,7 +409,7 @@ func (c *Chat) dispatchBatch(ctx context.Context, hb *heartbeat, a Adapter, batc
 			c.reportError(ctx, err)
 		}
 		batch = slices.DeleteFunc(batch, func(o *Message) bool { return o.ThreadID == m.ThreadID })
-		if len(batch) > 0 && hb.lost() {
+		if len(batch) > 0 && (hb.lost() || ctx.Err() != nil) {
 			hb.unhandled = batch
 			return
 		}
