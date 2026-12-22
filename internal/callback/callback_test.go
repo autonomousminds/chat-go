@@ -7,6 +7,7 @@ func TestRoundTrip(t *testing.T) {
 		{"approve", "", `chat:{"a":"approve"}`},
 		{"pick", "42", `chat:{"a":"pick","v":"42"}`},
 		{"q", `say "hi"`, `chat:{"a":"q","v":"say \"hi\""}`},
+		{"a&b", "x<y>", `chat:{"a":"a&b","v":"x<y>"}`},
 	}
 	for _, tt := range tests {
 		if got := Encode(tt.id, tt.value); got != tt.data {

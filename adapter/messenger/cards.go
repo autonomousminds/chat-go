@@ -275,7 +275,7 @@ func templateButtons(actions card.Actions) []TemplateButton {
 	for _, a := range actions {
 		switch b := a.(type) {
 		case card.Button:
-			if b.ID == "" {
+			if b.ID == "" || b.Disabled { // a template has no disabled buttons
 				continue
 			}
 			buttons = append(buttons, TemplateButton{Type: "postback", Title: utf16.Truncate(b.Label, maxButtonTitle), Payload: callback.Encode(b.ID, b.Value)})

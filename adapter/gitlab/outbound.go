@@ -187,7 +187,7 @@ func escapeURL(u string) string {
 	return urlEscaper.Replace(u)
 }
 
-var urlEscaper = strings.NewReplacer(" ", "%20", "\t", "%09", "\n", "%0A", "\r", "%0D", "(", "%28", ")", "%29", "<", "%3C", ">", "%3E")
+var urlEscaper = strings.NewReplacer(" ", "%20", "\t", "%09", "\n", "%0A", "\r", "%0D", "(", "%28", ")", "%29", "<", "%3C", ">", "%3E", `\`, "%5C")
 
 // sent is the note GitLab returned for a message to threadID.
 func sent(n Note, t ThreadID, threadID string) *chat.SentMessage {

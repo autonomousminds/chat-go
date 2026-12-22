@@ -272,6 +272,14 @@ func TestLinksDoNotPushOutReplies(t *testing.T) {
 	}
 }
 
+func TestDisabledButtonsCannotBePressed(t *testing.T) {
+	c := &card.Card{Children: []card.Child{card.Actions{card.Button{ID: "off", Label: "Off", Disabled: true}, card.Button{ID: "on", Label: "On"}}}}
+	tmpl, ok := CardToTemplate(c)
+	if !ok || len(tmpl.Buttons) != 1 || tmpl.Buttons[0].Title != "On" {
+		t.Errorf("CardToTemplate = %+v, %v", tmpl, ok)
+	}
+}
+
 func TestCardLimits(t *testing.T) {
 	var buttons card.Actions
 	for _, id := range []string{"a", "b", "c", "d"} {
