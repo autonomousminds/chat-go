@@ -862,7 +862,10 @@ Go additions beyond the TypeScript SDK:
   that Slack sends it again. On Telegram an album item is in the state store
   before its update is confirmed, and the album is delivered once it settled.
   Reactions on Linear and Google Chat are the exception: which thread they
-  belong to is looked up after the answer.
+  belong to is looked up after the answer. The state store gets three tries
+  within 1.2 seconds first, since not everyone sends an event again: Discord's
+  Gateway, GitHub and GitLab do not, so what they send while the store is down
+  for longer is lost.
 - `Shutdown` refuses new webhooks with a 503, and new events with
   `ErrShutdown`, while it waits for the work already accepted.
 - `Thread.Post`, `Reply` and `Stream` return the message together with the

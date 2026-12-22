@@ -99,7 +99,9 @@ func (a *Adapter) isNewEdit(ctx context.Context, host chat.Host, updateID int64)
 		return true, nil
 	}
 	key := "telegram:edit:" + a.webhookScope() + ":" + strconv.FormatInt(updateID, 10)
-	first, err := once.Record(ctx, host.State(), key, updateTTL)
+	first, err := once.Record(ctx, host.State(), key, updateTTL, func(err error) {
+		host.Logger().WarnContext(ctx, "telegram: the state store failed", "error", err)
+	})
 	if err != nil {
 		return false, fmt.Errorf("telegram: deduplicating the edit of update %d: %w", updateID, err)
 	}
