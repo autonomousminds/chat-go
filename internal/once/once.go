@@ -8,6 +8,8 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"time"
+
+	"github.com/autonomousminds/chat-go/internal/pause"
 )
 
 // Store is the part of a chat.ValueStore that Record needs.
@@ -34,10 +36,22 @@ func Record(ctx context.Context, s Store, key string, ttl time.Duration) (bool, 
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ConfirmTimeout)
 	defer cancel()
-	if written, rerr := s.Get(ctx, key); rerr == nil && bytes.Equal(written, own) {
+	if written, rerr := get(ctx, s, key); rerr == nil && bytes.Equal(written, own) {
 		return true, nil
 	}
 	return false, err
+}
+
+// get reads key. What kept a write from being answered may last a moment, so it
+// tries a read that fails again, twice.
+func get(ctx context.Context, s Store, key string) (json.RawMessage, error) {
+	for _, d := range []time.Duration{200 * time.Millisecond, time.Second} {
+		value, err := s.Get(ctx, key)
+		if err == nil || pause.For(ctx, d) != nil {
+			return value, err
+		}
+	}
+	return s.Get(ctx, key)
 }
 
 // ConfirmTimeout is how long Record looks for what it wrote.
