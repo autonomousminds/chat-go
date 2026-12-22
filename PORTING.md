@@ -128,9 +128,9 @@ The core differs from the TypeScript SDK in these ways:
   finds it locked, cannot tell another handler's lock from its own. It waits for
   up to 30 seconds, so it may be answered after the handler before it instead of
   being dropped.
-- The stop that `AbortTurn` leaves for other processes tells when it was asked
-  for if storing it took a second try. A TypeScript process does not know that
-  form, and keeps its turn going.
+- When storing the stop of `AbortTurn` for other processes fails and the next
+  turn starts before the second try, the stop is given up so that it does not
+  hit that turn. With `Concurrent`, older turns in other processes then go on.
 - Messages wait in the queue for whoever has the lock. Every 5 seconds the
   process that queued them checks that somebody has it, so they are also
   answered when the holder crashed or the store was down for a while, unless

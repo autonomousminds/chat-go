@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -8,8 +9,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -21,14 +20,13 @@ type turn struct {
 	threadID string
 	ctx      context.Context
 	cancel   context.CancelCauseFunc
-	started  time.Time
 	// aborted is the thread's abort marker from before the turn started.
 	aborted string
 }
 
 func (c *Chat) startTurn(ctx context.Context, threadID string) *turn {
 	ctx, cancel := context.WithCancelCause(ctx)
-	t := &turn{id: rand.Text(), threadID: threadID, ctx: ctx, cancel: cancel, started: time.Now()}
+	t := &turn{id: rand.Text(), threadID: threadID, ctx: ctx, cancel: cancel}
 	c.turnsMu.Lock()
 	defer c.turnsMu.Unlock()
 	if c.turns[threadID] == nil {
@@ -62,49 +60,27 @@ func (c *Chat) publishTurn(ctx context.Context, t *turn) error {
 // processes. Any new value does; the TypeScript SDK looks for the ID of the
 // newest turn.
 //
-// When the state store fails, the marker comes late, and the next turn may have
-// started by then. So the marker of a later try tells when the stop was asked
-// for. The TypeScript SDK does not know that kind.
+// When the state store fails, the next turn may start before a later try. That
+// turn is not to be stopped, so publishAbort then gives up: the turn it was
+// for is over, unless the thread's messages are handled concurrently.
 func (c *Chat) publishAbort(ctx context.Context, threadID string) error {
-	late := mustJSON(lateAbortPrefix + strconv.FormatInt(time.Now().UnixNano(), 10))
-	tried := false
+	var marker json.RawMessage // of the first try that could read the newest turn
 	return insistOn(ctx, c, func() error {
-		marker := late
-		if !tried {
-			tried = true
-			var err error
-			if marker, err = c.state.Get(ctx, activeTurnKey(threadID)); err != nil {
-				return err
-			}
-			if marker == nil {
-				// The newest turn has ended, but an older one may still run.
-				marker = mustJSON(rand.Text())
-			}
+		newest, err := c.state.Get(ctx, activeTurnKey(threadID))
+		if err != nil {
+			return err
+		}
+		switch {
+		case marker != nil && newest != nil && !bytes.Equal(newest, marker):
+			return nil
+		case marker == nil && newest != nil:
+			marker = newest
+		case marker == nil:
+			// The newest turn has ended, but an older one may still run.
+			marker = mustJSON(rand.Text())
 		}
 		return c.state.Set(ctx, abortTurnKey(threadID), marker, activeTurnTTL)
 	})
-}
-
-// lateAbortPrefix begins an abort marker that stops only the turns which
-// started before the time after it, in Unix nanoseconds.
-const lateAbortPrefix = "before:"
-
-// abortedBy reports whether marker, the thread's abort marker, stops t. The
-// marker names the newest turn, but it stops the older ones too.
-func (t *turn) abortedBy(marker json.RawMessage) bool {
-	if marker == nil || string(marker) == t.aborted {
-		return false
-	}
-	var s string
-	if json.Unmarshal(marker, &s) != nil {
-		return true
-	}
-	after, late := strings.CutPrefix(s, lateAbortPrefix)
-	if !late {
-		return true
-	}
-	asked, err := strconv.ParseInt(after, 10, 64)
-	return err != nil || t.started.UnixNano() <= asked
 }
 
 // watchAbort polls the state store for an abort of t from another process.
@@ -128,7 +104,8 @@ func (c *Chat) watchAbort(ctx context.Context, t *turn) {
 			}
 			continue
 		}
-		if t.abortedBy(v) {
+		// The marker names the newest turn, but it stops the older ones too.
+		if v != nil && string(v) != t.aborted {
 			t.cancel(ErrTurnAborted)
 			return
 		}
