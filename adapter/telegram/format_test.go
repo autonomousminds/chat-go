@@ -128,6 +128,17 @@ func TestApplyEntities(t *testing.T) {
 	}
 }
 
+func TestLongLinkOverManyLinesKeepsTheFormatting(t *testing.T) {
+	text := "bold\n" + strings.Repeat("a\n", 100)
+	md := ApplyEntities(text, []MessageEntity{
+		{Type: "bold", Offset: 0, Length: 4},
+		{Type: "text_link", Offset: 5, Length: 200, URL: "https://d.io/" + strings.Repeat("x", 500)},
+	})
+	if len(md) > 3000 || !strings.HasPrefix(md, "**bold**\n[a](https://d.io/xxx") {
+		t.Errorf("%d bytes: %.60q", len(md), md)
+	}
+}
+
 // TestEntitiesReadBackAsTheText formats random stretches of random text and
 // reads the result as Markdown, which must show the text and nothing else.
 func TestEntitiesReadBackAsTheText(t *testing.T) {

@@ -166,14 +166,18 @@ var urlPattern = regexp.MustCompile(`https?://[^\s<>"'\]]+`)
 func linkify(text string) []markdown.Node {
 	var nodes []markdown.Node
 	last := 0
-	for _, m := range urlPattern.FindAllStringIndex(text, -1) {
-		m[1] = m[0] + len(trimURL(text[m[0]:m[1]]))
-		if m[0] > last {
-			nodes = append(nodes, &markdown.Text{Value: text[last:m[0]]})
+	for {
+		m := urlPattern.FindStringIndex(text[last:])
+		if m == nil {
+			break
 		}
-		url := text[m[0]:m[1]]
+		start := last + m[0]
+		if start > last {
+			nodes = append(nodes, &markdown.Text{Value: text[last:start]})
+		}
+		url := trimURL(text[start : last+m[1]])
 		nodes = append(nodes, &markdown.Link{URL: url, Container: markdown.Container{Children: []markdown.Node{&markdown.Text{Value: url}}}})
-		last = m[1]
+		last = start + len(url) // what was trimmed may hold another URL
 	}
 	if last < len(text) {
 		nodes = append(nodes, &markdown.Text{Value: text[last:]})

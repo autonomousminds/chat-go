@@ -121,9 +121,14 @@ const (
 	linkSpan
 )
 
+// maxRepeatedURL is the most bytes that the URL of one link takes up when it
+// is repeated on several lines.
+const maxRepeatedURL = 2048
+
 // entitySpans returns the spans of an entity that covers the runes between
 // from and to. Emphasis and links get one for each line, as Markdown has none
-// that cross a blank line or the start of a list item.
+// that cross a blank line or the start of a list item. A link stops when
+// repeating its URL on more lines would pass maxRepeatedURL.
 func entitySpans(e MessageEntity, runes []rune, from, to int) []entitySpan {
 	if from >= to {
 		return nil
@@ -157,6 +162,9 @@ func entitySpans(e MessageEntity, runes []rune, from, to int) []entitySpan {
 		}
 		if s.trim(runes); s.from < s.to {
 			spans = append(spans, s)
+		}
+		if s.kind == linkSpan && (len(spans)+1)*len(e.URL) > maxRepeatedURL {
+			break
 		}
 		from = end + 1
 	}

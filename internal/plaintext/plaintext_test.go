@@ -1,6 +1,7 @@
 package plaintext
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/autonomousminds/chat-go/markdown"
@@ -8,6 +9,7 @@ import (
 
 func TestParseFindsURLs(t *testing.T) {
 	tests := []struct{ text, url string }{
+		{"(https://x.dev/a)(https://x.dev/b)", "https://x.dev/a https://x.dev/b"},
 		{"see https://x.dev/a.", "https://x.dev/a"},
 		{"really https://x.dev/a?b=1, yes", "https://x.dev/a?b=1"},
 		{"(https://x.dev/a)", "https://x.dev/a"},
@@ -22,7 +24,7 @@ func TestParseFindsURLs(t *testing.T) {
 				urls = append(urls, l.URL)
 			}
 		}
-		if len(urls) != 1 || urls[0] != tt.url {
+		if strings.Join(urls, " ") != tt.url {
 			t.Errorf("%q has the URLs %q, want %q", tt.text, urls, tt.url)
 		}
 		if got := markdown.PlainText(root); got != tt.text {

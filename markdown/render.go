@@ -86,8 +86,8 @@ func taskBox(item Node) string {
 	return "[ ] "
 }
 
-// item renders the blocks of a list item, the first of them after marker and
-// box.
+// item renders the blocks of a list item, the first of them after marker and,
+// when it is a paragraph, box.
 func (r listRenderer) item(item Node, marker, box string) []string {
 	// Content after the marker starts at this column, so "1. " needs
 	// three spaces for a nested list to stay inside the item.
@@ -107,6 +107,14 @@ func (r listRenderer) item(item Node, marker, box string) []string {
 		}
 		switch {
 		case previous == nil:
+			if _, ok := child.(*Paragraph); !ok && box != "" {
+				// A code block or list needs a line of its own.
+				lines = append(lines, marker+strings.TrimRight(box, " "))
+				if !isList {
+					lines = append(lines, "")
+				}
+				break
+			}
 			block[0] = marker + box + strings.TrimPrefix(block[0], indent)
 		case !isList || !followsDirectly(nested, previous):
 			lines = append(lines, "")

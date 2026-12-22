@@ -621,6 +621,8 @@ Telegram, not yet ported or different on purpose:
 - Formatting in incoming messages is written so that Markdown reads it: line by
   line, with code blocks on lines of their own and without punctuation between
   the marks and a word.
+- A disabled button is left out: Telegram has none, and TypeScript sends one
+  that can be pressed.
 - Tables in cards are code blocks, and a button without a label shows its ID or
   URL.
 

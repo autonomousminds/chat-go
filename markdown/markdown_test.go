@@ -396,6 +396,14 @@ func TestRenderListKeepsTaskStates(t *testing.T) {
 	if want := "• [x] done\n  • [ ] nested\n• plain"; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
+	// A code block starts on a line of its own.
+	item := &markdown.ListItem{Checked: new(true)}
+	item.Children = []markdown.Node{markdown.CodeBlock("x", "sh")}
+	got = markdown.RenderList(&markdown.List{Container: markdown.Container{Children: []markdown.Node{item}}},
+		func(n markdown.Node) string { return "```\n" + markdown.Value(n) + "\n```" }, markdown.ListStyle{IndentContinuation: true})
+	if want := "- [x]\n\n  ```\n  x\n  ```"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
 }
 
 // A footnote's lines are not definitions, but those before it are.

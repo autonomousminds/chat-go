@@ -66,6 +66,9 @@ func keyboardRows(children []card.Child, unicode func(string) string, rows *[][]
 			for _, action := range c {
 				switch a := action.(type) {
 				case card.Button:
+					if a.Disabled {
+						continue // Telegram would let it be pressed
+					}
 					data, err := EncodeCallbackData(a.ID, a.Value)
 					if err != nil {
 						return err

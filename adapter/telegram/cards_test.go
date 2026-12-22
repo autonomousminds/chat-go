@@ -49,7 +49,8 @@ func TestRenderKeyboard(t *testing.T) {
 			"value and styles",
 			&card.Card{Children: []card.Child{card.Actions{
 				card.Button{ID: "approve", Label: "Approve", Value: "request-123", Style: card.Primary},
-				card.Button{ID: "reject", Label: "Reject", Style: card.Danger, Disabled: true},
+				card.Button{ID: "reject", Label: "Reject", Style: card.Danger},
+				card.Button{ID: "later", Label: "Later", Disabled: true},
 				card.LinkButton{Label: "Docs", URL: "https://example.com"},
 			}}},
 			&InlineKeyboard{Rows: [][]InlineButton{{
