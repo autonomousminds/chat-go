@@ -71,8 +71,8 @@ non-test TypeScript at the time the port started (December 2026).
   context, attributes are `slog.Attr`, and there is no `runDetached`
   (background work already runs on its own context).
 - `new StreamingPlan(stream, opts)` → `Thread.Stream(ctx, chunks,
-  StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` is
-  `EndWith`, `sessionStatus` is `SessionStatus`.
+  StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` and
+  `sessionStatus` are in `slack.StreamOptions`, set as `StreamOptions.Platform`.
 - Events only Slack has (assistant threads, agent sessions, App Home) are
   types of `adapter/slack`, handled with `chat.On` instead of a method each.
 - What only adapters call (`processMessage`, `getState`, …) is `chat.Host`,
