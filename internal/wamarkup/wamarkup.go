@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/autonomousminds/chat-go/internal/codefence"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -62,6 +63,27 @@ func PlainText(text string) string {
 		b.WriteString(replaceInlineCode(part))
 	}
 	return b.String()
+}
+
+// Literal returns Markdown for the texts of WhatsApp messages as WhatsApp
+// shows them, code blocks as code and the rest as PlainText. Unlike Parse, it
+// takes no "#" for a heading and no number for that of a list.
+func Literal(texts ...string) string {
+	root := &markdown.Root{}
+	for _, text := range texts {
+		parts := strings.Split(text, fence)
+		if n := len(parts); n%2 == 0 {
+			parts = append(parts[:n-2], parts[n-2]+fence+parts[n-1]) // the last fence is never closed
+		}
+		for i, part := range parts {
+			if i%2 == 1 {
+				root.Children = append(root.Children, markdown.CodeBlock(strings.Trim(part, "\n"), ""))
+				continue
+			}
+			root.Children = append(root.Children, plaintext.Parse(strings.TrimSpace(PlainText(part))).Children...)
+		}
+	}
+	return strings.TrimSpace(markdown.String(root))
 }
 
 // Render renders a Markdown tree as WhatsApp markup. Headings

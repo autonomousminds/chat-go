@@ -315,14 +315,17 @@ func orderedMarkerEscape(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-// ruleEscape stops a line of dashes or equals signs from becoming a rule,
-// the underline of a heading or the second row of a table.
+// ruleEscape stops a line of dashes or equals signs from becoming a rule or,
+// under another line, the underline of a heading or the delimiter of a table.
 func ruleEscape(s string) string {
 	if !strings.ContainsAny(s, "-=") {
 		return s
 	}
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
+		if i == 0 && (strings.Count(line, "-") < 3 || strings.Trim(line, "- \t") != "") {
+			continue // only a rule needs no line above it
+		}
 		if strings.ContainsAny(line, "-=") && strings.Trim(line, "-=|: \t") == "" {
 			start := len(line) - len(strings.TrimLeft(line, " \t"))
 			lines[i] = line[:start] + `\` + line[start:]

@@ -488,6 +488,18 @@ func TestCardsLoseNothing(t *testing.T) {
 	}
 }
 
+func TestSMSHasNoBackslashes(t *testing.T) {
+	b := newTestBot(t, Config{})
+	text := "Status: 2 * 3 [draft] <ok>\n\n--\n\n1\\. not a list"
+	if _, err := b.adapter.PostMessage(t.Context(), "twilio:%2B1:%2B2", chat.Markdown(text)); err != nil {
+		t.Fatal(err)
+	}
+	got := b.api.callsTo("/2010-04-01/Accounts/AC123/Messages.json")[0].Form.Get("Body")
+	if want := "Status: 2 * 3 [draft] <ok>\n\n--\n\n1. not a list"; got != want {
+		t.Errorf("body = %q, want %q", got, want)
+	}
+}
+
 func TestCardText(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"**Bold** and *soft*, ***both***", "Bold and soft, both"},

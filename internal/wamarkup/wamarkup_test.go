@@ -140,6 +140,14 @@ func TestPlainText(t *testing.T) {
 	}
 }
 
+func TestLiteral(t *testing.T) {
+	got := Literal("# Order *42*\n---\n```\n    return 2 * 3\n```\ndone", "1. next ``` open")
+	want := "# Order 42\n---\n\n    return 2 * 3\n\ndone\n\n1. next ``` open"
+	if text := markdown.FromMarkdownToPlainText(got); text != want {
+		t.Errorf("Literal = %q, which reads %q, want %q", got, text, want)
+	}
+}
+
 func TestEscape(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"snake_case 5 * 3 * 2", "snake_case 5 * 3 * 2"},

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
-	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/streambuf"
 	"github.com/autonomousminds/chat-go/internal/utf16"
@@ -259,7 +258,7 @@ func (a *Adapter) sendWithMedia(ctx context.Context, thread ThreadID, to recipie
 		next, err := a.sendMessage(ctx, thread, to, replyTo, md.kind, body, nil)
 		if err != nil {
 			if sent != nil {
-				sent.Delivered = deliveredMarkdown(text)
+				sent.Delivered = wamarkup.Literal(text)
 			}
 			return sent, fmt.Errorf("whatsapp: file %d of %d: %w", i+1, len(media), err)
 		}
@@ -289,7 +288,7 @@ func (a *Adapter) sendInteractive(ctx context.Context, thread ThreadID, to recip
 	short.Body.Text = emptyBodies[in.Type]
 	sent, err := a.sendMessage(ctx, thread, to, "", "interactive", &short, nil)
 	if err != nil {
-		text.Delivered = deliveredMarkdown(in.Body.Text)
+		text.Delivered = wamarkup.Literal(in.Body.Text)
 		return text, err
 	}
 	return sent, nil
@@ -314,23 +313,13 @@ func (a *Adapter) sendText(ctx context.Context, thread ThreadID, to recipient, r
 				err = fmt.Errorf("whatsapp: message %d of %d: %w", i+1, len(chunks), err)
 			}
 			if sent != nil {
-				sent.Delivered = deliveredMarkdown(chunks[:i]...)
+				sent.Delivered = wamarkup.Literal(chunks[:i]...)
 			}
 			return sent, err
 		}
 		sent = next
 	}
 	return sent, nil
-}
-
-// deliveredMarkdown returns the Markdown of texts that were sent. It leaves
-// out their formatting, to keep what WhatsApp shows as it is, such as "# ".
-func deliveredMarkdown(texts ...string) string {
-	parts := make([]string, len(texts))
-	for i, text := range texts {
-		parts[i] = wamarkup.PlainText(text)
-	}
-	return plaintext.ToMarkdown(parts...)
 }
 
 // sendMessage sends one message of the given type, whose content goes in

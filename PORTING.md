@@ -144,6 +144,8 @@ Twilio, not yet ported or different on purpose:
 - The `voice` subpath (TwiML call helpers).
 - WhatsApp threads get WhatsApp's markup and are read with it; TypeScript
   sends them standard Markdown.
+- An SMS has no backslashes before literal characters, which a phone would
+  show.
 - Each WhatsApp message holds one media file, and text goes with it only
   when it is an image, since WhatsApp drops the text of other media.
 - Rich cards keep their title, attachments, images, tables, links and every
