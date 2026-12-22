@@ -331,15 +331,17 @@ func testListExpiry(t *testing.T, s chat.StateStore) {
 		t.Helper()
 		must(t, s.AppendToList(ctx, key, json.RawMessage(v), 0, ttl))
 	}
-	add("gone", `1`, 50*time.Millisecond)
+	// Long enough for a slow store to make the second append in time.
+	const short = time.Second
+	add("gone", `1`, short)
 	// A later append sets the expiry of the whole list.
-	add("renewed", `1`, 50*time.Millisecond)
+	add("renewed", `1`, short)
 	add("renewed", `2`, time.Minute)
-	add("kept", `1`, 50*time.Millisecond)
+	add("kept", `1`, short)
 	add("kept", `2`, 0)
 	add("shortened", `1`, time.Minute)
-	add("shortened", `2`, 50*time.Millisecond)
-	time.Sleep(120 * time.Millisecond)
+	add("shortened", `2`, short)
+	time.Sleep(short + 100*time.Millisecond)
 	add("gone", `2`, time.Minute) // starts a new list
 	for key, want := range map[string]string{"gone": "[2]", "renewed": "[1 2]", "kept": "[1 2]", "shortened": "[]"} {
 		if got := fmt.Sprint(rawStrings(val(s.List(ctx, key))(t))); got != want {
