@@ -139,7 +139,7 @@ func (w *Writer) list(n *List) string {
 			}
 			marker = strconv.Itoa(start+i) + ". "
 		}
-		content := ""
+		var content string
 		if li, ok := item.(*ListItem); ok {
 			if li.Checked != nil {
 				marker += map[bool]string{true: "[x] ", false: "[ ] "}[*li.Checked]

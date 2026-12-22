@@ -47,7 +47,7 @@ func Verify(ctx context.Context, raw string, keys KeySource, claims any) (*Key, 
 		Kid string `json:"kid"`
 	}
 	if err := decodeSegment(parts[0], &header); err != nil {
-		return nil, fmt.Errorf("%w: token header: %v", chat.ErrUnauthorized, err)
+		return nil, fmt.Errorf("%w: token header: %w", chat.ErrUnauthorized, err)
 	}
 	if header.Alg != "RS256" {
 		return nil, fmt.Errorf("%w: token algorithm %q", chat.ErrUnauthorized, header.Alg)
@@ -58,14 +58,14 @@ func Verify(ctx context.Context, raw string, keys KeySource, claims any) (*Key, 
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return nil, fmt.Errorf("%w: token signature: %v", chat.ErrUnauthorized, err)
+		return nil, fmt.Errorf("%w: token signature: %w", chat.ErrUnauthorized, err)
 	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
 	if err := rsa.VerifyPKCS1v15(key.Public, crypto.SHA256, digest[:], sig); err != nil {
-		return nil, fmt.Errorf("%w: token signature: %v", chat.ErrUnauthorized, err)
+		return nil, fmt.Errorf("%w: token signature: %w", chat.ErrUnauthorized, err)
 	}
 	if err := decodeSegment(parts[1], claims); err != nil {
-		return nil, fmt.Errorf("%w: token claims: %v", chat.ErrUnauthorized, err)
+		return nil, fmt.Errorf("%w: token claims: %w", chat.ErrUnauthorized, err)
 	}
 	return key, nil
 }
@@ -174,6 +174,9 @@ const (
 // are refetched once they are MaxAge old, and when a token names an
 // unknown key, at most once per RefetchInterval. A known key stays in use
 // while the URL cannot be reached.
+//
+// Callers that need the keys at the same time share one download, which
+// goes on when the caller that started it gives up.
 type KeySet struct {
 	// URL publishes the keys.
 	URL string
@@ -192,38 +195,92 @@ type KeySet struct {
 	// Now is the clock. Nil means time.Now.
 	Now func() time.Time
 
-	mu      sync.Mutex
-	keys    map[string]*Key
-	fetched time.Time
+	mu       sync.Mutex
+	keys     map[string]*Key
+	fetched  time.Time
+	download *download // the running or last one, nil before the first
 }
+
+const (
+	// fetchTimeout limits one download.
+	fetchTimeout = 10 * time.Second
+	// retryInterval is how long a failed download's error is returned before
+	// the next attempt.
+	retryInterval = 5 * time.Second
+)
 
 // Key returns the key with ID kid. An unknown key wraps
 // chat.ErrUnauthorized.
 func (s *KeySet) Key(ctx context.Context, kid string) (*Key, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := s.now()
 	key, ok := s.keys[kid]
 	age := now.Sub(s.fetched)
 	stale := age > orDefault(s.MaxAge, 24*time.Hour)
 	if ok && !stale {
+		s.mu.Unlock()
 		return key, nil
 	}
 	if !stale && age < orDefault(s.RefetchInterval, 5*time.Minute) {
-		return nil, fmt.Errorf("%w: unknown signing key %q", chat.ErrUnauthorized, kid)
+		s.mu.Unlock()
+		return nil, unknownKey(kid)
 	}
-	keys, err := s.fetch(ctx)
-	if err != nil {
+	d := s.download
+	if d == nil || d.finished() && (d.err == nil || now.Sub(d.started) >= retryInterval) {
+		d = &download{started: now, done: make(chan struct{})}
+		s.download = d
+		go s.run(context.WithoutCancel(ctx), d)
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-d.done:
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+	if d.err != nil {
 		if ok {
 			return key, nil
 		}
-		return nil, err
+		return nil, d.err
 	}
-	s.keys, s.fetched = keys, now
-	if key, ok = keys[kid]; !ok {
-		return nil, fmt.Errorf("%w: unknown signing key %q", chat.ErrUnauthorized, kid)
+	if key, ok = d.keys[kid]; !ok {
+		return nil, unknownKey(kid)
 	}
 	return key, nil
+}
+
+// download is one download of the keys.
+type download struct {
+	started time.Time
+	done    chan struct{} // closed once keys and err are set
+	keys    map[string]*Key
+	err     error
+}
+
+func (d *download) finished() bool {
+	select {
+	case <-d.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *KeySet) run(ctx context.Context, d *download) {
+	defer close(d.done)
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	if d.keys, d.err = s.fetch(ctx); d.err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keys, s.fetched = d.keys, d.started
+}
+
+func unknownKey(kid string) error {
+	return fmt.Errorf("%w: unknown signing key %q", chat.ErrUnauthorized, kid)
 }
 
 func (s *KeySet) now() time.Time {
