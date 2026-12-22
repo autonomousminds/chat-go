@@ -394,12 +394,13 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 	} else if cached != nil {
 		who.Email = cached.Email
 	}
+	emoji, raw := a.reactionEmoji(r)
 	host.ProcessReaction(ctx, chat.ReactionEvent{
 		Adapter:   a,
 		ThreadID:  conversationID(space, thread, dm),
 		MessageID: messageName,
-		Emoji:     a.emoji.FromUnicode(r.Emoji.Unicode),
-		RawEmoji:  r.Emoji.Unicode,
+		Emoji:     emoji,
+		RawEmoji:  raw,
 		Added:     strings.HasSuffix(n.EventType, ".created"),
 		User:      who,
 		Raw:       n,
@@ -407,6 +408,18 @@ func (a *Adapter) handleReaction(ctx context.Context, host chat.Host, n *Notific
 		DeliveryID: n.EventID,
 	})
 	return nil
+}
+
+// reactionEmoji returns the emoji of r and its form in Google Chat. For an
+// organization's own emoji that is its name between colons, or its resource
+// name when Google Chat leaves the first out.
+func (a *Adapter) reactionEmoji(r *Reaction) (emoji chat.Emoji, raw string) {
+	c := r.Emoji.CustomEmoji
+	if c == nil {
+		return a.emoji.FromUnicode(r.Emoji.Unicode), r.Emoji.Unicode
+	}
+	raw = firstNonEmpty(c.EmojiName, c.Name)
+	return chat.Emoji(strings.Trim(raw, ":")), raw
 }
 
 // decodeEvents decodes the events a Pub/Sub push carries: one, or each of a

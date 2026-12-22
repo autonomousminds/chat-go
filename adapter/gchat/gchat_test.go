@@ -293,6 +293,30 @@ func TestReactionIsDeliveredInItsThread(t *testing.T) {
 	}
 }
 
+func TestCustomEmojiReaction(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got []string
+	b.chat.OnReaction("", func(_ context.Context, e *chat.ReactionEvent) error {
+		got = append(got, string(e.Emoji)+" "+e.RawEmoji)
+		return nil
+	})
+	var batch []any
+	for i, emoji := range []map[string]any{
+		{"name": "customEmojis/E1", "emojiName": ":party-parrot:"},
+		{"name": "customEmojis/E1"},
+	} {
+		batch = append(batch, map[string]any{"reaction": map[string]any{
+			"name":  "spaces/S1/messages/M1/reactions/R" + strconv.Itoa(i),
+			"user":  map[string]any{"name": "users/alice", "type": "HUMAN"},
+			"emoji": map[string]any{"customEmoji": emoji},
+		}})
+	}
+	b.mustServe(pushBody("google.workspace.chat.reaction.v1.batchCreated", map[string]any{"reactions": batch}))
+	if want := []string{"party-parrot :party-parrot:", "customEmojis/E1 customEmojis/E1"}; !slices.Equal(got, want) {
+		t.Errorf("reactions %q, want %q", got, want)
+	}
+}
+
 func TestBatchedWorkspaceEvents(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var messages, reactions []string

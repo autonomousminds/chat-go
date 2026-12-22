@@ -235,8 +235,19 @@ type Reaction struct {
 	Name  string `json:"name,omitempty"`
 	User  *User  `json:"user,omitempty"`
 	Emoji struct {
-		Unicode string `json:"unicode,omitempty"`
+		Unicode     string       `json:"unicode,omitempty"`
+		CustomEmoji *CustomEmoji `json:"customEmoji,omitempty"`
 	} `json:"emoji"`
+}
+
+// CustomEmoji is an emoji that a Google Workspace organization made.
+//
+// See https://developers.google.com/workspace/chat/api/reference/rest/v1/customEmojis
+type CustomEmoji struct {
+	// Name is "customEmojis/{customEmoji}".
+	Name string `json:"name,omitempty"`
+	// EmojiName is the name between colons, such as ":party-parrot:".
+	EmojiName string `json:"emojiName,omitempty"`
 }
 
 // PubSubPush is the body of a Pub/Sub push request, which carries a
