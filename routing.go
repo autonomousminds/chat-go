@@ -383,6 +383,10 @@ func (c *Chat) runTurn(ctx context.Context, a Adapter, threadID string, m *Messa
 	default:
 		matched, err = c.runRoutes(ctx, "onNewMessage", h.pattern, th, m)
 	}
+	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), ErrTurnAborted) {
+		// Let the caller tell a turn that was stopped from one that failed.
+		err = fmt.Errorf("%w: %w", ErrTurnAborted, err)
+	}
 	if matched || err != nil {
 		outcome := "success"
 		if err != nil {

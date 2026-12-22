@@ -21,16 +21,20 @@ import (
 // button's CallbackURL. It is made from the event the platform signed, not
 // from the callback's body, so whoever receives the callback can trust it.
 type CallbackReceipt struct {
-	ActionID  string       `json:"actionId"`
-	URL       string       `json:"url"`
-	User      CallbackUser `json:"user"`
-	ThreadID  string       `json:"threadId,omitempty"`
-	MessageID string       `json:"messageId,omitempty"`
+	ActionID string       `json:"actionId"`
+	URL      string       `json:"url"`
+	User     CallbackUser `json:"user"`
+	ThreadID string       `json:"threadId,omitempty"`
+	// MessageID is empty when only the user can see the message.
+	MessageID string `json:"messageId,omitempty"`
 	// Value is the button's Value.
 	Value string `json:"value,omitempty"`
 	// Values holds the card's inputs when the button was pressed, keyed by
 	// input ID.
 	Values map[string]string `json:"values,omitempty"`
+	// MultiValues holds the inputs that take several values. The TypeScript
+	// SDK leaves them out.
+	MultiValues map[string][]string `json:"multiValues,omitempty"`
 }
 
 // CallbackUser is who pressed the button or submitted the modal.
@@ -217,7 +221,12 @@ func (c *Chat) takeCallback(ctx context.Context, e *ActionEvent) (*storedCallbac
 func (c *Chat) callBack(ctx context.Context, e ActionEvent, cb *storedCallback) error {
 	receipt := CallbackReceipt{
 		ActionID: cb.ActionID, URL: cb.URL, User: CallbackUser{ID: e.User.UserID, Name: e.User.UserName},
-		ThreadID: e.ThreadID, MessageID: e.MessageID, Value: cb.Value, Values: e.Values,
+		ThreadID: e.ThreadID, MessageID: e.MessageID, Value: cb.Value, Values: e.Values, MultiValues: e.MultiValues,
+	}
+	if e.Ephemeral {
+		// Its ID is no use to others and may hold what it takes to change the
+		// message, as on Slack.
+		receipt.MessageID = ""
 	}
 	id := newReceiptID()
 	if err := c.state.Set(ctx, receiptKey(id), mustJSON(receipt), receiptTTL); err != nil {
@@ -235,13 +244,8 @@ func (c *Chat) callBack(ctx context.Context, e ActionEvent, cb *storedCallback) 
 	}{Type: "action", CallbackReceipt: receipt, Receipt: id})
 }
 
-// callBackModal sends a modal's submission to the modal's CallbackURL, once
-// however often it is submitted.
+// callBackModal sends a modal's submission to the modal's CallbackURL.
 func (c *Chat) callBackModal(ctx context.Context, e ModalSubmitEvent, callbackURL string) error {
-	first, err := c.state.SetIfNotExists(ctx, "modal-callback:"+e.Adapter.Name()+":"+e.ContextID, json.RawMessage("true"), modalContextTTL)
-	if err != nil || !first {
-		return err
-	}
 	return c.postCallback(ctx, callbackURL, struct {
 		Type        string              `json:"type"`
 		CallbackID  string              `json:"callbackId"`

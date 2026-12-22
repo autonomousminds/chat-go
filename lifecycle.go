@@ -122,6 +122,10 @@ func (c *Chat) reportError(ctx context.Context, err error) {
 		c.log.InfoContext(ctx, "chat: message dropped, its thread is busy", "error", err)
 		return
 	}
+	if errors.Is(err, ErrTurnAborted) {
+		c.log.InfoContext(ctx, "chat: turn stopped", "error", err)
+		return
+	}
 	if p, ok := errors.AsType[*PanicError](err); ok {
 		c.log.ErrorContext(ctx, "chat: handler panicked", "error", err, "stack", string(p.Stack))
 		return

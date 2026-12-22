@@ -47,6 +47,8 @@ type ActionEvent struct {
 	// action did not come from a thread, such as from a Slack App Home.
 	Thread    *Thread
 	MessageID string
+	// Ephemeral reports that only User can see the message.
+	Ephemeral bool
 	// ActionID is the ID of the button or select.
 	ActionID string
 	// Value is the button's value or the selected option.

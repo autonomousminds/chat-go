@@ -44,7 +44,8 @@ func TestPartialSendReturnsTheMessageAndTheError(t *testing.T) {
 	ctx := t.Context()
 	a := newFullAdapter()
 	a.sendErr = errPlatform
-	bot, _ := newFullBot(t, a, chat.Config{})
+	a.TraitsValue.PersistThreadHistory = true
+	bot, state := newFullBot(t, a, chat.Config{})
 	th := thread(t, bot, "test:C1:T1")
 	ch, _ := bot.Channel("test:C1")
 	for name, send := range map[string]func() (*chat.PostedMessage, error){
@@ -59,6 +60,11 @@ func TestPartialSendReturnsTheMessageAndTheError(t *testing.T) {
 		if !errors.Is(err, errPlatform) || sent == nil || sent.Text != "hi" {
 			t.Errorf("%s = %v, %v; want what was sent and the error", name, sent, err)
 		}
+	}
+	// Nobody knows which part went out, so the history leaves it out. What a
+	// stream sent is known.
+	if ms, err := chat.ThreadHistory(ctx, state, th.ID(), 0); err != nil || len(ms) != 1 {
+		t.Errorf("history has %d messages, %v; want the stream's only", len(ms), err)
 	}
 	a.nothingSent = true
 	for name, send := range map[string]func() (*chat.PostedMessage, error){
@@ -793,7 +799,7 @@ func (a *fullAdapter) ListThreads(_ context.Context, _, cursor string, _ int) (*
 	if cursor == "" {
 		return &chat.ThreadPage{Threads: []chat.ThreadSummary{{ID: "T1"}, {ID: "T2"}}, NextCursor: "2"}, nil
 	}
-	return &chat.ThreadPage{Threads: []chat.ThreadSummary{{ID: "T3"}}}, nil
+	return &chat.ThreadPage{Threads: []chat.ThreadSummary{{ID: "T1"}, {ID: "T3"}}}, nil
 }
 
 func (a *fullAdapter) OpenDM(_ context.Context, userID string) (string, error) { return openDM(userID) }

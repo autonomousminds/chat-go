@@ -69,9 +69,9 @@ func (r *StreamRenderer) Text() string { return r.text.String() }
 func (r *StreamRenderer) Render() string {
 	text := r.text.String()
 	switch {
-	case r.finished:
 	case r.fence != "":
 		return r.closeFence(text)
+	case r.finished:
 	case r.table == tableHeld:
 		text = text[:r.held]
 	}
