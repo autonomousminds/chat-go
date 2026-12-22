@@ -60,14 +60,12 @@ func TestEventsReachTheirHandlers(t *testing.T) {
 	}
 	for _, e := range []chat.Event{
 		&chat.InstallationEvent{Adapter: a, UserID: "U1"},
-		&chat.AssistantThreadStartedEvent{Adapter: a}, &chat.AssistantContextChangedEvent{Adapter: a},
-		&chat.AgentSessionStoppedEvent{Adapter: a}, &chat.AgentSessionTitleChangedEvent{Adapter: a},
-		&chat.AppHomeOpenedEvent{Adapter: a}, &chat.AppContextChangedEvent{Adapter: a}, &chat.MemberJoinedChannelEvent{Adapter: a},
+		&chat.MemberJoinedChannelEvent{Adapter: a},
 	} {
 		host.ProcessEvent(ctx, e)
 	}
 	shutdown(t, bot)
-	want := append(slices.Repeat([]string{"event of test"}, 8),
+	want := append(slices.Repeat([]string{"event of test"}, 2),
 		"any reaction", "any reaction", "custom", "deleted m1", "deploy staging in test:C1", "installed by U1",
 		"pizza in test:C1:T1", "rollback", "updated old to new in test:C1:T1")
 	if got := calls.sorted(); !slices.Equal(got, sorted(want)) {

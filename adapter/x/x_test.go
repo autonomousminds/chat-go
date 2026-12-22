@@ -601,7 +601,7 @@ func TestInitialize(t *testing.T) {
 	api := newFakeAPI(t)
 	api.fail = func(w http.ResponseWriter) { w.WriteHeader(http.StatusForbidden) }
 	a := New(Config{ConsumerSecret: "s", AccessToken: "t", APIURL: api.srv.URL})
-	if err := a.Initialize(t.Context(), newTestBot(t, Config{}).chat); err == nil {
+	if err := a.Initialize(t.Context(), newTestBot(t, Config{}).adapter.host); err == nil {
 		t.Error("no error without the bot's ID")
 	}
 }
@@ -728,7 +728,7 @@ func TestManagedRefresh(t *testing.T) {
 		if err := post(b); err != nil {
 			t.Fatal(err)
 		}
-		raw, _ := b.chat.State().Get(t.Context(), "x:oauth:client-1")
+		raw, _ := b.adapter.host.State().Get(t.Context(), "x:oauth:client-1")
 		if strings.Contains(string(raw), "rotated-1") || strings.Contains(string(raw), "fresh-access") {
 			t.Fatalf("saved in the clear: %s", raw)
 		}
@@ -979,14 +979,14 @@ func (b *testBot) mustServe(body string) {
 
 func (b *testBot) store(key string, v any) {
 	b.t.Helper()
-	if err := b.chat.State().Set(b.t.Context(), key, mustJSONRaw(v), 0); err != nil {
+	if err := b.adapter.host.State().Set(b.t.Context(), key, mustJSONRaw(v), 0); err != nil {
 		b.t.Fatal(err)
 	}
 }
 
 func (b *testBot) stored(key string) map[string]any {
 	b.t.Helper()
-	raw, err := b.chat.State().Get(b.t.Context(), key)
+	raw, err := b.adapter.host.State().Get(b.t.Context(), key)
 	if err != nil {
 		b.t.Fatal(err)
 	}

@@ -723,7 +723,7 @@ func TestClientCredentials(t *testing.T) {
 	}
 
 	failing := New(Config{ClientCredentials: &ClientCredentials{ClientID: "cid", ClientSecret: "csecret"}, WebhookSecret: "s", TokenURL: "http://127.0.0.1:1/oauth/token"})
-	if err := failing.Initialize(t.Context(), b.chat); err == nil {
+	if err := failing.Initialize(t.Context(), b.adapter.host); err == nil {
 		t.Error("Initialize succeeded without a token")
 	}
 }
@@ -750,7 +750,7 @@ func TestMultiTenant(t *testing.T) {
 	if form.Get("grant_type") != "authorization_code" || form.Get("code") != "the-code" || form.Get("redirect_uri") != "https://app.example/oauth" {
 		t.Errorf("token form %v", form)
 	}
-	stored, _ := b.chat.State().Get(t.Context(), "linear:installation:org-123")
+	stored, _ := b.adapter.host.State().Get(t.Context(), "linear:installation:org-123")
 	if strings.Contains(string(stored), "oauth-token-1") || strings.Contains(string(stored), "refresh-1") || !strings.Contains(string(stored), `"botUserId":"bot-user-id"`) {
 		t.Errorf("stored installation %s", stored)
 	}
@@ -813,7 +813,7 @@ func TestMultiTenant(t *testing.T) {
 	}
 
 	// A plaintext installation from before encryption is still read.
-	_ = b.chat.State().Set(t.Context(), "linear:installation:org-plain", json.RawMessage(`{"accessToken":"plain","botUserId":"b","expiresAt":null,"organizationId":"org-plain"}`), 0)
+	_ = b.adapter.host.State().Set(t.Context(), "linear:installation:org-plain", json.RawMessage(`{"accessToken":"plain","botUserId":"b","expiresAt":null,"organizationId":"org-plain"}`), 0)
 	if inst, err := b.adapter.Installation(t.Context(), "org-plain"); err != nil || inst.AccessToken != "plain" || !inst.ExpiresAt.IsZero() {
 		t.Errorf("plaintext installation %+v, %v", inst, err)
 	}

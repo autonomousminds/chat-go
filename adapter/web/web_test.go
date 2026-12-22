@@ -491,7 +491,7 @@ func TestCards(t *testing.T) {
 		t.Errorf("edit %v", events[4])
 	}
 	// The edit left a card with no controls, so none are kept.
-	if raw, _ := b.chat.State().Get(t.Context(), "web:card-actions:web:u-test:conv:u-test:"+events[3]["id"].(string)); raw != nil {
+	if raw, _ := b.adapter.host.State().Get(t.Context(), "web:card-actions:web:u-test:conv:u-test:"+events[3]["id"].(string)); raw != nil {
 		t.Errorf("controls %s", raw)
 	}
 }
@@ -759,7 +759,7 @@ func TestTurnCloses(t *testing.T) {
 			t.Errorf("%s: stream: %v, model called %v", how, err, pulled)
 		}
 		// The late edit was not shown, so the card on the client still works.
-		if raw, _ := b.chat.State().Get(t.Context(), controlsKey(thread, "u-test", cardID)); raw == nil {
+		if raw, _ := b.adapter.host.State().Get(t.Context(), controlsKey(thread, "u-test", cardID)); raw == nil {
 			t.Errorf("%s: a late edit removed the card's controls", how)
 		}
 	}
@@ -966,7 +966,7 @@ func TestIncompleteControls(t *testing.T) {
 		return err
 	})
 	id := b.send(b.body("conv", "go")).parts()[0]["id"].(string)
-	raw, err := b.chat.State().Get(t.Context(), controlsKey("web:u-test:conv", "u-test", id))
+	raw, err := b.adapter.host.State().Get(t.Context(), controlsKey("web:u-test:conv", "u-test", id))
 	want := `{"controls":[{"kind":"button","actionId":""},{"kind":"select","actionId":"empty","allowedValues":[]},{"kind":"button","actionId":"ok"}],"inputIds":["empty"]}`
 	if err != nil || string(raw) != want {
 		t.Errorf("stored %s, %v\nwant %s", raw, err, want) // the TypeScript SDK needs allowedValues
@@ -990,7 +990,7 @@ func TestUnencodableCard(t *testing.T) {
 		return nil
 	})
 	parts := b.send(b.body("conv", "go")).parts()
-	if raw, _ := b.chat.State().Get(t.Context(), controlsKey("web:u-test:conv", "u-test", parts[0]["id"].(string))); raw == nil {
+	if raw, _ := b.adapter.host.State().Get(t.Context(), controlsKey("web:u-test:conv", "u-test", parts[0]["id"].(string))); raw == nil {
 		t.Error("a failed edit removed the card's controls")
 	}
 }

@@ -73,6 +73,10 @@ non-test TypeScript at the time the port started (December 2026).
 - `new StreamingPlan(stream, opts)` → `Thread.Stream(ctx, chunks,
   StreamOptions{...})`: `groupTasks` is `TaskDisplay`, `endWith` is
   `EndWith`, `sessionStatus` is `SessionStatus`.
+- Events only Slack has (assistant threads, agent sessions, App Home) are
+  types of `adapter/slack`, handled with `chat.On` instead of a method each.
+- What only adapters call (`processMessage`, `getState`, …) is `chat.Host`,
+  which `Initialize` receives, and not part of `Chat`.
 - `null | undefined` → zero values, or pointers where "unset" differs from zero.
 
 ## Deferred
@@ -82,7 +86,7 @@ Known gaps, to close before calling the core complete:
 - `chat/workflow` (durable workflows) and the approvals built on it.
 - Per-installation isolation of state and locks, for one bot installed in
   many workspaces.
-- Cancellation scopes beyond a single turn.
+- Cancellation scopes beyond a single thread.
 - `ai.decide` (it needs the AI SDK's decision model). `history.channel.listThreadsWithMessages`
   is not ported (`Channel.Threads` then `Thread.Messages` does the same).
 - `state/pg` does not yet check table grants at start-up, as the TypeScript
