@@ -66,7 +66,7 @@ func TestConfiguration(t *testing.T) {
 
 func TestIdentityFromTheToken(t *testing.T) {
 	b := newTestBot(t, Config{})
-	if b.adapter.BotUserID() != "99" || b.adapter.UserName() != "milo-bot" {
+	if b.adapter.BotUserID() != "99" || b.adapter.UserName() != "review-bot" {
 		t.Errorf("identity %q %q", b.adapter.BotUserID(), b.adapter.UserName())
 	}
 	named := newTestBot(t, Config{UserName: "custom"})
@@ -124,8 +124,8 @@ func TestCommentsGoToTheirDiscussion(t *testing.T) {
 		_, err := th.Post(ctx, chat.Markdown("See !12 and #3 {{emoji:rocket}}"))
 		return err
 	})
-	b.mustDeliver(noteHook(10, "@milo-bot review please", "MergeRequest"))
-	b.mustDeliver(noteHook(11, "@milo-bot on the issue", "Issue"))
+	b.mustDeliver(noteHook(10, "@review-bot review please", "MergeRequest"))
+	b.mustDeliver(noteHook(11, "@review-bot on the issue", "Issue"))
 	if len(got) != 2 {
 		t.Fatalf("handled %d", len(got))
 	}
@@ -154,11 +154,13 @@ func TestPrivateAndOwnCommentsAreNotDelivered(t *testing.T) {
 		"confidential": func(p map[string]any) { p["event_type"] = "confidential_note" },
 		"system":       func(p map[string]any) { attrs(p)["system"] = true },
 		"update":       func(p map[string]any) { attrs(p)["action"] = "update" },
-		"by the bot":   func(p map[string]any) { p["user"] = map[string]any{"id": 99, "username": "milo-bot", "name": "Milo"} },
-		"on a commit":  func(p map[string]any) { attrs(p)["noteable_type"] = "Commit" },
+		"by the bot": func(p map[string]any) {
+			p["user"] = map[string]any{"id": 99, "username": "review-bot", "name": "Review Bot"}
+		},
+		"on a commit": func(p map[string]any) { attrs(p)["noteable_type"] = "Commit" },
 	} {
 		var p map[string]any
-		_ = json.Unmarshal(noteHook(10, "@milo-bot hi", "MergeRequest"), &p)
+		_ = json.Unmarshal(noteHook(10, "@review-bot hi", "MergeRequest"), &p)
 		change(p)
 		body, _ := json.Marshal(p)
 		b.mustDeliver(body)
@@ -167,7 +169,7 @@ func TestPrivateAndOwnCommentsAreNotDelivered(t *testing.T) {
 		}
 	}
 	var p map[string]any
-	_ = json.Unmarshal(noteHook(11, "@milo-bot hi", "Issue"), &p)
+	_ = json.Unmarshal(noteHook(11, "@review-bot hi", "Issue"), &p)
 	p["issue"].(map[string]any)["confidential"] = true
 	body, _ := json.Marshal(p)
 	b.mustDeliver(body)
@@ -189,7 +191,7 @@ func TestCommentsWaitForTheBotsIdentity(t *testing.T) {
 	b.api.userFails = false
 	b.api.mu.Unlock()
 	b.adapter.now = func() time.Time { return time.Now().Add(time.Minute) }
-	b.mustDeliver(noteHook(11, "@milo-bot hi", "MergeRequest"))
+	b.mustDeliver(noteHook(11, "@review-bot hi", "MergeRequest"))
 	if handled != 1 || b.adapter.BotUserID() != "99" {
 		t.Errorf("handled %d, bot %q", handled, b.adapter.BotUserID())
 	}
@@ -234,7 +236,7 @@ func TestPostCardsAndFiles(t *testing.T) {
 }
 
 func TestBotIDIsLearntFromItsFirstComment(t *testing.T) {
-	b := newTestBot(t, Config{SecretToken: "s3cret", UserName: "milo-bot"}, func(f *fakeGitLab) { f.userFails = true })
+	b := newTestBot(t, Config{SecretToken: "s3cret", UserName: "review-bot"}, func(f *fakeGitLab) { f.userFails = true })
 	if _, err := b.adapter.PostMessage(t.Context(), "gitlab:42:issue:3", chat.Text("hi")); err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +369,7 @@ func newTestBot(t *testing.T, cfg Config, opts ...func(*fakeGitLab)) *testBot {
 	}
 	a := New(cfg)
 	c, err := chat.New(t.Context(), chat.Config{
-		UserName: "milo-bot",
+		UserName: "review-bot",
 		Adapters: []chat.Adapter{a},
 		State:    memory.New(),
 		Go:       func(task func()) { task() },
@@ -462,7 +464,7 @@ func ids(p *chat.MessagePage) string {
 	return fmt.Sprint(out)
 }
 
-// fakeGitLab is the GitLab API for bot user 99 (milo-bot). Merge request 7
+// fakeGitLab is the GitLab API for bot user 99 (review-bot). Merge request 7
 // of project 42 has notes 1 to 4 (3 a system note, 4 internal) and discussion abc123
 // (notes 10, 11); note 11 has the bot's "eyes" award on its second page;
 // project 429 is rate limited and project 400 refuses comments.
@@ -505,7 +507,7 @@ func (f *fakeGitLab) serve(w http.ResponseWriter, r *http.Request) {
 	userFails := f.userFails
 	f.mu.Unlock()
 
-	bot := `{"id":99,"username":"milo-bot","name":"Milo"}`
+	bot := `{"id":99,"username":"review-bot","name":"Review Bot"}`
 	note := func(id int, extra string) string {
 		return fmt.Sprintf(`{"id":%d,"body":"note %d","author":{"id":500,"username":"alice","name":"Alice"},"created_at":"2026-12-21T10:0%d:00.000Z","updated_at":"2026-12-21T10:0%d:00.000Z","system":false%s}`, id, id, id%10, id%10, extra)
 	}
