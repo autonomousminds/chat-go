@@ -21,6 +21,10 @@ func TestRenderMarkdown(t *testing.T) {
 		{"[+1555123456](tel:+1555123456)", "+1555123456"},
 		{"line1  \nline2", "line1\nline2"},
 		{"`code`", "`code`"},
+		{"[a|b](https://example.com)", "a|b (https://example.com)"},
+		{"[a > b](https://example.com)", "a > b (https://example.com)"},
+		{"[](https://example.com)", "https://example.com"},
+		{"![chart](https://example.com/c.png)", "<https://example.com/c.png|chart>"},
 	}
 	for _, tt := range tests {
 		if got := RenderMarkdown(markdown.Parse(tt.in)); got != tt.want {

@@ -2,23 +2,25 @@ package teams
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
-// PostMessage posts a message to the thread. Files are sent inline as data
-// URLs; a card is sent as an Adaptive Card.
+// PostMessage posts a message to the thread. Files are sent inline, which
+// Teams supports only for PNG, JPEG and GIF images of up to 1 MB and 1024
+// pixels a side; any other file gives an error wrapping chat.ErrNotSupported.
+// A card is sent as an Adaptive Card.
 func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return nil, err
 	}
-	activity, err := a.messageActivity(ctx, m, true)
+	activity, err := a.messageActivity(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +39,7 @@ func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m ch
 		return nil, err
 	}
 	t.ConversationID = baseConversationID(t.ConversationID)
-	activity, err := a.messageActivity(ctx, m, true)
+	activity, err := a.messageActivity(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -54,13 +56,14 @@ func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m ch
 	return &chat.SentMessage{ID: id, ThreadID: threadID, Raw: activity}, nil
 }
 
-// EditMessage replaces a message the bot posted. Files are not sent again.
+// EditMessage replaces a message the bot posted. An update replaces the
+// attachments too, so m must have the files and images the message keeps.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return nil, err
 	}
-	activity, err := a.messageActivity(ctx, m, false)
+	activity, err := a.messageActivity(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +106,8 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, _ chat.Typin
 	if err != nil {
 		return err
 	}
-	_, err = a.sendActivity(ctx, t, Object{"type": "typing"})
+	// An indicator that comes late is of no use.
+	_, err = a.sendActivity(oneshot.Context(ctx), t, Object{"type": "typing"})
 	return err
 }
 
@@ -186,49 +190,39 @@ func (a *Adapter) FetchThread(_ context.Context, threadID string) (*chat.ThreadI
 	}, nil
 }
 
-// messageActivity builds the message activity for m. Files are inlined
-// only when sending: an edit keeps the files the message has.
-func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage, withFiles bool) (Object, error) {
+// messageActivity builds the message activity for m, with its files inline.
+func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage) (Object, error) {
 	activity := Object{"type": "message"}
 	var attachments []Object
-	if m.Native != nil {
+	switch {
+	case m.Native != nil:
 		ac, ok := m.Native.(Object)
 		if !ok {
 			return nil, fmt.Errorf("teams: a Native message is %T, not a teams.Object Adaptive Card: %w", m.Native, chat.ErrNotSupported)
 		}
 		attachments = append(attachments, Object{"contentType": adaptiveCardType, "content": ac})
-		if m.FallbackText != "" {
-			activity["summary"] = m.FallbackText
-		}
-	} else if m.Card != nil {
+		setIf(activity, "summary", m.FallbackText)
+	case m.Card != nil:
 		ac, err := CardToAdaptiveCard(m.Card, a.emoji)
 		if err != nil {
 			return nil, err
 		}
 		attachments = append(attachments, Object{"contentType": adaptiveCardType, "content": ac})
-		if m.FallbackText != "" {
-			activity["summary"] = m.FallbackText
-		}
-	} else {
+		setIf(activity, "summary", firstNonEmpty(m.FallbackText, cardSummary(m.Card, a.emoji)))
+	default:
 		activity["text"] = a.renderText(m)
 		activity["textFormat"] = "markdown"
 	}
-	for _, att := range m.Attachments {
-		if att.URL == "" {
-			return nil, fmt.Errorf("teams: attachment %q has no public URL to send", att.Name)
-		}
-		attachments = append(attachments, Object{"contentType": firstNonEmpty(att.MIMEType, "application/octet-stream"), "contentUrl": att.URL, "name": att.Name})
+	existing, err := outboundAttachments(ctx, m.Attachments)
+	if err != nil {
+		return nil, err
 	}
-	if withFiles {
-		for _, f := range m.Files {
-			mime := firstNonEmpty(f.MIMEType, "application/octet-stream")
-			attachments = append(attachments, Object{
-				"contentType": mime,
-				"contentUrl":  "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(f.Data),
-				"name":        f.Filename,
-			})
-		}
+	attachments = append(attachments, existing...)
+	files, err := fileAttachments(m.Files)
+	if err != nil {
+		return nil, err
 	}
+	attachments = append(attachments, files...)
 	if len(attachments) > 0 {
 		activity["attachments"] = attachments
 	}
@@ -290,16 +284,12 @@ var teamsReactions = map[string]string{
 // press the dialog answers; the dialog must open within
 // Config.DialogOpenTimeout of it.
 func (a *Adapter) OpenModal(_ context.Context, triggerID string, m *card.Modal, contextID string) (string, error) {
-	v, ok := a.dialogs.Load(triggerID)
+	v, ok := a.dialogs.LoadAndDelete(triggerID)
 	if !ok {
-		return "", errors.New("teams: a dialog can only open in answer to a dialog button, before it times out")
+		return "", errors.New("teams: a dialog can only open once, in answer to a dialog button and before it times out")
 	}
-	select {
-	case v.(chan openedDialog) <- openedDialog{modal: m, contextID: contextID}:
-		return contextID, nil
-	default:
-		return "", errors.New("teams: this button already opened a dialog")
-	}
+	v.(chan openedDialog) <- openedDialog{modal: m, contextID: contextID}
+	return contextID, nil
 }
 
 // openedDialog is a dialog a handler opened for a dialog button.

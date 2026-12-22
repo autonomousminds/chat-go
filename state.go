@@ -38,7 +38,9 @@ type StateStore interface {
 
 	// Get returns the value at key, or nil when there is none.
 	Get(ctx context.Context, key string) (json.RawMessage, error)
-	// Set stores value at key. A ttl of zero keeps it until deleted.
+	// Set stores value at key. A ttl of zero keeps it until deleted; one that
+	// is negative or below the store's resolution expires at once. The same
+	// holds for every method with a ttl, except that a lock always expires.
 	Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error
 	// SetIfNotExists stores value at key unless key holds a value, and
 	// reports whether it stored it.

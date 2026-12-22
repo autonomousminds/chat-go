@@ -206,14 +206,14 @@ func TestCardTextInput(t *testing.T) {
 	}
 }
 
-func TestCardFallbackText(t *testing.T) {
+func TestCardSummary(t *testing.T) {
 	c := &card.Card{Title: "Order", Subtitle: "Shipped", Children: []card.Child{
 		card.Text{Content: "On its way {{emoji:rocket}}"},
 		card.Fields{{Label: "ETA", Value: "Monday"}},
 		card.Actions{card.Button{ID: "x", Label: "Track"}},
 	}}
-	want := "**Order**\n\nShipped\n\nOn its way 🚀\n\nETA: Monday"
-	if got := cardFallbackText(c, chat.NewEmojiResolver(nil)); got != want {
+	want := "Order\n\nShipped\n\nOn its way 🚀\n\nETA: Monday"
+	if got := cardSummary(c, chat.NewEmojiResolver(nil)); got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
@@ -249,9 +249,18 @@ func mustJSON(t *testing.T, v any) string {
 }
 
 func TestFileTypeMIME(t *testing.T) {
-	for in, want := range map[string]string{"pdf": "application/pdf", "PNG": "image/png", "": "", "nosuchtype": ""} {
-		if got := fileTypeMIME(in); got != want {
-			t.Errorf("fileTypeMIME(%q) = %q, want %q", in, got, want)
+	const unknown = "application/octet-stream"
+	tests := []struct{ name, fileType, want string }{
+		{"", "pdf", "application/pdf"},
+		{"", ".PNG", "image/png"},
+		{"plan.docx", "", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+		{"photo.jpg", "png", "image/png"},
+		{"", "nosuchtype", unknown},
+		{"README", "", unknown},
+	}
+	for _, tt := range tests {
+		if got := fileMIMEType(tt.name, tt.fileType); got != tt.want {
+			t.Errorf("fileMIMEType(%q, %q) = %q, want %q", tt.name, tt.fileType, got, tt.want)
 		}
 	}
 }

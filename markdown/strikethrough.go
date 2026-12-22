@@ -1,24 +1,16 @@
 package markdown
 
 import (
-	"github.com/yuin/goldmark"
 	gast "github.com/yuin/goldmark/ast"
 	east "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
-	"github.com/yuin/goldmark/util"
 )
 
-// strikethrough parses ~one~ and ~~two~~ tildes as GitHub does, which
+// strikethroughParser parses ~one~ and ~~two~~ tildes as GitHub does, which
 // goldmark's own extension does not quite: a run closes only a run of the
 // same length, so "~~rate ~5 per day~~" is struck through as a whole, and a
 // run right after an escaped tilde ("~~y\~~~") still closes.
-type strikethrough struct{}
-
-func (strikethrough) Extend(m goldmark.Markdown) {
-	m.Parser().AddOptions(parser.WithInlineParsers(util.Prioritized(strikethroughParser{}, 500)))
-}
-
 type strikethroughParser struct{}
 
 func (strikethroughParser) Trigger() []byte { return []byte{'~'} }
@@ -40,8 +32,6 @@ func (strikethroughParser) Parse(_ gast.Node, block text.Reader, pc parser.Conte
 	pc.PushDelimiter(d)
 	return d
 }
-
-func (strikethroughParser) CloseBlock(gast.Node, parser.Context) {}
 
 type strikeDelimiters struct{}
 

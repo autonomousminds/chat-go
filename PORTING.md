@@ -61,9 +61,12 @@ non-test TypeScript at the time the port started (December 2026).
   there is no "conversation being handled" default. `getUser` and
   `sendDirectMessage` take an optional `adapter` argument, defaulting to the
   scope's adapter, in place of detecting it from the user ID. Tool
-  `overrides` are plain struct edits on the returned values.
+  `overrides` are plain struct edits on the returned values. `Approval`
+  can also make a reading tool ask first, and `Run` refuses a call without
+  its required arguments.
 - `toAiMessages` → `ai.Messages`, returning `ai.Message{Role, Content,
-  Files}`; a failed attachment download is an error, not a logged skip.
+  Files}`; a failed attachment download is an error, not a logged skip,
+  unless `OnAttachmentError` is set.
 - `ChatTelemetry` → `chat.Telemetry`: `StartSpan` returns the span's
   context, attributes are `slog.Attr`, and there is no `runDetached`
   (background work already runs on its own context).
@@ -76,8 +79,6 @@ non-test TypeScript at the time the port started (December 2026).
 
 Known gaps, to close before calling the core complete:
 
-- A full port of `remend` (vercel/streamdown) for healing partial Markdown.
-  `markdown.Heal` covers the common cases only.
 - `chat/workflow` (durable workflows) and the approvals built on it.
 - Per-installation isolation of state and locks, for one bot installed in
   many workspaces.
@@ -145,8 +146,26 @@ Teams, not yet ported:
   lists, channel info), user lookup with email, and Graph-hosted files.
 - Agent 365 (Entra-issued) inbound tokens, and certificate credentials.
 - Targeted (ephemeral) messages and the post-ephemeral fallback.
-- Raw Adaptive Card messages (`adaptiveCard` postables) and the
-  dependency-free `cards-primitives` subpath.
+- The dependency-free `cards-primitives` subpath. Raw Adaptive Cards are
+  posted with `PostableMessage.Native`.
+
+Teams, different on purpose:
+
+- A streamed reply survives a failed update: updates are skipped while Teams
+  refuses them, `Retry-After` is respected and the final message is retried.
+  When the producer fails or the context ends, the text so far is sent and
+  `Stream` returns both the message and the error.
+- Files, and attachments whose bytes are at hand, go out inline when they are
+  PNG, JPEG or GIF images of up to 1 MB and 1024 pixels a side. Any other
+  gives `ErrNotSupported`: Teams shows nothing for other images, and takes
+  documents only through OneDrive or SharePoint. An edit sends them again,
+  since it replaces the message's attachments.
+- The bot's token is only sent to the connector the message came from.
+- A request whose signature can't be checked because the signing keys are out
+  of reach gets a 503, so Teams sends it again, instead of a 401.
+- A dialog button is answered as soon as its handler is done, and a search
+  handler that takes too long gives an empty result.
+- A card has a `summary` made from its content when `FallbackText` is empty.
 
 Twilio, not yet ported or different on purpose:
 
@@ -165,11 +184,24 @@ Google Chat, not yet ported or different on purpose:
 - A failed Workspace Events subscription returns its error (to the
   `Host.Go` task) instead of being logged and swallowed.
 - `BotUserID` must be a `users/{id}` name; without it the adapter warns.
-- Links and table text in cards are HTML-escaped, since card text is HTML.
+- Card text is HTML to Google Chat, so Markdown in cards is rendered as
+  HTML and everything else is escaped; the TypeScript SDK writes `*bold*`,
+  which cards show with its asterisks. Empty sections are left out, since
+  Google refuses them, and `fallbackText` describes the card.
+- A subscription about to expire is renewed and a suspended one is
+  reactivated, since Google allows an app only one per space. A failed
+  operation is returned as an error.
+- Editing a message to a card clears the text it had.
+- `PostChannelMessage` returns the ID of the thread it started, and
+  `PostMessage` that of the new thread when the old one is gone.
+- Listed messages of a direct message have the DM's thread ID, and removing
+  a reaction looks through every page of them.
+- A request whose signature can't be checked because the signing keys are out
+  of reach gets a 503 instead of a 401.
 - Card clicks fill `Values` and `MultiValues` from the card's form inputs.
-- Channel message pages use a `pageToken|skip` cursor, so a page never
-  skips the thread roots that a filtered page left out; forward channel
-  fetches read one page. Channel info has no member count.
+- Channel message and thread pages use a `pageToken|skip` cursor, so a page
+  never skips what did not fit on the one before; forward channel fetches
+  read one page. Channel info has no member count.
 - `PostableMessage.Native` takes `[]gchat.CardV2`.
 
 Discord, not yet ported or different on purpose:
@@ -426,3 +458,33 @@ Go additions beyond the TypeScript SDK:
 - Discord, Telegram, X and Twitch calls refused because of a rate limit are
   made again after the wait the platform asks for, up to two minutes
   (`internal/retry`). Typing indicators and drafts are not.
+
+Markdown trees are the TypeScript SDK's (`markdown/testdata/mdast.json` holds
+trees it made, and the tests compare with them), except that:
+
+- Reference links and images are resolved to plain ones, when parsing and
+  when decoding JSON, and their definitions are dropped.
+- Footnotes stay text, such as `[^1]`, and are written back unescaped, as are
+  GitHub's `[!NOTE]` alerts.
+- A line break inside inline code or a heading becomes a space, line endings
+  become `\n`, and short table rows get their missing cells.
+- `_it_😀` is emphasis, as CommonMark asks.
+- Bare addresses that contain odd punctuation, such as `www.x.co<b`, may end
+  at a different character.
+- `Parse` has no separate mode for incoming text. It always keeps to limits
+  that make hostile text safe: at most 128 levels of nesting, and beyond
+  2,048 emphasis markers or 1,024 link brackets in one block they are text.
+
+`markdown.Heal` does the work of `remend` with a CommonMark delimiter scan
+instead of its regular expressions. Unlike `remend` it closes code fences,
+shows an unfinished link as its label, leaves an unfinished HTML tag alone
+(`remend` cuts it, and with it text such as "a <b"), and looks only at the
+last block. `StreamRenderer.Finish` keeps an unfinished link as written.
+
+The state stores:
+
+- A list appended to without a TTL no longer expires, and a negative TTL
+  expires at once, in every store. TTLs under a millisecond count as one.
+- `state/pg` serialises appends, enqueues and `CreateSchema` with advisory
+  locks, so concurrent writers keep to the length limits.
+- `SetMax` refuses NaN and infinity in the memory store too.
