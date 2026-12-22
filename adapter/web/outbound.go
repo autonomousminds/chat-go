@@ -71,7 +71,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 // Stream streams text, reasoning, task and plan updates into the response
 // of the request being served. It stops early when the client leaves. When
 // chunks fails, the message as far as it was written is returned with the
-// error.
+// error, or nil when it has no text yet.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
 	t, err := turnFor(ctx, threadID)
 	if err != nil {
@@ -219,23 +219,21 @@ func (s *stream) data(kind, id string, v any) error {
 
 // finish closes the open part, after sending one empty text part for a
 // stream that wrote nothing. It returns the message and err; the message
-// is nil when err left it empty.
+// is nil when err left it without text.
 func (s *stream) finish(err error) (*chat.SentMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	empty := len(s.parts) == 0
-	if empty && !s.closed {
+	if len(s.parts) == 0 && !s.closed {
 		if startErr := s.start("text"); err == nil {
 			err = startErr
 		}
 	}
 	s.end()
-	if err != nil && empty {
-		return nil, err
-	}
 	sent := &chat.SentMessage{ID: s.id, ThreadID: s.threadID, Raw: &Message{ID: s.id, Role: "assistant", Parts: s.result()}}
 	if err != nil {
-		sent.Delivered = s.text()
+		if sent.Delivered = s.text(); sent.Delivered == "" {
+			return nil, err
+		}
 	}
 	return sent, err
 }

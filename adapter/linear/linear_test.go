@@ -998,6 +998,61 @@ func TestFailedAgentStreamSendsWhatArrived(t *testing.T) {
 	}
 }
 
+func TestStreamDoesNotRepeatAnUnansweredActivity(t *testing.T) {
+	task := chat.StreamChunk{Task: &chat.TaskUpdate{Title: "Search", Status: chat.TaskComplete}}
+	tests := []struct {
+		name      string
+		chunks    []chat.StreamChunk
+		lost      int      // the activity whose response is lost, from 1
+		want      []string // bodies of the activities that Linear has
+		delivered string   // of the message returned, "" for none
+	}{
+		{"the response", []chat.StreamChunk{chat.TextChunk("One.")}, 1, []string{"One."}, ""},
+		{"a response after a thought", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task, chat.TextChunk("Two.")}, 3, []string{"One.", "Search", "Two."}, "One.\n\n"},
+		{"a thought before more text", []chat.StreamChunk{chat.TextChunk("One.\nTwo."), task}, 1, []string{"One.", "Two."}, "Two."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{Mode: ModeAgentSessions})
+			calls := 0
+			b.adapter.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				resp, err := http.DefaultTransport.RoundTrip(r)
+				if calls++; err == nil && calls == tt.lost {
+					resp.Body.Close()
+					return nil, errors.New("timeout awaiting response headers")
+				}
+				return resp, err
+			})}
+			sent, err := b.adapter.Stream(t.Context(), "linear:issue-123:s:s1", func(yield func(chat.StreamChunk, error) bool) {
+				for _, c := range tt.chunks {
+					if !yield(c, nil) {
+						return
+					}
+				}
+			}, chat.StreamOptions{})
+			if err == nil {
+				t.Error("no error")
+			}
+			delivered := ""
+			if sent != nil {
+				delivered = sent.Delivered
+			}
+			if delivered != tt.delivered {
+				t.Errorf("delivered %q, want %q", delivered, tt.delivered)
+			}
+			acts := b.api.activityInputs()
+			if len(acts) != len(tt.want) {
+				t.Fatalf("activities %q", acts)
+			}
+			for i, want := range tt.want {
+				if !strings.Contains(acts[i], want) {
+					t.Errorf("activity %d is %s, want %q", i, acts[i], want)
+				}
+			}
+		})
+	}
+}
+
 func TestStreamKeepsALinkWhole(t *testing.T) {
 	b := newTestBot(t, Config{Mode: ModeAgentSessions})
 	chunks := []chat.StreamChunk{

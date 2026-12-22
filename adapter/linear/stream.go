@@ -17,27 +17,38 @@ const abandonTimeout = 30 * time.Second
 // streamSession streams a reply into an agent session. Activities cannot
 // be edited, so text is sent in pieces as each becomes complete Markdown:
 // before a task update, as a thought, and at the end, as the response. When
-// chunks or a call fails, the text that arrived is still sent.
+// chunks or a call fails, the text that arrived is still sent, except a piece
+// Linear may already have.
 //
 // See https://linear.app/developers/agent-interaction.
 func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string, chunks iter.Seq2[chat.StreamChunk, error]) (*chat.SentMessage, error) {
 	var (
-		renderer markdown.StreamRenderer
-		sent     string         // the Markdown already sent
-		last     *AgentActivity // the activity that ended it
+		renderer  markdown.StreamRenderer
+		sent      string         // the Markdown already sent, answered or not
+		delivered string         // the part of sent that Linear confirmed
+		last      *AgentActivity // the activity that ended it
 	)
 	// flush sends the Markdown after what was sent as an activity of type
 	// typ, unless it is blank and force is not set.
 	flush := func(ctx context.Context, typ, text string, force bool) error {
-		delta := strings.TrimSpace(strings.TrimPrefix(text, sent))
-		if delta == "" && !force {
+		piece := strings.TrimPrefix(text, sent)
+		body := strings.TrimSpace(piece)
+		if body == "" && !force {
 			return nil
 		}
-		act, err := a.createActivity(ctx, t.AgentSessionID, bodyContent(typ, delta), false)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		act, err := a.createActivity(ctx, t.AgentSessionID, bodyContent(typ, body), false)
 		if err != nil {
+			if _, ok := errors.AsType[*unansweredError](err); ok {
+				// Linear may have it; sending it again could show it twice.
+				sent = text
+			}
 			return err
 		}
 		sent, last = text, act
+		delivered += piece
 		return nil
 	}
 	// abandon ends a reply that cause cut short.
@@ -50,7 +61,7 @@ func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string
 			return nil, err
 		}
 		msg := a.sentActivity(ctx, t, threadID, last)
-		msg.Delivered = sent
+		msg.Delivered = delivered
 		return msg, err
 	}
 

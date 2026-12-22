@@ -44,6 +44,14 @@ func (e *APIError) Error() string {
 	return b.String()
 }
 
+// unansweredError means a request got no response, so Linear may or may not
+// have acted on it.
+type unansweredError struct{ err error }
+
+func (e *unansweredError) Error() string { return "linear: " + e.err.Error() }
+
+func (e *unansweredError) Unwrap() error { return e.err }
+
 var notFoundPattern = regexp.MustCompile(`(?i)entity not found|could not find referenced`)
 
 // isNotFound reports whether err is Linear's error for an ID that names

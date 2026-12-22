@@ -69,12 +69,12 @@ func (a *Adapter) graphQL(ctx context.Context, cred credential, query string, va
 	req.Header.Set("Authorization", cred.header())
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("linear: %w", err)
+		return &unansweredError{err}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
 	if err != nil {
-		return fmt.Errorf("linear: reading response: %w", err)
+		return &unansweredError{fmt.Errorf("reading response: %w", err)}
 	}
 	var result struct {
 		Data   json.RawMessage `json:"data"`

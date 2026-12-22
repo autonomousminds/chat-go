@@ -885,6 +885,41 @@ func TestFailedStreamReturnsWhatWasWritten(t *testing.T) {
 	}
 }
 
+// The client leaves while the bot is still reasoning: the answer that
+// arrives next was never shown, so it is not part of the conversation.
+func TestFailedStreamWithoutTextIsNotRecorded(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		ctx, leave := context.WithCancel(ctx)
+		defer leave()
+		sent, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+			if yield(chat.StreamChunk{Reasoning: "hmm"}, nil) {
+				leave()
+				yield(chat.TextChunk("never shown"), nil)
+			}
+		}, chat.StreamOptions{})
+		if sent != nil || !errors.Is(err, context.Canceled) {
+			t.Errorf("returned %+v, %v", sent, err)
+		}
+		return nil
+	})
+	b.send(b.body("conv", "go"))
+	th, err := b.chat.Thread("web:u-test:conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var texts []string
+	for m, err := range th.AllMessages(t.Context()) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		texts = append(texts, m.Text)
+	}
+	if !slices.Equal(texts, []string{"go"}) {
+		t.Errorf("history %q", texts)
+	}
+}
+
 func TestConcurrentCardEdits(t *testing.T) {
 	store := &slowStore{Store: memory.New(), blocked: make(chan struct{}), release: make(chan struct{})}
 	b := newTestBotWithState(t, Config{}, chat.Concurrency{}, store)
