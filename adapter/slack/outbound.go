@@ -58,6 +58,8 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 		sent = next
 		if md, ok := args["markdown_text"].(string); ok {
 			delivered = append(delivered, md)
+		} else if text, ok := args["text"].(string); ok {
+			delivered = append(delivered, MrkdwnToMarkdown(text))
 		}
 	}
 	return sent, nil

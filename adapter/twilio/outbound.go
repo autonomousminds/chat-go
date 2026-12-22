@@ -145,6 +145,9 @@ func (a *Adapter) sendRichCard(ctx context.Context, t ThreadID, content *Content
 		}
 	}
 	if err != nil {
+		if media != nil {
+			media.Delivered = new("")
+		}
 		return media, err
 	}
 	return sent, nil

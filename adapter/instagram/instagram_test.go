@@ -288,6 +288,20 @@ func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
 	}
 }
 
+// The text comes last, so none of it arrives when a file before it fails.
+func TestFailedAttachmentLeavesNoTextDelivered(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	m := chat.Text("Your receipts")
+	m.Attachments = []chat.Attachment{
+		{Type: chat.AttachmentImage, URL: "https://cdn.example/1.png"},
+		{Type: chat.AttachmentImage, URL: "http://cdn.example/2.png"},
+	}
+	sent, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", m)
+	if err == nil || sent == nil || sent.Delivered == nil || *sent.Delivered != "" {
+		t.Errorf("sent %+v, error %v; want the first image's message without text", sent, err)
+	}
+}
+
 func TestLongQuickReplyText(t *testing.T) {
 	b := newTestBot(t, Config{UserName: "bot"})
 	c := &card.Card{Children: []card.Child{card.Text{Content: strings.Repeat("word ", 300)}, card.Actions{card.Button{ID: "a", Label: "{{emoji:wave}} Hello there, go"}}}}
