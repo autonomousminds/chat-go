@@ -191,7 +191,7 @@ func EscapeRules(text string) string {
 			// The text or the quote ends and nothing closed the fence, so it
 			// is text, and so is what follows. Indented far enough, it may be
 			// code that shows its backticks.
-			if !strings.HasPrefix(lines[open.line], "    ") {
+			if !isIndented(lines[open.line]) {
 				lines[open.line] = escapeFence(lines[open.line], open.marker)
 			}
 			i, open = open.line, openFence{}
@@ -238,10 +238,23 @@ func cutQuote(line string, limit int) (rest string, depth int) {
 	return rest, depth
 }
 
+// isIndented reports whether line is indented far enough for code, on its own
+// or in its quote. One space after a quote marker belongs to the marker.
+func isIndented(line string) bool {
+	for !strings.HasPrefix(line, "    ") {
+		rest, quoted := strings.CutPrefix(strings.TrimLeft(line, " "), ">")
+		if !quoted {
+			return false
+		}
+		line = strings.TrimPrefix(rest, " ")
+	}
+	return true
+}
+
 // escapeLine escapes a line outside code fences for EscapeRules. rest is the
 // line without its indent and quote markers.
 func escapeLine(line, rest string) string {
-	if strings.HasPrefix(line, "    ") {
+	if isIndented(line) {
 		return line // code
 	}
 	at := len(line) - len(rest)
