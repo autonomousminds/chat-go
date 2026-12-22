@@ -30,10 +30,7 @@ type slackTable struct {
 // then its attachments. name labels the mentions in a string with names; see
 // Adapter.mentionNamer.
 func messageContent(ev *event, name func(string) string) *markdown.Root {
-	parts := bodyParts(ev)
-	for _, att := range authorAttachments(ev) {
-		parts = append(parts, attachmentParts(att)...)
-	}
+	parts := authorParts(ev)
 	size := 0
 	for i := range parts {
 		parts[i] = parts[i].mapText(name)
@@ -52,6 +49,16 @@ func messageContent(ev *event, name func(string) string) *markdown.Root {
 		root.Children = append(root.Children, p.nodes(parse)...)
 	}
 	return root
+}
+
+// authorParts returns what a message's author wrote: all it shows but the
+// previews of its links.
+func authorParts(ev *event) []part {
+	parts := bodyParts(ev)
+	for _, att := range authorAttachments(ev) {
+		parts = append(parts, attachmentParts(att)...)
+	}
+	return parts
 }
 
 // bodyParts returns a message's content without its attachments. Slack

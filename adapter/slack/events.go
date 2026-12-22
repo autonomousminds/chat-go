@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -104,14 +105,16 @@ func (ev *event) UnmarshalJSON(data []byte) error {
 
 // isEdit reports whether a message_changed event is someone editing the
 // message. Slack also sends one when it unfurls a link, detects the
-// language, or updates the thread a message starts; then neither the text nor
-// the time of the last edit differs.
+// language, or updates the thread a message starts; then neither what the
+// author wrote nor the time of the last edit differs. An app's edit has no
+// time, and may change its blocks alone.
 func (ev *event) isEdit() bool {
 	before, after := ev.PreviousMessage, ev.Message
 	if before == nil {
 		return !ev.Hidden
 	}
-	return after.Text != before.Text || after.editedTS() != before.editedTS()
+	return after.Text != before.Text || after.editedTS() != before.editedTS() ||
+		!reflect.DeepEqual(authorParts(after), authorParts(before))
 }
 
 func (ev *event) editedTS() string {

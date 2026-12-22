@@ -23,6 +23,8 @@ func TestMessageChangedIsAnEditOnlyWhenTheMessageDiffers(t *testing.T) {
 		want  bool
 	}{
 		{"new text", `"message":{"user":"U1","ts":"1.1","text":"b","edited":{"ts":"2.0"}},"previous_message":{"user":"U1","ts":"1.1","text":"a"}`, true},
+		{"an app's new blocks under the same text", `"message":{"bot_id":"B2","ts":"1.1","text":"Build","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"Passed"}}]},"previous_message":{"bot_id":"B2","ts":"1.1","text":"Build","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"Running"}}]}`, true},
+		{"an app's new attachment under the same text", `"message":{"bot_id":"B2","ts":"1.1","text":"Build","attachments":[{"text":"Passed"}]},"previous_message":{"bot_id":"B2","ts":"1.1","text":"Build","attachments":[{"text":"Running"}]}`, true},
 		{"edited again with the same text", `"message":{"user":"U1","ts":"1.1","text":"a","edited":{"ts":"3.0"}},"previous_message":{"user":"U1","ts":"1.1","text":"a","edited":{"ts":"2.0"}}`, true},
 		{"hidden edit", `"hidden":true,"message":{"user":"U1","ts":"1.1","text":"b"},"previous_message":{"user":"U1","ts":"1.1","text":"a"}`, true},
 		{"no previous message", `"message":{"user":"U1","ts":"1.1","text":"b"}`, true},

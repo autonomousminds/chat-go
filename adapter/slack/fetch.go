@@ -168,8 +168,8 @@ func (a *Adapter) history(ctx context.Context, channel string, opts chat.FetchOp
 	args := Args{"channel": channel, "limit": limit, "inclusive": false}
 	switch {
 	case opts.Direction == chat.Forward:
-		// Given oldest, Slack sends the messages closest to it. Without a
-		// cursor, start before any message.
+		// Given oldest and no latest, Slack sends the messages closest to
+		// oldest. Without a cursor, start before any message.
 		args["oldest"] = firstNonEmpty(opts.Cursor, "1")
 	case opts.Cursor != "":
 		args["latest"] = opts.Cursor
@@ -181,7 +181,7 @@ func (a *Adapter) history(ctx context.Context, channel string, opts chat.FetchOp
 	msgs := slices.Clone(resp.Messages)
 	slices.Reverse(msgs) // Slack sends newest first
 	next := ""
-	if resp.HasMore && len(msgs) > 0 {
+	if resp.more() && len(msgs) > 0 {
 		if opts.Direction == chat.Forward {
 			next = msgs[len(msgs)-1].TS
 		} else {
@@ -212,7 +212,7 @@ func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, lim
 		return nil, err
 	}
 	page := &chat.ThreadPage{}
-	if n := len(resp.Messages); n > 0 && resp.HasMore {
+	if n := len(resp.Messages); n > 0 && resp.more() {
 		page.NextCursor = resp.Messages[n-1].TS
 	}
 	for i, m := range resp.Messages {
@@ -255,6 +255,9 @@ type historyResponse struct {
 	Messages []*event `json:"messages"`
 	HasMore  bool     `json:"has_more"`
 }
+
+// more reports whether Slack has another page.
+func (r *historyResponse) more() bool { return r.HasMore || r.ResponseMetadata.NextCursor != "" }
 
 type conversation struct {
 	ID          string `json:"id"`

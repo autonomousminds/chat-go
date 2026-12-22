@@ -110,6 +110,22 @@ func TestListThreadsPagesThroughAllThreads(t *testing.T) {
 	}
 }
 
+// Slack may say that there is more with a cursor alone.
+func TestHistoryGoesOnWhenSlackSendsOnlyACursor(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("conversations.history", func(url.Values) any {
+		return map[string]any{"ok": true, "messages": []any{message("12"), message("11")}, "response_metadata": map[string]any{"next_cursor": "c"}}
+	})
+	threads, err := b.adapter.ListThreads(t.Context(), "slack:C1", "", 2)
+	if err != nil || threads.NextCursor != "11" {
+		t.Errorf("threads: %+v, %v; want the next page to start at 11", threads, err)
+	}
+	page, err := b.adapter.FetchChannelMessages(t.Context(), "slack:C1", chat.FetchOptions{})
+	if err != nil || page.NextCursor != "11" {
+		t.Errorf("messages: %+v, %v; want the next page to start at 11", page, err)
+	}
+}
+
 // fetchAll follows a fetch's cursors to the end and returns the IDs of the
 // messages.
 func fetchAll(t *testing.T, fetch func(cursor string) (*chat.MessagePage, error)) []string {
