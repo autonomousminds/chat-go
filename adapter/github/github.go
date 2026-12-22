@@ -37,6 +37,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/jwt"
+	"github.com/autonomousminds/chat-go/internal/poststream"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -219,14 +220,7 @@ func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error
 // Stream implements chat.Streamer. GitHub rate-limits rapid edits, so the
 // reply is posted once, when the stream ends.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
-	var text strings.Builder
-	for chunk, err := range chunks {
-		if err != nil {
-			return nil, err
-		}
-		text.WriteString(chunk.Markdown)
-	}
-	return a.PostMessage(ctx, threadID, chat.Markdown(text.String()))
+	return poststream.Post(ctx, threadID, chunks, a.PostMessage)
 }
 
 func (a *Adapter) hostOrErr() (chat.Host, error) {

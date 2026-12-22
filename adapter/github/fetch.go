@@ -39,7 +39,7 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, msgID string) (*ch
 	}
 	id, err := commentID(msgID)
 	if err != nil {
-		return nil, nil
+		return nil, nil //nolint:nilerr // no message can have such an ID
 	}
 	// Comments are looked up by repository, so each is checked to be in
 	// the thread.
@@ -322,7 +322,7 @@ func (a *Adapter) FetchRepository(ctx context.Context, channelID string) (*Repos
 func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo, error) {
 	id, err := strconv.ParseInt(userID, 10, 64)
 	if err != nil || id <= 0 {
-		return nil, nil
+		return nil, nil //nolint:nilerr // no user can have such an ID
 	}
 	inst, _ := ctx.Value(installationContext{}).(int64)
 	var u User

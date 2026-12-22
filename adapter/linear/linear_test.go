@@ -3,6 +3,7 @@ package linear
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +24,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -392,8 +394,13 @@ func TestPostEditDeleteComments(t *testing.T) {
 	}
 	b.api.failNext("ChatComment", gqlError(http.StatusOK, "", "RATELIMITED", "Rate limit exceeded"))
 	var rl *chat.RateLimitError
-	if err := b.adapter.DeleteMessage(t.Context(), th.ID(), "reply"); !errors.As(err, &rl) {
+	if err := b.adapter.DeleteMessage(oneshot.Context(t.Context()), th.ID(), "reply"); !errors.As(err, &rl) {
 		t.Errorf("rate limit: %v", err)
+	}
+	// Otherwise the call is repeated.
+	b.api.failNext("ChatComment", gqlError(http.StatusOK, "", "RATELIMITED", "Rate limit exceeded"))
+	if err := b.adapter.DeleteMessage(t.Context(), th.ID(), "reply"); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -472,6 +479,9 @@ func TestReactions(t *testing.T) {
 	})
 	if len(got) != 2 {
 		t.Fatalf("reactions %+v", got)
+	}
+	if got[0].DeliveryID == "" {
+		t.Error("no delivery ID")
 	}
 	if e := got[0]; e.ThreadID != th || e.MessageID != "reply" || e.Emoji != "party" || e.RawEmoji != "🎉" || !e.Added || e.User.UserName != "test-user" {
 		t.Errorf("reaction %+v", e)
@@ -931,6 +941,63 @@ func TestReactionToDeletedComment(t *testing.T) {
 	})
 }
 
+func TestFailedAgentStreamSendsWhatArrived(t *testing.T) {
+	failed := errors.New("model failed")
+	task := chat.StreamChunk{Task: &chat.TaskUpdate{Title: "Search", Status: chat.TaskComplete}}
+	tests := []struct {
+		name   string
+		chunks []chat.StreamChunk
+		fail   gqlResponse // of the first activity, if set
+		err    error       // of the chunks
+		want   []string    // bodies of the activities that Linear has
+		text   string      // of the message returned, "" for none
+	}{
+		{name: "before any text", err: failed},
+		{"with text", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task, chat.TextChunk("Two")}, gqlResponse{}, failed, []string{"One.", "Search", "Two"}, "One.\n\nTwo"},
+		{"after a thought", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task}, gqlResponse{}, failed, []string{"One.", "Search"}, "One."},
+		{"a refused thought", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task}, gqlError(http.StatusBadGateway, "", "", "down"), nil, []string{"One."}, "One."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{Mode: ModeAgentSessions})
+			skip := 0
+			if tt.fail.status != 0 {
+				b.api.failNext("ChatAgentActivityCreate", tt.fail)
+				skip = 1
+			}
+			sent, err := b.thread("linear:issue-123:s:s1").Stream(t.Context(), func(yield func(chat.StreamChunk, error) bool) {
+				for _, c := range tt.chunks {
+					if !yield(c, nil) {
+						return
+					}
+				}
+				if tt.err != nil {
+					yield(chat.StreamChunk{}, tt.err)
+				}
+			}, chat.StreamOptions{})
+			if err == nil || tt.err != nil && !errors.Is(err, tt.err) {
+				t.Errorf("error %v", err)
+			}
+			text := ""
+			if sent != nil {
+				text = sent.Text
+			}
+			if text != tt.text {
+				t.Errorf("message %q, want %q", text, tt.text)
+			}
+			acts := b.api.activityInputs()[skip:]
+			if len(acts) != len(tt.want) {
+				t.Fatalf("activities %q", acts)
+			}
+			for i, want := range tt.want {
+				if !strings.Contains(acts[i], want) {
+					t.Errorf("activity %d is %s, want %q", i, acts[i], want)
+				}
+			}
+		})
+	}
+}
+
 func TestStreamKeepsALinkWhole(t *testing.T) {
 	b := newTestBot(t, Config{Mode: ModeAgentSessions})
 	chunks := []chat.StreamChunk{
@@ -1275,6 +1342,7 @@ func (b *testBot) serveSigned(body []byte, sig string) *httptest.ResponseRecorde
 	if sig != "" {
 		r.Header.Set("Linear-Signature", sig)
 	}
+	r.Header.Set("Linear-Delivery", rand.Text())
 	w := httptest.NewRecorder()
 	b.chat.Webhook("linear").ServeHTTP(w, r)
 	return w

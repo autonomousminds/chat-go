@@ -24,6 +24,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -354,7 +355,10 @@ func TestReactionEvents(t *testing.T) {
 	b.mustDeliver(emojiHook("award", "thumbsup", 500))
 	b.mustDeliver(emojiHook("revoke", "rocket", 500))
 	b.mustDeliver(emojiHook("award", "thumbsup", 99)) // the bot's own
-	want := []string{"gitlab:42:mr:7:abc123 10 thumbs_up true", "gitlab:42:mr:7:abc123 10 rocket false"}
+	for range 2 {                                     // GitLab repeats a webhook under the same ID
+		b.serve(emojiHook("award", "tada", 500), http.Header{"X-Gitlab-Token": {"s3cret"}, "Webhook-Id": {"w1"}})
+	}
+	want := []string{"gitlab:42:mr:7:abc123 10 thumbs_up true", "gitlab:42:mr:7:abc123 10 rocket false", "gitlab:42:mr:7:abc123 10 party true"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("reactions %q, want %q", got, want)
 	}
@@ -718,7 +722,7 @@ func TestFetchThreadProjectAndUser(t *testing.T) {
 
 func TestAPIErrors(t *testing.T) {
 	b := newTestBot(t, Config{SecretToken: "s3cret"})
-	_, err := b.adapter.PostMessage(t.Context(), "gitlab:429:mr:1", chat.Text("x"))
+	_, err := b.adapter.PostMessage(oneshot.Context(t.Context()), "gitlab:429:mr:1", chat.Text("x"))
 	var rl *chat.RateLimitError
 	if !errors.As(err, &rl) || rl.RetryAfter != 30*time.Second {
 		t.Errorf("rate limit: %v", err)
@@ -727,6 +731,27 @@ func TestAPIErrors(t *testing.T) {
 	var api *APIError
 	if !errors.As(err, &api) || api.Message != "body is too long; note is invalid" {
 		t.Errorf("validation: %v", err)
+	}
+}
+
+func TestRateLimitedPostIsRepeated(t *testing.T) {
+	b := newTestBot(t, Config{SecretToken: "s3cret"})
+	refused := false
+	b.api.handle = func(w http.ResponseWriter, _ *http.Request) bool {
+		if refused {
+			return false
+		}
+		refused = true
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), "gitlab:42:mr:7", chat.Text("again")); err != nil {
+		t.Fatal(err)
+	}
+	// The body must be sent whole the second time.
+	posts := b.api.callsTo("POST", "/projects/42/merge_requests/7/notes")
+	if !refused || len(posts) == 0 || posts[len(posts)-1].JSON["body"] != "again" {
+		t.Errorf("refused %v, posts %+v", refused, posts)
 	}
 }
 

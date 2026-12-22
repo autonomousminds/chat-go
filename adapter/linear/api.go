@@ -12,6 +12,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // maxResponseSize caps how much of an API response is read.
@@ -24,6 +25,13 @@ const maxResponseSize = 16 << 20
 //
 // See https://linear.app/developers/graphql.
 func (a *Adapter) GraphQL(ctx context.Context, query string, variables map[string]any, out any) error {
+	return retry.Do(ctx, func(ctx context.Context) error {
+		return a.authorized(ctx, query, variables, out)
+	})
+}
+
+// authorized sends one request, or a second when its token was refused.
+func (a *Adapter) authorized(ctx context.Context, query string, variables map[string]any, out any) error {
 	cred, err := a.credentials(ctx)
 	if err != nil {
 		return err

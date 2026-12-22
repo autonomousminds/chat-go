@@ -82,6 +82,7 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	var text strings.Builder
 	for c, err := range chunks {
 		if err != nil {
+			// Half an email cannot be taken back or completed.
 			return nil, err
 		}
 		text.WriteString(c.Markdown)

@@ -42,9 +42,13 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize+1))
 	if err != nil {
 		http.Error(w, "reading body", http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxWebhookSize {
+		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	if a.cfg.VerifyWebhook != nil {
@@ -75,7 +79,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	if err := a.dispatch(r.Context(), host, env, body); err != nil {
+	if err := a.dispatch(r.Context(), host, env, body, r.Header.Get("Linear-Delivery")); err != nil {
 		host.Logger().ErrorContext(r.Context(), "linear: handling webhook", "type", env.Type, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
@@ -95,8 +99,8 @@ func (a *Adapter) validSignature(sig string, body []byte) bool {
 	return hmac.Equal(got, mac.Sum(nil))
 }
 
-// dispatch delivers a verified webhook.
-func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvelope, body []byte) error {
+// dispatch delivers a verified webhook, which deliveryID identifies.
+func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvelope, body []byte, deliveryID string) error {
 	if env.Type == "OAuthApp" {
 		if env.Action == "revoked" && a.multiTenant() {
 			return a.DeleteInstallation(ctx, env.OrganizationID)
@@ -135,7 +139,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, env webhookEnvel
 		if err := json.Unmarshal(body, &e); err != nil {
 			return fmt.Errorf("decoding reaction event: %w", err)
 		}
-		a.onReaction(ctx, host, &e, json.RawMessage(body))
+		a.onReaction(ctx, host, &e, json.RawMessage(body), deliveryID)
 	}
 	return nil
 }
@@ -322,7 +326,7 @@ func (a *Adapter) stopSession(ctx context.Context, host chat.Host, issueID, sess
 
 // onReaction delivers a reaction to a comment. The webhook does not say
 // which issue the comment is on, so it is looked up in the background.
-func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEvent, raw json.RawMessage) {
+func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEvent, raw json.RawMessage, deliveryID string) {
 	d := &e.Data
 	if d.CommentID == "" || (e.Action != "create" && e.Action != "remove") {
 		return
@@ -347,14 +351,15 @@ func (a *Adapter) onReaction(ctx context.Context, host chat.Host, e *reactionEve
 		}
 		t := ThreadID{IssueID: c.issueID(), CommentID: firstNonEmpty(c.parentID(), c.ID)}
 		host.ProcessReaction(ctx, chat.ReactionEvent{
-			Adapter:   a,
-			ThreadID:  t.String(),
-			MessageID: c.ID,
-			Emoji:     a.fromReaction(d.Emoji),
-			RawEmoji:  d.Emoji,
-			Added:     e.Action == "create",
-			User:      user,
-			Raw:       raw,
+			Adapter:    a,
+			ThreadID:   t.String(),
+			MessageID:  c.ID,
+			Emoji:      a.fromReaction(d.Emoji),
+			RawEmoji:   d.Emoji,
+			Added:      e.Action == "create",
+			User:       user,
+			Raw:        raw,
+			DeliveryID: deliveryID,
 		})
 		return nil
 	})

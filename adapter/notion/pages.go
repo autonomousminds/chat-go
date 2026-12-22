@@ -215,7 +215,7 @@ func (a *Adapter) cached(ctx context.Context, mem *sync.Map, prefix, id string) 
 	}
 	var place string
 	if raw == nil || json.Unmarshal(raw, &place) != nil {
-		return "", nil
+		return "", nil //nolint:nilerr // an unreadable record is as good as none
 	}
 	if place != "" {
 		mem.Store(id, place)

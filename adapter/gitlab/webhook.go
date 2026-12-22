@@ -71,7 +71,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case event == "Note Hook" && p.ObjectKind == "note":
 		a.note(ctx, host, &p)
 	case event == "Emoji Hook" && p.ObjectKind == "emoji":
-		a.award(ctx, host, &p)
+		a.award(ctx, host, &p, deliveryID(r.Header))
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -110,7 +110,7 @@ func (a *Adapter) note(ctx context.Context, host chat.Host, p *webhookPayload) {
 
 // award delivers a reaction given to or taken from a public comment by
 // someone other than the bot.
-func (a *Adapter) award(ctx context.Context, host chat.Host, p *webhookPayload) {
+func (a *Adapter) award(ctx context.Context, host chat.Host, p *webhookPayload, deliveryID string) {
 	attrs := &p.ObjectAttributes
 	n := p.Note
 	if attrs.AwardableType != "Note" || n == nil || n.Internal || n.Confidential || p.Issue != nil && p.Issue.Confidential {
@@ -122,15 +122,24 @@ func (a *Adapter) award(ctx context.Context, host chat.Host, p *webhookPayload) 
 	}
 	t.DiscussionID = n.DiscussionID
 	host.ProcessReaction(ctx, chat.ReactionEvent{
-		Adapter:   a,
-		ThreadID:  t.String(),
-		MessageID: strconv.FormatInt(n.ID, 10),
-		Emoji:     a.fromAward(attrs.Name),
-		RawEmoji:  attrs.Name,
-		Added:     p.EventType == "award",
-		User:      a.author(p.User),
-		Raw:       p,
+		Adapter:    a,
+		ThreadID:   t.String(),
+		MessageID:  strconv.FormatInt(n.ID, 10),
+		Emoji:      a.fromAward(attrs.Name),
+		RawEmoji:   attrs.Name,
+		Added:      p.EventType == "award",
+		User:       a.author(p.User),
+		Raw:        p,
+		DeliveryID: deliveryID,
 	})
+}
+
+// deliveryID is the ID that GitLab gives a webhook and each retry of it, or
+// "" from GitLab before 17.4. Idempotency-Key is its older name.
+//
+// See https://docs.gitlab.com/user/project/integrations/webhooks/#delivery-headers
+func deliveryID(h http.Header) string {
+	return firstNonEmpty(h.Get("Webhook-Id"), h.Get("Idempotency-Key"))
 }
 
 // identify makes sure the bot can tell its own comments before one is

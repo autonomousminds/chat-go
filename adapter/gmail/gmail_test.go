@@ -22,6 +22,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/jwt"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -635,7 +636,7 @@ func TestErrors(t *testing.T) {
 	b := newTestBot(t, nil)
 	b.api.historyStatus = http.StatusTooManyRequests
 	b.api.retryAfter = "9"
-	_, err := b.adapter.Client().History(t.Context(), HistoryOptions{StartHistoryID: "1"})
+	_, err := b.adapter.Client().History(oneshot.Context(t.Context()), HistoryOptions{StartHistoryID: "1"})
 	var rl *chat.RateLimitError
 	if !errors.As(err, &rl) || rl.RetryAfter != 9*time.Second {
 		t.Errorf("rate limit: %v", err)

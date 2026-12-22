@@ -976,6 +976,84 @@ func TestStreamEditFailure(t *testing.T) {
 	}
 }
 
+func TestFailedStream(t *testing.T) {
+	failed := errors.New("model failed")
+	first, second, third := strings.Repeat("a", 1500), strings.Repeat("b", 1500), strings.Repeat("c", 1500)
+	tests := []struct {
+		name    string
+		chunks  []string
+		setup   func(*fakeNotion)
+		err     error  // of the chunks
+		id      string // of the message returned, "" for none
+		text    string
+		deletes int
+	}{
+		{name: "before any chunk", err: failed},
+		{name: "before any text", chunks: []string{" "}, err: failed, deletes: 1},
+		{name: "with text", chunks: []string{"one", " two"}, err: failed, id: "posted-1", text: "one two"},
+		{name: "a refused last edit", chunks: []string{"one", " two"}, id: "posted-1", text: "one", setup: func(f *fakeNotion) {
+			f.status["PATCH /comments/posted-1"] = http.StatusBadGateway
+		}},
+		{name: "a refused last comment", chunks: []string{first, "\n\n" + second + "\n\n" + third}, id: "posted-2", text: first + "\n\n" + second, setup: func(f *fakeNotion) {
+			f.failPost = 3
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			if tt.setup != nil {
+				tt.setup(b.api)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			th, err := b.chat.Thread("notion:" + pageID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+				textStream(b.clock, tt.chunks...)(yield)
+				if tt.err != nil {
+					cancel() // as when the turn is aborted
+					yield(chat.StreamChunk{}, tt.err)
+				}
+			}, chat.StreamOptions{})
+			if err == nil {
+				t.Error("no error")
+			}
+			id, text := "", ""
+			if sent != nil {
+				id, text = sent.ID, sent.Text
+			}
+			if id != tt.id || text != tt.text {
+				t.Errorf("message %q %q, want %q %q", id, text, tt.id, tt.text)
+			}
+			if n := len(b.api.calls("DELETE /comments/")); n != tt.deletes {
+				t.Errorf("%d deletions", n)
+			}
+		})
+	}
+}
+
+func TestPartlyPostedMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failPost = 2
+	first, second := strings.Repeat("a", 1500), strings.Repeat("b", 1500)
+	sent, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.Markdown(first+"\n\n"+second))
+	if err == nil || sent == nil || sent.ID != "posted-1" || sent.Delivered != first {
+		t.Errorf("sent %+v, error %v", sent, err)
+	}
+}
+
+func TestLongRateLimitIsReturned(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failNext("GET /comments", http.StatusTooManyRequests, "3600")
+	_, err := b.adapter.FetchMessages(t.Context(), "notion:"+pageID, chat.FetchOptions{Direction: chat.Forward})
+	var rl *chat.RateLimitError
+	if !errors.As(err, &rl) || rl.RetryAfter != time.Hour {
+		t.Errorf("error %v", err)
+	}
+}
+
 func TestLongErrorBodyIsCut(t *testing.T) {
 	err := apiError(http.MethodGet, "/x", http.StatusBadGateway, []byte(strings.Repeat("<p>é", 10_000)))
 	if len(err.Error()) > 2000 || !strings.HasPrefix(err.Message, "<p>é") {
@@ -1281,7 +1359,9 @@ type fakeNotion struct {
 	uploads      map[string]int
 	sentFiles    []string
 	postN        int
-	uploadN      int
+	// failPost is the number of the POST /comments to refuse, from 1.
+	failPost int
+	uploadN  int
 }
 
 type apiCall struct {
@@ -1404,6 +1484,8 @@ func (f *fakeNotion) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		reply(resp)
+	case route == "POST /comments" && f.postN+1 == f.failPost:
+		http.Error(w, `{"object":"error","code":"failure","message":"injected"}`, http.StatusBadGateway)
 	case route == "POST /comments":
 		f.postN++
 		disc := newDiscussionID

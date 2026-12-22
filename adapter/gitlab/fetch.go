@@ -133,7 +133,7 @@ func (a *Adapter) FetchProject(ctx context.Context, channelID string) (*Project,
 func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo, error) {
 	id, err := strconv.ParseInt(userID, 10, 64)
 	if err != nil || id <= 0 {
-		return nil, nil
+		return nil, nil //nolint:nilerr // no user can have such an ID
 	}
 	var u User
 	if _, err := a.request(ctx, "GET", "/users/"+strconv.FormatInt(id, 10), nil, &u); err != nil {

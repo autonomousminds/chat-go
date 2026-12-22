@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/autonomousminds/chat-go/internal/jwt"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 )
 
 // token returns the credential for a request as installation inst: the
@@ -122,6 +123,8 @@ func (a *Adapter) detectBotUserID(ctx context.Context, inst int64) error {
 	if a.botUserID.Load() != 0 {
 		return nil
 	}
+	// A webhook may be waiting. The next one tries again.
+	ctx = oneshot.Context(ctx)
 	var user User
 	_, userErr := a.request(ctx, inst, "GET", "/user", nil, &user)
 	if userErr == nil && user.ID != 0 {

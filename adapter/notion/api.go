@@ -16,6 +16,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 )
 
@@ -24,6 +25,9 @@ const (
 	maxResponseSize = 16 << 20
 	// maxRetries is how often a rate-limited call is retried.
 	maxRetries = 3
+	// maxRetryWait is the longest wait Notion can ask for before a retry; a
+	// longer one is the caller's to decide.
+	maxRetryWait = 2 * time.Minute
 	// maxErrorBody caps how much of an unreadable error response is kept.
 	maxErrorBody = 500
 )
@@ -105,7 +109,7 @@ func (a *Adapter) do(ctx context.Context, method, path string, out any, body fun
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 529 {
 			wait := retryAfter(resp.Header.Get("Retry-After"), a.now())
-			if attempt >= maxRetries {
+			if attempt >= maxRetries || wait > maxRetryWait || oneshot.Is(ctx) {
 				return &chat.RateLimitError{RetryAfter: wait, Err: apiError(method, path, resp.StatusCode, data)}
 			}
 			if err := a.sleep(ctx, max(wait, time.Second)); err != nil {

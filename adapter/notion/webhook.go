@@ -39,9 +39,13 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookSize+1))
 	if err != nil {
 		http.Error(w, "reading body", http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxWebhookSize {
+		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	var envelope map[string]json.RawMessage

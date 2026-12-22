@@ -15,6 +15,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // maxResponseSize caps how much of an API response is read.
@@ -23,14 +24,25 @@ const maxResponseSize = 16 << 20
 // request calls the REST API as installation inst (0 outside an App
 // installation) and decodes the response into out, when out is not nil.
 // path is relative to the API URL, or an absolute URL on it, as pagination
-// links are. It returns the response headers.
+// links are. It returns the response headers. A request refused because of a
+// rate limit is repeated, as package retry describes.
 //
 // An App's installation token can stop working before it expires, when it
 // is revoked or the App's permissions change. GitHub does nothing for a
 // request it answers with 401, so that is sent once more with a new token.
 //
 // See https://docs.github.com/en/rest
-func (a *Adapter) request(ctx context.Context, inst int64, method, path string, body, out any) (http.Header, error) {
+func (a *Adapter) request(ctx context.Context, inst int64, method, path string, body, out any) (h http.Header, err error) {
+	err = retry.Do(ctx, func(ctx context.Context) error {
+		h, err = a.authorized(ctx, inst, method, path, body, out)
+		return err
+	})
+	return h, err
+}
+
+// authorized makes one API request as installation inst, or a second when
+// its token was refused.
+func (a *Adapter) authorized(ctx context.Context, inst int64, method, path string, body, out any) (http.Header, error) {
 	token, err := a.token(ctx, inst, "")
 	if err != nil {
 		return nil, err

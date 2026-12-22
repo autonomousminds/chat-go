@@ -17,6 +17,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 const (
@@ -31,7 +32,8 @@ const (
 // Request calls the GitLab REST API with the adapter's token, for calls
 // the chat SDK does not cover, and decodes the response into out when it
 // is not nil. path is relative to the API URL, such as
-// "/projects/42/pipelines?ref=main".
+// "/projects/42/pipelines?ref=main". A request refused because of a rate
+// limit is repeated after the wait GitLab asks for, for up to two minutes.
 func (a *Adapter) Request(ctx context.Context, method, path string, body, out any) error {
 	_, err := a.request(ctx, method, path, body, out)
 	return err
@@ -39,16 +41,16 @@ func (a *Adapter) Request(ctx context.Context, method, path string, body, out an
 
 // request calls the API with a JSON body and returns the response headers.
 func (a *Adapter) request(ctx context.Context, method, path string, body, out any) (http.Header, error) {
-	var reader io.Reader
+	var content []byte
 	contentType := ""
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
 			return nil, fmt.Errorf("gitlab: %s %s: %w", method, path, err)
 		}
-		reader, contentType = bytes.NewReader(data), "application/json"
+		content, contentType = data, "application/json"
 	}
-	return a.do(ctx, method, path, reader, contentType, out)
+	return a.do(ctx, method, path, content, contentType, out)
 }
 
 // requestAll reads every page of a list, following X-Next-Page, up to
@@ -94,7 +96,7 @@ func (a *Adapter) upload(ctx context.Context, projectID int64, f chat.FileUpload
 	var out struct {
 		Markdown string `json:"markdown"`
 	}
-	if _, err := a.do(ctx, "POST", "/projects/"+strconv.FormatInt(projectID, 10)+"/uploads", &buf, w.FormDataContentType(), &out); err != nil {
+	if _, err := a.do(ctx, "POST", "/projects/"+strconv.FormatInt(projectID, 10)+"/uploads", buf.Bytes(), w.FormDataContentType(), &out); err != nil {
 		return "", err
 	}
 	if out.Markdown == "" {
@@ -104,10 +106,20 @@ func (a *Adapter) upload(ctx context.Context, projectID int64, f chat.FileUpload
 }
 
 // do sends a request with the adapter's token, decodes the response into
-// out when it is not nil, and returns the response headers.
-func (a *Adapter) do(ctx context.Context, method, path string, body io.Reader, contentType string, out any) (http.Header, error) {
+// out when it is not nil, and returns the response headers. A request
+// refused because of a rate limit is repeated, as package retry describes.
+func (a *Adapter) do(ctx context.Context, method, path string, body []byte, contentType string, out any) (h http.Header, err error) {
+	err = retry.Do(ctx, func(ctx context.Context) error {
+		h, err = a.send(ctx, method, path, body, contentType, out)
+		return err
+	})
+	return h, err
+}
+
+// send makes one request.
+func (a *Adapter) send(ctx context.Context, method, path string, body []byte, contentType string, out any) (http.Header, error) {
 	op := method + " " + opPath(path)
-	req, err := http.NewRequestWithContext(ctx, method, a.api+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, a.api+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("gitlab: %s: %w", op, err)
 	}

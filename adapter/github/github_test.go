@@ -26,6 +26,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -441,6 +442,21 @@ func TestStreamPostsOnce(t *testing.T) {
 	}
 }
 
+func TestFailedStreamPostsWhatArrived(t *testing.T) {
+	b := newTestBot(t, Config{Token: "pat"})
+	th, _ := b.chat.Thread("github:acme/app:42")
+	failed := errors.New("model failed")
+	sent, err := th.Stream(t.Context(), func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk("Half an"), nil) && yield(chat.StreamChunk{}, failed)
+	}, chat.StreamOptions{})
+	if !errors.Is(err, failed) || sent == nil || sent.Text != "Half an" {
+		t.Errorf("sent %+v, error %v", sent, err)
+	}
+	if posts := b.api.callsTo("POST", "/repos/acme/app/issues/42/comments"); len(posts) != 1 || posts[0].JSON["body"] != "Half an" {
+		t.Errorf("posts %+v", posts)
+	}
+}
+
 func TestEditAndDelete(t *testing.T) {
 	b := newTestBot(t, Config{Token: "pat"})
 	ctx := t.Context()
@@ -677,12 +693,29 @@ func TestRateLimit(t *testing.T) {
 			_, _ = fmt.Fprintf(w, `{"message":%q}`, tt.message)
 			return true
 		}
-		_, err := b.adapter.PostMessage(t.Context(), "github:acme/app:1", chat.Text("x"))
+		_, err := b.adapter.PostMessage(oneshot.Context(t.Context()), "github:acme/app:1", chat.Text("x"))
 		var rl *chat.RateLimitError
 		var api *APIError
 		if !errors.As(err, &rl) || rl.RetryAfter != tt.want || !errors.As(err, &api) || api.StatusCode != tt.status {
 			t.Errorf("%s: error %v, want a wait of %s", tt.name, err, tt.want)
 		}
+	}
+}
+
+func TestRateLimitedPostIsRepeated(t *testing.T) {
+	b := newTestBot(t, Config{Token: "pat"})
+	refused := false
+	b.api.override = func(w http.ResponseWriter, _ *http.Request) bool {
+		if refused {
+			return false
+		}
+		refused = true
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), "github:acme/app:42", chat.Text("x")); err != nil || !refused {
+		t.Errorf("refused %v, error %v", refused, err)
 	}
 }
 

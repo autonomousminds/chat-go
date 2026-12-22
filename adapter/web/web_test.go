@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -843,6 +844,47 @@ func TestAbortedTurn(t *testing.T) {
 	}
 }
 
+func TestAbortedHandlerFinishes(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		if err := b.chat.AbortTurn(ctx, th.ID()); err != nil {
+			t.Error(err)
+		}
+		<-ctx.Done()
+		return context.Cause(ctx)
+	})
+	res := b.send(b.body("conv", "go"))
+	if last := res.events[len(res.events)-1]; last["type"] != "finish" {
+		t.Errorf("events %v", res.events)
+	}
+}
+
+func TestFailedStreamReturnsWhatWasWritten(t *testing.T) {
+	b := newTestBot(t, Config{ErrorMessage: func(error) string { return "Sorry" }})
+	failed := errors.New("model failed")
+	var texts []string
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		for _, text := range []string{"half", ""} {
+			sent, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+				_ = yield(chat.TextChunk(text), nil) && yield(chat.StreamChunk{}, failed)
+			}, chat.StreamOptions{})
+			if !errors.Is(err, failed) {
+				t.Errorf("error %v", err)
+			}
+			if sent == nil {
+				texts = append(texts, "none")
+				continue
+			}
+			texts = append(texts, sent.Text)
+		}
+		return nil
+	})
+	b.send(b.body("conv", "go"))
+	if !slices.Equal(texts, []string{"half", "none"}) {
+		t.Errorf("messages %q", texts)
+	}
+}
+
 func TestConcurrentCardEdits(t *testing.T) {
 	store := &slowStore{Store: memory.New(), blocked: make(chan struct{}), release: make(chan struct{})}
 	b := newTestBotWithState(t, Config{}, chat.Concurrency{}, store)
@@ -959,13 +1001,15 @@ func TestDisconnect(t *testing.T) {
 			}
 			if m.Text == "leave" {
 				<-ctx.Done()
-				cancelled <- ctx.Err()
 				yield(chat.StreamChunk{}, ctx.Err())
 				return
 			}
 			<-release
 			yield(chat.TextChunk(" second"), nil)
 		}, chat.StreamOptions{})
+		if m.Text == "leave" {
+			cancelled <- err
+		}
 		return err
 	})
 	srv := httptest.NewServer(b.chat.Webhook("web"))
@@ -1013,7 +1057,8 @@ func TestDisconnect(t *testing.T) {
 		}
 		texts = append(texts, m.Text)
 	}
-	if want := []string{"stay", "leave", "first second"}; !reflect.DeepEqual(texts, want) {
+	// What reached the client that left is part of the conversation.
+	if want := []string{"stay", "leave", "first", "first second"}; !reflect.DeepEqual(texts, want) {
 		t.Errorf("history %q, want %q", texts, want)
 	}
 }

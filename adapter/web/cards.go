@@ -21,7 +21,7 @@ func (a *Adapter) verifyAction(ctx context.Context, threadID, userID string, act
 	}
 	var stored storedControls
 	if raw == nil || json.Unmarshal(raw, &stored) != nil || !stored.valid() {
-		return "Unknown or expired card action", nil
+		return "Unknown or expired card action", nil //nolint:nilerr // an unreadable record allows nothing
 	}
 	allowed := slices.ContainsFunc(stored.Controls, func(c storedControl) bool {
 		if c.ActionID != act.ActionID {

@@ -84,9 +84,13 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string)
 }
 
 // post posts chunks as comments to t, whose target has been checked, and
-// attaches uploads to the last. It returns the first comment.
+// attaches uploads to the last. It returns the first comment, or, when only
+// some could be posted, the last of those with the error.
 func (a *Adapter) post(ctx context.Context, t ThreadID, chunks, uploads []string) (*chat.SentMessage, error) {
-	var head *Comment
+	var (
+		posted  []Comment
+		postErr error
+	)
 	discussion := t.DiscussionID
 	for i, chunk := range chunks {
 		req := map[string]any{"markdown": chunk}
@@ -107,23 +111,31 @@ func (a *Adapter) post(ctx context.Context, t ThreadID, chunks, uploads []string
 		}
 		var c Comment
 		if err := a.request(ctx, http.MethodPost, "/comments", req, &c); err != nil {
-			return nil, err
+			postErr = err
+			break
 		}
 		a.recent.add(c.ID, a.now(), recentTTL)
-		if head == nil {
-			head = &c
-		}
+		posted = append(posted, c)
 		discussion = c.DiscussionID
 	}
+	if len(posted) == 0 {
+		return nil, postErr
+	}
+	c := posted[0]
 	if t.DiscussionID == "" {
 		// The comment is posted; failing now would only make the caller
 		// post it again, so a failure to record its page is logged.
-		if err := a.rememberDiscussion(ctx, head, t.PageID); err != nil {
-			a.warn(ctx, "notion: recording the page of a new discussion", "discussion", head.DiscussionID, "error", err)
+		if err := a.rememberDiscussion(ctx, &c, t.PageID); err != nil {
+			a.warn(ctx, "notion: recording the page of a new discussion", "discussion", c.DiscussionID, "error", err)
 		}
 	}
-	thread := ThreadID{PageID: t.PageID, DiscussionID: head.DiscussionID}.String()
-	return &chat.SentMessage{ID: head.ID, ThreadID: thread, Raw: &RawMessage{Comment: *head, PageID: t.PageID}}, nil
+	delivered := ""
+	if postErr != nil {
+		c = posted[len(posted)-1]
+		delivered = strings.Join(chunks[:len(posted)], "\n\n")
+	}
+	thread := ThreadID{PageID: t.PageID, DiscussionID: c.DiscussionID}.String()
+	return &chat.SentMessage{ID: c.ID, ThreadID: thread, Raw: &RawMessage{Comment: c, PageID: t.PageID}, Delivered: delivered}, postErr
 }
 
 // updateComment replaces a comment's text.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -68,7 +69,9 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 }
 
 // Stream streams text, reasoning, task and plan updates into the response
-// of the request being served. It stops early when the client leaves.
+// of the request being served. It stops early when the client leaves. When
+// chunks fails, the message as far as it was written is returned with the
+// error.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
 	t, err := turnFor(ctx, threadID)
 	if err != nil {
@@ -76,20 +79,17 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	}
 	s := &stream{turn: t, id: newID(), started: map[string]int{}, partial: map[string]string{}}
 	for c, err := range chunks {
+		if err == nil && ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+		if err == nil {
+			err = s.add(c)
+		}
 		if err != nil {
-			return nil, s.finish(err)
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, s.finish(context.Cause(ctx))
-		}
-		if err := s.add(c); err != nil {
-			return nil, s.finish(err)
+			return s.finish(err)
 		}
 	}
-	if err := s.finish(nil); err != nil {
-		return nil, err
-	}
-	return &chat.SentMessage{ID: s.id, ThreadID: threadID, Raw: &Message{ID: s.id, Role: "assistant", Parts: s.result()}}, nil
+	return s.finish(nil)
 }
 
 // stream is one call of Stream: the parts it has written, as the client
@@ -156,8 +156,11 @@ func (s *stream) delta(kind, text string) error {
 			return err
 		}
 	}
+	if err := s.emit(event{Type: kind + "-delta", ID: s.openID, Delta: text}); err != nil {
+		return err
+	}
 	s.open.Text += text
-	return s.emit(event{Type: kind + "-delta", ID: s.openID, Delta: text})
+	return nil
 }
 
 // start opens a text or reasoning part. The first text part has the
@@ -215,17 +218,37 @@ func (s *stream) data(kind, id string, v any) error {
 }
 
 // finish closes the open part, after sending one empty text part for a
-// stream that wrote nothing, and returns err.
-func (s *stream) finish(err error) error {
+// stream that wrote nothing. It returns the message and err; the message
+// is nil when err left it empty.
+func (s *stream) finish(err error) (*chat.SentMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.parts) == 0 && !s.closed {
+	empty := len(s.parts) == 0
+	if empty && !s.closed {
 		if startErr := s.start("text"); err == nil {
 			err = startErr
 		}
 	}
 	s.end()
-	return err
+	if err != nil && empty {
+		return nil, err
+	}
+	sent := &chat.SentMessage{ID: s.id, ThreadID: s.threadID, Raw: &Message{ID: s.id, Role: "assistant", Parts: s.result()}}
+	if err != nil {
+		sent.Delivered = s.text()
+	}
+	return sent, err
+}
+
+// text is the text written, without reasoning.
+func (s *stream) text() string {
+	var b strings.Builder
+	for _, p := range s.parts {
+		if p.Type == "text" {
+			b.WriteString(p.Text)
+		}
+	}
+	return b.String()
 }
 
 func (s *stream) result() []Part {

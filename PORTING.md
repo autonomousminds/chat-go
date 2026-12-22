@@ -226,6 +226,8 @@ Linear, not yet ported or different on purpose:
   edited only when Linear reports `editedAt`.
 - Signed webhooks without a `webhookTimestamp` are refused, and every
   credential type retries learning the bot user on the next webhook.
+- When a stream into an agent session fails, the text that arrived is sent
+  as the response.
 - The agent `stop` signal cancels the running turn and is confirmed with a
   response; TypeScript delivers it as a prompt.
 - Issue thread IDs cannot contain a colon. `fetchSubject` and
@@ -280,6 +282,8 @@ Gmail, not yet ported or different on purpose:
 - An email whose From names several addresses has no sender (author
   "unknown"), where TypeScript takes the first; answering it needs a
   Reply-To.
+- A stream that fails sends nothing: half an email cannot be taken back or
+  completed.
 - Blank streams send nothing, malformed reply-all and Reply-To addresses are
   skipped, and `Email.HTML` holds only the HTML parts.
 - A sent message's `Raw` is its `*Reference`, not
@@ -328,7 +332,8 @@ Web, not yet ported or different on purpose:
   and bodies are capped by `Config.MaxBodyBytes` (10 MiB).
 - Files and attachments in a posted message return an error wrapping
   `chat.ErrNotSupported` instead of being dropped.
-- A stream cut short by the client leaving returns the context's error.
+- A stream cut short by the client leaving returns the context's error, and
+  the text written until then stays in the history.
 - Checkboxes and multi-selects in a card's actions are not controls an
   action request can name, as in TypeScript, which has none.
 
@@ -346,6 +351,7 @@ Notion, not yet ported or different on purpose:
 - A streamed reply over 1,900 characters continues in further comments once
   complete. Attachments with only `Fetch` are uploaded and count towards the
   three files.
+- A stream that fails before any text arrived deletes its "…" comment.
 - Code blocks keep their content when flattened; thematic breaks are dropped.
 - The stream edits as chunks arrive once the interval has passed, with no
   timer. Reactions return `ErrNotSupported`. `fetchSubject` and the
@@ -417,4 +423,6 @@ Go additions beyond the TypeScript SDK:
 - `Concurrency.MaxLockLifetime` limits each handler and not the whole time
   that a busy thread's queue is being drained.
 - A stream that fails before any text arrived removes its placeholder.
+- A platform that shows a stream only once complete (GitHub, GitLab) gets
+  the text that arrived when the stream fails.
 - Paging goes on past an empty page that has a next cursor.

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // DefaultAPIURL is the Gmail API's base URL.
@@ -372,8 +373,16 @@ func (c *Client) compose(out Outgoing) (raw, threadID string, err error) {
 	return raw, threadID, err
 }
 
-// do calls the API. A nil body sends no body.
+// do calls the API. A nil body sends no body. A call refused because of a
+// rate limit is repeated, as package retry describes.
 func (c *Client) do(ctx context.Context, op, method, path string, body, out any) error {
+	return retry.Do(ctx, func(ctx context.Context) error {
+		return c.send(ctx, op, method, path, body, out)
+	})
+}
+
+// send makes one call.
+func (c *Client) send(ctx context.Context, op, method, path string, body, out any) error {
 	mailbox, err := normalizeMailbox(c.Mailbox)
 	if err != nil {
 		return err
