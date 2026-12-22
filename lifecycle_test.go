@@ -232,6 +232,17 @@ func TestShutdownGivesUpWhenItsContextEnds(t *testing.T) {
 	}
 }
 
+func TestShutdownOfAnIdleChatSucceedsAfterItsContextEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 50 { // the outcome must not be left to chance
+		bot, _ := newBot(t, chattest.New("test"), chat.Concurrency{})
+		if err := bot.Shutdown(ctx); err != nil {
+			t.Fatalf("Shutdown = %v with nothing to wait for", err)
+		}
+	}
+}
+
 func TestShutdownWaitsForWorkGivenToTheHost(t *testing.T) {
 	a := chattest.New("test")
 	tasks := make(chan func(), 1)

@@ -6,6 +6,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/autonomousminds/chat-go/internal/textsplit"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 )
 
@@ -34,7 +35,12 @@ var (
 // thematic breaks are dropped, and table rows become their cells joined by
 // " — ". A short one-line code block becomes inline code; any other becomes its
 // lines, as indented code does, escaped so that Notion shows them as they are.
-func flattenMarkdown(md string) string {
+func flattenMarkdown(md string) string { return flatten(md, false) }
+
+// flatten is flattenMarkdown. With written set, md was written by package
+// markdown, where a backslash at the end of a line is a hard line break.
+// Elsewhere it may be meant, as in "C:\\".
+func flatten(md string, written bool) string {
 	var out []string
 	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
 	// A line indented like code is code after a blank line or other code,
@@ -61,22 +67,39 @@ func flattenMarkdown(md string) string {
 		if thematicBreak.MatchString(line) {
 			continue
 		}
+		if written && i < len(lines)-1 {
+			line = withoutHardBreak(line)
+		}
 		out = append(out, flattenLine(line))
 	}
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
+// withoutHardBreak drops the backslash that makes the line break after line
+// a hard one: Notion keeps every line break, and shows the backslash.
+func withoutHardBreak(line string) string {
+	text := strings.TrimRight(line, `\`)
+	if (len(line)-len(text))%2 == 1 {
+		return line[:len(line)-1]
+	}
+	return line
+}
+
 // flattenLine reduces one line outside a code block to inline Markdown.
 func flattenLine(line string) string {
-	// Indentation only nests a line in a list, or makes it a code block.
-	line = strings.TrimLeft(line, "\t ")
+	// Indentation only nests a line in a list, or makes it a code block. A
+	// list item may start with a quote or another list.
+	for before := ""; line != before; {
+		before = line
+		line = strings.TrimLeft(quotePrefix.ReplaceAllString(line, ""), "\t ")
+		line = listMarker.ReplaceAllString(line, "")
+	}
 	if m := headingLine.FindStringSubmatch(line); m != nil {
 		// Bold inside a bold line would end it.
 		return "**" + boldOrCode.ReplaceAllStringFunc(m[1], func(s string) string {
 			return strings.TrimSuffix(strings.TrimPrefix(s, "**"), "**")
 		}) + "**"
 	}
-	line = listMarker.ReplaceAllString(line, "")
 	if tableSeparator.MatchString(line) {
 		return ""
 	}
@@ -161,7 +184,7 @@ var dollars = regexp.MustCompile("\\\\.|`+[^`]*`+|\\]\\([^)\\s]*\\)|https?://[^\
 var paragraphBreak = regexp.MustCompile(`\n{2,}`)
 
 // splitComment splits Markdown into comment bodies of at most limit UTF-16
-// code units: at paragraph breaks, else at line breaks, else anywhere. It
+// code units: at paragraph breaks, else at line breaks, else at spaces. It
 // returns nothing for empty text.
 func splitComment(text string, limit int) []string {
 	if utf16.Len(text) <= limit {
@@ -173,7 +196,7 @@ func splitComment(text string, limit int) []string {
 	var chunks []string
 	var current string
 	flush := func() {
-		if t := strings.TrimSpace(current); t != "" {
+		if t := trimBlank(current); t != "" {
 			chunks = append(chunks, t)
 		}
 		current = ""
@@ -199,13 +222,13 @@ func splitComment(text string, limit int) []string {
 	return chunks
 }
 
-// splitLines splits an over-long paragraph at line breaks, and cuts lines
-// that are still too long.
+// splitLines splits an over-long paragraph at line breaks, and lines that
+// are still too long between words.
 func splitLines(text string, limit int) []string {
 	var out []string
 	var buf string
 	flush := func() {
-		if t := strings.TrimSpace(buf); t != "" {
+		if t := trimBlank(buf); t != "" {
 			out = append(out, t)
 		}
 		buf = ""
@@ -213,11 +236,7 @@ func splitLines(text string, limit int) []string {
 	for _, line := range strings.Split(text, "\n") {
 		if utf16.Len(line) > limit {
 			flush()
-			for line != "" {
-				head := utf16.Prefix(line, limit)
-				out = append(out, head)
-				line = line[len(head):]
-			}
+			out = append(out, splitLine(line, limit)...)
 			continue
 		}
 		candidate := line
@@ -234,3 +253,59 @@ func splitLines(text string, limit int) []string {
 	flush()
 	return out
 }
+
+// splitLine splits an over-long line between words, and outside links, code
+// and styled text, which end with their comment. Only one of those that is
+// too long itself is cut inside. The line, which may be code, keeps its
+// indentation.
+func splitLine(line string, limit int) []string {
+	var out []string
+	for utf16.Len(line) > limit {
+		end := len(utf16.Prefix(line, limit))
+		// Far enough to see the end of any unit that fits in a comment.
+		window := line[:min(len(line), end+3*limit)]
+		cut, from := 0, 0 // the last good place, and the end of the last unit
+		for _, unit := range append(inlineUnit.FindAllStringIndex(window, -1), []int{len(line), len(line)}) {
+			if from > end {
+				break
+			}
+			if i := strings.LastIndexAny(line[from:min(unit[0], end+1)], " \t"); i >= 0 {
+				cut = from + i
+			}
+			from = unit[1]
+		}
+		piece := strings.TrimRightFunc(line[:cut], unicode.IsSpace)
+		if piece == "" {
+			text := strings.TrimLeftFunc(line, unicode.IsSpace)
+			indent := line[:len(line)-len(text)]
+			if len(indent) > limit/2 {
+				indent = ""
+			}
+			line = indent + text
+			piece = indent + textsplit.UTF16(text, limit-len(indent))[0]
+			cut = len(piece)
+		}
+		if strings.TrimSpace(piece) != "" {
+			out = append(out, piece)
+		}
+		line = strings.TrimSpace(line[cut:])
+	}
+	if strings.TrimSpace(line) != "" {
+		out = append(out, line)
+	}
+	return out
+}
+
+// trimBlank drops the white space at the end of text and its blank first
+// lines, but not the indentation of the line after them, which may be code.
+func trimBlank(text string) string {
+	return blankStart.ReplaceAllString(strings.TrimRightFunc(text, unicode.IsSpace), "")
+}
+
+var blankStart = regexp.MustCompile(`^(?:[\t ]*\n)+`)
+
+// inlineUnit matches the inline Markdown that works only in one piece, and
+// escaped characters, which start none.
+var inlineUnit = regexp.MustCompile("\\\\.|`+[^`]*`+" +
+	`|\[(?:\\.|[^\]\\])*\]\((?:<[^>]*>|\([^()\s]*\)|[^()\s])*(?:\s+"[^"]*")?\)|<[^>]+>` +
+	`|\*\*(?:\\.|\*[^*]+\*|[^*\\])+\*\*|\*(?:\\.|[^*\s\\])(?:\\.|[^*\\])*\*|~~(?:\\.|[^~\\])+~~|\$(?:\\.|[^$\\])+\$`)

@@ -394,8 +394,10 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 	var b bodies
 	switch {
 	case m.Card != nil:
-		fallback := firstNonEmpty(m.FallbackText, card.FallbackText(m.Card))
-		b = bodies{a.markdownV2(markdown.Parse(fallback)), fallback}
+		b = bodies{
+			a.markdownV2(markdown.Parse(firstNonEmpty(m.FallbackText, cardMarkdown(m.Card)))),
+			firstNonEmpty(m.FallbackText, card.FallbackText(m.Card)),
+		}
 	case m.Text != "":
 		b = bodies{m.Text, m.Text}
 	case m.Markdown != "":
@@ -414,12 +416,14 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 // resolved.
 func (a *Adapter) markdownV2(root *markdown.Root) string {
 	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(root), func(s string) string {
-		return EscapeMarkdownV2(a.unicode(strings.ReplaceAll(s, `\`, "")))
+		return EscapeMarkdownV2(a.unicode(markdownV2Escape.ReplaceAllString(s, "$1")))
 	}))
 }
 
+var markdownV2Escape = regexp.MustCompile(`\\(.)`)
+
 // escapedPlaceholder is an emoji placeholder with MarkdownV2's escapes.
-var escapedPlaceholder = regexp.MustCompile(`(?i)\\\{\\\{emoji:(?:[a-z0-9]|\\_)+\\\}\\\}`)
+var escapedPlaceholder = regexp.MustCompile(`(?i)\\\{\\\{emoji:(?:[^{}\s\\]|\\[^{}\s])+\\\}\\\}`)
 
 func (a *Adapter) unicode(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
 

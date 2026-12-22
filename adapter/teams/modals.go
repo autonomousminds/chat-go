@@ -34,7 +34,7 @@ func ModalToAdaptiveCard(m *card.Modal, contextID string, emoji *chat.EmojiResol
 		"body":    body,
 		"actions": []Object{{
 			"type":  "Action.Submit",
-			"title": firstNonEmpty(m.SubmitLabel, "Submit"),
+			"title": firstNonEmpty(r.text(m.SubmitLabel), "Submit"),
 			"style": "positive",
 			"data":  data,
 		}},
@@ -53,13 +53,13 @@ func (r *cardRenderer) modalChild(child card.ModalChild) Object {
 		return textInput(c, r.emoji)
 	case card.DateInput:
 		o := Object{"type": "Input.Date", "id": c.ID, "label": r.text(c.Label), "isRequired": !c.Optional}
-		setIf(o, "placeholder", c.Placeholder)
+		setIf(o, "placeholder", r.text(c.Placeholder))
 		setIf(o, "value", c.InitialValue)
 		return o
 	case card.NumberInput:
 		// Input.Number always takes decimals; only Slack enforces Decimal.
 		o := Object{"type": "Input.Number", "id": c.ID, "label": r.text(c.Label), "isRequired": !c.Optional}
-		setIf(o, "placeholder", c.Placeholder)
+		setIf(o, "placeholder", r.text(c.Placeholder))
 		if c.InitialValue != nil {
 			o["value"] = *c.InitialValue
 		}
@@ -93,7 +93,7 @@ func (r *cardRenderer) modalChild(child card.ModalChild) Object {
 			o["value"] = c.InitialOption.Value
 		}
 		o["choices"] = choices
-		setIf(o, "placeholder", c.Placeholder)
+		setIf(o, "placeholder", r.text(c.Placeholder))
 		return o
 	case card.Text:
 		return textBlock(c, r.emoji)
@@ -147,7 +147,7 @@ func taskModuleResponse(r chat.ModalResponse, contextID string, emoji *chat.Emoj
 		// form.
 		body := []Object{{"type": "TextBlock", "text": "Please fix the following errors:", "weight": "Bolder", "wrap": true}}
 		for _, field := range slices.Sorted(maps.Keys(r.Errors)) {
-			body = append(body, Object{"type": "TextBlock", "text": "**" + field + "**: " + r.Errors[field], "wrap": true, "color": "Attention"})
+			body = append(body, Object{"type": "TextBlock", "text": "**" + field + "**: " + unicodeEmoji(r.Errors[field], emoji), "wrap": true, "color": "Attention"})
 		}
 		return continueResponse("Validation Error", Object{
 			"type":    "AdaptiveCard",
@@ -161,7 +161,7 @@ func taskModuleResponse(r chat.ModalResponse, contextID string, emoji *chat.Emoj
 
 // modalResponse shows a modal in the dialog.
 func modalResponse(m *card.Modal, contextID string, emoji *chat.EmojiResolver) Object {
-	return continueResponse(firstNonEmpty(m.Title, "Dialog"), ModalToAdaptiveCard(m, contextID, emoji))
+	return continueResponse(firstNonEmpty(unicodeEmoji(m.Title, emoji), "Dialog"), ModalToAdaptiveCard(m, contextID, emoji))
 }
 
 // continueResponse shows a card in the dialog.

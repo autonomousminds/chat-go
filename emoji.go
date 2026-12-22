@@ -146,6 +146,7 @@ type EmojiResolver struct {
 	formats     map[Emoji]EmojiFormats
 	fromSlack   map[string]Emoji
 	fromUnicode map[string]Emoji
+	fromBare    map[string]Emoji // fromUnicode, by withoutSelector
 }
 
 // NewEmojiResolver returns a resolver for the well-known emoji plus custom,
@@ -156,6 +157,7 @@ func NewEmojiResolver(custom map[Emoji]EmojiFormats) *EmojiResolver {
 		formats:     make(map[Emoji]EmojiFormats, len(wellKnownEmoji)+len(custom)),
 		fromSlack:   make(map[string]Emoji),
 		fromUnicode: make(map[string]Emoji),
+		fromBare:    make(map[string]Emoji),
 	}
 	for _, e := range wellKnownEmoji {
 		if _, replaced := custom[e.name]; !replaced {
@@ -176,23 +178,38 @@ func (r *EmojiResolver) add(name Emoji, f EmojiFormats) {
 	}
 	for _, u := range f.Unicode {
 		r.fromUnicode[u] = name
+		r.fromBare[withoutSelector(u)] = name
 	}
 }
 
 // FromSlack returns the emoji for a Slack shortcode, with or without colons.
-// A shortcode with no mapping is returned as its own Emoji.
+// A skin tone, as in "+1::skin-tone-3", is dropped unless the shortcode is
+// mapped with it. A shortcode with no mapping is returned as its own Emoji.
 func (r *EmojiResolver) FromSlack(code string) Emoji {
-	if e, ok := r.fromSlack[strings.ToLower(strings.Trim(code, ":"))]; ok {
+	name := strings.ToLower(strings.Trim(code, ":"))
+	if e, ok := r.fromSlack[name]; ok {
+		return e
+	}
+	name, _, _ = strings.Cut(name, "::skin-tone-")
+	if e, ok := r.fromSlack[name]; ok {
 		return e
 	}
 	return Emoji(code)
 }
 
-// FromUnicode returns the emoji for a Unicode character. A character with no
-// mapping is returned as its own Emoji.
+// FromUnicode returns the emoji for a Unicode character. A skin tone is
+// dropped unless the character is mapped with it, and the selector that asks
+// for a coloured emoji (U+FE0F) may be missing. A character with no mapping
+// is returned as its own Emoji.
 func (r *EmojiResolver) FromUnicode(char string) Emoji {
 	if e, ok := r.fromUnicode[char]; ok {
 		return e
+	}
+	bare := withoutSelector(char)
+	for _, form := range []string{bare, withoutTone(bare)} {
+		if e, ok := r.fromBare[form]; ok {
+			return e
+		}
 	}
 	return Emoji(char)
 }
@@ -209,22 +226,29 @@ func (r *EmojiResolver) FromTeams(reaction string) Emoji {
 	return Emoji(reaction)
 }
 
-// Slack returns e's Slack shortcode, without colons. An emoji with no mapping
-// is returned by name.
+// Slack returns e's Slack shortcode, without colons. A name that has no mapping
+// as written is looked up in lower case; an emoji with none is returned by name.
 func (r *EmojiResolver) Slack(e Emoji) string {
-	if f, ok := r.formats[e]; ok && len(f.Slack) > 0 {
+	if f := r.lookup(e); len(f.Slack) > 0 {
 		return f.Slack[0]
 	}
 	return string(e)
 }
 
-// Unicode returns e as a Unicode character. An emoji with no mapping is
-// returned by name.
+// Unicode returns e as a Unicode character. A name that has no mapping as
+// written is looked up in lower case; an emoji with none is returned by name.
 func (r *EmojiResolver) Unicode(e Emoji) string {
-	if f, ok := r.formats[e]; ok && len(f.Unicode) > 0 {
+	if f := r.lookup(e); len(f.Unicode) > 0 {
 		return f.Unicode[0]
 	}
 	return string(e)
+}
+
+func (r *EmojiResolver) lookup(e Emoji) EmojiFormats {
+	if f, ok := r.formats[e]; ok {
+		return f
+	}
+	return r.formats[Emoji(strings.ToLower(string(e)))]
 }
 
 // Matches reports whether raw, in Slack or Unicode form, is the emoji e.
@@ -234,13 +258,15 @@ func (r *EmojiResolver) Matches(raw string, e Emoji) bool {
 		return raw == string(e)
 	}
 	cleaned := strings.ToLower(strings.Trim(raw, ":"))
+	toneless, _, _ := strings.Cut(cleaned, "::skin-tone-")
 	for _, s := range f.Slack {
-		if strings.ToLower(s) == cleaned {
+		if s = strings.ToLower(s); s == cleaned || s == toneless {
 			return true
 		}
 	}
+	bare := withoutSelector(raw)
 	for _, u := range f.Unicode {
-		if u == raw {
+		if u = withoutSelector(u); u == bare || u == withoutTone(bare) {
 			return true
 		}
 	}
@@ -248,18 +274,33 @@ func (r *EmojiResolver) Matches(raw string, e Emoji) bool {
 }
 
 // ReplaceEmojiPlaceholders replaces every "{{emoji:name}}" placeholder in text
-// with render(name). Adapters call it with their resolver's Slack or Unicode
+// with render(name), the name as it is written. Adapters call it with their resolver's Slack or Unicode
 // method, or a function of their own.
 func ReplaceEmojiPlaceholders(text string, render func(Emoji) string) string {
 	if !strings.Contains(text, "{{emoji:") {
 		return text
 	}
 	return emojiPlaceholder.ReplaceAllStringFunc(text, func(m string) string {
-		return render(Emoji(strings.ToLower(m[len("{{emoji:") : len(m)-2])))
+		return render(Emoji(m[len("{{emoji:") : len(m)-2]))
 	})
 }
 
-var emojiPlaceholder = regexp.MustCompile(`(?i)\{\{emoji:[a-z0-9_]+\}\}`)
+// emojiPlaceholder matches what Emoji.String returns, also for an emoji that
+// goes by the platform's own name, such as "party-parrot".
+var emojiPlaceholder = regexp.MustCompile(`(?i)\{\{emoji:[^{}\s]+\}\}`)
+
+// withoutSelector returns an emoji without U+FE0F, which asks for its coloured
+// form and which platforms leave out as they like.
+func withoutSelector(char string) string { return strings.ReplaceAll(char, "\uFE0F", "") }
+
+func withoutTone(char string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 0x1F3FB && r <= 0x1F3FF {
+			return -1
+		}
+		return r
+	}, char)
+}
 
 var wellKnownEmoji = [...]struct {
 	name    Emoji

@@ -265,6 +265,30 @@ func TestFileTypeMIME(t *testing.T) {
 	}
 }
 
+func TestEmojiPlaceholdersInEveryLabel(t *testing.T) {
+	const rocket = "{{emoji:rocket}}"
+	c, err := CardToAdaptiveCard(&card.Card{Children: []card.Child{
+		card.Image{URL: "https://example.com/i.png", Alt: rocket},
+		card.TextInput{ID: "t", Placeholder: rocket},
+		card.Actions{card.Select{ID: "s", Placeholder: rocket, Options: []card.Option{{Label: rocket, Value: "a"}}}},
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialog := modalResponse(&card.Modal{Title: rocket, SubmitLabel: rocket, Children: []card.ModalChild{
+		card.DateInput{ID: "d", Placeholder: rocket},
+	}}, "", chat.NewEmojiResolver(nil))
+	for _, o := range []Object{c, dialog} {
+		raw, err := json.Marshal(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "{{emoji") || !strings.Contains(string(raw), "🚀") {
+			t.Errorf("a placeholder is left: %s", raw)
+		}
+	}
+}
+
 func TestDisabledButtonCannotBePressed(t *testing.T) {
 	ac, err := CardToAdaptiveCard(&card.Card{Children: []card.Child{card.Actions{
 		card.Button{ID: "approve", Label: "Approve", Disabled: true},

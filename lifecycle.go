@@ -22,10 +22,15 @@ import (
 // waits again; adapters are closed once.
 func (c *Chat) Shutdown(ctx context.Context) error {
 	var err error
+	idle := c.work.close()
 	select {
-	case <-c.work.close():
+	case <-idle:
 	case <-ctx.Done():
-		err = context.Cause(ctx)
+		select {
+		case <-idle: // there was nothing to give up on
+		default:
+			err = context.Cause(ctx)
+		}
 	}
 	c.cancel()
 	c.closeOnce.Do(func() { err = errors.Join(err, closeAll(ctx, c.order)) })

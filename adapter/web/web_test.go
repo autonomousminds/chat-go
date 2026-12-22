@@ -1103,6 +1103,35 @@ func TestDisconnect(t *testing.T) {
 	}
 }
 
+// The client replaces an edited card in place, so the text goes on as one part.
+func TestCardEditKeepsTheStreamWhole(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+		sent, err := th.Post(ctx, chat.CardMessage(&card.Card{Title: "Working"}))
+		if err != nil {
+			return err
+		}
+		_, err = th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) {
+			if !yield(chat.TextChunk("Hel"), nil) {
+				return
+			}
+			if _, err := sent.Edit(ctx, chat.CardMessage(&card.Card{Title: "Done"})); err != nil {
+				yield(chat.StreamChunk{}, err)
+				return
+			}
+			yield(chat.TextChunk("lo"), nil)
+		}, chat.StreamOptions{})
+		return err
+	})
+	var types []string
+	for _, e := range b.send(b.body("conv", "go")).parts() {
+		types = append(types, e["type"].(string))
+	}
+	if want := []string{"data-card", "text-start", "text-delta", "data-card", "text-delta", "text-end"}; !slices.Equal(types, want) {
+		t.Errorf("events %q, want %q", types, want)
+	}
+}
+
 func TestEmojiPlaceholders(t *testing.T) {
 	const text = "Hi {{emoji:wave}}"
 	b := newTestBot(t, Config{})

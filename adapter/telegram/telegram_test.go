@@ -313,18 +313,21 @@ func TestSplitLongMessages(t *testing.T) {
 }
 
 func TestEmojiPlaceholdersInMarkdownV2(t *testing.T) {
-	b := newTestBot(t, Config{})
+	b := newTestBot(t, Config{Emoji: chat.NewEmojiResolver(map[chat.Emoji]chat.EmojiFormats{
+		"party-parrot": {Unicode: []string{"🦜"}},
+		`team\parrot`:  {Unicode: []string{"🐦"}},
+	})})
 	b.adapter.richOff.Store(true)
 	for _, m := range []chat.PostableMessage{
-		chat.Markdown("Done! **{{emoji:thumbs_up}}** `{{emoji:rocket}}`"),
-		{AST: markdown.Parse("Done! **{{emoji:thumbs_up}}** `{{emoji:rocket}}`")},
+		chat.Markdown("Done! **{{emoji:thumbs_up}}** {{emoji:party-parrot}} {{emoji:team\\parrot}} `{{emoji:rocket}}`"),
+		{AST: markdown.Parse("Done! **{{emoji:thumbs_up}}** {{emoji:party-parrot}} {{emoji:team\\parrot}} `{{emoji:rocket}}`")},
 	} {
 		if _, err := b.adapter.PostMessage(t.Context(), "telegram:-100", m); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, call := range b.api.callsTo("sendMessage") {
-		if got := call.JSON["text"]; got != "Done\\! *👍* `🚀`" {
+		if got := call.JSON["text"]; got != "Done\\! *👍* 🦜 🐦 `🚀`" {
 			t.Errorf("sent %q", got)
 		}
 	}
@@ -808,6 +811,15 @@ func readCall(t *testing.T, method string, r *http.Request) apiCall {
 // refusal returns why the Bot API would refuse a call, or "": text that is
 // blank, too long or not valid MarkdownV2, or a file that is missing.
 func refusal(call apiCall) string {
+	if keyboard, ok := call.JSON["reply_markup"].(map[string]any); ok {
+		for _, row := range keyboard["inline_keyboard"].([]any) {
+			for _, button := range row.([]any) {
+				if s, _ := button.(map[string]any)["text"].(string); strings.TrimSpace(s) == "" {
+					return "inline keyboard button text is empty"
+				}
+			}
+		}
+	}
 	text, limit := call.JSON["text"], MessageLimit
 	switch call.Method {
 	case "sendMessage", "sendMessageDraft":

@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-	"unicode/utf16"
 
 	iutf16 "github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -62,80 +61,189 @@ func parseIncoming(md string) *markdown.Root {
 // strikethrough and text links) into Markdown markup. Mentions, URLs and
 // commands are already in the text and stay as they are.
 func ApplyEntities(text string, entities []MessageEntity) string {
-	units := utf16.Encode([]rune(text))
+	runes := []rune(text)
+	index := runeIndex(runes)
 	var spans []entitySpan
 	for _, e := range entities {
-		from := min(max(e.Offset, 0), len(units))
-		to := min(max(e.Offset+e.Length, from), len(units))
-		if e.Type != "code" && e.Type != "pre" {
-			// Markdown has no emphasis that starts or ends in white space.
-			for from < to && unicode.IsSpace(rune(units[from])) {
-				from++
-			}
-			for from < to && unicode.IsSpace(rune(units[to-1])) {
-				to--
-			}
-		}
-		open, end, ok := entityMarkup(e, string(utf16.Decode(units[from:to])))
-		if ok && from < to {
-			spans = append(spans, entitySpan{from, to, open, end, e.Type == "text_link"})
-		}
+		from := min(max(e.Offset, 0), len(index)-1)
+		to := min(max(e.Offset+e.Length, from), len(index)-1)
+		spans = append(spans, entitySpans(e, runes, index[from], index[to])...)
 	}
 	if len(spans) == 0 {
 		return text
 	}
 	// Outer spans go before those they contain. Of two that cover the same
-	// text, the later one is the outer.
+	// text, a link is the outer, as its brackets can stand next to a word,
+	// and otherwise the later one.
 	slices.Reverse(spans)
 	slices.SortStableFunc(spans, func(a, b entitySpan) int {
+		if a.from == b.from && a.to == b.to && a.kind != b.kind {
+			if a.kind == linkSpan {
+				return -1
+			}
+			if b.kind == linkSpan {
+				return 1
+			}
+		}
 		return cmp.Or(cmp.Compare(a.from, b.from), cmp.Compare(b.to, a.to))
 	})
 	var b strings.Builder
-	writeSpans(&b, units, 0, len(units), spans, false)
+	writeSpans(&b, runes, 0, len(runes), spans, false)
 	return b.String()
 }
 
-// entitySpan is the text an entity covers, in UTF-16 code units, and the
-// markup that goes around it.
-type entitySpan struct {
-	from, to   int
-	open, end  string
-	isLinkText bool
-}
-
-// entityMarkup returns the Markdown that goes before and after the text of
-// an entity, or false for one that needs none.
-func entityMarkup(e MessageEntity, text string) (open, end string, ok bool) {
-	switch e.Type {
-	case "text_link":
-		url := e.URL
-		if strings.Count(url, "(") != strings.Count(url, ")") {
-			url = strings.NewReplacer("(", `\(`, ")", `\)`).Replace(url)
+// runeIndex returns, for every offset in UTF-16 code units from 0 to the end
+// of runes, the index of the rune there.
+func runeIndex(runes []rune) []int {
+	index := make([]int, 0, len(runes)+1)
+	for i, r := range runes {
+		index = append(index, i)
+		if r > 0xFFFF {
+			index = append(index, i)
 		}
-		return "[", "](" + url + ")", url != ""
-	case "bold":
-		return "**", "**", true
-	case "italic":
-		return "*", "*", true
-	case "code":
-		span := inlineCode(text)
-		n := (len(span) - len(text)) / 2
-		return span[:n], span[n+len(text):], text != ""
-	case "pre":
-		fence := codeFence(text)
-		return fence + e.Language + "\n", "\n" + fence, true
-	case "strikethrough":
-		return "~~", "~~", true
 	}
-	return "", "", false
+	return append(index, len(runes))
 }
 
-// writeSpans writes the text from one offset to another, with the markup of
+// entitySpan is a stretch of text, from one rune to another, and the markup
+// that goes around it.
+type entitySpan struct {
+	from, to  int
+	open, end string
+	kind      spanKind
+}
+
+type spanKind int
+
+const (
+	emphasisSpan spanKind = iota
+	codeSpan
+	linkSpan
+)
+
+// maxRepeatedURL is the most bytes that the URL of one link takes up when it
+// is repeated on several lines.
+const maxRepeatedURL = 2048
+
+// entitySpans returns the spans of an entity that covers the runes between
+// from and to. Emphasis and links get one for each line, as Markdown has none
+// that cross a blank line or the start of a list item. Once a link's
+// URL was repeated for maxRepeatedURL bytes, its other lines are only text.
+func entitySpans(e MessageEntity, runes []rune, from, to int) []entitySpan {
+	if from >= to {
+		return nil
+	}
+	var marks string
+	switch e.Type {
+	case "code", "pre":
+		return []entitySpan{codeEntity(e, runes, from, to)}
+	case "bold":
+		marks = "**"
+	case "italic":
+		marks = "*"
+	case "strikethrough":
+		marks = "~~"
+	case "text_link":
+		if e.URL == "" {
+			return nil
+		}
+	default:
+		return nil
+	}
+	var spans []entitySpan
+	for from < to {
+		end := from
+		for end < to && runes[end] != '\n' {
+			end++
+		}
+		s := entitySpan{from: from, to: end, open: marks, end: marks}
+		if e.Type == "text_link" {
+			s.kind = linkSpan
+			if len(spans) == 0 || (len(spans)+1)*len(e.URL) <= maxRepeatedURL {
+				s.open, s.end = "[", "]("+entityURL(e.URL)+")"
+			}
+		}
+		if s.trim(runes); s.from < s.to {
+			spans = append(spans, s)
+		}
+		from = end + 1
+	}
+	return spans
+}
+
+// codeEntity returns the span of a code or pre entity. Code of more than one
+// line is a block, whose fences need lines of their own.
+func codeEntity(e MessageEntity, runes []rune, from, to int) entitySpan {
+	text := string(runes[from:to])
+	s := entitySpan{from: from, to: to, kind: codeSpan}
+	if e.Type == "code" && !strings.Contains(text, "\n") {
+		code := inlineCode(text)
+		n := (len(code) - len(text)) / 2
+		s.open, s.end = code[:n], code[n+len(text):]
+		return s
+	}
+	fence := codeFence(text)
+	s.open, s.end = fence+e.Language+"\n", "\n"+fence
+	if from > 0 && runes[from-1] != '\n' {
+		s.open = "\n" + s.open
+	}
+	if to < len(runes) && runes[to] != '\n' {
+		s.end += "\n"
+	}
+	return s
+}
+
+// entityURL returns url as a link destination.
+func entityURL(url string) string {
+	if strings.Count(url, "(") != strings.Count(url, ")") {
+		url = strings.NewReplacer("(", `\(`, ")", `\)`).Replace(url)
+	}
+	return url
+}
+
+// trim moves the ends of s inwards to where Markdown reads its marks: past
+// white space, and for emphasis past punctuation that touches a word outside.
+func (s *entitySpan) trim(runes []rune) {
+	fits := func(i, outside int) bool {
+		if s.kind == linkSpan {
+			return !unicode.IsSpace(runes[i])
+		}
+		return canMark(runes[i], runeAt(runes, outside))
+	}
+	for s.from < s.to && !fits(s.from, s.from-1) {
+		s.from++
+	}
+	for s.from < s.to && !fits(s.to-1, s.to) {
+		s.to--
+	}
+}
+
+// canMark reports whether Markdown reads an emphasis mark between inside, the
+// first or last character of the emphasis, and its neighbour outside it.
+func canMark(inside, outside rune) bool {
+	return !unicode.IsSpace(inside) && (!isPunctuation(inside) || !isWordRune(outside))
+}
+
+func isPunctuation(r rune) bool { return unicode.IsPunct(r) || unicode.IsSymbol(r) }
+
+// isWordRune reports whether r is neither white space, punctuation nor 0,
+// the edge of a text.
+func isWordRune(r rune) bool { return r != 0 && !unicode.IsSpace(r) && !isPunctuation(r) }
+
+// runeAt returns the rune at i, or 0 outside runes.
+func runeAt(runes []rune, i int) rune {
+	if i < 0 || i >= len(runes) {
+		return 0
+	}
+	return runes[i]
+}
+
+// writeSpans writes the text from one rune to another, with the markup of
 // spans, which are sorted, around their parts of it. In a link's label, the
 // characters that would end it are escaped.
-func writeSpans(b *strings.Builder, units []uint16, from, to int, spans []entitySpan, label bool) {
+func writeSpans(b *strings.Builder, runes []rune, from, to int, spans []entitySpan, label bool) {
 	write := func(from, to int) {
-		s := string(utf16.Decode(units[from:to]))
+		s := string(runes[from:to])
 		if label {
 			s = escapeEntityLabel(s)
 		}
@@ -149,13 +257,31 @@ func writeSpans(b *strings.Builder, units []uint16, from, to int, spans []entity
 			spans[inside].to = min(spans[inside].to, outer.to)
 			inside++
 		}
-		write(from, outer.from)
+		nested := spans[1:inside]
+		if outer.kind == emphasisSpan && outer.blocked(runes, nested) {
+			outer.open, outer.end = "", ""
+		}
+		if last := outer.from - 1; outer.kind == linkSpan && last >= from && runes[last] == '!' {
+			write(from, last)
+			b.WriteString(`\!`) // "![" would start an image
+		} else {
+			write(from, outer.from)
+		}
 		b.WriteString(outer.open)
-		writeSpans(b, units, outer.from, outer.to, spans[1:inside], label || outer.isLinkText)
+		writeSpans(b, runes, outer.from, outer.to, nested, label || outer.kind == linkSpan)
 		b.WriteString(outer.end)
 		from, spans = outer.to, spans[inside:]
 	}
 	write(from, to)
+}
+
+// blocked reports whether the marks of s would stand between a word outside
+// it and the markup of a nested span, where Markdown shows them as text.
+func (s entitySpan) blocked(runes []rune, nested []entitySpan) bool {
+	before, after := isWordRune(runeAt(runes, s.from-1)), isWordRune(runeAt(runes, s.to))
+	return slices.ContainsFunc(nested, func(n entitySpan) bool {
+		return n.open != "" && n.open[:1] != s.open[:1] && (before && n.from == s.from || after && n.to == s.to)
+	})
 }
 
 // escapeEntityLabel escapes the characters that would end a Markdown link
@@ -345,6 +471,9 @@ func (r v2Renderer) list(n *markdown.List) string {
 		marker := `\-`
 		if n.Ordered {
 			marker = strconv.Itoa(start+i) + `\.`
+		}
+		if li, ok := item.(*markdown.ListItem); ok && li.Checked != nil {
+			marker += map[bool]string{true: ` \[x\]`, false: ` \[ \]`}[*li.Checked]
 		}
 		items[i] = indent + marker + " " + r.node(item)
 	}

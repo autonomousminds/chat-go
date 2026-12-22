@@ -111,6 +111,12 @@ The core differs from the TypeScript SDK in these ways:
 - When the last edit of a streamed reply fails, other than for a rate limit,
   the reply is posted as a new message and the unfinished one deleted. Slack
   refuses edits longer than one message, which used to lose the reply.
+- When a streamed reply has no text and the platform refuses to blank the
+  placeholder, the placeholder is deleted, and the history does not record a
+  message.
+- A reaction with a skin tone is the emoji without it, and one that lacks the
+  U+FE0F selector is recognised; `RawEmoji` keeps the platform's form. Emoji
+  placeholders may hold any name, such as `party-parrot`.
 - The identity resolver also runs for skipped messages.
 - The context of a modal outlives the modals pushed over it.
 - `Reply` and `PostEphemeral` clear the typing indicator, and a thread knows
@@ -230,6 +236,9 @@ Teams, different on purpose:
   the six oldest reactions.
 - Line breaks and paragraphs in a message's HTML become newlines, where
   TypeScript joins the words on either side.
+- Formatted HTML text reads the same as in Teams: nested formatting, spaces
+  inside `<b>` and code blocks survive, and formatting Markdown can't express
+  is dropped, where TypeScript shows the asterisks.
 - Dialogs can have `Checkboxes` and `MultiSelect`, a disabled button is
   drawn as text, since Teams would let it be pressed, and an updated dialog without a title is called "Dialog".
 
@@ -295,6 +304,11 @@ Google Chat, not yet ported or different on purpose:
 - A subscription about to expire is renewed and a suspended one is
   reactivated, since Google allows an app only one per space. A failed
   operation is returned as an error.
+- The reminders Google sends before a subscription expires renew it, so that
+  a space where nobody writes for a day is still heard. TypeScript ignores
+  them.
+- All text between code fences is code, also on the line of the opening one,
+  and lines of dashes stay text. TypeScript drops both.
 - Editing a message to a card clears the text it had.
 - Batched Workspace Events (`message.v1.batchCreated` and those of
   reactions), which Google sends in place of single ones when several happen
@@ -347,6 +361,8 @@ Discord, not yet ported or different on purpose:
 - Card titles, labels, field values and image descriptions longer than Discord
   allows are cut, and empty ones filled in or left out; a card that still
   holds too much returns `ErrCardTooLarge` before it is sent.
+- A card that shows no text, such as one with only buttons, is sent with an
+  invisible description, as Discord refuses an empty embed.
 - Characters escaped in Markdown stay escaped, code that holds backticks stays
   code, images become links, and bold in bold stays bold.
 - The bot's own forwarded messages start no thread, thread titles are cut to
@@ -485,6 +501,8 @@ Gmail, not yet ported or different on purpose:
 - `postEphemeral` is `PostPrivate(ctx, threadID, address, m)`. The Chat's
   ephemeral fallback opens a recipient route, so it starts a new email
   instead of staying in the thread.
+- Markdown is sent as written. TypeScript parses it and writes it again,
+  which puts backslashes such as `5 \* 3` in a plain text email.
 - The Chat runs handlers in the background, so a handler that fails is not
   recorded as a `handler` failure: its error goes to `Config.OnError`, and
   the email counts as delivered.
@@ -559,6 +577,8 @@ Web, not yet ported or different on purpose:
 - Cross-origin requests must be `application/json`, for messages as well as
   actions.
 - A turn stopped by `AbortTurn` ends the response normally.
+- Editing a card that is already in the response does not end the text being
+  streamed, as for tasks.
 - Requests are identified before their body is read, only POST is served,
   and bodies are capped by `Config.MaxBodyBytes` (10 MiB).
 - Files and attachments in a posted message return an error wrapping
@@ -577,6 +597,8 @@ Notion, not yet ported or different on purpose:
 - More than three files is an error, not a list of "📎 name" links, and a
   file that fails to upload returns its error. URL attachments that Notion
   cannot import are still linked.
+- A streamed reply without text leaves no "…" comment behind, and long lines
+  are split between words.
 - An inline discussion's history is read from its block, recorded under the
   state key `notion:discussion-block:{id}`, which TypeScript ignores. Until a
   webhook or the bot's own post records the block, that history is empty.
@@ -624,10 +646,23 @@ Telegram, not yet ported or different on purpose:
 - A press on a button whose message Telegram no longer sends goes to the
   message's topic when the adapter remembers it.
 - Messages of a business account are kept apart from the bot's own chat with
-  the same user.
+  the same user, and replies there stream by editing, as drafts cannot be sent
+  for a business account.
+- A streamed reply that turns out blank deletes the placeholder and returns
+  `ErrEmptyMessage`.
+- Formatting in incoming messages is written so that Markdown reads it: line by
+  line, with code blocks on lines of their own and without punctuation between
+  the marks and a word.
+- A disabled button is left out: Telegram has none, and TypeScript sends one
+  that can be pressed.
+- Tables in cards are code blocks, and a button without a label shows its ID or
+  URL.
 
 Go additions beyond the TypeScript SDK:
 
+- Task lists keep their `[x]` and `[ ]` on every platform.
+- URLs found in plain text (X, Twitch) leave out the punctuation that follows
+  them and keep balanced parentheses.
 - Cards take `Checkboxes` and `MultiSelect` in `Actions`, and Slack draws a
   card's `TextInput` as an input block (TypeScript shows only its label).
   A button pressed on the card gets every input's choice in `Values` and

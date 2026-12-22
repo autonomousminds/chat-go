@@ -31,6 +31,7 @@ func TestRenderedMarkdownShowsAsWritten(t *testing.T) {
 		{"code in a quote", "> ```\n> a\n> b\n> ```", "a\nb", []v2Entity{{"code", "a"}, {"code", "b"}, {"blockquote", "a\nb"}}},
 		{"nested list", "1. a\n   - b\n     - c\n2. d", "1. a\n  - b\n    - c\n2. d", nil},
 		{"image without a description", "![](https://x.com/a.png)", "https://x.com/a.png", []v2Entity{{"link", "https://x.com/a.png"}}},
+		{"task list", "- [x] a\n- [ ] b", "- [x] a\n- [ ] b", nil},
 		{"backtick in a language", "~~~a`b\nx\n~~~", "x\n", []v2Entity{{"pre", "x\n"}}},
 	}
 	for _, tt := range tests {

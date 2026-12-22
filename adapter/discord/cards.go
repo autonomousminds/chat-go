@@ -258,6 +258,9 @@ func (r *cardRenderer) embed(c *card.Card) (*MessagePayload, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
+	if strings.TrimSpace(e.Title+e.Description) == "" && e.Image == nil && len(e.Fields) == 0 {
+		e.Description = emptyText // such as a card with only buttons
+	}
 	if err := checkEmbed(&e, rows); err != nil {
 		return nil, err
 	}

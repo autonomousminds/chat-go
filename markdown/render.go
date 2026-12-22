@@ -69,13 +69,26 @@ func (r listRenderer) list(l *List, indent string) []string {
 		if l.Ordered {
 			prefix = strconv.Itoa(l.Start+i) + "."
 		}
-		lines = append(lines, r.item(item, indent+prefix+" ")...)
+		lines = append(lines, r.item(item, indent+prefix+" ", taskBox(item))...)
 	}
 	return lines
 }
 
-// item renders the blocks of a list item, the first of them after marker.
-func (r listRenderer) item(item Node, marker string) []string {
+// taskBox returns the box of a task list item, or "" for any other item.
+func taskBox(item Node) string {
+	li, ok := item.(*ListItem)
+	switch {
+	case !ok || li.Checked == nil:
+		return ""
+	case *li.Checked:
+		return "[x] "
+	}
+	return "[ ] "
+}
+
+// item renders the blocks of a list item, the first of them after marker and,
+// when it is a paragraph, box.
+func (r listRenderer) item(item Node, marker, box string) []string {
 	// Content after the marker starts at this column, so "1. " needs
 	// three spaces for a nested list to stay inside the item.
 	indent := strings.Repeat(" ", utf8.RuneCountInString(marker))
@@ -94,7 +107,15 @@ func (r listRenderer) item(item Node, marker string) []string {
 		}
 		switch {
 		case previous == nil:
-			block[0] = marker + strings.TrimPrefix(block[0], indent)
+			if _, ok := child.(*Paragraph); !ok && box != "" {
+				// A code block or list needs a line of its own.
+				lines = append(lines, marker+strings.TrimRight(box, " "))
+				if !isList {
+					lines = append(lines, "")
+				}
+				break
+			}
+			block[0] = marker + box + strings.TrimPrefix(block[0], indent)
 		case !isList || !followsDirectly(nested, previous):
 			lines = append(lines, "")
 		}
