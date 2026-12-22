@@ -11,8 +11,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -374,6 +376,58 @@ func TestDeletedMessage(t *testing.T) {
 	if got != "instagram:ACCT:USER1 mid.1" {
 		t.Errorf("deleted %q", got)
 	}
+}
+
+// When the Chat cannot take a message, Meta sends the whole webhook again, with
+// the deletion that came along. The handlers hear of that once.
+func TestDeletionBesideARefusedMessageIsDeliveredOnce(t *testing.T) {
+	t.Parallel()
+	state := &refusingStore{StateStore: memory.New()}
+	a := New(Config{UserName: "bot", AccessToken: "ig-token", AccountID: "ACCT", AppSecret: "app-secret", VerifyToken: "verify"})
+	c, err := chat.New(t.Context(), chat.Config{
+		UserName: "Bot", Adapters: []chat.Adapter{a}, State: state,
+		Go: func(task func()) { task() }, Logger: slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Shutdown(context.Background()) })
+	var got []string
+	c.OnDirectMessage(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		got = append(got, "message "+m.ID)
+		return nil
+	})
+	c.OnMessageDeleted(func(_ context.Context, e *chat.MessageDeletedEvent) error {
+		got = append(got, "deleted "+e.MessageID)
+		return nil
+	})
+	deleted := textEvent("mid.1", "")
+	deleted["message"].(map[string]any)["is_deleted"] = true
+	body := igWebhook(deleted, textEvent("mid.2", "hi"))
+	b := &testBot{t: t, chat: c, adapter: a}
+
+	state.down.Store(true)
+	if w := b.serve(body, meta.Sign([]byte(body), "app-secret")); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status %d during the outage", w.Code)
+	}
+	state.down.Store(false)
+	b.mustServe(body)
+	if want := []string{"message mid.2", "deleted mid.1"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// refusingStore records nothing while it is down.
+type refusingStore struct {
+	chat.StateStore
+	down atomic.Bool
+}
+
+func (s *refusingStore) SetIfNotExists(ctx context.Context, key string, v json.RawMessage, ttl time.Duration) (bool, error) {
+	if s.down.Load() {
+		return false, errors.New("connection refused")
+	}
+	return s.StateStore.SetIfNotExists(ctx, key, v, ttl)
 }
 
 func TestOnlyWebLinksBecomeButtons(t *testing.T) {

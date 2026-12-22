@@ -28,6 +28,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/failstore"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
@@ -248,6 +249,41 @@ func TestMultiTenantApp(t *testing.T) {
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), "github:other/repo:1", chat.Text("x")); !errors.Is(err, ErrNoInstallation) {
 		t.Errorf("unknown repository: %v", err)
+	}
+}
+
+// GitHub does not send a comment again, so one failed call to the state store
+// must not lose it, also not the one that records the installation.
+func TestOneStoreFailureLosesNoComment(t *testing.T) {
+	_, pemKey := rsaKey(t)
+	for n, failed := 1, "?"; failed != ""; n++ {
+		api := newFakeGitHub(t)
+		a := New(Config{AppID: "12", PrivateKey: pemKey, BotUserID: botID, WebhookSecret: "secret", APIURL: api.srv.URL})
+		state := failstore.New(n)
+		c, err := chat.New(t.Context(), chat.Config{
+			UserName: "github-bot", Adapters: []chat.Adapter{a}, State: state,
+			Go: func(task func()) { task() }, Logger: slog.New(slog.DiscardHandler),
+			OnError: func(_ context.Context, err error) {
+				if !errors.Is(err, failstore.ErrDown) {
+					t.Errorf("chat error: %v", err)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mentions := 0
+		c.OnMention(func(context.Context, *chat.Thread, *chat.Message) error { mentions++; return nil })
+		event := issueCommentEvent(100, "@github-bot hi", 500, false)
+		event["installation"] = map[string]any{"id": 77}
+		b := &testBot{t: t, chat: c, adapter: a, api: api}
+		b.mustDeliver("issue_comment", event)
+		if err := c.Shutdown(t.Context()); err != nil {
+			t.Error(err)
+		}
+		if failed = state.Failed(); mentions != 1 {
+			t.Errorf("failure of call %d, %s: %d mentions", n, failed, mentions)
+		}
 	}
 }
 

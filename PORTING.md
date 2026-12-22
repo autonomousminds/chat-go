@@ -865,7 +865,9 @@ Go additions beyond the TypeScript SDK:
   belong to is looked up after the answer. The state store gets three tries
   within 1.2 seconds first, since not everyone sends an event again: Discord's
   Gateway, GitHub and GitLab do not, so what they send while the store is down
-  for longer is lost.
+  for longer is lost. What an event needs from the store after the answer, such
+  as the callback of a pressed button or the context of a modal, gets three
+  tries too.
 - `Shutdown` refuses new webhooks with a 503, and new events with
   `ErrShutdown`, while it waits for the work already accepted.
 - `Thread.Post`, `Reply` and `Stream` return the message together with the

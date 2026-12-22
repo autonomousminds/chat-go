@@ -60,7 +60,7 @@ func (q *threadQueue) accept(ctx context.Context, e QueueEntry, d *delivery) err
 		// send m again.
 		q.c.reportError(ctx, fmt.Errorf("chat: looking at the queue of %s: %w", q.key, err))
 	}
-	lock, err := q.c.acquireLock(ctx, q.a, q.key)
+	lock, _, err := q.c.acquireLock(ctx, q.a, q.key)
 	if err != nil {
 		return fmt.Errorf("chat: locking %s: %w", q.key, err)
 	}
@@ -91,7 +91,7 @@ func (q *threadQueue) join(ctx context.Context, e QueueEntry, d *delivery) error
 	// The holder may have found the queue empty and let go between our
 	// failed attempt and the enqueue. Take the lock again so the queue
 	// never sits unlocked with nobody to drain it.
-	lock, err := q.c.acquireLock(ctx, q.a, q.key)
+	lock, _, err := q.c.acquireLock(ctx, q.a, q.key)
 	if err != nil || lock == nil {
 		q.watch(ctx)
 		return err

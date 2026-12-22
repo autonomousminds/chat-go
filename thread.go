@@ -563,7 +563,7 @@ func (t *Thread) posted(ctx context.Context, sent *SentMessage, m PostableMessag
 	unsent := (sent.ID == "" || sent.Delivered != nil) && strings.TrimSpace(msg.Text) == ""
 	if t.chat.traits(t.adapter).PersistThreadHistory && !unsent {
 		// The caller's deadline was for the post, not for this.
-		if err := appendHistory(context.WithoutCancel(ctx), t.chat.state, t.id, msg); err != nil {
+		if err := t.chat.appendHistory(context.WithoutCancel(ctx), t.id, msg); err != nil {
 			t.chat.reportError(ctx, err)
 		}
 	}
@@ -693,8 +693,25 @@ func channelStateKey(id string) string { return "channel-state:" + id }
 
 func getState(ctx context.Context, s ValueStore, key string, dst any) (bool, error) {
 	raw, err := s.Get(ctx, key)
-	if err != nil || raw == nil || string(raw) == "null" {
+	if err != nil {
 		return false, err
+	}
+	return decodeState(key, raw, dst)
+}
+
+// insistState is getState for what an event depends on, as insist is for other
+// calls.
+func insistState(ctx context.Context, c *Chat, key string, dst any) (bool, error) {
+	raw, err := insist(ctx, c, func() (json.RawMessage, error) { return c.state.Get(ctx, key) })
+	if err != nil {
+		return false, err
+	}
+	return decodeState(key, raw, dst)
+}
+
+func decodeState(key string, raw json.RawMessage, dst any) (bool, error) {
+	if raw == nil || string(raw) == "null" {
+		return false, nil
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
 		return false, fmt.Errorf("chat: decoding %s: %w", key, err)

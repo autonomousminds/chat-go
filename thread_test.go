@@ -35,8 +35,8 @@ func TestPostSucceedsWhenWhatFollowsFails(t *testing.T) {
 		t.Fatalf("Post = %v, %v; the message is out, so want it and no error", sent, err)
 	}
 	got := errs.all()
-	if len(got) != 2 || !errors.Is(got[0], errPlatform) || !errors.Is(got[1], errStore) {
-		t.Errorf("OnError got %v, want the typing and the history failure", got)
+	if len(got) != 4 || !errors.Is(got[0], errPlatform) || !errors.Is(got[3], errStore) {
+		t.Errorf("OnError got %v, want the typing and the history failure, of three tries", got)
 	}
 }
 

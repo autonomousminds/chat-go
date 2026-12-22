@@ -399,7 +399,7 @@ func TestMessageBehindACrashedHolderIsAnswered(t *testing.T) {
 // The store takes the lock but its answer is lost, so nobody knows that the
 // lock is theirs.
 func TestLockWhoseAnswerWasLostDoesNotBlockItsThread(t *testing.T) {
-	for _, strategy := range queueing {
+	for _, strategy := range append(slices.Clone(queueing), chat.Drop) {
 		t.Run(string(strategy), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				a := chattest.New("test")

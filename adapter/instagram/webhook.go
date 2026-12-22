@@ -69,37 +69,49 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var failed error
+	var deletions []chat.MessageDeletedEvent
 	for _, entry := range payload.Entry {
 		for i := range entry.Messaging {
-			failed = errors.Join(failed, a.dispatch(ctx, host, entry.ID, &entry.Messaging[i]))
+			deletion, err := a.dispatch(ctx, host, entry.ID, &entry.Messaging[i])
+			failed = errors.Join(failed, err)
+			if deletion != nil {
+				deletions = append(deletions, *deletion)
+			}
 		}
 	}
 	if failed != nil {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	// Only now: the Chat drops the other events when the webhook comes again,
+	// but not these.
+	for _, e := range deletions {
+		host.ProcessMessageDeleted(ctx, e)
+	}
 	_, _ = io.WriteString(w, "EVENT_RECEIVED") // the status is sent; a failed write has no one to tell
 }
 
 // dispatch hands one messaging event of the account accountID to the Chat.
-// A quick reply is a button press, not a message.
-func (a *Adapter) dispatch(ctx context.Context, host chat.Host, accountID string, e *Event) error {
+// A quick reply is a button press, not a message. A deletion is returned
+// instead, for the caller to deliver.
+func (a *Adapter) dispatch(ctx context.Context, host chat.Host, accountID string, e *Event) (*chat.MessageDeletedEvent, error) {
 	if e.Message != nil && e.Message.IsEcho {
-		return nil
+		return nil, nil
 	}
 	t := ThreadID{AccountID: accountID, UserID: e.Sender.ID}
 	if t.validate() != nil {
 		host.Logger().WarnContext(ctx, "instagram: event without a valid account or sender", "account", accountID, "sender", e.Sender.ID)
-		return nil //nolint:nilerr // sent again, it would be the same
+		return nil, nil //nolint:nilerr // sent again, it would be the same
 	}
 	threadID := t.String()
+	var deletion *chat.MessageDeletedEvent
 	var failed error
 	switch {
 	case e.Message != nil && e.Message.IsDeleted:
-		host.ProcessMessageDeleted(ctx, chat.MessageDeletedEvent{
+		deletion = &chat.MessageDeletedEvent{
 			Adapter: a, ThreadID: threadID, ChannelID: threadID, MessageID: e.Message.MID,
 			DeletedAt: time.UnixMilli(e.Timestamp).UTC(), Raw: e,
-		})
+		}
 	case e.Message != nil && e.Message.QuickReply != nil:
 		if e.Message.QuickReply.Payload != "" {
 			failed = host.ProcessAction(ctx, a.action(e, threadID, e.Message.QuickReply.Payload, e.Message.MID))
@@ -127,7 +139,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, accountID string
 			DeliveryID: deliveryID(e, e.Reaction.MID, e.Reaction.Action, raw),
 		}))
 	}
-	return failed
+	return deletion, failed
 }
 
 // action converts a quick reply or postback to a button press. Payloads the

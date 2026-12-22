@@ -44,7 +44,7 @@ func (h *holder) hold(ctx context.Context, lock *Lock, work func(ctx context.Con
 				return nil
 			}
 			if err == nil {
-				lock, err = h.c.acquireLock(ctx, h.a, h.key)
+				lock, _, err = h.c.acquireLock(ctx, h.a, h.key)
 			}
 		}
 		if err != nil || lock == nil { // or a new holder handles the queue
