@@ -20,6 +20,7 @@ import (
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -267,6 +268,23 @@ func TestCardTextATemplateCannotShowIsSentFirst(t *testing.T) {
 		if last := sends[len(sends)-1].Body["message"].(map[string]any); got != tt.want || last["attachment"] == nil {
 			t.Errorf("%s: sent %d messages, the first %q, want %q before the template", tt.name, len(sends), got, tt.want)
 		}
+	}
+}
+
+func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	b.api.pass = 1
+	b.api.fail = func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"no","code":100}}`)
+	}
+	text := "2 * 3 * 4 " + strings.Repeat("a", MessageLimit-20) + "\n\n" + strings.Repeat("b", 100)
+	sent, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text(text))
+	if err == nil || !strings.Contains(err.Error(), "message 2 of 2") || sent == nil {
+		t.Fatalf("sent %+v, error %v", sent, err)
+	}
+	if got, want := markdown.FromMarkdownToPlainText(sent.Delivered), text[:MessageLimit-10]; got != want {
+		t.Errorf("Delivered = %q, want %q", got, want)
 	}
 }
 
@@ -575,6 +593,7 @@ func textEvent(mid, text string) map[string]any {
 type fakeGraph struct {
 	srv  *httptest.Server
 	fail func(w http.ResponseWriter) // when set, answers every send
+	pass int                         // sends that succeed before fail answers
 
 	mu    sync.Mutex
 	calls []graphCall
@@ -619,7 +638,7 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 		case "/v26.0/ACCT/message_attachments":
 			_, _ = io.WriteString(w, `{"attachment_id":"att-1"}`)
 		case "/v26.0/ACCT/messages":
-			if f.fail != nil {
+			if f.pass--; f.fail != nil && f.pass < 0 {
 				f.fail(w)
 				return
 			}

@@ -8,6 +8,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/cardmap"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/streambuf"
 	"github.com/autonomousminds/chat-go/internal/textsplit"
@@ -38,6 +39,9 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 		if err != nil {
 			if len(messages) > 1 {
 				err = fmt.Errorf("messenger: message %d of %d: %w", i+1, len(messages), err)
+			}
+			if i > 0 {
+				last.Delivered = plaintext.ToMarkdown(texts(messages[:i])...)
 			}
 			return last, err
 		}
@@ -151,6 +155,17 @@ func textMessages(text string) []map[string]any {
 	var out []map[string]any
 	for _, piece := range textsplit.UTF16(text, MessageLimit) {
 		out = append(out, map[string]any{"text": piece})
+	}
+	return out
+}
+
+// texts returns the texts of the messages that have one.
+func texts(messages []map[string]any) []string {
+	var out []string
+	for _, m := range messages {
+		if text, ok := m["text"].(string); ok {
+			out = append(out, text)
+		}
 	}
 	return out
 }

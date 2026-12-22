@@ -673,10 +673,10 @@ type fullAdapter struct {
 	modals        []openedModal
 	streamed      []chat.StreamChunk
 	editCalls     int
-	noStreaming   bool  // Stream leaves streams to the Chat
-	sendErr       error // from everything that sends
+	noStreaming   bool   // Stream leaves streams to the Chat
+	sendErr       error  // from everything that sends
 	delivered     string // with sendErr, what was sent
-	nothingSent   bool  // sendErr came before anything was sent
+	nothingSent   bool   // sendErr came before anything was sent
 	editErr       error
 	fetchErr      error
 	receiver      string // where a test's callbacks go
