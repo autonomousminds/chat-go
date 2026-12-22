@@ -545,6 +545,8 @@ func TestStreamKeepsCodeInListsLiteral(t *testing.T) {
 		"> ```\n> > ```\n> @Override\n> ```\n\nThanks @bob.",
 		"```a``` for @bob",
 		"- ```java\n  @Override\n\nThanks @bob.",
+		"- - -\n\n  ```java\n@Override\n  ```\n\nThanks @bob.",
+		"> -\t```java\n>   @Override\n>   ```\n\nThanks @bob.",
 	} {
 		b := newTestBot(t, Config{})
 		if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words(text), chat.StreamOptions{}); err != nil {
@@ -707,6 +709,31 @@ func TestCutKeepsABacktickLineOfCode(t *testing.T) {
 	segments := b.api.streamedSegments()
 	if len(segments) != 2 || !strings.HasSuffix(segments[1], "    ```\nlast\n  ```\n") {
 		t.Errorf("%d messages, the last is %q", len(segments), segments[len(segments)-1])
+	}
+}
+
+// The rest of a line of code that was cut in two is code in the next message.
+func TestCutWithinALineOfCode(t *testing.T) {
+	for _, block := range [][2]string{{"- ```text", "  "}, {"> ```text", "> "}, {"1. a\n   - ```text", "     "}} {
+		open, indent := block[0]+"\n", block[1]
+		code := open + strings.Repeat(indent+"x\n", (segmentTextMax-len(open)-len(indent+"abcd"))/len(indent+"x\n")) + indent + "abcd"
+		rest := strings.Repeat("y", segmentLineMax) + " w1;\n" + indent + "```\n\nAfter w2;\n"
+		want := map[string]bool{"w1;": true, "w2;": false}
+		reply := func(yield func(chat.StreamChunk, error) bool) {
+			_ = yield(chat.TextChunk(code), nil) && yield(chat.TextChunk(rest), nil)
+		}
+
+		b := newTestBot(t, Config{})
+		if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", reply, chat.StreamOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := codeWords(b.api.streamedSegments()...); !maps.Equal(got, want) {
+			t.Errorf("%q: streamed code words = %v, want %v", open, got, want)
+		}
+		long := open + indent + strings.Repeat("x", 300) + rest
+		if got := codeWords(splitMarkdown(long, 250)...); !maps.Equal(got, want) {
+			t.Errorf("%q: split code words = %v, want %v", open, got, want)
+		}
 	}
 }
 

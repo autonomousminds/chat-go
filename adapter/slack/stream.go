@@ -187,6 +187,9 @@ type segment struct {
 	// reopenFence and tableHeader precede the segment's first text when the
 	// previous segment was cut inside a code fence or a table.
 	reopenFence *openFence
+	// lineStart is the part of the segment's first line that the message
+	// before it ends with, or "".
+	lineStart   string
 	tableHeader string
 	tasks       map[string]bool // the IDs of the tasks shown
 	// stopped is Slack's response to the call that finished the segment.
@@ -711,8 +714,8 @@ func (s *nativeStream) nextSegment(from int) {
 	if s.seg.ts != "" {
 		s.finalized, s.stopped = append(s.finalized, s.seg.ts), s.seg.stopped
 	}
-	s.seg = segment{from: from, flushNext: true}
 	sent := s.resolved[:from]
+	s.seg = segment{from: from, flushNext: true, lineStart: sent[strings.LastIndexByte(sent, '\n')+1:]}
 	if f := openFenceIn(sent); f != nil {
 		s.seg.reopenFence = f
 	} else if h := tableContinuation(sent); utf16.Len(h) <= segmentTextMax/repeatedPart {
@@ -733,9 +736,9 @@ func (s *nativeStream) withSegmentPrefix(text string) string {
 	var code string
 	var inside bool
 	if fence != nil {
-		code, _ = fence.inside(first)
+		code, _ = fence.inside(s.seg.lineStart + first)
 		// Blank lines do not tell whether the block goes on.
-		next, _, _ := strings.Cut(strings.TrimLeft(text, "\n"), "\n")
+		next, _, _ := strings.Cut(strings.TrimLeft(s.seg.lineStart+text, "\n"), "\n")
 		_, inside = fence.inside(next)
 	}
 	switch {
@@ -743,6 +746,9 @@ func (s *nativeStream) withSegmentPrefix(text string) string {
 		return strings.TrimLeft(text, "\n")
 	case fence != nil && complete && fence.closedBy(code):
 		return strings.TrimLeft(rest, "\n")
+	case fence != nil && s.seg.lineStart != "":
+		// The rest of a line needs what stands before the lines of the block.
+		return fence.opening() + "\n" + fence.indent + text
 	case fence != nil:
 		return fence.opening() + "\n" + text
 	case tableRowPattern.MatchString(strings.TrimSpace(first)):
@@ -1129,6 +1135,7 @@ var (
 	containerPattern      = regexp.MustCompile("^(?:[ \t>]|(?:[-+*]|\\d{1,9}[.)])[ \t])*")
 	itemPattern           = regexp.MustCompile("[^ \t]+[ \t]+")
 	fencePattern          = regexp.MustCompile("^(`{3,}|~{3,})(.*)$")
+	breakPattern          = regexp.MustCompile("^(?:(?:-[ \t]*){3,}|(?:\\*[ \t]*){3,})\r?$")
 	tableRowPattern       = regexp.MustCompile(`^\|.*\|$`)
 	tableSeparatorPattern = regexp.MustCompile(`^\|[\s:]*-+[\s:]*(\|[\s:]*-+[\s:]*)*\|$`)
 )
@@ -1173,6 +1180,7 @@ func (t *fenceTracker) after(line string) fenceTracker {
 	if strings.TrimSpace(line) == "" {
 		return next
 	}
+	line = expandTabs(line)
 	containers := containerPattern.FindString(line)
 	quotes := strings.Count(containers, ">")
 	lists := containers[strings.LastIndexByte(containers, '>')+1:]
@@ -1186,8 +1194,12 @@ func (t *fenceTracker) after(line string) fenceTracker {
 	// those it starts itself.
 	indent := indentation(lists)
 	next.items = slices.DeleteFunc(slices.Clone(next.items), func(column int) bool { return column > indent })
+	text := line[len(containers)-len(lists):]
 	for _, item := range itemPattern.FindAllStringIndex(lists, -1) {
-		next.items = append(next.items, columns(lists[:item[1]]))
+		if breakPattern.MatchString(text[item[0]:]) {
+			break // a horizontal rule such as "- - -" starts no items
+		}
+		next.items = append(next.items, item[1])
 	}
 
 	m := fencePattern.FindStringSubmatch(line[len(containers):])
@@ -1199,7 +1211,7 @@ func (t *fenceTracker) after(line string) fenceTracker {
 		info:   strings.TrimRight(m[2], " \t\r"),
 		quotes: quotes,
 		indent: strings.Map(func(r rune) rune {
-			if r == '>' || r == '\t' {
+			if r == '>' {
 				return r
 			}
 			return ' '
@@ -1208,7 +1220,7 @@ func (t *fenceTracker) after(line string) fenceTracker {
 	if n := len(next.items); n > 0 {
 		next.open.column = next.items[n-1]
 	}
-	next.open.maxIndent = max(3, columns(lists)-next.open.column)
+	next.open.maxIndent = max(3, len(lists)-next.open.column)
 	return next
 }
 
@@ -1226,9 +1238,11 @@ type openFence struct {
 	maxIndent int
 }
 
-// inside returns line without the markers of the quotes around f, and whether
-// line is still in them and in the list item around f.
+// inside returns line without the markers of the quotes around f and with the
+// tabs of its indentation as blanks, and whether line is still in the quotes
+// and in the list item around f.
 func (f *openFence) inside(line string) (string, bool) {
+	line = expandTabs(line)
 	for range f.quotes {
 		rest, ok := strings.CutPrefix(strings.TrimLeft(line, " \t"), ">")
 		if !ok {
@@ -1256,24 +1270,27 @@ func (f *openFence) endsBefore(line string) bool {
 	return !ok || f.closedBy(text)
 }
 
-// indentation returns the width of the blanks that line starts with.
-func indentation(line string) int {
-	return columns(line[:len(line)-len(strings.TrimLeft(line, " \t"))])
-}
-
-// columns returns the width of s, in which a tab reaches to the next multiple
-// of four.
-func columns(s string) int {
-	n := 0
-	for _, r := range s {
+// expandTabs returns line with the tabs before its text, and between the
+// markers of quotes and list items there, as blanks up to the next multiple of
+// four columns.
+func expandTabs(line string) string {
+	containers := containerPattern.FindString(line)
+	if !strings.Contains(containers, "\t") {
+		return line
+	}
+	var out strings.Builder
+	for _, r := range containers {
 		if r == '\t' {
-			n += 4 - n%4
+			out.WriteString("    "[out.Len()%4:])
 		} else {
-			n++
+			out.WriteRune(r)
 		}
 	}
-	return n
+	return out.String() + line[len(containers):]
 }
+
+// indentation returns how many blanks line starts with.
+func indentation(line string) int { return len(line) - len(strings.TrimLeft(line, " ")) }
 
 // closing returns the line that closes the block.
 func (f *openFence) closing() string { return f.indent + f.marker }
@@ -1288,7 +1305,7 @@ func (f *openFence) opening() string { return f.reopenedIndent() + f.marker + f.
 func (f *openFence) reopenedIndent() string {
 	const maxIndent = 3 // of a fence, and blanks after a list marker less one
 	i := strings.LastIndexByte(f.indent, '>') + 1
-	quote, blanks := f.indent[:i], strings.ReplaceAll(f.indent[i:], "\t", "    ")
+	quote, blanks := f.indent[:i], f.indent[i:]
 	if quote != "" {
 		if blanks == "" {
 			return quote

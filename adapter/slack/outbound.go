@@ -630,6 +630,10 @@ func (s *mdSplitter) add(line string) {
 		s.write(head)
 		line = line[len(head):]
 		s.cut()
+		if open := s.fences.open; open != nil {
+			// The rest needs what stands before the lines of the block.
+			s.write(open.indent)
+		}
 	}
 	s.write(line)
 	s.fences = next
