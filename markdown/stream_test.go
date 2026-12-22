@@ -39,6 +39,7 @@ func TestCommittable(t *testing.T) {
 		{"line in a fence in a list item", "- ```\n  a", "- ```\n  a"},
 		{"open bold in a heading", "a\n\n**b\n---\n", "a\n\n"},
 		{"open bold in a # heading", "a\n\n# **b\n", "a\n\n# "},
+		{"lone bracket in a heading", "# a [ b\n", "# a [ b\n"},
 		{"open bold before a pipe", "a\n\n**b\n| c\n", "a\n\n"},
 		{"link definition", "a\n\n[b]: /_c\n", "a\n\n[b]: /_c\n"},
 		{"list after an underlined heading", "*a\n===\n2. b\n", "*a\n===\n2. b\n"},

@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/yuin/goldmark/text"
 )
 
 // A blockScanner reads a document line by line and knows where its last block
@@ -17,8 +19,11 @@ type blockScanner struct {
 	para bool
 	// table is whether the lines of that paragraph are the rows of a table.
 	table bool
-	// cells is how many cells the last line of the paragraph has as a row.
-	cells int
+	// header is the last line of the paragraph, which a table could start with.
+	header string
+	// ruled is whether the paragraph has a row of dashes that did not make a
+	// table. Then no other does.
+	ruled bool
 	// containers holds the block quotes and list items around it, the outer
 	// ones first.
 	containers []container
@@ -70,13 +75,13 @@ func (b *blockScanner) scan(line string, partial bool) (fenced bool) {
 		}
 		b.fence, b.para = openFence{}, false
 	}
-	if b.para && !b.table && b.start < begin && c.indentation() < 4 {
+	if b.para && !b.table && b.start < begin {
 		// The line above can be a heading or the header row of a table.
-		if matched && isUnderline(c.rest()) {
+		if matched && c.indentation() < 4 && isUnderline(c.rest()) {
 			b.underline, b.para = begin, false
 			return false
 		}
-		if tableSeparator.MatchString(c.rest()) && cellCount(c.rest()) == b.cells {
+		if b.startsTable(&c) {
 			b.start, b.table = b.pos, true
 			return false
 		}
@@ -91,6 +96,17 @@ func (b *blockScanner) scan(line string, partial bool) (fenced bool) {
 	}
 	b.scanText(&c, begin, inside, para, partial)
 	return b.fence.marker != ""
+}
+
+// startsTable reports whether the line at c is the row of dashes that makes the
+// line above it the header of a table.
+func (b *blockScanner) startsTable(c *cursor) bool {
+	row := c.rest()
+	if b.ruled || !tableRule.MatchString(row) || listMarkerLen(row) > 0 {
+		return false
+	}
+	b.ruled = cellCount(row) != cellCount(b.header)
+	return !b.ruled && c.indentation() < 4
 }
 
 // match moves c over the marks of the open containers, and returns how many of
@@ -173,7 +189,7 @@ func (b *blockScanner) scanText(c *cursor, begin, inside int, para, partial bool
 		marker := fenceMarker(text)
 		if marker == "" && !para {
 			b.containers = b.containers[:inside]
-			b.start, b.para, b.table = at, true, false
+			b.start, b.para, b.table, b.ruled = at, true, false, false
 			if partial && text[0] == '|' {
 				b.start += lastCell(text) // more likely a table than a paragraph
 				return
@@ -192,7 +208,7 @@ func (b *blockScanner) scanText(c *cursor, begin, inside int, para, partial bool
 // goOn reads text, which begins at offset at of the line at begin, as a line of
 // the last paragraph.
 func (b *blockScanner) goOn(text string, begin, at int) {
-	b.cells = cellCount(text)
+	b.header = text
 	switch {
 	case b.table:
 		b.start = at + lastCell(text)
@@ -308,11 +324,9 @@ func lastCell(row string) int {
 	return 0
 }
 
-// cellCount returns the number of cells in a table row, which may lack the
-// pipes at its ends.
+// cellCount returns the number of cells in a table row.
 func cellCount(row string) int {
-	row = strings.TrimSuffix(strings.TrimPrefix(row, "|"), "|")
-	return 1 + strings.Count(row, "|") - strings.Count(row, `\|`)
+	return len(cells(text.NewSegment(0, len(row)), []byte(row)))
 }
 
 // linkDefinition matches a line that gives the address of a [label], but not a

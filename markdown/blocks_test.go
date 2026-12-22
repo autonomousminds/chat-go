@@ -13,7 +13,7 @@ func TestFinishFollowsTheBlocksOfParse(t *testing.T) {
 		"", "", "", "  ", "   ", "    ", "      ", "> ", ">", "> > ", "  > ", "- ", "-     ", "  - ", "    - ",
 		"1. ", "2. ", "10. ", "> - ", ">     ", "- > ",
 	}
-	texts := []string{"a", "a", "b c", "", "---", "===", "--", "# h", "- - -", "| c |", "|---|"}
+	texts := []string{"a", "a", "b c", "", "---", "===", "--", "# h", "- - -", "| c |", "|---|", "c | d", "--|:-"}
 	r := rand.New(rand.NewPCG(1, 2))
 	for range 20_000 {
 		lines := make([]string, 1+r.IntN(5))
@@ -56,7 +56,13 @@ func inLastBlock(n Node, text string) bool {
 		case *Paragraph, *Heading, *TableCell:
 			return strings.Contains(PlainText(n), text)
 		}
-		n = p.Nodes()[len(p.Nodes())-1]
+		last := len(p.Nodes()) - 1
+		if _, ok := n.(*TableRow); ok {
+			for last > 0 && PlainText(p.Nodes()[last]) == "" {
+				last-- // a cell that the row does not have
+			}
+		}
+		n = p.Nodes()[last]
 	}
 }
 

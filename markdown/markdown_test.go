@@ -358,6 +358,8 @@ func TestHeal(t *testing.T) {
 func TestFinishLeavesCompleteTextAlone(t *testing.T) {
 	for _, in := range []string{
 		"**Note:**see the docs",
+		"| a | b |\n--- | ---\n| **c | d |\n| e | f |\n",
+		"a | b\n:-- | --:\n**c | d\ne | f",
 		"**「重要」**です。次へ",
 		"a**(b)**c",
 		"*~~**(see a/b v1.2**~~*, yes",

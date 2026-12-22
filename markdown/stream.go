@@ -137,12 +137,15 @@ func (r *StreamRenderer) commit() {
 	if r.table == tableHeld {
 		limit = r.held
 	}
-	// Finish closes what is open in the last block, even in a heading.
-	if start := r.blocks.start; start < limit {
+	text := r.text.String()
+	start := r.blocks.start
+	// Text that ends with its line, such as a heading, only waits if Finish
+	// would close something in it.
+	if start < limit && (r.blocks.para || closeInline(text[start:limit], false) != text[start:limit]) {
 		if r.inlineBlock != start {
 			r.inline, r.inlineBlock = inlineScanner{}, start
 		}
-		r.inline.scan(r.text.String()[start:limit])
+		r.inline.scan(text[start:limit])
 		if open := r.inline.firstOpen(); open >= 0 {
 			limit = start + open
 		}
