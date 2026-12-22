@@ -144,6 +144,8 @@ type Adapter struct {
 	endpoint string // learnt from verified requests when EndpointURL is empty
 
 	now func() time.Time
+	// sleep waits between looks at an operation. Tests replace it.
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 var (
@@ -178,6 +180,7 @@ func New(cfg Config) *Adapter {
 		http:   httpClient,
 		emoji:  emoji,
 		now:    time.Now,
+		sleep:  sleep,
 	}
 	now := func() time.Time { return a.now() }
 	a.oidcKeys = &jwt.KeySet{URL: googleOIDCKeysURL, Format: jwt.JWKS, Adapter: "gchat", HTTP: httpClient, MaxAge: time.Hour, Now: now}
@@ -359,4 +362,16 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// sleep waits for d, or until ctx is done.
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }

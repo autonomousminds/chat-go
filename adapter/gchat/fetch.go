@@ -180,7 +180,8 @@ func (a *Adapter) FetchChannelMessages(ctx context.Context, channelID string, op
 // ListThreads implements chat.ThreadLister from one page of the space's
 // newest messages, grouped by conversation. Limit defaults to 50. A page of
 // messages with more conversations than limit is read again for the next
-// page of threads, so none is left out.
+// page of threads, so none is left out. A thread whose messages reach into
+// an older page of messages is listed again there, with those messages.
 func (a *Adapter) ListThreads(ctx context.Context, channelID, cursor string, limit int) (*chat.ThreadPage, error) {
 	space, err := spaceOfChannel(channelID)
 	if err != nil {

@@ -30,9 +30,6 @@ const (
 	subscriptionRefresh = time.Hour
 	// subscriptionTimeout limits one attempt to subscribe a space.
 	subscriptionTimeout = time.Minute
-	// subscriptionRecheck is how long after an operation that had not
-	// finished its subscription is looked up.
-	subscriptionRecheck = 5 * time.Minute
 	// subscriptionCacheTTL outlives any subscription, so an entry is always
 	// read back before it is gone.
 	subscriptionCacheTTL = 25 * time.Hour
@@ -194,29 +191,53 @@ func (a *Adapter) createSubscription(ctx context.Context, space string) (*spaceS
 }
 
 // changeSubscription makes a call that creates or changes a subscription,
-// which is a long-running operation. One that has not finished is recorded
-// under the operation's name and only for a short time, after which the
-// subscription is looked up.
+// and waits a few seconds for the operation it starts. One that takes longer
+// is an error: nothing is recorded, so the next call looks at the
+// subscription as it then is.
 func (a *Adapter) changeSubscription(ctx context.Context, op, method, path string, query url.Values, body any) (*spaceSubscription, error) {
-	var operation struct {
-		Name  string `json:"name"`
-		Done  bool   `json:"done"`
-		Error *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-		Response eventSubscription `json:"response"`
-	}
-	if err := a.call(ctx, asEvents, op, method, a.events, path, query, body, &operation); err != nil {
+	var o operation
+	if err := a.call(ctx, asEvents, op, method, a.events, path, query, body, &o); err != nil {
 		return nil, err
 	}
-	switch {
-	case operation.Error != nil:
-		return nil, &chat.PlatformError{Adapter: "gchat", Op: op, Code: strconv.Itoa(operation.Error.Code), Err: errors.New(operation.Error.Message)}
-	case operation.Done && operation.Response.Name != "" && operation.Response.ExpireTime != "":
-		return operation.Response.record(), nil
+	for wait := 250 * time.Millisecond; !o.Done && wait <= 4*time.Second; wait *= 2 {
+		if !operationNamePattern.MatchString(o.Name) {
+			break
+		}
+		if err := a.sleep(ctx, wait); err != nil {
+			return nil, err
+		}
+		name := o.Name
+		o = operation{}
+		if err := a.call(ctx, asEvents, "operations.get", http.MethodGet, a.events, resourcePath(name), nil, nil, &o); err != nil {
+			return nil, err
+		}
 	}
-	return &spaceSubscription{Name: operation.Name, ExpireMS: a.now().Add(subscriptionRefresh + subscriptionRecheck).UnixMilli()}, nil
+	fail := &chat.PlatformError{Adapter: "gchat", Op: op}
+	switch {
+	case o.Error != nil:
+		fail.Code, fail.Err = strconv.Itoa(o.Error.Code), errors.New(o.Error.Message)
+		return nil, fail
+	case !o.Done:
+		fail.Err = errors.New("the operation has not finished yet")
+		return nil, fail
+	case o.Response.Name == "" || o.Response.ExpireTime == "":
+		fail.Err = errors.New("the operation returned no subscription")
+		return nil, fail
+	}
+	return o.Response.record(), nil
+}
+
+// operation is a long-running operation on a subscription.
+//
+// See https://developers.google.com/workspace/events/reference/rest/v1/operations
+type operation struct {
+	Name  string `json:"name"`
+	Done  bool   `json:"done"`
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+	Response eventSubscription `json:"response"`
 }
 
 // subscriptionGroup runs one subscription attempt per space at a time; calls
@@ -290,9 +311,10 @@ func jsonDuration(d time.Duration) string {
 	return strconv.FormatInt(int64(d/time.Second), 10) + "s"
 }
 
-// Subscription and space names, checked before they go into a path or a
-// filter.
+// Subscription, operation and space names, checked before they go into a
+// path or a filter.
 var (
+	operationNamePattern    = regexp.MustCompile(`^operations(/[A-Za-z0-9_-]+)+$`)
 	subscriptionNamePattern = regexp.MustCompile(`^subscriptions/[A-Za-z0-9_-]+$`)
 	spaceNamePattern        = regexp.MustCompile(`^spaces/[A-Za-z0-9_-]+$`)
 )

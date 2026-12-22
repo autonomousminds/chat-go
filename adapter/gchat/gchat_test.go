@@ -662,9 +662,19 @@ func TestSubscriptionUpkeep(t *testing.T) {
 		{"operation failed", `{}`,
 			map[string]string{"POST /v1/subscriptions": `{"done":true,"error":{"code":7,"message":"no access to the topic"}}`},
 			[]string{"POST /v1/subscriptions"}, "no access to the topic", 0},
-		{"operation not finished", `{}`,
-			map[string]string{"POST /v1/subscriptions": `{"name":"operations/1"}`},
-			[]string{"POST /v1/subscriptions"}, "", subscriptionRefresh + subscriptionRecheck},
+		{"operation takes a moment", `{}`,
+			map[string]string{"POST /v1/subscriptions": `{"name":"operations/1"}`, "GET /v1/operations/1": done(24 * time.Hour)},
+			[]string{"POST /v1/subscriptions", "GET /v1/operations/1"}, "", 24 * time.Hour},
+		{"reactivated about to expire", `{"subscriptions":[{"name":"subscriptions/s1","state":"SUSPENDED","expireTime":"` + expires(2*time.Minute) + `"}]}`,
+			map[string]string{
+				"POST /v1/subscriptions/s1:reactivate": `{"name":"operations/1"}`,
+				"GET /v1/operations/1":                 done(2 * time.Minute),
+				"PATCH /v1/subscriptions/s1":           done(24 * time.Hour),
+			},
+			[]string{"POST /v1/subscriptions/s1:reactivate", "GET /v1/operations/1", "PATCH /v1/subscriptions/s1"}, "", 24 * time.Hour},
+		{"operation never finishes", `{}`,
+			map[string]string{"POST /v1/subscriptions": `{"name":"operations/1"}`, "GET /v1/operations/1": `{"name":"operations/1"}`},
+			append([]string{"POST /v1/subscriptions"}, slices.Repeat([]string{"GET /v1/operations/1"}, 5)...), "not finished", 0},
 		{"lost a race", `{}`,
 			map[string]string{"POST /v1/subscriptions": "409"},
 			[]string{"POST /v1/subscriptions", "GET /v1/subscriptions"}, "ALREADY_EXISTS", 0},
@@ -673,6 +683,7 @@ func TestSubscriptionUpkeep(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			b := newTestBot(t, Config{PubSubTopic: "projects/p/topics/chat"})
 			b.api.existing = tt.existing
+			b.adapter.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 			b.api.answer = func(w http.ResponseWriter, c apiCall) bool {
 				body, ok := tt.answers[c.Method+" "+c.Path]
 				if body == "409" {

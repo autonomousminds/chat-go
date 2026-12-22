@@ -96,15 +96,12 @@ func (a *Adapter) download(ctx context.Context, fileURL string, authenticated bo
 // outboundAttachments converts the attachments of a message being sent. A
 // public URL is sent as it is. An attachment with Fetch, such as one a user
 // sent, usually has a URL Teams can't read, so its bytes are sent inline
-// instead; Teams takes only images that way, of up to 1 MB. An edit
-// (sending false) uploads nothing, so it leaves those out.
-func outboundAttachments(ctx context.Context, attachments []chat.Attachment, sending bool) ([]Object, error) {
+// instead; Teams takes only images that way, of up to 1 MB.
+func outboundAttachments(ctx context.Context, attachments []chat.Attachment) ([]Object, error) {
 	var out []Object
 	for _, att := range attachments {
 		o := Object{"contentType": firstNonEmpty(att.MIMEType, "application/octet-stream"), "contentUrl": att.URL, "name": att.Name}
 		switch {
-		case att.Fetch != nil && !sending:
-			continue
 		case att.Fetch != nil:
 			mimeType, data, err := inlineImage(ctx, att)
 			if err != nil {
@@ -134,7 +131,7 @@ func inlineImage(ctx context.Context, att chat.Attachment) (mimeType string, dat
 		return "", nil, err
 	}
 	if len(data) > maxInlineImage {
-		return "", nil, fmt.Errorf("image is over the %d bytes Teams takes inline", maxInlineImage)
+		return "", nil, fmt.Errorf("%w: image is over the %d bytes Teams takes inline", chat.ErrNotSupported, maxInlineImage)
 	}
 	mimeType = att.MIMEType
 	if !strings.HasPrefix(mimeType, "image/") || strings.HasSuffix(mimeType, "*") {

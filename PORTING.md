@@ -132,7 +132,8 @@ Teams, different on purpose:
   When the producer fails or the context ends, the text so far is sent and
   `Stream` returns both the message and the error.
 - Attachments whose bytes are at hand go out inline when they are images of
-  up to 1 MB; any other gives `ErrNotSupported` instead of being dropped.
+  up to 1 MB; any other gives `ErrNotSupported` instead of being dropped. An
+  edit sends them again, since it replaces the message's attachments.
 - The bot's token is only sent to the connector the message came from.
 - A request whose signature can't be checked because the signing keys are out
   of reach gets a 503, so Teams sends it again, instead of a 401.

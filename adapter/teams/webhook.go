@@ -246,7 +246,8 @@ func (a *Adapter) dialogOpen(ctx context.Context, host chat.Host, act *Activity,
 		Raw:         act,
 	}
 	handled := make(chan struct{})
-	host.Go(ctx, func(ctx context.Context) error {
+	// In a goroutine, since Config.Go may run the task before it returns.
+	go host.Go(ctx, func(ctx context.Context) error {
 		defer close(handled)
 		return host.HandleAction(ctx, e)
 	})
@@ -329,7 +330,8 @@ func (a *Adapter) search(ctx context.Context, host chat.Host, act *Activity, val
 // longer than searchTimeout whether or not it heeds its context, gives none.
 func (a *Adapter) loadOptions(ctx context.Context, host chat.Host, e chat.OptionsLoadEvent) []chat.OptionGroup {
 	loaded := make(chan []chat.OptionGroup, 1)
-	host.Go(ctx, func(ctx context.Context) error {
+	// In a goroutine, since Config.Go may run the task before it returns.
+	go host.Go(ctx, func(ctx context.Context) error {
 		defer close(loaded)
 		ctx, cancel := context.WithTimeout(ctx, searchTimeout)
 		defer cancel()

@@ -506,6 +506,60 @@ func TestStreamThatBreaksOffSendsWhatArrived(t *testing.T) {
 	}
 }
 
+func TestStreamThatNeverStartedWaitsOutTheRateLimit(t *testing.T) {
+	b := newTestBot(t, Config{})
+	clock := b.fakeClock()
+	start := *clock
+	var at []time.Duration
+	b.api.fail = func(w http.ResponseWriter, _ connectorCall) bool {
+		at = append(at, clock.Sub(start))
+		if len(at) > 2 {
+			return false
+		}
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	}
+	sent, err := b.adapter.Stream(t.Context(), b.personalThread(), textEvery(clock, time.Second, "hi"), chat.StreamOptions{})
+	if err != nil || sent.ID == "" {
+		t.Fatalf("sent %+v, %v", sent, err)
+	}
+	if want := []time.Duration{0, 5 * time.Second, 10 * time.Second}; !slices.Equal(at, want) {
+		t.Errorf("requests at %v, want %v", at, want)
+	}
+}
+
+func TestPostAfterAStreamIsNotRepeatedWhenItMayHaveArrived(t *testing.T) {
+	b := newTestBot(t, Config{})
+	clock := b.fakeClock()
+	b.api.fail = func(w http.ResponseWriter, _ connectorCall) bool {
+		w.WriteHeader(http.StatusBadGateway)
+		return true
+	}
+	if _, err := b.adapter.Stream(t.Context(), b.personalThread(), textEvery(clock, time.Second, "hi"), chat.StreamOptions{}); err == nil {
+		t.Error("no error for a reply that was not sent")
+	}
+	if calls := b.api.all(); len(calls) != 2 { // the update and the post
+		t.Errorf("%d calls, want 2", len(calls))
+	}
+}
+
+func TestStreamCancelledQuietlyIsAnError(t *testing.T) {
+	b := newTestBot(t, Config{})
+	clock := b.fakeClock()
+	ctx, cancel := context.WithCancel(t.Context())
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		for c, err := range textEvery(clock, 2*time.Second, "Half an ") {
+			yield(c, err)
+		}
+		cancel()
+	}
+	sent, err := b.adapter.Stream(ctx, b.personalThread(), chunks, chat.StreamOptions{})
+	if !errors.Is(err, context.Canceled) || sent == nil || sent.ID == "" {
+		t.Errorf("sent %+v, %v; want the partial message and the cancellation", sent, err)
+	}
+}
+
 func TestStreamOfOnlySpaceSendsNothing(t *testing.T) {
 	b := newTestBot(t, Config{})
 	clock := b.fakeClock()
@@ -603,11 +657,14 @@ func TestReceivedAttachmentIsSentInline(t *testing.T) {
 	if _, err := b.adapter.EditMessage(t.Context(), b.personalThread(), sent.ID, chat.PostableMessage{Text: "seen", Attachments: []chat.Attachment{image}}); err != nil {
 		t.Errorf("edit: %v", err)
 	}
+	if got := mustJSON(t, b.api.all()[1].Body["attachments"]); !strings.Contains(got, "data:image/png") {
+		t.Errorf("edited attachments = %s, want the image kept", got)
+	}
 
 	big := image
 	big.Fetch = fetch(strings.Repeat("x", maxInlineImage+1))
-	if _, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.PostableMessage{Attachments: []chat.Attachment{big}}); err == nil {
-		t.Error("an image over 1 MB was sent")
+	if _, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.PostableMessage{Attachments: []chat.Attachment{big}}); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("sending an image over 1 MB: %v, want ErrNotSupported", err)
 	}
 	file := chat.Attachment{Type: chat.AttachmentFile, MIMEType: "application/pdf", Fetch: fetch("%PDF")}
 	if _, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.PostableMessage{Attachments: []chat.Attachment{file}}); !errors.Is(err, chat.ErrNotSupported) {
@@ -653,7 +710,6 @@ func TestSearchWritesTheUserContextOnceAMinute(t *testing.T) {
 
 func TestSearchAnswersWithoutASlowHandler(t *testing.T) {
 	b := newTestBot(t, Config{})
-	b.async = true
 	release := make(chan struct{})
 	b.chat.OnOptionsLoad("city", func(context.Context, *chat.OptionsLoadEvent) ([]chat.OptionGroup, error) {
 		<-release // heeds no context
@@ -672,7 +728,6 @@ func TestSearchAnswersWithoutASlowHandler(t *testing.T) {
 
 func TestDialogButtonWithoutADialogIsAnsweredAtOnce(t *testing.T) {
 	b := newTestBot(t, Config{DialogOpenTimeout: time.Minute})
-	b.async = true
 	var e *chat.ActionEvent
 	b.chat.OnAction("feedback", func(_ context.Context, got *chat.ActionEvent) error { e = got; return nil })
 	start := time.Now()
@@ -736,7 +791,6 @@ type testBot struct {
 	api     *fakeTeams
 	key     *rsa.PrivateKey
 	state   chat.StateStore
-	async   bool // run the Chat's tasks in goroutines
 }
 
 const testAppID = "00000000-0000-0000-0000-000000000abc"
@@ -764,21 +818,13 @@ func newTestBot(t *testing.T, cfg Config) *testBot {
 	}
 	a := New(cfg)
 	b := &testBot{t: t, adapter: a, api: api, key: key, state: memory.New()}
-	var tasks sync.WaitGroup
-	t.Cleanup(tasks.Wait)
 	c, err := chat.New(t.Context(), chat.Config{
 		UserName: "Bot",
 		Adapters: []chat.Adapter{a},
 		State:    b.state,
-		Go: func(task func()) {
-			if b.async {
-				tasks.Go(task)
-			} else {
-				task()
-			}
-		},
-		Logger:  slog.New(slog.DiscardHandler),
-		OnError: func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
+		Go:       func(task func()) { task() },
+		Logger:   slog.New(slog.DiscardHandler),
+		OnError:  func(_ context.Context, err error) { t.Errorf("chat error: %v", err) },
 	})
 	if err != nil {
 		t.Fatal(err)

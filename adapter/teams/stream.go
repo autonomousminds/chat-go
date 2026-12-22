@@ -42,6 +42,10 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 		s.text.WriteString(c.Markdown)
 		s.update(ctx)
 	}
+	if streamErr == nil {
+		// A producer may also end quietly when ctx does.
+		streamErr = context.Cause(ctx)
+	}
 	if strings.TrimSpace(s.text.String()) == "" {
 		if streamErr != nil {
 			return nil, streamErr
@@ -143,7 +147,14 @@ func (s *teamsStream) update(ctx context.Context) {
 func (s *teamsStream) finish(ctx context.Context, threadID string, opts chat.StreamOptions) (*chat.SentMessage, error) {
 	text := s.text.String()
 	if s.id == "" {
-		return s.a.PostMessage(ctx, threadID, chat.PostableMessage{Markdown: text, AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons})
+		var sent *chat.SentMessage
+		// Teams may have posted a message whose request failed some other
+		// way, so only a rate limit makes it safe to post again.
+		err := s.retry(ctx, isRateLimited, func() (err error) {
+			sent, err = s.a.PostMessage(ctx, threadID, chat.PostableMessage{Markdown: text, AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons})
+			return err
+		})
+		return sent, err
 	}
 	message := func(final bool) Object {
 		channelData, entities := Object{}, []Object{}
@@ -167,7 +178,7 @@ func (s *teamsStream) finish(ctx context.Context, threadID string, opts chat.Str
 		}
 	}
 	activity := message(true)
-	err := s.retry(ctx, func() error {
+	err := s.retry(ctx, isTemporary, func() error {
 		_, err := s.a.sendActivity(ctx, s.thread, activity)
 		return err
 	})
@@ -176,34 +187,39 @@ func (s *teamsStream) finish(ctx context.Context, threadID string, opts chat.Str
 		// earlier attempt did get through. The message is then updated in
 		// place.
 		activity = message(false)
-		err = s.retry(ctx, func() error { return s.a.updateActivity(ctx, s.thread, s.id, activity) })
+		err = s.retry(ctx, isTemporary, func() error { return s.a.updateActivity(ctx, s.thread, s.id, activity) })
 	}
 	return &chat.SentMessage{ID: s.id, ThreadID: threadID, Raw: activity}, err
 }
 
-// retry calls send, once Teams takes another request, until it succeeds, is
-// refused for good, or has failed finalAttempts times. Sending the final
-// message again is safe, since the stream's ID says which message it is.
-func (s *teamsStream) retry(ctx context.Context, send func() error) error {
+// retry calls send, once Teams takes another request, until it succeeds,
+// fails with an error that again does not accept, or has failed
+// finalAttempts times.
+func (s *teamsStream) retry(ctx context.Context, again func(error) bool, send func() error) error {
 	var err error
 	for attempt := range finalAttempts {
 		if serr := s.a.sleep(ctx, s.next.Sub(s.a.now())); serr != nil {
 			return errors.Join(err, serr)
 		}
-		if err = send(); err == nil {
-			return nil
+		if err = send(); err == nil || !again(err) {
+			return err
 		}
 		wait := minStreamInterval << attempt
-		var limited *chat.RateLimitError
-		var pe *chat.PlatformError
-		if errors.As(err, &limited) {
+		if limited := (*chat.RateLimitError)(nil); errors.As(err, &limited) {
 			wait = max(wait, limited.RetryAfter)
-		} else if !errors.As(err, &pe) || pe.StatusCode/100 == 4 {
-			return err
 		}
 		s.next = s.a.now().Add(wait)
 	}
 	return err
+}
+
+func isRateLimited(err error) bool { return errors.Is(err, chat.ErrRateLimited) }
+
+// isTemporary reports whether an activity that names its message, which is
+// safe to send twice, may succeed when it is sent again.
+func isTemporary(err error) bool {
+	var pe *chat.PlatformError
+	return isRateLimited(err) || errors.As(err, &pe) && pe.StatusCode/100 != 4
 }
 
 // withoutOpenPlaceholder cuts text before a trailing "{{" that has not been

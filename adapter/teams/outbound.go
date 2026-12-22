@@ -17,7 +17,7 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	if err != nil {
 		return nil, err
 	}
-	activity, err := a.messageActivity(ctx, m, true)
+	activity, err := a.messageActivity(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -36,7 +36,7 @@ func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m ch
 		return nil, err
 	}
 	t.ConversationID = baseConversationID(t.ConversationID)
-	activity, err := a.messageActivity(ctx, m, true)
+	activity, err := a.messageActivity(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -53,13 +53,14 @@ func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m ch
 	return &chat.SentMessage{ID: id, ThreadID: threadID, Raw: activity}, nil
 }
 
-// EditMessage replaces a message the bot posted. Files are not sent again.
+// EditMessage replaces a message the bot posted. An update replaces the
+// attachments too, so m must have the files and images the message keeps.
 func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return nil, err
 	}
-	activity, err := a.messageActivity(ctx, m, false)
+	activity, err := a.messageActivity(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -185,9 +186,8 @@ func (a *Adapter) FetchThread(_ context.Context, threadID string) (*chat.ThreadI
 	}, nil
 }
 
-// messageActivity builds the message activity for m. Files are inlined
-// only when sending: an edit keeps the files the message has.
-func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage, withFiles bool) (Object, error) {
+// messageActivity builds the message activity for m, with its files inline.
+func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage) (Object, error) {
 	activity := Object{"type": "message"}
 	var attachments []Object
 	if m.Native != nil {
@@ -208,20 +208,18 @@ func (a *Adapter) messageActivity(ctx context.Context, m chat.PostableMessage, w
 		activity["text"] = a.renderText(m)
 		activity["textFormat"] = "markdown"
 	}
-	existing, err := outboundAttachments(ctx, m.Attachments, withFiles)
+	existing, err := outboundAttachments(ctx, m.Attachments)
 	if err != nil {
 		return nil, err
 	}
 	attachments = append(attachments, existing...)
-	if withFiles {
-		for _, f := range m.Files {
-			mime := firstNonEmpty(f.MIMEType, "application/octet-stream")
-			attachments = append(attachments, Object{
-				"contentType": mime,
-				"contentUrl":  dataURL(mime, f.Data),
-				"name":        f.Filename,
-			})
-		}
+	for _, f := range m.Files {
+		mime := firstNonEmpty(f.MIMEType, "application/octet-stream")
+		attachments = append(attachments, Object{
+			"contentType": mime,
+			"contentUrl":  dataURL(mime, f.Data),
+			"name":        f.Filename,
+		})
 	}
 	if len(attachments) > 0 {
 		activity["attachments"] = attachments
