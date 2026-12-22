@@ -923,6 +923,7 @@ func TestEmoji(t *testing.T) {
 		"parrot":             {Slack: []string{"Party_Parrot"}, Unicode: []string{"🦜"}},
 		chat.EmojiThumbsDown: {Slack: []string{"nope"}},
 		"pride":              {Unicode: []string{"\U0001F3F3\uFE0F\u200D\U0001F308"}},
+		"text-warning":       {Unicode: []string{"⚠"}},
 		"Rocket":             {Slack: []string{"company-launch"}},
 		"dark-ok":            {Unicode: []string{"👌🏿"}},
 	})
@@ -930,7 +931,7 @@ func TestEmoji(t *testing.T) {
 		{string(r.FromSlack(":+1:")), "thumbs_up"}, {string(r.FromSlack("party_parrot")), "parrot"}, {string(r.FromSlack("ours")), "ours"},
 		{string(r.FromUnicode("👍")), "thumbs_up"}, {string(r.FromUnicode("❤")), "heart"}, {string(r.FromUnicode("🫥")), "🫥"},
 		{string(r.FromSlack("+1::skin-tone-3")), "thumbs_up"}, {string(r.FromSlack("ours::skin-tone-3")), "ours::skin-tone-3"},
-		{string(r.FromUnicode("👍🏽")), "thumbs_up"}, {string(r.FromUnicode("⚠")), "warning"}, {string(r.FromUnicode("🫱🏽")), "🫱🏽"},
+		{string(r.FromUnicode("👍🏽")), "thumbs_up"}, {string(r.FromUnicode("⚠")), "text-warning"}, {string(r.FromUnicode("⚠️")), "warning"}, {string(r.FromUnicode("⚙")), "gear"}, {string(r.FromUnicode("🫱🏽")), "🫱🏽"},
 		{string(r.FromTeams("like")), "thumbs_up"}, {string(r.FromTeams("heart")), "heart"}, {string(r.FromTeams("custom")), "custom"},
 		{r.Slack(chat.EmojiThumbsUp), "+1"}, {r.Slack(chat.EmojiThumbsDown), "nope"}, {r.Slack("ours"), "ours"},
 		{r.Unicode(chat.EmojiThumbsUp), "👍"}, {r.Unicode("ours"), "ours"},

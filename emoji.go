@@ -145,7 +145,8 @@ type EmojiFormats struct {
 type EmojiResolver struct {
 	formats     map[Emoji]EmojiFormats
 	fromSlack   map[string]Emoji
-	fromUnicode map[string]Emoji // by withoutSelector
+	fromUnicode map[string]Emoji
+	fromBare    map[string]Emoji // fromUnicode, by withoutSelector
 }
 
 // NewEmojiResolver returns a resolver for the well-known emoji plus custom,
@@ -156,6 +157,7 @@ func NewEmojiResolver(custom map[Emoji]EmojiFormats) *EmojiResolver {
 		formats:     make(map[Emoji]EmojiFormats, len(wellKnownEmoji)+len(custom)),
 		fromSlack:   make(map[string]Emoji),
 		fromUnicode: make(map[string]Emoji),
+		fromBare:    make(map[string]Emoji),
 	}
 	for _, e := range wellKnownEmoji {
 		if _, replaced := custom[e.name]; !replaced {
@@ -175,7 +177,8 @@ func (r *EmojiResolver) add(name Emoji, f EmojiFormats) {
 		r.fromSlack[strings.ToLower(s)] = name
 	}
 	for _, u := range f.Unicode {
-		r.fromUnicode[withoutSelector(u)] = name
+		r.fromUnicode[u] = name
+		r.fromBare[withoutSelector(u)] = name
 	}
 }
 
@@ -199,9 +202,12 @@ func (r *EmojiResolver) FromSlack(code string) Emoji {
 // for a coloured emoji (U+FE0F) may be missing. A character with no mapping
 // is returned as its own Emoji.
 func (r *EmojiResolver) FromUnicode(char string) Emoji {
+	if e, ok := r.fromUnicode[char]; ok {
+		return e
+	}
 	bare := withoutSelector(char)
 	for _, form := range []string{bare, withoutTone(bare)} {
-		if e, ok := r.fromUnicode[form]; ok {
+		if e, ok := r.fromBare[form]; ok {
 			return e
 		}
 	}

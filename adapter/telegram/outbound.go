@@ -414,9 +414,11 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 // resolved.
 func (a *Adapter) markdownV2(root *markdown.Root) string {
 	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(root), func(s string) string {
-		return EscapeMarkdownV2(a.unicode(strings.ReplaceAll(s, `\`, "")))
+		return EscapeMarkdownV2(a.unicode(markdownV2Escape.ReplaceAllString(s, "$1")))
 	}))
 }
+
+var markdownV2Escape = regexp.MustCompile(`\\(.)`)
 
 // escapedPlaceholder is an emoji placeholder with MarkdownV2's escapes.
 var escapedPlaceholder = regexp.MustCompile(`(?i)\\\{\\\{emoji:(?:[^{}\s\\]|\\[^{}\s])+\\\}\\\}`)
