@@ -117,6 +117,7 @@ var (
 	channelMention       = regexp.MustCompile(`<#(\w+)>`)
 	roleMention          = regexp.MustCompile(`<@&(\w+)>`)
 	customEmoji          = regexp.MustCompile(`<a?:(\w+):\d+>`)
+	customEmojiID        = regexp.MustCompile(`^<a?:(\w+:\d+)>$`)
 	spoiler              = regexp.MustCompile(`\|\|([^|]+)\|\|`)
 	suppressedAutolink   = regexp.MustCompile(`(?i)(?:^|[^(])<(https?://[^<>\s]+)>`)
 	suppressedMaskedLink = regexp.MustCompile(`(?i)\]\(<(https?://[^<>\s]+)>\)`)

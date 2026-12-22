@@ -264,8 +264,8 @@ func (a *Adapter) ParseMessage(raw *RawMessage) (*chat.Message, error) {
 func (a *Adapter) dispatch(ctx context.Context, host chat.Host, n *Notification, receivedAt time.Time) error {
 	switch n.Subscription.Type {
 	case "channel.chat.message":
-		var e ChatMessageEvent
-		if json.Unmarshal(n.Event, &e) != nil || e.MessageID == "" || e.BroadcasterUserID == "" || e.ChatterUserID == "" {
+		e, ok := decodeEvent[ChatMessageEvent](n)
+		if !ok || e.MessageID == "" || e.BroadcasterUserID == "" || e.ChatterUserID == "" {
 			host.Logger().WarnContext(ctx, "twitch: chat message of an unknown shape")
 			return nil
 		}
@@ -278,8 +278,8 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, n *Notification,
 		threadID := ThreadID{BroadcasterID: e.BroadcasterUserID}.String()
 		host.ProcessMessage(ctx, a, threadID, a.chatMessage(&RawMessage{Chat: &e, ReceivedAt: receivedAt}, threadID))
 	case "user.whisper.message":
-		var e WhisperEvent
-		if json.Unmarshal(n.Event, &e) != nil || e.WhisperID == "" || e.FromUserID == "" || e.ToUserID == "" {
+		e, ok := decodeEvent[WhisperEvent](n)
+		if !ok || e.WhisperID == "" || e.FromUserID == "" || e.ToUserID == "" {
 			host.Logger().WarnContext(ctx, "twitch: whisper of an unknown shape")
 			return nil
 		}
@@ -296,6 +296,14 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, n *Notification,
 		host.Logger().DebugContext(ctx, "twitch: ignoring notification", "type", n.Subscription.Type)
 	}
 	return nil
+}
+
+// decodeEvent reads a notification's event as a T, and reports whether it
+// could.
+func decodeEvent[T any](n *Notification) (T, bool) {
+	var e T
+	err := json.Unmarshal(n.Event, &e)
+	return e, err == nil
 }
 
 // chatMessage converts a chat message. A structured mention of the bot, or

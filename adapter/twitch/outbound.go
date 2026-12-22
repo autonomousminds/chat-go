@@ -82,7 +82,8 @@ func (a *Adapter) RemoveReaction(context.Context, string, string, chat.Emoji) er
 func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error { return nil }
 
 // Stream posts a streamed reply once it is complete: Twitch messages
-// cannot be edited as text arrives.
+// cannot be edited as text arrives. A stream that fails posts nothing; its
+// error is returned.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
 	var text strings.Builder
 	for c, err := range chunks {
