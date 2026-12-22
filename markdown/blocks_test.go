@@ -1,0 +1,72 @@
+package markdown
+
+import (
+	"math/rand/v2"
+	"strings"
+	"testing"
+)
+
+// The scanner must agree with Parse on where the last block is: Finish closes a
+// marker there, and leaves one in code or in an earlier block alone.
+func TestFinishFollowsTheBlocksOfParse(t *testing.T) {
+	prefixes := []string{
+		"", "", "", "  ", "   ", "    ", "      ", "> ", ">", "> > ", "  > ", "- ", "-     ", "  - ", "    - ",
+		"1. ", "2. ", "10. ", "> - ", ">     ", "- > ",
+	}
+	texts := []string{"a", "a", "b c", "", "---", "===", "--", "# h", "- - -"}
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 20_000 {
+		lines := make([]string, 1+r.IntN(5))
+		for i := range lines {
+			prefix, text := prefixes[r.IntN(len(prefixes))], texts[r.IntN(len(texts))]
+			if text == "" && strings.ContainsAny(prefix, "-.") {
+				text = "a" // goldmark indents the text of an item with an empty first line by one more
+			}
+			lines[i] = prefix + text
+		}
+		last := len(lines) - 1
+		marked := r.IntN(len(lines))
+		lines[marked] += "~~x"
+		if marked < last {
+			lines[last] += "y" // more than the marks of a block
+		}
+		doc := strings.Join(lines, "\n")
+
+		var s StreamRenderer
+		s.Push(doc)
+		got := s.Finish()
+		if want := inLastBlock(Parse(doc), "~~x"); want && strings.Contains(proseOf(Parse(got)), "~~") || !want && got != doc {
+			t.Errorf("Finish(%q) = %q, want the marker closed: %t", doc, got, want)
+		}
+	}
+}
+
+// inLastBlock reports whether the last block of n is prose that has text.
+func inLastBlock(n Node, text string) bool {
+	for {
+		p, ok := n.(Parent)
+		if !ok || len(p.Nodes()) == 0 {
+			return false
+		}
+		switch n.(type) {
+		case *Paragraph, *Heading:
+			return strings.Contains(PlainText(n), text)
+		}
+		n = p.Nodes()[len(p.Nodes())-1]
+	}
+}
+
+// proseOf returns the text of the paragraphs and headings in n.
+func proseOf(n Node) string {
+	switch n := n.(type) {
+	case *Paragraph, *Heading:
+		return PlainText(n) + "\n"
+	case Parent:
+		var b strings.Builder
+		for _, c := range n.Nodes() {
+			b.WriteString(proseOf(c))
+		}
+		return b.String()
+	}
+	return ""
+}

@@ -1,7 +1,6 @@
 package markdown
 
 import (
-	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -16,24 +15,29 @@ import (
 //
 // Only the end of the last block is touched, because inline Markdown does not
 // reach from one block into the next.
-func Heal(s string) string { return heal(s, true, nil) }
-
-// closeMarkers is Heal for a document that is complete, or for the end of one
-// that starts inside items. It closes code fences
-// and emphasis, but keeps an unfinished link as it was written: no more of
-// it will come, and dropping its URL would lose text.
-func closeMarkers(s string, items itemColumns) string { return heal(s, false, items) }
-
-func heal(s string, partial bool, items itemColumns) string {
-	end := scanBlocks(s, partial, items)
-	if end.fence.marker != "" {
-		return end.fence.close(s, partial)
+func Heal(s string) string {
+	var b blockScanner
+	for line := range strings.Lines(s) {
+		b.scan(line, !strings.HasSuffix(line, "\n"))
 	}
-	if end.stop > 0 {
-		s = s[:end.stop]
+	return heal(s, &b, true)
+}
+
+// heal is Heal for a document that b has read. Unless it is partial, it keeps
+// an unfinished link as it was written: no more of it will come, and dropping
+// its URL would lose text.
+func heal(s string, b *blockScanner, partial bool) string {
+	if b.fence.marker != "" {
+		return b.fence.close(s, partial)
 	}
-	head, tail := s[:end.start], s[end.start:]
+	if b.unclear > 0 {
+		s = s[:b.unclear]
+	}
+	head, tail := s[:b.start], s[b.start:]
 	above := tail[:strings.LastIndexByte(tail, '\n')+1]
+	if b.underline > 0 {
+		above = s[b.start:b.underline]
+	}
 	if partial {
 		if isRule(tail[len(above):]) {
 			// More often the start of bold italic text than a rule.
@@ -43,161 +47,23 @@ func heal(s string, partial bool, items itemColumns) string {
 	}
 	var underline string
 	// An unfinished link may have taken the line with it.
-	if end.underline && strings.HasPrefix(tail, above) {
+	if b.underline > 0 && strings.HasPrefix(tail, above) {
 		line := len(above) - 1
 		tail, underline = tail[:line], tail[line:]
 	}
 	tail = closeInline(tail, partial)
-	if partial && underline != "" {
+	if partial && startsUnderline(strings.TrimPrefix(underline, "\n")) {
 		// A paragraph followed by "-" would show as a heading for as long as
 		// it takes the rest of the list item to arrive. A zero-width space
 		// makes the line text.
 		underline = strings.TrimRight(underline, " \t") + "\u200b"
 	}
-	if strings.TrimSpace(tail) == "" && end.start < len(s) && startsUnderline(head[strings.LastIndexByte(head, '\n')+1:]) {
+	if strings.TrimSpace(tail) == "" && b.start < len(s) && startsUnderline(head[strings.LastIndexByte(head, '\n')+1:]) {
 		// So would an item that starts with a link of which nothing can be
 		// shown yet.
 		tail = "\u200b"
 	}
 	return head + tail + underline
-}
-
-// blockEnd describes where a partial document stops.
-type blockEnd struct {
-	start     int       // where the inline text of the last block begins
-	fence     openFence // the open code fence, if any
-	underline bool      // the last line could turn the paragraph into a heading
-	// stop is where the last line begins if it may go on with the paragraph
-	// before it as well as start a block, or else 0.
-	stop int
-}
-
-// scanBlocks finds the last block of s, of which more may come if partial.
-// s starts inside items.
-func scanBlocks(s string, partial bool, items itemColumns) blockEnd {
-	var (
-		end    blockEnd
-		quotes int  // block quotes around the last line
-		para   bool // whether the last line is paragraph text
-	)
-	for pos := 0; pos < len(s); {
-		next := len(s)
-		if i := strings.IndexByte(s[pos:], '\n'); i >= 0 {
-			next = pos + i + 1
-		}
-		line := s[pos:next]
-		c := items.containers(line, para, quotes)
-		text := strings.TrimRight(line[c.width:], " \t\r\n")
-
-		if end.fence.marker != "" && end.fence.holds(line) {
-			if end.fence.closedBy(line) {
-				end.fence, para = openFence{}, false
-				end.start = next
-			}
-			pos = next
-			continue
-		}
-		end.fence = openFence{}
-		if f, ok := fenceIn(line, c); ok {
-			end.fence = f
-			items = items.next(line, c, false)
-			pos = next
-			continue
-		}
-
-		cutOff := !strings.HasSuffix(line, "\n")
-		sameItem := c.quotes == quotes && indentation(line) >= items.around(c.quotes, maxColumn)
-		end.underline = cutOff && para && sameItem && startsUnderline(line)
-		if !end.underline {
-			items = items.next(line, c, para && c.quotes <= quotes)
-		}
-		switch {
-		case end.underline:
-		case partial && cutOff && para && saysNothing(line):
-			end.stop = pos
-		case !(partial && cutOff) && !c.indented(line, items) &&
-			(isRuleLine(text) || para && !cutOff && sameItem && isUnderline(text)):
-			end.start, para = next, false
-		case text == "", c.code, !para && c.indented(line, items):
-			end.start, para = next, false
-		case isHeadingLine(text):
-			end.start, para = pos+c.width, false
-		case text[0] == '|':
-			end.start, para = pos+c.width+lastCell(text), false
-		case !para || c.item || c.quotes > quotes:
-			end.start, para = pos+c.width, true
-		default:
-			// A paragraph goes on without the marks of the quotes it is in.
-			pos = next
-			continue
-		}
-		quotes = c.quotes
-		pos = next
-	}
-	return end
-}
-
-// containers is what stands before the text of a line.
-type containers struct {
-	width  int  // in bytes
-	quotes int  // the number of block quotes
-	item   bool // whether the line starts a list item
-	code   bool // whether that item starts with indented code
-}
-
-func scanContainers(line string) containers {
-	var c containers
-	col := 0         // the column at c.width
-	skip := func() { // passes over white space
-		n := len(line[c.width:]) - len(strings.TrimLeft(line[c.width:], " \t"))
-		col = columnAfter(col, line[c.width:c.width+n])
-		c.width += n
-	}
-	for skip(); ; skip() {
-		rest := line[c.width:]
-		if strings.HasPrefix(rest, ">") {
-			c.width++
-			c.quotes++
-			col++
-			continue
-		}
-		n := listMarkerLen(rest)
-		if n == 0 {
-			return c
-		}
-		c.width += n
-		c.item = true
-		col += n
-		end := col
-		if skip(); col > end+4 && strings.TrimSpace(line[c.width:]) != "" {
-			c.code = true
-			return c
-		}
-	}
-}
-
-// listMarkerLen returns the length of the bullet or number that starts s, or
-// 0 if there is none.
-func listMarkerLen(s string) int {
-	n := 0
-	for n < len(s) && n < 9 && '0' <= s[n] && s[n] <= '9' {
-		n++
-	}
-	if n == len(s) {
-		return 0
-	}
-	if marks := "-*+"; n > 0 {
-		marks = ".)"
-		if !strings.Contains(marks, s[n:n+1]) {
-			return 0
-		}
-	} else if !strings.Contains(marks, s[:1]) {
-		return 0
-	}
-	if n++; n < len(s) && !isSpace(s[n]) {
-		return 0
-	}
-	return n
 }
 
 // startsUnderline reports whether line could be the start of a heading's
@@ -222,243 +88,11 @@ func saysNothing(line string) bool {
 	}
 }
 
-// itemColumns holds the columns at which the text of the open list items
-// starts, the outer items first. The first list is for the items outside of
-// block quotes, the next for those inside one, and so on, each column counted
-// as indentation does.
-type itemColumns [][]int
-
-const maxColumn = math.MaxInt
-
-// around returns the column of the innermost item, inside the given number of
-// quotes, that text at column col can belong to, or 0 if there is none.
-func (items itemColumns) around(quotes, col int) int {
-	if open := items.open(quotes, col); len(open) > 0 {
-		return open[len(open)-1]
-	}
-	return 0
-}
-
-// open returns the columns of all items that text at column col can belong to.
-func (items itemColumns) open(quotes, col int) []int {
-	if quotes >= len(items) {
-		return nil
-	}
-	cols := items[quotes]
-	n := len(cols)
-	for n > 0 && cols[n-1] > col {
-		n--
-	}
-	return cols[:n:n]
-}
-
-// containers is scanContainers for a line that comes after these items. para is
-// whether the line before is a paragraph inside the given number of quotes. A
-// number other than 1 does not start a list in the middle of a paragraph.
-func (items itemColumns) containers(line string, para bool, quotes int) containers {
-	c := scanContainers(line)
-	if !para || !c.item {
-		return c
-	}
-	text := strings.TrimLeft(line, "> \t")
-	number := text[:len(text)-len(strings.TrimLeft(text, "0123456789"))]
-	lead := line[:len(line)-len(text)]
-	if number == "" || strings.TrimLeft(number, "0") == "1" || strings.Count(lead, ">") != quotes ||
-		indentation(line) < items.around(quotes, maxColumn) {
-		return c
-	}
-	return containers{width: len(lead), quotes: quotes}
-}
-
-// next returns the columns after line, whose containers are c. para is whether
-// line may go on with a paragraph. It leaves items as it is.
-func (items itemColumns) next(line string, c containers, para bool) itemColumns {
-	if !c.item {
-		if para {
-			return items
-		}
-		if strings.TrimSpace(line[c.width:]) == "" {
-			return items[:min(len(items), c.quotes+1)] // the inner quotes end
-		}
-	}
-	var out itemColumns
-	for quotes, lead := range strings.Split(line[:c.width], ">") {
-		if quotes > 0 {
-			lead = strings.TrimPrefix(lead, " ")
-		}
-		at := len(lead) - len(strings.TrimLeft(lead, " \t"))
-		col := columns(lead[:at])
-		open := items.open(quotes, col)
-		for at < len(lead) { // each marker starts an item
-			n := listMarkerLen(lead[at:])
-			marker, rest := lead[at:at+n], lead[at+n:]
-			padding := rest[:len(rest)-len(strings.TrimLeft(rest, " \t"))]
-			end := columnAfter(col, marker)
-			if col = columnAfter(end, padding); col > end+4 {
-				open = append(open, end+1) // the item starts with code
-				break
-			}
-			open = append(open, col)
-			at += n + len(padding)
-		}
-		out = append(out, open)
-	}
-	return out
-}
-
-// indented reports whether line is too far to the right for a rule or a
-// heading: it is code, or goes on with a paragraph.
-func (c containers) indented(line string, items itemColumns) bool {
-	col := indentation(line)
-	return c.code || !c.item && col-items.around(c.quotes, col) >= 4
-}
-
-// isRuleLine reports whether text, a line without the marks of its containers,
-// is a rule.
-func isRuleLine(text string) bool {
-	return len(text) >= 3 && strings.ContainsRune("*-_", rune(text[0])) && runLen(text, 0) == len(text)
-}
-
-// isUnderline reports whether text makes the paragraph above it a heading.
-func isUnderline(text string) bool {
-	return text != "" && (text[0] == '-' || text[0] == '=') && runLen(text, 0) == len(text)
-}
-
 // isRule reports whether line holds only "*" or "_" and enough of them for a
 // rule.
 func isRule(line string) bool {
 	line = strings.TrimSpace(line)
 	return len(line) >= 3 && (line[0] == '*' || line[0] == '_') && runLen(line, 0) == len(line)
-}
-
-// indentation returns the column at which the text of line starts, counted
-// from the marker of the innermost block quote.
-func indentation(line string) int {
-	lead := line[:len(line)-len(strings.TrimLeft(line, "> \t"))]
-	if i := strings.LastIndexByte(lead, '>'); i >= 0 {
-		lead = strings.TrimPrefix(lead[i+1:], " ")
-	}
-	return columns(lead)
-}
-
-// columns returns how wide s, the start of a line, is. A tab reaches to the
-// next multiple of four.
-func columns(s string) int { return columnAfter(0, s) }
-
-// columnAfter returns the column behind s, which starts at column n.
-func columnAfter(n int, s string) int {
-	for i := range len(s) {
-		if s[i] == '\t' {
-			n += 4 - n%4
-		} else {
-			n++
-		}
-	}
-	return n
-}
-
-func isHeadingLine(text string) bool {
-	rest := strings.TrimLeft(text, "#")
-	n := len(text) - len(rest)
-	return 1 <= n && n <= 6 && (rest == "" || isSpace(rest[0]))
-}
-
-// lastCell returns where the last cell of a table row begins.
-func lastCell(row string) int {
-	for i := len(row) - 1; i > 0; i-- {
-		if row[i] == '|' && row[i-1] != '\\' {
-			return i + 1
-		}
-	}
-	return 1
-}
-
-// An openFence is an open code fence.
-type openFence struct {
-	marker string // the characters that opened it
-	prefix string // what its closing line needs in front to stay in its containers
-	quotes int    // the block quotes around it
-	column int    // how far the list item it starts indents its text
-}
-
-func fenceIn(line string, c containers) (openFence, bool) {
-	text := line[c.width:]
-	if c.code || text == "" || text[0] != '`' && text[0] != '~' {
-		return openFence{}, false
-	}
-	n := runLen(text, 0)
-	if n < 3 || text[0] == '`' && strings.Contains(text[n:], "`") {
-		return openFence{}, false
-	}
-	prefix := strings.Map(func(r rune) rune {
-		if r == '>' || r == '\t' {
-			return r
-		}
-		return ' '
-	}, line[:c.width])
-	f := openFence{marker: text[:n], prefix: prefix, quotes: c.quotes}
-	if c.item {
-		f.column = columns(prefix) - columns(prefix[:strings.LastIndexByte(prefix, '>')+1])
-	}
-	return f, true
-}
-
-func (f openFence) closedBy(line string) bool {
-	text, ok := f.inside(line)
-	if !ok || len(text)-len(strings.TrimLeft(text, " ")) > len(f.prefix)+3 {
-		return false // indented too far, so it is code
-	}
-	text = strings.Trim(text, " \t\r\n")
-	return len(text) >= len(f.marker) && strings.Trim(text, f.marker[:1]) == ""
-}
-
-// holds reports whether line is still inside the block quotes and the list
-// item around f.
-func (f openFence) holds(line string) bool {
-	text, ok := f.inside(line)
-	if !ok || strings.TrimSpace(text) == "" {
-		return ok
-	}
-	quotes, code := len(line)-len(text), len(line)-len(strings.TrimLeft(text, " \t"))
-	return columns(line[:code])-columns(line[:quotes]) >= f.column
-}
-
-// mayEnd reports whether line, of which more may come, is still too short to
-// tell whether it is inside the list item around f.
-func (f openFence) mayEnd(line string) bool {
-	text, _ := f.inside(line)
-	return strings.TrimSpace(text) == "" && columns(line)-columns(line[:len(line)-len(text)]) < f.column
-}
-
-// inside returns line without the markers of the block quotes around f, and
-// whether it has them all.
-func (f openFence) inside(line string) (string, bool) {
-	for range f.quotes {
-		rest, ok := strings.CutPrefix(strings.TrimLeft(line, " \t"), ">")
-		if !ok {
-			return "", false
-		}
-		line = rest
-	}
-	return line, true
-}
-
-// close returns s, which ends inside f, with f closed. If s is partial, a last
-// line that could be the start of the closing fence is left out.
-func (f openFence) close(s string, partial bool) string {
-	line := strings.LastIndexByte(s, '\n') + 1
-	if f.closedBy(s[line:]) {
-		return s
-	}
-	last, _ := f.inside(s[line:])
-	last = strings.Trim(last, " \t")
-	if partial && last != "" && len(last) < len(f.marker) && strings.Trim(last, f.marker[:1]) == "" {
-		s = s[:line] // the closing fence is arriving
-	}
-	if !strings.HasSuffix(s, "\n") {
-		s += "\n"
-	}
-	return s + f.prefix + f.marker
 }
 
 // closeLinks replaces a link that is cut off at the end of s with its label,

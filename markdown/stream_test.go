@@ -37,6 +37,7 @@ func TestCommittable(t *testing.T) {
 		{"underscores in code in a list item", "100. a `b\n    ___\n", "100. a "},
 		{"line that may end a list item with a fence", "- ```\n ", "- ```\n"},
 		{"line in a fence in a list item", "- ```\n  a", "- ```\n  a"},
+		{"list after an underlined heading", "*a\n===\n2. b\n", "*a\n===\n2. b\n"},
 		{"arithmetic", "2 * 3\n", "2 * 3\n"},
 		{"snake case", "use my_var now\n", "use my_var now\n"},
 		{"checkbox", "- [ ] task\n", "- [ ] task\n"},
