@@ -397,8 +397,11 @@ func decodeElement(raw json.RawMessage) (element, error) {
 			return nil, err
 		}
 		return chartFromShape(w.Title, w.Chart), nil
+	case "text_input", "date_input", "number_input", "select", "external_select", "radio_select", "checkboxes", "multi_select":
+		return decodeInput(tag.Type, raw)
 	}
-	return decodeInput(tag.Type, raw)
+	// An unknown element, whose fields may have any type. decodeAll drops it.
+	return nil, nil
 }
 
 func decodeInput(kind string, raw json.RawMessage) (element, error) {
@@ -434,7 +437,7 @@ func decodeInput(kind string, raw json.RawMessage) (element, error) {
 	case "multi_select":
 		return MultiSelect{w.ID, w.Label, w.Placeholder, w.Options, w.InitialOptions, w.MaxSelectedItems, w.Optional, w.DispatchAction}, nil
 	}
-	return nil, nil // unknown element: dropped by decodeAll
+	return nil, fmt.Errorf("card: %q is not an input", kind)
 }
 
 // decodeInitial decodes an input's initial value, or returns zero when it is
