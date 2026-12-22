@@ -26,7 +26,27 @@ type work func(ctx context.Context, hb *heartbeat) (left []*Message, err error)
 
 // handle gives m a turn, or queues it when the lock is taken. It returns when
 // it has let go of the lock.
+//
+// Until m is in the queue only this process has it, so while the state store
+// fails handle tries again, for as long as m could have waited in the queue.
 func (q *threadQueue) handle(ctx context.Context, m *Message, d *delivery) error {
+	e := newEntry(m, q.ttl())
+	for {
+		err := q.accept(ctx, e, d)
+		if err == nil || d.placed || ctx.Err() != nil || time.Now().Add(watchPeriod).After(e.ExpiresAt) {
+			return err
+		}
+		q.c.reportError(ctx, err)
+		if err := sleep(ctx, watchPeriod); err != nil {
+			return err
+		}
+	}
+}
+
+// accept is one try of handle for the message of e. It sets d.placed when the
+// message is in the queue, or its turn no longer depends on this try.
+func (q *threadQueue) accept(ctx context.Context, e QueueEntry, d *delivery) error {
+	m := e.Message
 	// Counted before asking for the lock: those that come in later go after m.
 	// The time in an entry can't tell, as another machine's clock wrote it.
 	left, err := q.c.state.QueueDepth(ctx, q.key)
@@ -41,7 +61,7 @@ func (q *threadQueue) handle(ctx context.Context, m *Message, d *delivery) error
 	}
 	if lock != nil {
 		return q.hold(ctx, lock, func(ctx context.Context, hb *heartbeat) ([]*Message, error) {
-			return q.start(ctx, hb, m, left, d.arrival.settle)
+			return q.start(ctx, hb, &ownEntry{e, left}, d)
 		})
 	}
 	full, err := q.full(ctx)
@@ -54,10 +74,10 @@ func (q *threadQueue) handle(ctx context.Context, m *Message, d *delivery) error
 		d.dropped = true
 		return nil
 	}
-	if err := q.enqueue(ctx, newEntry(m, q.ttl()), q.c.cfg.Concurrency.MaxQueueSize); err != nil {
+	if err := q.enqueue(ctx, e, q.c.cfg.Concurrency.MaxQueueSize); err != nil {
 		return err
 	}
-	d.arrival.settle()
+	d.place()
 	// The holder may have found the queue empty and let go between our
 	// failed attempt and the enqueue. Take the lock again so the queue
 	// never sits unlocked with nobody to drain it.
@@ -179,21 +199,19 @@ func (q *threadQueue) underLock(ctx context.Context, lock *Lock, w work) (left [
 	return left, err
 }
 
-// start handles m, the first message of a new lock holder, and the messages
-// queued around it. The first ones, as many as left, were in the queue before
-// the lock was taken: an earlier holder, such as one that Shutdown stopped,
-// left them behind. They go before m, and those that came in since go after it.
-// It calls settle once m has its place among them.
-func (q *threadQueue) start(ctx context.Context, hb *heartbeat, m *Message, left int, settle func()) ([]*Message, error) {
+// start handles the message of own, the first of a new lock holder, and the
+// messages queued around it. The first ones, as many as own.left, were in the
+// queue before the lock was taken: an earlier holder, such as one that Shutdown stopped,
+// left them behind. They go before it, and those that came in since go after it.
+func (q *threadQueue) start(ctx context.Context, hb *heartbeat, own *ownEntry, d *delivery) ([]*Message, error) {
 	if q.strategy != Queue {
 		// All messages wait in the store, where they survive a crash. A limit
 		// here would drop the ones left behind, which this holder is about to
 		// handle.
-		own := &ownEntry{newEntry(m, q.ttl()), left}
 		if err := q.enqueue(ctx, own.QueueEntry, math.MaxInt32); err != nil {
 			return nil, err
 		}
-		settle()
+		d.place()
 		if q.strategy == Debounce {
 			return q.debounce(ctx, hb, own)
 		}
@@ -202,11 +220,12 @@ func (q *threadQueue) start(ctx context.Context, hb *heartbeat, m *Message, left
 		}
 		return q.empty(ctx, hb, nil, own)
 	}
-	before, after, err := q.dequeue(ctx, left, false)
+	m := own.Message
+	before, after, err := q.dequeue(ctx, own.left, false)
 	if err != nil {
 		q.c.reportError(ctx, err) // m can still be handled
 	}
-	settle()
+	d.place()
 	// The messages left behind have a turn of their own, as they would have
 	// had before m came in.
 	if left := q.dispatch(ctx, hb, messagesOf(before)); len(left) > 0 || hb.lost() {
@@ -278,8 +297,11 @@ func (q *threadQueue) debounce(ctx context.Context, hb *heartbeat, own *ownEntry
 // dispatch runs a turn for each thread that has messages in batch: the
 // thread's newest message, with its others as Skipped. Under LockChannel a
 // queue holds the messages of several threads. When the lock is lost or ctx
-// ends, dispatch returns the messages that have not had their turn.
+// ends, dispatch returns the messages that have not had their turn. It tries a
+// turn again that the state store kept from starting, for as long as the
+// messages could have waited in the queue.
 func (q *threadQueue) dispatch(ctx context.Context, hb *heartbeat, batch []*Message) (left []*Message) {
+	end := time.Now().Add(q.ttl())
 	for len(batch) > 0 {
 		if ctx.Err() != nil || hb.lost() {
 			// Without ctx a handler would fail at once, and nobody would answer.
@@ -292,6 +314,10 @@ func (q *threadQueue) dispatch(ctx context.Context, hb *heartbeat, batch []*Mess
 		m := batch[newest]
 		if err := q.c.dispatchLocked(ctx, hb, q.a, m.ThreadID, m, sameThread(batch[:newest], m.ThreadID)); err != nil {
 			q.c.reportError(ctx, err)
+			if errors.Is(err, errNotStarted) && time.Now().Before(end) {
+				_ = sleep(ctx, watchPeriod) // the loop looks at ctx
+				continue
+			}
 		}
 		batch = slices.DeleteFunc(batch, func(o *Message) bool { return o.ThreadID == m.ThreadID })
 	}
@@ -301,7 +327,7 @@ func (q *threadQueue) dispatch(ctx context.Context, hb *heartbeat, batch []*Mess
 // relock takes the lock again to handle the messages left over when it was
 // lost. When it returns no lock it has dealt with them itself: it puts them
 // back in the queue when Shutdown has cancelled ctx, and handles them without
-// the lock when the state store fails.
+// the lock when the state store keeps failing.
 func (q *threadQueue) relock(ctx context.Context, left []*Message) (*Lock, error) {
 	lock, err := q.waitForLock(ctx)
 	if ctx.Err() != nil {
@@ -322,15 +348,26 @@ func (q *threadQueue) relock(ctx context.Context, left []*Message) (*Lock, error
 	return lock, nil
 }
 
-// waitForLock takes the lock as soon as it is free.
+// waitForLock takes the lock as soon as it is free. It fails when the state
+// store does for as long as a message may wait in the queue.
 func (q *threadQueue) waitForLock(ctx context.Context) (*Lock, error) {
+	end := time.Now().Add(q.ttl())
+	reported := false
 	for {
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
 		lock, err := q.c.state.AcquireLock(ctx, q.key, lockTTL)
-		if err != nil || lock != nil {
-			return lock, err
+		switch {
+		case lock != nil:
+			return lock, nil
+		case err == nil:
+			end = time.Now().Add(q.ttl()) // the store works
+		case time.Now().After(end):
+			return nil, err
+		case !reported:
+			reported = true // once is enough for an outage
+			q.c.reportError(ctx, fmt.Errorf("chat: locking %s again: %w", q.key, err))
 		}
 		if err := sleep(ctx, time.Second); err != nil {
 			return nil, err

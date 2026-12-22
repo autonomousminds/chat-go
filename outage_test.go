@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -47,6 +48,65 @@ func TestQueuedMessagesSurviveAnOutage(t *testing.T) {
 				shutdown(t, bot)
 			})
 		})
+	}
+}
+
+// The store goes down between recording a message, after which the platform
+// does not send it again, and giving it a place in the queue.
+func TestMessageSurvivesAnOutageOnArrival(t *testing.T) {
+	for _, strategy := range queueing {
+		for _, op := range []string{"AcquireLock", "Enqueue"} {
+			t.Run(string(strategy)+" "+op, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := chattest.New("test")
+					state := &downStore{StateStore: memory.New(), failing: op}
+					bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: strategy, Debounce: time.Second}})
+					turns := recordTurns(bot)
+					if op == "Enqueue" { // which only a message in a busy thread needs under Queue
+						lock, err := state.AcquireLock(t.Context(), "test:C1:T1", 30*time.Second)
+						if err != nil {
+							t.Fatal(err)
+						}
+						time.AfterFunc(time.Second, func() { state.StateStore.ReleaseLock(context.Background(), lock) })
+					}
+					state.down.Store(true)
+					time.AfterFunc(20*time.Second, func() { state.down.Store(false) })
+					a.Receive(t.Context(), "test:C1:T1", "one")
+					time.Sleep(time.Minute)
+					if got := turns.all(); !slices.Equal(got, []string{"T1: one"}) {
+						t.Errorf("turns = %q, want one", got)
+					}
+					shutdown(t, bot)
+				})
+			})
+		}
+	}
+}
+
+// The store goes down when a message is out of the queue and has the lock, but
+// before its handlers have started.
+func TestMessageSurvivesAnOutageBeforeItsHandlers(t *testing.T) {
+	for _, strategy := range queueing {
+		for _, op := range []string{"IsSubscribed", ""} { // "" is all of them
+			t.Run(string(strategy)+" "+op, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := chattest.New("test")
+					state := &downStore{StateStore: memory.New(), failing: op}
+					bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: strategy, Debounce: time.Second}})
+					state.subscribed = sync.OnceFunc(func() {
+						state.down.Store(true)
+						time.AfterFunc(40*time.Second, func() { state.down.Store(false) })
+					})
+					turns := recordTurns(bot)
+					a.Receive(t.Context(), "test:C1:T1", "one")
+					time.Sleep(2 * time.Minute)
+					if got := turns.all(); !slices.Equal(got, []string{"T1: one"}) {
+						t.Errorf("turns = %q, want one", got)
+					}
+					shutdown(t, bot)
+				})
+			})
+		}
 	}
 }
 
@@ -187,49 +247,70 @@ func TestEventIsHandledWhenTheStoresClientTriesAgain(t *testing.T) {
 	}
 }
 
-// downStore is a state store whose locks and queues fail while it is down.
+// downStore is a state store whose locks and queues fail while it is down, or
+// only the method named by failing.
 type downStore struct {
 	chat.StateStore
-	down atomic.Bool
+	down    atomic.Bool
+	failing string
+	// subscribed is called before each IsSubscribed, if not nil.
+	subscribed func()
 }
 
-func (s *downStore) err() error {
-	if s.down.Load() {
+func (s *downStore) err(op string) error {
+	if s.down.Load() && (s.failing == "" || s.failing == op) {
 		return errStoreDown
 	}
 	return nil
 }
 
+func (s *downStore) IsSubscribed(ctx context.Context, id string) (bool, error) {
+	if s.subscribed != nil {
+		s.subscribed()
+	}
+	if err := s.err("IsSubscribed"); err != nil {
+		return false, err
+	}
+	return s.StateStore.IsSubscribed(ctx, id)
+}
+
 func (s *downStore) AcquireLock(ctx context.Context, id string, ttl time.Duration) (*chat.Lock, error) {
-	if err := s.err(); err != nil {
+	if err := s.err("AcquireLock"); err != nil {
 		return nil, err
 	}
 	return s.StateStore.AcquireLock(ctx, id, ttl)
 }
 
 func (s *downStore) ExtendLock(ctx context.Context, lock *chat.Lock, ttl time.Duration) (bool, error) {
-	if err := s.err(); err != nil {
+	if err := s.err("ExtendLock"); err != nil {
 		return false, err
 	}
 	return s.StateStore.ExtendLock(ctx, lock, ttl)
 }
 
 func (s *downStore) ReleaseLock(ctx context.Context, lock *chat.Lock) error {
-	if err := s.err(); err != nil {
+	if err := s.err("ReleaseLock"); err != nil {
 		return err
 	}
 	return s.StateStore.ReleaseLock(ctx, lock)
 }
 
+func (s *downStore) Enqueue(ctx context.Context, id string, e chat.QueueEntry, maxSize int) (int, error) {
+	if err := s.err("Enqueue"); err != nil {
+		return 0, err
+	}
+	return s.StateStore.Enqueue(ctx, id, e, maxSize)
+}
+
 func (s *downStore) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error) {
-	if err := s.err(); err != nil {
+	if err := s.err("Dequeue"); err != nil {
 		return nil, err
 	}
 	return s.StateStore.Dequeue(ctx, id)
 }
 
 func (s *downStore) QueueDepth(ctx context.Context, id string) (int, error) {
-	if err := s.err(); err != nil {
+	if err := s.err("QueueDepth"); err != nil {
 		return 0, err
 	}
 	return s.StateStore.QueueDepth(ctx, id)

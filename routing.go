@@ -34,6 +34,15 @@ type delivery struct {
 	dropped bool
 	// arrival is its place among the messages of its channel.
 	arrival *arrival
+	// placed reports that it has its place among the messages of its thread:
+	// it is in the queue, or its handlers are about to run.
+	placed bool
+}
+
+// place marks the message as placed and lets the next one go on.
+func (d *delivery) place() {
+	d.placed = true
+	d.arrival.settle()
 }
 
 // route handles one incoming message, which is not the bot's own and not a
@@ -259,7 +268,7 @@ func (c *Chat) runTurn(ctx context.Context, a Adapter, threadID string, m *Messa
 	}
 	subscribed, err := insist(ctx, c, func() (bool, error) { return c.state.IsSubscribed(ctx, threadID) })
 	if err != nil {
-		return false, fmt.Errorf("chat: checking subscription of %s: %w", threadID, err)
+		return false, fmt.Errorf("%w: checking subscription of %s: %w", errNotStarted, threadID, err)
 	}
 	c.identify(ctx, a, m)
 	for _, s := range skipped {
@@ -288,6 +297,10 @@ func (c *Chat) runTurn(ctx context.Context, a Adapter, threadID string, m *Messa
 		return c.runRoutes(ctx, "onNewMessage", h.pattern, th, m)
 	}
 }
+
+// errNotStarted is the error of a turn that failed before any handler ran, so
+// it can be tried again.
+var errNotStarted = errors.New("chat: turn not started")
 
 // identify sets m.UserKey with Config.Identity, unless it is set.
 func (c *Chat) identify(ctx context.Context, a Adapter, m *Message) {
