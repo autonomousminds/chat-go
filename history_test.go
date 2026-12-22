@@ -2,12 +2,14 @@ package chat_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/chattest"
+	"github.com/autonomousminds/chat-go/state/memory"
 )
 
 func TestStoredHistoryCanDownloadAttachments(t *testing.T) {
@@ -46,6 +48,24 @@ func TestStoredHistoryCanDownloadAttachments(t *testing.T) {
 		return
 	}
 	t.Fatal("no messages in history")
+}
+
+// The platform does not send the message again, so it must be answered even
+// though it cannot be recorded.
+func TestMessageIsHandledWhenItsHistoryCannotBeWritten(t *testing.T) {
+	a := chattest.New("test")
+	a.TraitsValue.PersistThreadHistory = true
+	errs := &errorLog{}
+	bot, _ := newBotWith(t, a, chat.Config{State: brokenHistory{memory.New()}, OnError: errs.add})
+	turns := recordTurns(bot)
+	a.Receive(t.Context(), "test:C1:T1", "hi")
+	shutdown(t, bot)
+	if got := turns.all(); len(got) != 1 {
+		t.Errorf("turns = %q", got)
+	}
+	if got := errs.all(); len(got) != 1 || !errors.Is(got[0], errStore) {
+		t.Errorf("OnError got %v, want the history failure", got)
+	}
 }
 
 // noHistoryAPI is an adapter whose platform has no history API but can

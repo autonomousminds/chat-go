@@ -263,6 +263,52 @@ func TestShutdownGivesUpWhenItsContextEnds(t *testing.T) {
 	}
 }
 
+// The process may exit as soon as Shutdown returns, so by then a reply that
+// it cut short must not be left as a placeholder.
+func TestShutdownLetsACutStreamShowItsText(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBotWith(t, a, chat.Config{OnError: (&errorLog{}).add, StreamingUpdateInterval: time.Hour})
+		bot.OnMessage(nil, func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+			_, err := th.Stream(ctx, chat.TextChunks(func(yield func(string, error) bool) {
+				if yield("Half an ans", nil) {
+					<-ctx.Done()
+				}
+			}), chat.StreamOptions{})
+			return err
+		})
+		a.Receive(t.Context(), "test:C1:T1", "hi")
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := bot.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Shutdown = %v", err)
+		}
+		if edits := a.Edits(); len(edits) != 1 || edits[0].Message.Body != chat.MarkdownBody("Half an ans") {
+			t.Errorf("edits = %+v when Shutdown returned, want the text that arrived", edits)
+		}
+	})
+}
+
+// A handler that ignores its context holds Shutdown up for a moment only.
+func TestShutdownDoesNotWaitForADeafHandler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBot(t, a, chat.Concurrency{})
+		a.Host().Go(t.Context(), func(context.Context) error {
+			time.Sleep(time.Minute)
+			return nil
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start := time.Now()
+		if err := bot.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 3*time.Second {
+			t.Errorf("Shutdown = %v after %v, want the deadline after 3s", err, time.Since(start))
+		}
+		time.Sleep(time.Minute)
+	})
+}
+
 func TestShutdownOfAnIdleChatSucceedsAfterItsContextEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

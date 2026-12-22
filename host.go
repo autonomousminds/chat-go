@@ -95,10 +95,14 @@ func (h host) ProcessMessage(ctx context.Context, a Adapter, threadID string, m 
 			if m.Author.IsMe {
 				return false, nil
 			}
-			if m.ID == "" { // nothing tells it from the next
-				return true, nil
+			if m.ID != "" { // else nothing tells it from the next
+				if isNew, err := h.isNewMessage(ctx, a, threadID, m); err != nil || !isNew {
+					return false, err
+				}
 			}
-			return h.isNewMessage(ctx, a, threadID, m)
+			var err error
+			d.arrival, err = h.arrive(a, threadID)
+			return err == nil, err
 		},
 		func(ctx context.Context) error { return h.route(ctx, a, threadID, m, &d) },
 	)
@@ -115,6 +119,10 @@ func (h host) HandleMessage(ctx context.Context, a Adapter, threadID string, m *
 		return h.trace(ctx, span.name, span.attrs, func(ctx context.Context) error {
 			if m.Author.IsMe {
 				return nil
+			}
+			var err error
+			if d.arrival, err = h.arrive(a, threadID); err != nil {
+				return err
 			}
 			return h.route(ctx, a, threadID, m, &d)
 		}, span.describe)
@@ -159,7 +167,7 @@ func (h host) ProcessReaction(ctx context.Context, e ReactionEvent) error {
 	return h.accept(ctx, eventSpan("chat.processReaction", "reaction", e.Adapter), isNew, func(ctx context.Context) error {
 		e.Thread = h.newThread(ctx, e.Adapter, e.ThreadID, e.Message)
 		hs := matching(h.Chat, &h.handlers.reaction, func(key string) bool {
-			return Emoji(key) == e.Emoji || key == e.RawEmoji
+			return Emoji(key) == e.Emoji || key == e.RawEmoji || key == toneless(e.RawEmoji)
 		})
 		for _, handle := range hs {
 			if err := handle(ctx, &e); err != nil {

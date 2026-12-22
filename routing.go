@@ -34,15 +34,20 @@ func (c *Chat) messageSpan(a Adapter, d *delivery) spanOf {
 type delivery struct {
 	// dropped reports that the concurrency strategy turned it away.
 	dropped bool
+	// arrival is its place among the messages of its channel.
+	arrival *arrival
 }
 
 // route handles one incoming message, which is not the bot's own and not a
 // duplicate, synchronously.
 func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message, d *delivery) error {
+	defer d.arrival.settle()
+	d.arrival.wait(ctx)
 	traits := c.traits(a)
 	if traits.PersistThreadHistory {
 		if err := c.recordHistory(ctx, a, threadID, m); err != nil {
-			return err
+			// The platform does not send m again, so it must still be answered.
+			c.reportError(ctx, err)
 		}
 	}
 	lockKey, err := c.lockKey(ctx, a, threadID, traits)
@@ -51,11 +56,12 @@ func (c *Chat) route(ctx context.Context, a Adapter, threadID string, m *Message
 	}
 	switch s := c.strategy(a); {
 	case s == Concurrent:
+		d.arrival.settle()
 		return c.handleConcurrent(ctx, a, threadID, m)
 	case s.queued():
 		return c.handleQueued(ctx, a, threadID, lockKey, m, s, d)
 	default:
-		return c.handleDrop(ctx, a, threadID, lockKey, m)
+		return c.handleDrop(ctx, a, threadID, lockKey, m, d)
 	}
 }
 
@@ -140,7 +146,7 @@ func (c *Chat) lockKey(ctx context.Context, a Adapter, threadID string, traits T
 	return threadID, nil
 }
 
-func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey string, m *Message) error {
+func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey string, m *Message, d *delivery) error {
 	lock, err := c.acquireLock(ctx, a, lockKey)
 	if err != nil {
 		return fmt.Errorf("chat: locking %s: %w", lockKey, err)
@@ -157,6 +163,7 @@ func (c *Chat) handleDrop(ctx context.Context, a Adapter, threadID, lockKey stri
 		c.record(ctx, TelemetryEvent{Type: EventMessageDropped, Platform: a.Name(), Strategy: Drop, Reason: "lock_conflict"})
 		return fmt.Errorf("%w: %s", ErrLocked, threadID)
 	}
+	d.arrival.settle()
 	return c.withLock(ctx, lock, func(hb *heartbeat) error {
 		return c.dispatchLocked(ctx, hb, a, threadID, m, nil)
 	})
@@ -185,6 +192,7 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 		if err := c.enqueue(ctx, a, s, lockKey, m, time.Now(), cc.MaxQueueSize); err != nil {
 			return err
 		}
+		d.arrival.settle()
 		// The holder may have found the queue empty and let go between our
 		// failed attempt and the enqueue. Take the lock again so the queue
 		// never sits unlocked with nobody to drain it.
@@ -195,6 +203,7 @@ func (c *Chat) handleQueued(ctx context.Context, a Adapter, threadID, lockKey st
 			return c.drain(ctx, hb, a, s, lockKey)
 		})
 	}
+	d.arrival.settle()
 	return c.withQueue(ctx, a, s, lock, func(hb *heartbeat) error {
 		return c.startQueue(ctx, hb, a, s, lockKey, m, started)
 	})
@@ -323,9 +332,12 @@ func (c *Chat) requeue(ctx context.Context, lockKey string, messages []*Message)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	now := time.Now()
+	// A message that is asking for the lock came in later, though perhaps
+	// before now. By this time the next holder tells which goes first.
+	came := now.Add(-min(5*time.Second, c.cfg.Concurrency.QueueEntryTTL/2))
 	entries := make([]QueueEntry, len(messages))
 	for i, m := range messages {
-		entries[i] = QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(c.cfg.Concurrency.QueueEntryTTL + c.cfg.Concurrency.Debounce)}
+		entries[i] = QueueEntry{Message: m, EnqueuedAt: came, ExpiresAt: now.Add(c.cfg.Concurrency.QueueEntryTTL + c.cfg.Concurrency.Debounce)}
 	}
 	if s, ok := c.state.(QueueRestorer); ok {
 		if err := s.RestoreQueue(ctx, lockKey, entries); err != nil {

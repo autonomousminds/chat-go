@@ -158,6 +158,8 @@ type Chat struct {
 	turnsMu sync.Mutex
 	turns   map[string]map[*turn]struct{} // by concurrency key
 	slots   map[string]*slot
+
+	arrivals arrivals
 }
 
 // New returns a Chat for cfg and initialises its adapters.

@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"cmp"
 	"maps"
 	"regexp"
 	"slices"
@@ -184,7 +185,8 @@ func (r *EmojiResolver) add(name Emoji, f EmojiFormats) {
 
 // FromSlack returns the emoji for a Slack shortcode, with or without colons.
 // A skin tone, as in "+1::skin-tone-3", is dropped unless the shortcode is
-// mapped with it. A shortcode with no mapping is returned as its own Emoji.
+// mapped with it. A shortcode with no mapping is its own Emoji, without the
+// colons and the skin tone.
 func (r *EmojiResolver) FromSlack(code string) Emoji {
 	name := strings.ToLower(strings.Trim(code, ":"))
 	if e, ok := r.fromSlack[name]; ok {
@@ -194,13 +196,13 @@ func (r *EmojiResolver) FromSlack(code string) Emoji {
 	if e, ok := r.fromSlack[name]; ok {
 		return e
 	}
-	return Emoji(code)
+	return Emoji(toneless(strings.Trim(code, ":")))
 }
 
 // FromUnicode returns the emoji for a Unicode character. A skin tone is
 // dropped unless the character is mapped with it, and the selector that asks
 // for a coloured emoji (U+FE0F) may be missing. A character with no mapping
-// is returned as its own Emoji.
+// is its own Emoji, without the skin tone.
 func (r *EmojiResolver) FromUnicode(char string) Emoji {
 	if e, ok := r.fromUnicode[char]; ok {
 		return e
@@ -211,7 +213,7 @@ func (r *EmojiResolver) FromUnicode(char string) Emoji {
 			return e
 		}
 	}
-	return Emoji(char)
+	return Emoji(toneless(char))
 }
 
 // FromTeams returns the emoji for a Microsoft Teams reaction type such as
@@ -255,12 +257,11 @@ func (r *EmojiResolver) lookup(e Emoji) EmojiFormats {
 func (r *EmojiResolver) Matches(raw string, e Emoji) bool {
 	f, ok := r.formats[e]
 	if !ok {
-		return raw == string(e)
+		return raw == string(e) || toneless(strings.Trim(raw, ":")) == string(e)
 	}
 	cleaned := strings.ToLower(strings.Trim(raw, ":"))
-	toneless, _, _ := strings.Cut(cleaned, "::skin-tone-")
 	for _, s := range f.Slack {
-		if s = strings.ToLower(s); s == cleaned || s == toneless {
+		if s = strings.ToLower(s); s == cleaned || s == toneless(cleaned) {
 			return true
 		}
 	}
@@ -289,6 +290,13 @@ var emojiPlaceholder = regexp.MustCompile(`(?i)\{\{emoji:[^{}\s]+\}\}`)
 // withoutSelector returns an emoji without U+FE0F, which asks for its coloured
 // form and which platforms leave out as they like.
 func withoutSelector(char string) string { return strings.ReplaceAll(char, "\uFE0F", "") }
+
+// toneless returns an emoji in Slack or Unicode form without its skin tone. A
+// skin tone by itself stays as it is.
+func toneless(raw string) string {
+	name, _, _ := strings.Cut(raw, "::skin-tone-")
+	return cmp.Or(withoutTone(name), raw)
+}
 
 func withoutTone(char string) string {
 	return strings.Map(func(r rune) rune {

@@ -113,6 +113,13 @@ The core differs from the TypeScript SDK in these ways:
   taken from the same queue wait until the lock is free again.
 - Messages that a cut-short `Shutdown` had taken from the queue go back to its
   front, in stores that implement `QueueRestorer`, as all three here do.
+- Messages delivered right after each other keep their order: each waits until
+  the one before it in its channel has the lock or its place in the queue, for
+  at most 10 seconds.
+- A message whose history cannot be recorded is still handled; the failure goes
+  to `Config.OnError`.
+- A `Shutdown` that is cut short waits two seconds more for the handlers it
+  cancelled, so that a streamed reply gets the text that arrived.
 - A cancelled stream ends at once, not at the source's next chunk.
 - When the last edit of a streamed reply fails, other than for a rate limit,
   the reply is posted as a new message and the unfinished one deleted. Slack
@@ -125,7 +132,8 @@ The core differs from the TypeScript SDK in these ways:
 - The callback of a button posted with `Chat.Thread` at the top level of a
   channel works in the thread that the message starts.
 - Messages without an ID are never duplicates.
-- A reaction with a skin tone is the emoji without it, and one that lacks the
+- A reaction with a skin tone is the emoji without it, also when the emoji has
+  no mapping, and one that lacks the
   U+FE0F selector is recognised; `RawEmoji` keeps the platform's form. Emoji
   placeholders may hold any name, such as `party-parrot`.
 - The identity resolver also runs for skipped messages.

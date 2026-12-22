@@ -73,6 +73,34 @@ func TestEventsReachTheirHandlers(t *testing.T) {
 	}
 }
 
+// Many people have a skin tone set for all their reactions.
+func TestReactionWithASkinTone(t *testing.T) {
+	r := chat.NewEmojiResolver(nil)
+	for _, tt := range []struct {
+		key   chat.Emoji // what the handler is for
+		emoji chat.Emoji
+		raw   string
+	}{
+		{"raised_hand", r.FromSlack("raised_hand::skin-tone-3"), "raised_hand::skin-tone-3"}, // has no name of its own here
+		{"✋", r.FromUnicode("✋🏽"), "✋🏽"},
+		{"+1", r.FromSlack("+1::skin-tone-3"), "+1::skin-tone-3"},
+		{"👍", r.FromUnicode("👍🏽"), "👍🏽"},
+		{"👍🏽", r.FromUnicode("👍🏽"), "👍🏽"},
+	} {
+		a := chattest.New("test")
+		bot, _ := newBot(t, a, chat.Concurrency{})
+		calls := &callLog{}
+		bot.OnReaction(tt.key, func(_ context.Context, e *chat.ReactionEvent) error { return calls.add(e.RawEmoji) })
+		if err := a.Host().ProcessReaction(t.Context(), chat.ReactionEvent{Adapter: a, ThreadID: "test:C1:T1", Emoji: tt.emoji, RawEmoji: tt.raw}); err != nil {
+			t.Fatal(err)
+		}
+		shutdown(t, bot)
+		if got := calls.all(); !slices.Equal(got, []string{tt.raw}) {
+			t.Errorf("OnReaction(%q) got %q for %q", tt.key, got, tt.raw)
+		}
+	}
+}
+
 func TestHandlerErrorsStopTheEvent(t *testing.T) {
 	ctx := t.Context()
 	errHandler := errors.New("handler failed")
@@ -930,8 +958,8 @@ func TestEmoji(t *testing.T) {
 	for _, tt := range []struct{ got, want string }{
 		{string(r.FromSlack(":+1:")), "thumbs_up"}, {string(r.FromSlack("party_parrot")), "parrot"}, {string(r.FromSlack("ours")), "ours"},
 		{string(r.FromUnicode("👍")), "thumbs_up"}, {string(r.FromUnicode("❤")), "heart"}, {string(r.FromUnicode("🫥")), "🫥"},
-		{string(r.FromSlack("+1::skin-tone-3")), "thumbs_up"}, {string(r.FromSlack("ours::skin-tone-3")), "ours::skin-tone-3"},
-		{string(r.FromUnicode("👍🏽")), "thumbs_up"}, {string(r.FromUnicode("⚠")), "text-warning"}, {string(r.FromUnicode("⚠️")), "warning"}, {string(r.FromUnicode("⚙")), "gear"}, {string(r.FromUnicode("🫱🏽")), "🫱🏽"},
+		{string(r.FromSlack("+1::skin-tone-3")), "thumbs_up"}, {string(r.FromSlack("ours::skin-tone-3")), "ours"}, {string(r.FromSlack(":Ours:")), "Ours"},
+		{string(r.FromUnicode("👍🏽")), "thumbs_up"}, {string(r.FromUnicode("⚠")), "text-warning"}, {string(r.FromUnicode("⚠️")), "warning"}, {string(r.FromUnicode("⚙")), "gear"}, {string(r.FromUnicode("🫱🏽")), "🫱"}, {string(r.FromUnicode("🏽")), "🏽"},
 		{string(r.FromTeams("like")), "thumbs_up"}, {string(r.FromTeams("heart")), "heart"}, {string(r.FromTeams("custom")), "custom"},
 		{r.Slack(chat.EmojiThumbsUp), "+1"}, {r.Slack(chat.EmojiThumbsDown), "nope"}, {r.Slack("ours"), "ours"},
 		{r.Unicode(chat.EmojiThumbsUp), "👍"}, {r.Unicode("ours"), "ours"},
@@ -956,8 +984,10 @@ func TestEmoji(t *testing.T) {
 	if r.Matches("👌🏽", "dark-ok") {
 		t.Error("an emoji mapped with a skin tone matches another tone")
 	}
-	if !r.Matches("ours", "ours") {
-		t.Error("an unknown emoji does not match itself")
+	for _, raw := range []string{"ours", ":ours::skin-tone-3:"} {
+		if !r.Matches(raw, "ours") {
+			t.Errorf("%q does not match an emoji without a mapping", raw)
+		}
 	}
 }
 
