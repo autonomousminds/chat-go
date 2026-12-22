@@ -257,7 +257,12 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 	if m.Markdown == s.shown && !m.FeedbackButtons {
 		return s.msg, m, streamErr // some platforms refuse an edit that changes nothing
 	}
-	return s.msg, m, errors.Join(streamErr, s.edit(ctx, m))
+	if err := s.edit(ctx, m); err != nil {
+		sent := *s.msg
+		sent.Delivered = s.shown
+		return &sent, m, errors.Join(streamErr, err)
+	}
+	return s.msg, m, streamErr
 }
 
 func (s *editedStream) edit(ctx context.Context, m PostableMessage) error {

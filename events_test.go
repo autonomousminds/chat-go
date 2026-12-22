@@ -725,7 +725,7 @@ func TestAbortTurnSparesTheNextTurn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := chattest.New("test")
 		a.TraitsValue.TurnCancellation = true
-		bot, _ := newBotWith(t, a, chat.Config{State: &slowState{StateStore: memory.New()}, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
+		bot, _ := newBotWith(t, a, chat.Config{State: &slowState{StateStore: memory.New(), delay: 100 * time.Millisecond}, Concurrency: chat.Concurrency{Strategy: chat.Queue}})
 		causes := make(chan error, 2)
 		bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
 			select {
@@ -746,6 +746,30 @@ func TestAbortTurnSparesTheNextTurn(t *testing.T) {
 			t.Errorf("first ended with %v, second with %v", first, second)
 		}
 		shutdown(t, bot)
+	})
+}
+
+// A state store that hangs does not keep a reply going.
+func TestAbortTurnDoesNotWaitForTheStateStore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBotWith(t, a, chat.Config{State: &slowState{StateStore: memory.New(), delay: time.Hour}})
+		var stopped time.Duration
+		bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, _ *chat.Message) error {
+			start := time.Now()
+			<-ctx.Done()
+			stopped = time.Since(start)
+			return nil
+		})
+		a.Receive(t.Context(), "test:C1:T1", "work")
+		synctest.Wait()
+		if err := bot.AbortTurn(t.Context(), "test:C1:T1"); err != nil {
+			t.Fatal(err)
+		}
+		shutdown(t, bot)
+		if stopped != time.Second {
+			t.Errorf("stopped after %v", stopped)
+		}
 	})
 }
 
@@ -942,11 +966,14 @@ func (s *extendStore) ExtendLock(context.Context, *chat.Lock, time.Duration) (bo
 }
 
 // slowState takes a while to store an abort marker.
-type slowState struct{ chat.StateStore }
+type slowState struct {
+	chat.StateStore
+	delay time.Duration
+}
 
 func (s *slowState) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
 	if strings.HasPrefix(key, "abort-turn:") {
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(s.delay)
 	}
 	return s.StateStore.Set(ctx, key, value, ttl)
 }

@@ -287,11 +287,16 @@ func (c *Chat) AbortTurn(ctx context.Context, threadID string) error {
 	c.turnsMu.Unlock()
 	// Mark the stop first: once a turn here is cancelled the next one may
 	// start, and it must find the marker already there to outlive it.
-	err := c.publishAbort(ctx, threadID)
-	for _, t := range local {
-		t.cancel(ErrTurnAborted)
-	}
-	return err
+	// That matters less than stopping, so a slow state store does not hold
+	// the stop up for long.
+	cancel := sync.OnceFunc(func() {
+		for _, t := range local {
+			t.cancel(ErrTurnAborted)
+		}
+	})
+	defer time.AfterFunc(time.Second, cancel).Stop()
+	defer cancel()
+	return c.publishAbort(ctx, threadID)
 }
 
 // ErrTurnAborted is the cause of a handler context cancelled by AbortTurn.
