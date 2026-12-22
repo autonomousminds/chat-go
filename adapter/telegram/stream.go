@@ -26,11 +26,18 @@ const (
 // Stream implements chat.Streamer. With Config.NativeStreaming, a private
 // chat sees the reply grow as a Telegram draft, then sent as one message.
 // Otherwise the adapter posts a message and edits it as text arrives, no
-// more often than Telegram's per-chat rate limit allows. Only text chunks
-// are shown.
+// more often than Telegram's per-chat rate limit allows. So does a chat of a
+// connected business account, for which Telegram has no drafts. Only text
+// chunks are shown.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
 	if a.cfg.NativeStreaming && a.IsDM(threadID) {
-		return a.draftStream(ctx, threadID, chunks, opts)
+		thread, err := resolveThreadID(threadID)
+		if err != nil {
+			return nil, err
+		}
+		if thread.BusinessConnectionID == "" {
+			return a.draftStream(ctx, thread, chunks, opts)
+		}
 	}
 	return a.editStream(ctx, threadID, chunks, opts)
 }
@@ -55,7 +62,7 @@ func (a *Adapter) editInterval(threadID string, opts chat.StreamOptions) time.Du
 // is rate limited holds edits back until Telegram's wait is over. The last
 // edit waits for the pacing interval and for a rate limit, and its failure
 // is returned. When chunks end in an error or ctx is cancelled, the text that
-// did arrive is still written; without any, the placeholder is deleted.
+// did arrive is still written. When there is none, the placeholder is deleted.
 func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
 	interval := a.editInterval(threadID, opts)
 	placeholder := streamPlaceholder
@@ -109,7 +116,7 @@ func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.S
 		accumulated.WriteString(chunk.Markdown)
 		r.Push(chunk.Markdown)
 		if posted == nil {
-			if initial := r.Render(); strings.TrimSpace(initial) != "" {
+			if initial := r.Render(); showsText(initial) {
 				if posted, err = a.PostMessage(ctx, threadID, chat.Markdown(initial)); err != nil {
 					return nil, err
 				}
@@ -134,8 +141,8 @@ func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.S
 		sent, err := a.PostMessage(ctx, threadID, chat.Markdown(accumulated.String()))
 		return sent, errors.Join(streamErr, err)
 	}
-	if streamErr != nil && strings.TrimSpace(final) == "" {
-		return nil, errors.Join(streamErr, a.DeleteMessage(ctx, posted.ThreadID, posted.ID))
+	if strings.TrimSpace(final) == "" {
+		return nil, errors.Join(cmp.Or(streamErr, ErrEmptyMessage), a.DeleteMessage(ctx, posted.ThreadID, posted.ID))
 	}
 	if !changed(final) {
 		return posted, streamErr
@@ -154,6 +161,12 @@ func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.S
 	return posted, errors.Join(streamErr, err)
 }
 
+// showsText reports whether md, the start of a reply, shows any text yet:
+// Telegram refuses a message that is only markup, such as "#" or "```".
+func showsText(md string) bool {
+	return strings.TrimSpace(plainWithLinks(markdown.Parse(md))) != ""
+}
+
 func laterOf(a, b time.Time) time.Time {
 	if a.After(b) {
 		return a
@@ -167,11 +180,7 @@ func laterOf(a, b time.Time) time.Time {
 // Telegram refuses one. A draft update that fails otherwise stops the
 // drafts; the final message is still sent. So is the text that arrived when
 // chunks end in an error, as the draft would vanish.
-func (a *Adapter) draftStream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
-	thread, err := resolveThreadID(threadID)
-	if err != nil {
-		return nil, err
-	}
+func (a *Adapter) draftStream(ctx context.Context, thread ThreadID, chunks iter.Seq2[chat.StreamChunk, error], opts chat.StreamOptions) (*chat.SentMessage, error) {
 	interval := draftInterval
 	if opts.UpdateInterval > 0 {
 		interval = opts.UpdateInterval
@@ -288,10 +297,10 @@ func (d *draft) plain() string {
 	return truncatePlain(d.a.unicode(plain), MessageLimit)
 }
 
-// flush sends the draft as it stands, stepping down a format when Telegram
-// refuses the current one.
+// flush sends the draft as it stands, once it shows any text, stepping down a
+// format when Telegram refuses the current one.
 func (d *draft) flush() {
-	if !d.enabled {
+	if !d.enabled || !showsText(d.r.Render()) {
 		return
 	}
 	for {

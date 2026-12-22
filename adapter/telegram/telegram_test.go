@@ -811,6 +811,15 @@ func readCall(t *testing.T, method string, r *http.Request) apiCall {
 // refusal returns why the Bot API would refuse a call, or "": text that is
 // blank, too long or not valid MarkdownV2, or a file that is missing.
 func refusal(call apiCall) string {
+	if keyboard, ok := call.JSON["reply_markup"].(map[string]any); ok {
+		for _, row := range keyboard["inline_keyboard"].([]any) {
+			for _, button := range row.([]any) {
+				if s, _ := button.(map[string]any)["text"].(string); strings.TrimSpace(s) == "" {
+					return "inline keyboard button text is empty"
+				}
+			}
+		}
+	}
 	text, limit := call.JSON["text"], MessageLimit
 	switch call.Method {
 	case "sendMessage", "sendMessageDraft":
