@@ -122,6 +122,9 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 		return nil, err
 	}
 	for _, m := range resp.Messages {
+		if m.Subtype == "tombstone" {
+			continue // stands in for a deleted message that has replies
+		}
 		if m.TS == messageID {
 			m.Channel = t.Channel
 			return a.parseMessage(ctx, host, m, threadID)

@@ -70,22 +70,21 @@ func bodyLinks(ev *event) []string {
 			}
 		}
 	}
+	if body := layoutParts(ev); body != nil {
+		for _, p := range body {
+			add(linkTokens(p.mrkdwn))
+		}
+		return urls
+	}
 	for _, b := range ev.Blocks {
 		if b["type"] == "rich_text" {
 			add(linkElements(b))
 		}
 	}
-	if len(urls) > 0 {
-		return urls
-	}
-	// The text also says what rich_text blocks do, and stands in for blocks
-	// this package cannot read.
-	body := layoutParts(ev.Blocks)
-	if body == nil {
-		body = []part{{mrkdwn: ev.Text}}
-	}
-	for _, p := range body {
-		add(linkTokens(p.mrkdwn))
+	if len(urls) == 0 {
+		// The text also says what rich_text blocks do, and stands in for
+		// blocks this package cannot read.
+		add(linkTokens(ev.Text))
 	}
 	return urls
 }

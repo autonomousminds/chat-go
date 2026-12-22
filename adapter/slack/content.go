@@ -10,8 +10,9 @@ import (
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
-// A part is a piece of what a message shows: exactly one of its fields is
-// set.
+// A part is a piece of what a message shows. Only one of its fields is set,
+// but for rich text, which has both mrkdwn and, for when that is too long to
+// parse, literal.
 type part struct {
 	// mrkdwn is text with markup.
 	mrkdwn string
@@ -86,7 +87,7 @@ func bodyParts(ev *event) []part {
 // textParts returns what bodyParts does, with mrkdwn for the rich text in the
 // message.
 func textParts(ev *event, mrkdwn string) []part {
-	if parts := layoutParts(ev.Blocks); parts != nil {
+	if parts := layoutParts(ev); parts != nil {
 		return parts
 	}
 	var parts []part
@@ -97,7 +98,7 @@ func textParts(ev *event, mrkdwn string) []part {
 	for _, b := range ev.Blocks {
 		if t := parseTable(b); t != nil {
 			parts = append(parts, part{table: t})
-		} else if !isTable(b) && !placed {
+		} else if !isTable(b) && !isWordless(b) && !placed {
 			parts, placed = append(parts, text), true
 		}
 	}
@@ -110,10 +111,11 @@ func textParts(ev *event, mrkdwn string) []part {
 // layoutParts returns the content of a message laid out with blocks, as apps
 // post, in the order of the blocks. It returns nil when the blocks hold no
 // text or something this package cannot read; the message's text then has
-// to do.
-func layoutParts(blocks []Block) []part {
+// to do. So it does for rich text without other blocks around it, which
+// richTextBody reads.
+func layoutParts(ev *event) []part {
 	var parts []part
-	hasText := false
+	hasText, hasLayout := false, false
 	add := func(objects ...any) {
 		for _, o := range objects {
 			o, _ := o.(Block)
@@ -131,8 +133,21 @@ func layoutParts(blocks []Block) []part {
 			hasText = true
 		}
 	}
-	for _, b := range blocks {
+	for _, b := range ev.Blocks {
+		if isWordless(b) {
+			continue
+		}
+		hasLayout = hasLayout || b["type"] != "rich_text" && !isTable(b)
 		switch b["type"] {
+		case "rich_text":
+			elements := list(b["elements"])
+			if slices.ContainsFunc(elements, isUnknownElement) {
+				return nil
+			}
+			if text := richTextBlock(elements); strings.TrimSpace(text) != "" {
+				parts = append(parts, part{mrkdwn: labelTokens(text, ev.Text), literal: elementText(b)})
+				hasText = true
+			}
 		case "section":
 			add(b["text"])
 			add(list(b["fields"])...)
@@ -146,15 +161,23 @@ func layoutParts(blocks []Block) []part {
 			if t := parseTable(b); t != nil {
 				parts = append(parts, part{table: t})
 			}
-		case "divider", "actions":
 		default:
 			return nil
 		}
 	}
-	if !hasText {
+	if !hasText || !hasLayout {
 		return nil
 	}
 	return parts
+}
+
+// isWordless reports whether a block has nothing to read in it.
+func isWordless(b Block) bool {
+	switch b["type"] {
+	case "divider", "actions", "context_actions":
+		return true
+	}
+	return false
 }
 
 // authorAttachments returns a message's attachments that its author wrote.
@@ -269,7 +292,7 @@ func (p part) nodes(plain bool) []markdown.Node {
 	switch {
 	case p.table != nil:
 		return []markdown.Node{p.table.node(plain)}
-	case strings.TrimSpace(p.mrkdwn) == "":
+	case strings.TrimSpace(p.mrkdwn) == "", plain && p.literal != "":
 	case plain:
 		root, _ := mrkdwnFallback(p.mrkdwn)
 		return root.Children

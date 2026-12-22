@@ -165,7 +165,8 @@ Slack differs from the TypeScript adapter in these ways:
 - `ListThreads` pages by timestamp, so threads beyond a page's limit are on
   the next one, and paging a channel forward starts at its beginning, whether
   Slack answers with the oldest or the newest messages first.
-- `FetchMessage` returns nil for a message that is gone.
+- `FetchMessage` returns nil for a message that is gone, also when Slack keeps
+  a stand-in for it because it has replies.
 - Cards split fields and actions over as many blocks as Slack's limits need,
   leave out empty texts, and refuse a menu with too many options.
 - An edit, ephemeral or scheduled message with more text than Slack takes is
@@ -189,6 +190,8 @@ Slack differs from the TypeScript adapter in these ways:
 - `MemberJoinedChannelEvent.ChannelID` is a channel ID, `slack:C1`.
 - A message typed in Slack is read from its rich text blocks, so punctuation
   that looks like Markdown, such as `__init__` or `2.`, stays in its text.
+- Rich text between other blocks, such as a header and buttons, is read with
+  them, where the TypeScript adapter falls back to the notification text.
 - Addresses that Slack links inside code are read as the text Slack shows, and
   a date token as its fallback.
 - `@names` in any fenced code block stay as they are, and names may have
