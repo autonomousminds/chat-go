@@ -2,7 +2,9 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
 )
@@ -11,17 +13,22 @@ import (
 // so it pages through the messages this process has seen and sent; the
 // Chat falls back to the history it records when there are none.
 func (a *Adapter) FetchMessages(_ context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
-	return paginate(a.cache.thread(threadID), opts), nil
+	t, err := resolveThreadID(threadID)
+	if err != nil {
+		return nil, err
+	}
+	return paginate(a.cache.thread(t.String()), opts), nil
 }
 
 // FetchChannelMessages implements chat.ChannelFetcher, from the messages
-// this process has seen in every thread of the chat.
+// this process has seen in every thread of the chat. A business chat is
+// kept apart from the customer's own chat with the bot.
 func (a *Adapter) FetchChannelMessages(_ context.Context, channelID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := resolveThreadID(channelID)
 	if err != nil {
 		return nil, err
 	}
-	return paginate(a.cache.channel(t.ChatID), opts), nil
+	return paginate(a.cache.channel(t), opts), nil
 }
 
 // FetchMessage implements chat.MessageFetcher, from the messages this
@@ -54,7 +61,7 @@ func (a *Adapter) FetchThread(ctx context.Context, threadID string) (*chat.Threa
 		}
 		return &chat.ThreadInfo{
 			ID:          t.String(),
-			ChannelID:   t.ChatID,
+			ChannelID:   t.String(),
 			ChannelName: chatName(&c),
 			Visibility:  chat.VisibilityPrivate,
 			IsDM:        true,
@@ -112,11 +119,14 @@ func visibility(c *Chat) chat.ChannelVisibility {
 }
 
 // FetchUser implements chat.UserFetcher with getChat, which knows users who
-// have talked to the bot. It returns nil for groups and channels. Telegram
+// have talked to the bot. It returns nil for others, groups and channels. Telegram
 // does not say there whether the user is a bot.
 func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo, error) {
 	var c Chat
 	if err := a.call(ctx, "getChat", map[string]any{"chat_id": userID}, &c); err != nil {
+		if e, ok := errors.AsType[*APIError](err); ok && strings.Contains(strings.ToLower(e.Description), "chat not found") {
+			return nil, nil
+		}
 		return nil, err
 	}
 	if c.Type != ChatPrivate {

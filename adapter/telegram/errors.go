@@ -18,9 +18,6 @@ var (
 	// with other kinds, files are mixed with attachments, or the message
 	// also has buttons.
 	ErrMediaGroup = errors.New("telegram: files cannot be sent as one album")
-	// ErrNoCachedMessage means Telegram confirmed an edit without returning
-	// the message, and the adapter has no copy of it to update.
-	ErrNoCachedMessage = errors.New("telegram: edited message is not cached")
 	// ErrFileTooLarge means a file to download is over the 25 MiB limit.
 	ErrFileTooLarge = errors.New("telegram: file is over the download limit")
 	// ErrMessageID means a message ID is not "{chatID}:{messageID}" or
@@ -59,6 +56,13 @@ func parseError(err error) bool {
 	}
 	d := strings.ToLower(e.Description)
 	return strings.Contains(d, "can't parse entities") || strings.Contains(d, "can't parse caption entities")
+}
+
+// notModified reports whether err is Telegram refusing an edit that would
+// change nothing.
+func notModified(err error) bool {
+	e, ok := errors.AsType[*APIError](err)
+	return ok && badRequest(e) && strings.Contains(strings.ToLower(e.Description), "message is not modified")
 }
 
 // richUnavailable reports whether err means the Bot API, or the gateway in

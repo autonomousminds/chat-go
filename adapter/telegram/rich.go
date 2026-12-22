@@ -161,13 +161,19 @@ func inlineCode(value string) string {
 }
 
 func codeBlock(value, language string) string {
+	marker := codeFence(value)
+	info := strings.ReplaceAll(strings.NewReplacer("\r", " ", "\n", " ").Replace(language), "`", "")
+	return marker + info + "\n" + value + "\n" + marker
+}
+
+// codeFence returns a code block's fence, longer than any run of backticks
+// in value.
+func codeFence(value string) string {
 	size := 3
 	for _, run := range backtickRuns.FindAllString(value, -1) {
 		size = max(size, len(run)+1)
 	}
-	marker := strings.Repeat("`", size)
-	info := strings.ReplaceAll(strings.NewReplacer("\r", " ", "\n", " ").Replace(language), "`", "")
-	return marker + info + "\n" + value + "\n" + marker
+	return strings.Repeat("`", size)
 }
 
 // linkDestination writes url as a <…> link destination.

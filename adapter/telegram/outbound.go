@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	iutf16 "github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -21,13 +23,6 @@ const (
 	// message a second in private chats and 20 a minute in groups.
 	privateInterval = 1100 * time.Millisecond
 	groupInterval   = 3100 * time.Millisecond
-
-	// Once part of a split message is delivered, a rate-limited later part
-	// is sent again after the wait Telegram asks for, so the post isn't
-	// left half sent, within these bounds.
-	partRetryCap    = 30 * time.Second
-	partMaxAttempts = 3
-	partRetryBudget = 60 * time.Second
 
 	// maxUpload is the largest file a bot can upload.
 	maxUpload = 50 << 20
@@ -66,7 +61,7 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 	s := &splitState{}
 	parts := a.splitLong(m, !a.richOff.Load())
 	if parts == nil {
-		return a.send(ctx, threadID, m, replyTo, s)
+		parts = []chat.PostableMessage{m}
 	}
 	var sent *chat.SentMessage
 	for i, part := range parts {
@@ -74,12 +69,16 @@ func (a *Adapter) post(ctx context.Context, threadID string, m chat.PostableMess
 		if i == 0 {
 			r = replyTo
 		}
-		var err error
-		if sent, err = a.send(ctx, threadID, part, r, s); err != nil {
+		last, err := a.send(ctx, threadID, part, r, s)
+		if last != nil {
+			sent = last
+		}
+		if err != nil {
 			if s.delivered > 0 {
-				return nil, fmt.Errorf("telegram: only %d messages of a split post were sent: %w", s.delivered, err)
+				err = fmt.Errorf("telegram: only %d messages of a split post were sent: %w", s.delivered, err)
+				sent.Delivered = strings.Join(s.sent, "\n\n")
 			}
-			return nil, err
+			return sent, err
 		}
 	}
 	return sent, nil
@@ -98,7 +97,8 @@ type bodies struct{ text, plain string }
 
 // send sends one message. s is set in split mode: text that a rich
 // fallback leaves too long is split again, and every text send is paced
-// and retried through sendPart.
+// through sendPart. When a later part fails, send returns the last one sent
+// with the error.
 func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMessage, replyTo string, s *splitState) (*chat.SentMessage, error) {
 	thread, err := resolveThreadID(threadID)
 	if err != nil {
@@ -149,10 +149,10 @@ func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMess
 	default:
 		msgs, err = a.sendTextMessage(ctx, thread, threadID, m, full, b, mode, keyboard, reply, rich, s)
 	}
-	if err != nil {
-		return nil, err
-	}
 	if len(msgs) == 0 {
+		if err != nil {
+			return nil, err
+		}
 		return nil, &chat.PlatformError{Adapter: "telegram", Op: "send", Err: errors.New("no message in the response")}
 	}
 	var last *chat.Message
@@ -164,12 +164,16 @@ func (a *Adapter) send(ctx context.Context, threadID string, m chat.PostableMess
 		}
 		last = a.parseMessage(raw, threadOf(raw, &thread).String(), content)
 		a.cache.put(last)
+		if s != nil {
+			s.sent = append(s.sent, strings.TrimSpace(markdown.String(last.Formatted)))
+		}
 	}
-	return &chat.SentMessage{ID: last.ID, ThreadID: last.ThreadID, Raw: last.Raw}, nil
+	return &chat.SentMessage{ID: last.ID, ThreadID: last.ThreadID, Raw: last.Raw}, err
 }
 
 // sendTextMessage sends a message without files: as a rich message when it
-// has one, falling back to a regular message.
+// has one, falling back to a regular message. It returns the messages sent
+// before an error with it.
 func (a *Adapter) sendTextMessage(ctx context.Context, thread ThreadID, threadID string, m chat.PostableMessage, full, b bodies, mode parseMode, keyboard *InlineKeyboard, reply *replyParameters, rich *richContent, s *splitState) ([]*Message, error) {
 	if strings.TrimSpace(b.text) == "" {
 		return nil, ErrEmptyMessage
@@ -190,7 +194,10 @@ func (a *Adapter) sendTextMessage(ctx context.Context, thread ThreadID, threadID
 		}
 		if parts == nil {
 			msg, err := send(func() (*Message, error) { return a.sendText(ctx, thread, b, mode, keyboard, reply) })
-			return []*Message{msg}, err
+			if err != nil {
+				return nil, err
+			}
+			return []*Message{msg}, nil
 		}
 		var out []*Message
 		for i, part := range parts {
@@ -203,7 +210,7 @@ func (a *Adapter) sendTextMessage(ctx context.Context, thread ThreadID, threadID
 			}
 			msg, err := send(func() (*Message, error) { return a.sendText(ctx, thread, pb, pm, nil, r) })
 			if err != nil {
-				return nil, err
+				return out, err
 			}
 			out = append(out, msg)
 		}
@@ -288,13 +295,11 @@ func (a *Adapter) withRichFallback(method string, op, fallback func() ([]*Messag
 type splitState struct {
 	delivered int
 	lastAt    time.Time
-	waited    time.Duration
+	sent      []string // the Markdown of each message delivered
 }
 
 // sendPart sends one message of a split post. After the first, it waits
-// out the chat's pacing interval, and a rate-limited send waits as asked
-// and tries again, since earlier parts are already delivered. Before
-// anything is delivered, a rate limit fails the post like any error.
+// out the chat's pacing interval.
 func (a *Adapter) sendPart(ctx context.Context, threadID string, s *splitState, op func() (*Message, error)) (*Message, error) {
 	if s.delivered > 0 {
 		interval := groupInterval
@@ -305,29 +310,13 @@ func (a *Adapter) sendPart(ctx context.Context, threadID string, s *splitState, 
 			return nil, err
 		}
 	}
-	for attempt := 1; ; attempt++ {
-		msg, err := op()
-		if err == nil {
-			s.delivered++
-			s.lastAt = a.now()
-			return msg, nil
-		}
-		var rl *chat.RateLimitError
-		if !errors.As(err, &rl) || s.delivered == 0 || attempt >= partMaxAttempts {
-			return nil, err
-		}
-		wait := rl.RetryAfter
-		if wait <= 0 {
-			wait = time.Second
-		}
-		if wait > partRetryCap || s.waited+wait > partRetryBudget {
-			return nil, err
-		}
-		if err := a.sleep(ctx, wait); err != nil {
-			return nil, err
-		}
-		s.waited += wait
+	msg, err := op()
+	if err != nil {
+		return nil, err
 	}
+	s.delivered++
+	s.lastAt = a.now()
+	return msg, nil
 }
 
 // splitLong splits a text message too long for one Telegram message into
@@ -406,7 +395,7 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 	switch {
 	case m.Card != nil:
 		fallback := firstNonEmpty(m.FallbackText, card.FallbackText(m.Card))
-		b = bodies{RenderMarkdown(markdown.Parse(fallback)), fallback}
+		b = bodies{a.markdownV2(markdown.Parse(fallback)), fallback}
 	case m.Text != "":
 		b = bodies{m.Text, m.Text}
 	case m.Markdown != "":
@@ -414,12 +403,23 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 		if strings.TrimSpace(plain) == "" {
 			plain = m.Markdown
 		}
-		b = bodies{RenderMarkdown(markdown.Parse(m.Markdown)), plain}
+		b = bodies{a.markdownV2(markdown.Parse(m.Markdown)), plain}
 	case m.AST != nil:
-		b = bodies{RenderMarkdown(m.AST), plainWithLinks(m.AST)}
+		b = bodies{a.markdownV2(m.AST), plainWithLinks(m.AST)}
 	}
 	return bodies{a.unicode(b.text), a.unicode(b.plain)}
 }
+
+// markdownV2 renders a tree as MarkdownV2 with its emoji placeholders
+// resolved.
+func (a *Adapter) markdownV2(root *markdown.Root) string {
+	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(root), func(s string) string {
+		return EscapeMarkdownV2(a.unicode(strings.ReplaceAll(s, `\`, "")))
+	}))
+}
+
+// escapedPlaceholder is an emoji placeholder with MarkdownV2's escapes.
+var escapedPlaceholder = regexp.MustCompile(`(?i)\\\{\\\{emoji:(?:[a-z0-9]|\\_)+\\\}\\\}`)
 
 func (a *Adapter) unicode(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
 
@@ -498,6 +498,7 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	rich := a.richContent(m)
 
 	var result json.RawMessage
+	unchanged := false
 	edit := func(fields map[string]any) error {
 		p := thread.target()
 		p["message_id"] = id
@@ -505,7 +506,12 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 		for k, v := range fields {
 			p[k] = v
 		}
-		return a.call(ctx, "editMessageText", p, &result)
+		err := a.call(ctx, "editMessageText", p, &result)
+		if notModified(err) {
+			unchanged = true // as good as edited
+			return nil
+		}
+		return err
 	}
 	regular := func() ([]*Message, error) {
 		return nil, withMarkdownFallback(mode, b, func(mode parseMode, text string) error {
@@ -531,15 +537,21 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, msgID string, m cha
 	if rich != nil {
 		content = &sentContent{text: rich.text, formatted: rich.formatted}
 	}
-	if string(result) == "true" {
-		// Telegram confirmed the edit without returning the message.
+	if unchanged || string(result) == "true" {
+		// Telegram did not return the message.
 		composite := messageID(thread.ChatID, id)
 		existing := a.cache.get(thread.String(), composite)
 		if existing == nil {
-			return nil, fmt.Errorf("%w: %s", ErrNoCachedMessage, composite)
+			return &chat.SentMessage{ID: composite, ThreadID: thread.String()}, nil
+		}
+		if unchanged {
+			return &chat.SentMessage{ID: existing.ID, ThreadID: existing.ThreadID, Raw: existing.Raw}, nil
 		}
 		if content == nil {
-			content = &sentContent{text: b.text, formatted: markdown.Parse(b.text)}
+			content = &sentContent{text: b.plain, formatted: parseIncoming(b.plain)}
+			if mode == modePlain {
+				content.formatted = markdown.Doc(markdown.P(markdown.T(b.plain)))
+			}
 		}
 		existing.Text, existing.Formatted = content.text, content.formatted
 		existing.Metadata.Edited, existing.Metadata.EditedAt = true, a.now()
@@ -628,7 +640,7 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, _ chat.Typin
 	}
 	p := thread.target()
 	p["action"] = "typing"
-	return a.call(ctx, "sendChatAction", p, nil)
+	return a.call(oneshot.Context(ctx), "sendChatAction", p, nil)
 }
 
 // uploadMethods are the Bot API method and field that send an attachment

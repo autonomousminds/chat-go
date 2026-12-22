@@ -170,6 +170,12 @@ Discord, not yet ported or different on purpose:
   postables only; the parsed tree does not keep it, so suppression is by URL.
 - `ListThreads` pages by offset; `PostableMessage.Native` takes a
   `discord.MessagePayload`; attachments by URL return `ErrNotSupported`.
+- Discord's own notices (joins, pins, boosts) are left out of events and of
+  history.
+- An answer to a slash command is edited and deleted through its interaction;
+  once that has expired, posts go to the channel.
+- The Gateway stops identifying when no session starts are left, and waits
+  for the next window.
 
 GitHub, not yet ported or different on purpose:
 
@@ -306,6 +312,15 @@ X, not yet ported or different on purpose:
 - A post that X reports missing with HTTP 200 and a resource-not-found
   problem counts as not found, as does a 404.
 - The cache's size budget is estimated from Go's byte sizes.
+- A repost of a post that mentions the bot is not a mention.
+- Long posts are read whole, from `note_tweet`, and `&amp;`, `&lt;` and
+  `&gt;` in posts are unescaped.
+- An edited post replaces the one before it in history and in the reply
+  chain. A delete that X refuses returns `ErrNotDeleted`.
+- One unreadable event does not hold up the others in its delivery.
+- A token refresh outlives the call that started it, so a cancelled call
+  cannot lose the rotated refresh token. When X or Twitch refuses the saved
+  refresh token, the configured one is tried.
 
 Twitch, not yet ported or different on purpose:
 
@@ -374,6 +389,14 @@ Telegram, not yet ported or different on purpose:
 - Splitting has no reference or footnote definitions to carry, as the Go
   Markdown tree has none.
 - `PostableMessage.Native` is not supported.
+- Service messages (joins, pins, title changes) are ignored.
+- `RunPolling` confirms the updates it delivered as it returns, and skips an
+  update it cannot read.
+- A stream that fails keeps the text that arrived, and the last edit waits
+  out a rate limit of up to two minutes, not five seconds.
+- An edit that changes nothing succeeds.
+- Messages of a business account are kept apart from the bot's own chat with
+  the same user.
 
 Go additions beyond the TypeScript SDK:
 
@@ -426,3 +449,6 @@ Go additions beyond the TypeScript SDK:
 - A platform that shows a stream only once complete (GitHub, GitLab) gets
   the text that arrived when the stream fails.
 - Paging goes on past an empty page that has a next cursor.
+- Discord, Telegram, X and Twitch calls refused because of a rate limit are
+  made again after the wait the platform asks for, up to two minutes
+  (`internal/retry`). Typing indicators and drafts are not.
