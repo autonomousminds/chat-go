@@ -85,7 +85,16 @@ func (h *holder) start(ctx context.Context, own *ownEntry, d *delivery) error {
 	d.place()
 	// The messages left behind have a turn of their own, as they would have
 	// had before own came in.
-	if !h.dispatch(ctx, len(before)) || !h.dispatch(ctx, 1) {
+	began := time.Now()
+	done := h.dispatch(ctx, len(before))
+	turns := time.Since(began)
+	rest := h.taken[len(h.taken)-len(after)-1:]
+	postpone(rest[:1], turns)
+	if !done || h.hb.lost() {
+		postpone(rest[1:], turns)
+		return nil
+	}
+	if !h.dispatch(ctx, 1) {
 		return nil
 	}
 	// Those that came in since waited for own's turn, like any in the queue.
@@ -182,7 +191,8 @@ func (h *holder) debounce(ctx context.Context, own *ownEntry) error {
 // again that the state store kept from starting, until its messages expire.
 //
 // It reports whether all n are done with. When the lock is lost or ctx ends,
-// the others stay in taken.
+// the others stay in taken. What the messages after the n waited for is for the
+// caller to say, with postpone.
 func (h *holder) dispatch(ctx context.Context, n int) bool {
 	for n > 0 {
 		if ctx.Err() != nil || h.hb.lost() {
@@ -211,7 +221,7 @@ func (h *holder) dispatch(ctx context.Context, n int) bool {
 			}
 		}
 		n = h.drop(n, func(e *QueueEntry) bool { return e.Message.ThreadID == m.ThreadID })
-		postpone(h.taken, time.Since(began))
+		postpone(h.taken[:n], time.Since(began))
 	}
 	return true
 }

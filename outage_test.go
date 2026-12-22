@@ -267,6 +267,58 @@ func TestLongTurnDoesNotUseUpTheNextMessage(t *testing.T) {
 	})
 }
 
+// The message before it can't start while the store fails, and expires. That
+// time does not count against the next one either.
+func TestFailedTurnDoesNotUseUpTheNextMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		state := &downStore{StateStore: memory.New(), failing: "IsSubscribed"}
+		bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: chat.Queue, QueueEntryTTL: 8 * time.Second}})
+		turns := recordTurns(bot)
+		now := time.Now()
+		left := chat.QueueEntry{Message: &chat.Message{ID: "left", ThreadID: "test:C1:T1", Text: "left"}, EnqueuedAt: now, ExpiresAt: now.Add(4 * time.Second)}
+		if _, err := state.Enqueue(t.Context(), "test:C1:T1", left, 10); err != nil {
+			t.Fatal(err)
+		}
+		state.down.Store(true)
+		time.AfterFunc(8*time.Second, func() { state.down.Store(false) })
+		a.Receive(t.Context(), "test:C1:T1", "own")
+		time.Sleep(time.Minute)
+		if got := turns.all(); !slices.Equal(got, []string{"T1: own"}) {
+			t.Errorf("turns = %q, want the message that had not expired", got)
+		}
+		shutdown(t, bot)
+	})
+}
+
+// A message that comes in just as another one gets the lock waits for its turn
+// like any in the queue, and expires during a long one.
+func TestMessageExpiresDuringTheTurnBeforeIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		state := &busyLock{StateStore: memory.New()}
+		bot, _ := newBotWith(t, a, chat.Config{State: state, Concurrency: chat.Concurrency{Strategy: chat.Queue, QueueEntryTTL: 10 * time.Second}})
+		state.locked = sync.OnceFunc(func() {
+			now := time.Now()
+			late := chat.QueueEntry{Message: &chat.Message{ID: "late", ThreadID: "test:C1:T1", Text: "late"}, EnqueuedAt: now, ExpiresAt: now.Add(10 * time.Second)}
+			if _, err := state.Enqueue(t.Context(), "test:C1:T1", late, 10); err != nil {
+				t.Error(err)
+			}
+		})
+		var turns callLog
+		bot.OnMessage(nil, func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+			time.Sleep(20 * time.Second)
+			return turns.add(m.Text)
+		})
+		a.Receive(t.Context(), "test:C1:T1", "own")
+		time.Sleep(time.Minute)
+		if got := turns.all(); !slices.Equal(got, []string{"own"}) {
+			t.Errorf("turns = %q, want only the first", got)
+		}
+		shutdown(t, bot)
+	})
+}
+
 // While another process has the lock, the store fails for a moment, just when
 // the oldest of the messages that wait for the lock expires. The newer one goes
 // on waiting.
@@ -592,6 +644,20 @@ func (s *silentEnqueue) Enqueue(ctx context.Context, id string, e chat.QueueEntr
 		return 0, errStoreDown
 	}
 	return depth, err
+}
+
+// busyLock is a state store that calls locked once somebody has a lock.
+type busyLock struct {
+	chat.StateStore
+	locked func()
+}
+
+func (s *busyLock) AcquireLock(ctx context.Context, id string, ttl time.Duration) (*chat.Lock, error) {
+	lock, err := s.StateStore.AcquireLock(ctx, id, ttl)
+	if lock != nil {
+		s.locked()
+	}
+	return lock, err
 }
 
 // deafLock is a state store that loses the answer to the first AcquireLock.
