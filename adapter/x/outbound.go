@@ -93,10 +93,26 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	if strings.TrimSpace(text) == "" {
 		return nil, ErrEmptyMessage
 	}
-	return a.createPost(ctx, threadID, map[string]any{
+	sent, err := a.createPost(ctx, threadID, map[string]any{
 		"text":         text,
 		"edit_options": map[string]string{"previous_post_id": messageID},
 	}, text)
+	if err != nil {
+		return nil, err
+	}
+	// The new version takes the old one's place, in the history and as the
+	// post the next reply answers.
+	a.replyTo.replace(threadID, messageID, sent.ID)
+	old, edited := a.cache.get(messageID), a.cache.get(sent.ID)
+	a.cache.remove(messageID)
+	if edited != nil {
+		edited.Metadata.Edited = true
+		if old != nil {
+			edited.Metadata.DateSent = old.Metadata.DateSent
+		}
+		a.cache.put(edited)
+	}
+	return sent, nil
 }
 
 // DeleteMessage deletes a post, or removes a DM for the bot: X cannot
@@ -116,10 +132,11 @@ func (a *Adapter) DeleteMessage(ctx context.Context, threadID, messageID string)
 	if err != nil {
 		return err
 	}
-	if r.Data != nil && r.Data.Deleted {
-		a.cache.remove(messageID)
-		a.replyTo.deleteIf(threadID, messageID)
+	if r.Data == nil || !r.Data.Deleted {
+		return fmt.Errorf("%w: %s", ErrNotDeleted, messageID)
 	}
+	a.cache.remove(messageID)
+	a.replyTo.deleteIf(threadID, messageID)
 	return nil
 }
 
@@ -180,7 +197,8 @@ func (a *Adapter) StartTyping(context.Context, string, chat.TypingOptions) error
 
 // Stream posts a streamed reply once it is complete. Editing a public post
 // as text arrives is rate-limited, limited by plan and reads as noisy
-// automation under X's rules.
+// automation under X's rules. A stream that fails posts nothing, so half an
+// answer is never published; its error is returned.
 func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], _ chat.StreamOptions) (*chat.SentMessage, error) {
 	var text strings.Builder
 	for c, err := range chunks {
@@ -249,7 +267,7 @@ func (a *Adapter) createPost(ctx context.Context, threadID string, body map[stri
 	botID, _ := a.identity()
 	raw := &RawMessage{Kind: KindPost, Post: &Post{
 		ID:             data.ID,
-		Text:           text,
+		Text:           escapeText.Replace(text),
 		AuthorID:       botID,
 		ConversationID: conversation,
 		CreatedAt:      time.Now().UTC().Format(time.RFC3339Nano),

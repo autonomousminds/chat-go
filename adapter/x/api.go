@@ -55,7 +55,39 @@ type Post struct {
 	CreatedAt      string `json:"created_at,omitempty"`
 	InReplyToUser  string `json:"in_reply_to_user_id,omitempty"`
 	Lang           string `json:"lang,omitempty"`
+	// NoteTweet holds the whole text of a post over 280 characters, whose
+	// Text is cut short.
+	NoteTweet *NoteTweet `json:"note_tweet,omitempty"`
+	// ReferencedPosts are the posts this one reposts, quotes or answers.
+	ReferencedPosts []ReferencedPost `json:"referenced_tweets,omitempty"`
 }
+
+// NoteTweet is the long form of a post.
+type NoteTweet struct {
+	Text string `json:"text"`
+}
+
+// ReferencedPost names a post another refers to. Type is "retweeted",
+// "quoted" or "replied_to".
+type ReferencedPost struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+}
+
+// fullText returns the post's whole text as its author wrote it: X escapes
+// "&", "<" and ">" in the text it sends.
+func (p *Post) fullText() string {
+	text := p.Text
+	if p.NoteTweet != nil && p.NoteTweet.Text != "" {
+		text = p.NoteTweet.Text
+	}
+	return unescapeText.Replace(text)
+}
+
+var (
+	escapeText   = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	unescapeText = strings.NewReplacer("&amp;", "&", "&lt;", "<", "&gt;", ">")
+)
 
 // User is an X user.
 type User struct {

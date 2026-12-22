@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,8 +56,15 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return
 	}
-	for i := range events {
-		a.dispatch(ctx, host, &events[i])
+	for _, raw := range events {
+		var e Event
+		if err := json.Unmarshal(raw, &e); err != nil {
+			// X would send an unreadable event again for nothing, and the
+			// others of the delivery with it.
+			host.Logger().WarnContext(ctx, "x: skipping an unreadable event", "error", err)
+			continue
+		}
+		a.dispatch(ctx, host, &e)
 	}
 	_, _ = io.WriteString(w, "OK") // the status is sent; a failed write has no one to tell
 }
@@ -198,6 +206,10 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, e *Event) {
 			host.Logger().WarnContext(ctx, "x: mention without a post", "event", e.EventUUID)
 			return
 		}
+		if isRepost(post, e.Includes) {
+			host.Logger().DebugContext(ctx, "x: ignoring a repost of a mention", "id", post.ID)
+			return
+		}
 		threadID := postThread(post)
 		a.replyTo.set(threadID, post.ID)
 		m := a.postMessage(&RawMessage{Kind: KindPost, Post: post, Author: author}, threadID, false, true)
@@ -235,11 +247,12 @@ func (a *Adapter) postMessage(raw *RawMessage, threadID string, isMe, mention bo
 		sent = time.Now()
 	}
 	isMe = isMe || a.sentByAdapter(p.ID)
+	text := p.fullText()
 	return &chat.Message{
 		ID:             p.ID,
 		ThreadID:       threadID,
-		Text:           p.Text,
-		Formatted:      ParseText(p.Text),
+		Text:           text,
+		Formatted:      ParseText(text),
 		Raw:            raw,
 		Author:         a.author(p.AuthorID, raw.Author, isMe),
 		IsMention:      mention,
@@ -313,6 +326,19 @@ func (a *Adapter) sentByAdapter(id string) bool {
 	return ok
 }
 
+// isRepost reports whether a post only reposts another: X sends a mention
+// event for every repost of a post that mentions the bot, which asks the bot
+// nothing. An event may name the original in its includes alone.
+func isRepost(p *Post, includes *Includes) bool {
+	for _, r := range p.ReferencedPosts {
+		if r.Type == "retweeted" {
+			return true
+		}
+	}
+	return strings.HasPrefix(p.Text, "RT @") && includes != nil &&
+		slices.ContainsFunc(includes.Posts, func(o Post) bool { return o.ID != p.ID })
+}
+
 // postThread returns the thread of a post: its conversation, which a post
 // that starts one lacks.
 func postThread(p *Post) string {
@@ -364,8 +390,9 @@ func (a *Adapter) mac(data []byte) []byte {
 	return h.Sum(nil)
 }
 
-// parseEnvelope reads a delivery: {"data": event} or {"data": [events]}.
-func parseEnvelope(body []byte) ([]Event, error) {
+// parseEnvelope splits a delivery, {"data": event} or {"data": [events]},
+// into its events.
+func parseEnvelope(body []byte) ([]json.RawMessage, error) {
 	var envelope struct {
 		Data json.RawMessage `json:"data"`
 	}
@@ -377,15 +404,11 @@ func parseEnvelope(body []byte) ([]Event, error) {
 	case len(data) == 0 || string(data) == "null":
 		return nil, nil
 	case data[0] == '[':
-		var events []Event
+		var events []json.RawMessage
 		err := json.Unmarshal(data, &events)
 		return events, err
 	}
-	var e Event
-	if err := json.Unmarshal(data, &e); err != nil {
-		return nil, err
-	}
-	return []Event{e}, nil
+	return []json.RawMessage{data}, nil
 }
 
 // asPost decodes raw as a post when it is an object with a string id and

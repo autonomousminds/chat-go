@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -738,6 +739,137 @@ func TestManagedRefresh(t *testing.T) {
 	})
 }
 
+func TestLongAndEscapedPosts(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got *chat.Message
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		got = m
+		return nil
+	})
+	event := func(id string, fields map[string]any) string {
+		payload := map[string]any{"id": id, "conversation_id": "500", "author_id": "111"}
+		maps.Copy(payload, fields)
+		return mustJSON(map[string]any{"data": map[string]any{"event_type": "post.mention.create", "payload": payload}})
+	}
+	b.mustServe(event("1", map[string]any{"text": "@testbot is 1 &lt; 2 &amp;amp; true?"}))
+	if got == nil || got.Text != "@testbot is 1 < 2 &amp; true?" {
+		t.Errorf("escaped post = %+v", got)
+	}
+	b.mustServe(event("2", map[string]any{"text": "@testbot a long…", "note_tweet": map[string]any{"text": "@testbot a long story"}}))
+	if got.Text != "@testbot a long story" {
+		t.Errorf("long post = %q", got.Text)
+	}
+
+	// The bot's own posts read back as they were written.
+	sent, err := b.adapter.PostMessage(t.Context(), "x:post:500", chat.Text("write &lt; for <"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := b.adapter.ParseMessage(sent.Raw.(*RawMessage)); m == nil || m.Text != "write &lt; for <" {
+		t.Errorf("own post = %+v", m)
+	}
+}
+
+func TestRepostsOfAMentionAreIgnored(t *testing.T) {
+	for name, event := range map[string]map[string]any{
+		"by reference": {"payload": map[string]any{
+			"id": "2", "text": "RT @alice: hi @testbot", "author_id": "111",
+			"referenced_tweets": []any{map[string]any{"type": "retweeted", "id": "1"}},
+		}},
+		"by includes": {
+			"payload":  map[string]any{"id": "2", "text": "RT @alice: hi @testbot", "author_id": "111"},
+			"includes": map[string]any{"tweets": []any{map[string]any{"id": "1", "text": "hi @testbot"}}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			b.chat.OnMention(func(context.Context, *chat.Thread, *chat.Message) error {
+				t.Error("a repost was handled as a mention")
+				return nil
+			})
+			event["event_type"] = "post.mention.create"
+			b.mustServe(mustJSON(map[string]any{"data": event}))
+		})
+	}
+}
+
+func TestAnUnreadableEventDoesNotBlockTheOthers(t *testing.T) {
+	b := newTestBot(t, Config{})
+	mentions := 0
+	b.chat.OnMention(func(context.Context, *chat.Thread, *chat.Message) error {
+		mentions++
+		return nil
+	})
+	good := strings.TrimSuffix(strings.TrimPrefix(mentionEvent("501", "@testbot hi"), `{"data":`), "}")
+	b.mustServe(`{"data":[{"event_type":7},` + good + `]}`)
+	if mentions != 1 {
+		t.Errorf("%d mentions", mentions)
+	}
+}
+
+func TestAnEditReplacesThePost(t *testing.T) {
+	b := newTestBot(t, Config{})
+	ctx := t.Context()
+	first, err := b.adapter.PostMessage(ctx, "x:post:500", chat.Text("draft"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited, err := b.adapter.EditMessage(ctx, "x:post:500", first.ID, chat.Text("final"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := b.adapter.FetchMessages(ctx, "x:post:500", chat.FetchOptions{})
+	if len(page.Messages) != 1 || page.Messages[0].Text != "final" || !page.Messages[0].Metadata.Edited {
+		t.Errorf("history %+v", page.Messages)
+	}
+	if _, err := b.adapter.PostMessage(ctx, "x:post:500", chat.Text("next")); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.api.callsTo("POST /2/tweets")[2].body(); !strings.Contains(got, `"in_reply_to_tweet_id":"`+edited.ID+`"`) {
+		t.Errorf("the next reply does not answer the edited post: %s", got)
+	}
+}
+
+func TestDeleteReportsARefusal(t *testing.T) {
+	b := newTestBot(t, Config{})
+	if err := b.adapter.DeleteMessage(t.Context(), "x:post:500", "kept"); !errors.Is(err, ErrNotDeleted) {
+		t.Errorf("error %v", err)
+	}
+}
+
+func TestMessagesStayInTheirThread(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.mustServe(dmEvent("dm.received", dm{"d-1", "111", "999", "a secret"}))
+	if m, _ := b.adapter.FetchMessage(t.Context(), "x:dm:111", "d-1"); m == nil {
+		t.Error("the DM is not in its thread")
+	}
+	if m, _ := b.adapter.FetchMessage(t.Context(), "x:dm:222", "d-1"); m != nil {
+		t.Errorf("another thread shows the DM %q", m.Text)
+	}
+}
+
+func TestPagingEndsWhenTheCursorIsForgotten(t *testing.T) {
+	msgs := []*chat.Message{{ID: "5"}, {ID: "6"}}
+	if page := paginate(msgs, chat.FetchOptions{Cursor: "3"}); len(page.Messages) != 0 || page.NextCursor != "" {
+		t.Errorf("older messages than a forgotten one: %+v", page)
+	}
+	if page := paginate(msgs, chat.FetchOptions{Cursor: "3", Direction: chat.Forward}); len(page.Messages) != 2 {
+		t.Errorf("newer messages than a forgotten one: %+v", page)
+	}
+}
+
+func TestANewRefreshTokenReplacesARefusedOne(t *testing.T) {
+	b := newTestBot(t, Config{AccessToken: "-", ClientID: "client-1", RefreshToken: "authorized-again"})
+	b.api.deadRefresh = "revoked"
+	b.store("x:oauth:client-1", map[string]any{"accessToken": "stale", "expiresAt": 0, "refreshToken": "revoked"})
+	if _, err := b.adapter.PostMessage(t.Context(), "x:post:500", chat.Text("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.stored("x:oauth:client-1")["refreshToken"]; got != "rotated-1" {
+		t.Errorf("stored refresh token %v", got)
+	}
+}
+
 // testBot is a Chat with the X adapter, talking to a fake X API.
 type testBot struct {
 	t       *testing.T
@@ -876,6 +1008,7 @@ type fakeAPI struct {
 	srv           *httptest.Server
 	fail          func(w http.ResponseWriter) // when set, answers posts and /2/users/me
 	refuseRefresh bool
+	deadRefresh   string // a refresh token that is refused
 	rejectToken   string // answered with 401
 
 	mu      sync.Mutex
@@ -937,7 +1070,7 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		}
 		switch route {
 		case "POST /2/oauth2/token":
-			if f.refuseRefresh {
+			if f.refuseRefresh || f.deadRefresh != "" && call.Form["refresh_token"] == f.deadRefresh {
 				w.WriteHeader(http.StatusBadRequest)
 				reply(`{"error":"invalid_request","error_description":"Value passed for the token was invalid."}`)
 				return
@@ -968,6 +1101,8 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 			reply(`{"data":{"id":"media-1","media_key":"3_1"}}`)
 		case "DELETE /2/tweets/post-3", "DELETE /2/dm_events/dm-9":
 			reply(`{"data":{"deleted":true}}`)
+		case "DELETE /2/tweets/kept":
+			reply(`{"data":{"deleted":false}}`)
 		case "POST /2/users/999/likes", "DELETE /2/users/999/likes/501":
 			reply(`{"data":{"liked":true}}`)
 		case "GET /2/dm_conversations/with/111/dm_events":

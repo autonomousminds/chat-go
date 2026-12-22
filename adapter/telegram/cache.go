@@ -204,8 +204,10 @@ func paginate(msgs []*chat.Message, opts chat.FetchOptions) *chat.MessagePage {
 	}
 	if opts.Direction == chat.Backward {
 		end := len(msgs)
-		if cursor >= 0 {
-			end = cursor
+		if opts.Cursor != "" {
+			// A cursor no longer in memory was among the oldest messages, so
+			// nothing older is left.
+			end = max(cursor, 0)
 		}
 		start := max(0, end-limit)
 		page := &chat.MessagePage{Messages: msgs[start:end]}
