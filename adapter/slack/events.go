@@ -460,7 +460,9 @@ func (a *Adapter) firstAliasMention(ctx context.Context, host chat.Services, key
 	if subscribed, err := host.State().IsSubscribed(ctx, threadID); err != nil || subscribed {
 		return deliverOnce, err
 	}
-	first, err := once.Record(ctx, host.State(), key, eventDedupeTTL)
+	first, err := once.Record(ctx, host.State(), key, eventDedupeTTL, func(err error) {
+		host.Logger().WarnContext(ctx, "slack: the state store failed", "error", err)
+	})
 	if err != nil || first {
 		return deliverAgain, err
 	}

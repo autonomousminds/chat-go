@@ -260,7 +260,9 @@ func claimEvent(ctx context.Context, host chat.Services, eventID string) (bool, 
 	if eventID == "" {
 		return true, nil
 	}
-	return once.Record(ctx, host.State(), deliveredKey(eventID), eventDedupeTTL)
+	return once.Record(ctx, host.State(), deliveredKey(eventID), eventDedupeTTL, func(err error) {
+		host.Logger().WarnContext(ctx, "slack: the state store failed", "error", err)
+	})
 }
 
 // markDelivered records that the Chat has taken an event, which spares its

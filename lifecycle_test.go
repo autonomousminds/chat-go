@@ -537,9 +537,38 @@ func TestEventsThatCannotBeRecordedAreRefused(t *testing.T) {
 			t.Errorf("event %d after Shutdown: %v", i, err)
 		}
 	}
-	if n := len(errs.all()); n != 8 {
-		t.Errorf("OnError got %d errors, want all 8", n)
+	// Three tries for each event of the outage.
+	if n := len(errs.all()); n != 4*3+4 {
+		t.Errorf("OnError got %d errors, want all 16", n)
 	}
+}
+
+// One failed call to the store does not lose an event, as not every platform
+// sends it again: Discord's Gateway does not, nor does GitHub.
+func TestEventsAreRecordedOnTheNextTry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		state := &outageStore{StateStore: memory.New()}
+		bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add})
+		var handled atomic.Int32
+		bot.OnMessage(nil, func(context.Context, *chat.Thread, *chat.Message) error { handled.Add(1); return nil })
+		bot.OnReaction("", func(context.Context, *chat.ReactionEvent) error { handled.Add(1); return nil })
+		state.down.Store(true)
+		time.AfterFunc(time.Second, func() { state.down.Store(false) })
+		host := a.Host()
+		if err := host.ProcessMessage(t.Context(), a, "test:C1:T1", &chat.Message{ID: "1", ThreadID: "test:C1:T1", Text: "hi"}); err != nil {
+			t.Errorf("message: %v", err)
+		}
+		state.down.Store(true)
+		time.AfterFunc(time.Second, func() { state.down.Store(false) })
+		if err := host.ProcessReaction(t.Context(), chat.ReactionEvent{Adapter: a, ThreadID: "test:C1:T1", DeliveryID: "1"}); err != nil {
+			t.Errorf("reaction: %v", err)
+		}
+		shutdown(t, bot)
+		if n := handled.Load(); n != 2 {
+			t.Errorf("%d events handled, want each of the 2 once", n)
+		}
+	})
 }
 
 // A store that has written the record and then fails must not lose the event:

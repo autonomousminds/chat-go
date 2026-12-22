@@ -81,7 +81,7 @@ func (c *Chat) isNewEvent(ctx context.Context, a Adapter, kind, deliveryID strin
 	if deliveryID == "" {
 		return true, nil
 	}
-	first, err := once.Record(ctx, c.state, "dedupe:"+adapterName(a)+":"+kind+":"+deliveryID, c.cfg.DedupeTTL)
+	first, err := once.Record(ctx, c.state, "dedupe:"+adapterName(a)+":"+kind+":"+deliveryID, c.cfg.DedupeTTL, c.reporting(ctx))
 	if err != nil {
 		return false, fmt.Errorf("chat: deduplicating %s %s: %w", kind, deliveryID, err)
 	}
@@ -99,7 +99,7 @@ func (c *Chat) isNewMessage(ctx context.Context, a Adapter, threadID string, m *
 	var first bool
 	err = c.trace(ctx, "chat.deduplicate", platformAttrs(a), func(ctx context.Context) error {
 		var err error
-		first, err = once.Record(ctx, c.state, "dedupe:"+channelID+":"+m.ID, c.cfg.DedupeTTL)
+		first, err = once.Record(ctx, c.state, "dedupe:"+channelID+":"+m.ID, c.cfg.DedupeTTL, c.reporting(ctx))
 		return err
 	}, func(err error) []slog.Attr {
 		if err != nil {
@@ -114,6 +114,12 @@ func (c *Chat) isNewMessage(ctx context.Context, a Adapter, threadID string, m *
 		c.log.DebugContext(ctx, "chat: skipping duplicate message", "adapter", a.Name(), "message", m.ID)
 	}
 	return first, nil
+}
+
+// reporting returns a function that hands the errors of tries that are made
+// again to the application.
+func (c *Chat) reporting(ctx context.Context) func(err error) {
+	return func(err error) { c.reportError(ctx, fmt.Errorf("chat: %w", err)) }
 }
 
 func (c *Chat) lockKey(ctx context.Context, a Adapter, threadID string, traits Traits) (string, error) {
