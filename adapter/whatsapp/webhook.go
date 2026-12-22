@@ -1,6 +1,7 @@
 package whatsapp
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -16,7 +17,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/callback"
 	"github.com/autonomousminds/chat-go/internal/meta"
-	"github.com/autonomousminds/chat-go/markdown"
+	"github.com/autonomousminds/chat-go/internal/wamarkup"
 )
 
 // maxRequestSize caps the size of a webhook body.
@@ -86,7 +87,7 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p *webhookPayloa
 				a.applyUserIDUpdates(ctx, host, phoneNumberID, v.UserIDUpdate)
 			case "messages":
 				for i := range v.Messages {
-					a.receive(ctx, host, phoneNumberID, &v.Messages[i], findContact(v.Contacts, &v.Messages[i]))
+					a.receive(ctx, host, phoneNumberID, &v.Messages[i], findContact(v, &v.Messages[i]))
 				}
 				for _, s := range v.Statuses {
 					statuses = append(statuses, statusUpdate{phoneNumberID, s})
@@ -126,14 +127,15 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 	case in.Type == "reaction" && in.Reaction != nil:
 		added := in.Reaction.Emoji != ""
 		host.ProcessReaction(ctx, chat.ReactionEvent{
-			Adapter:   a,
-			ThreadID:  threadID,
-			MessageID: in.Reaction.MessageID,
-			Emoji:     a.emoji.FromUnicode(in.Reaction.Emoji),
-			RawEmoji:  in.Reaction.Emoji,
-			Added:     added,
-			User:      author,
-			Raw:       in,
+			Adapter:    a,
+			ThreadID:   threadID,
+			MessageID:  in.Reaction.MessageID,
+			Emoji:      a.emoji.FromUnicode(in.Reaction.Emoji),
+			RawEmoji:   in.Reaction.Emoji,
+			Added:      added,
+			User:       author,
+			Raw:        in,
+			DeliveryID: in.ID + ":" + in.Reaction.Emoji,
 		})
 		return
 	case in.Type == "interactive" && in.Interactive != nil:
@@ -153,14 +155,14 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 		a.rememberPress(ctx, host, in)
 		host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: repliedTo(in),
-			ActionID: actionID, Value: value, User: author, Raw: in,
+			ActionID: actionID, Value: value, User: author, Raw: in, DeliveryID: in.ID,
 		})
 		return
 	case in.Type == "button" && in.Button != nil:
 		a.rememberPress(ctx, host, in)
 		host.ProcessAction(ctx, chat.ActionEvent{
 			Adapter: a, ThreadID: threadID, MessageID: repliedTo(in),
-			ActionID: in.Button.Payload, Value: in.Button.Text, User: author, Raw: in,
+			ActionID: in.Button.Payload, Value: in.Button.Text, User: author, Raw: in, DeliveryID: in.ID,
 		})
 		return
 	}
@@ -170,12 +172,11 @@ func (a *Adapter) receive(ctx context.Context, host chat.Host, phoneNumberID str
 		host.Logger().DebugContext(ctx, "whatsapp: ignoring unsupported message", "type", in.Type, "messageId", in.ID)
 		return
 	}
-	formatted := ParseMessage(text)
 	host.ProcessMessage(ctx, a, threadID, &chat.Message{
 		ID:          in.ID,
 		ThreadID:    threadID,
-		Text:        markdown.PlainText(formatted),
-		Formatted:   formatted,
+		Text:        wamarkup.PlainText(text),
+		Formatted:   ParseMessage(text),
 		Raw:         &RawMessage{Message: *in, Contact: contact, PhoneNumberID: phoneNumberID, UserID: user.userID},
 		Author:      author,
 		Metadata:    chat.MessageMetadata{DateSent: unixTime(in.Timestamp)},
@@ -289,8 +290,8 @@ func (a *Adapter) author(u identity, contact *Contact) chat.Author {
 	}
 	return chat.Author{
 		UserID:   u.userID,
-		UserName: firstNonEmpty(username, name, u.userID),
-		FullName: firstNonEmpty(name, username, u.userID),
+		UserName: cmp.Or(username, name, u.userID),
+		FullName: cmp.Or(name, username, u.userID),
 		IsBot:    chat.NotBot,
 		IsMe:     u.userID == a.cfg.PhoneNumberID,
 	}
@@ -324,11 +325,11 @@ func identityOf(in *InboundMessage, contact *Contact) (identity, bool) {
 		sys = *in.System
 	}
 	u := identity{
-		phone:  firstNonEmpty(sys.WaID, in.From, c.WaID),
-		bsuid:  firstNonEmpty(sys.UserID, in.FromUserID, c.UserID),
-		parent: firstNonEmpty(sys.ParentUserID, in.FromParentUserID, c.ParentUserID),
+		phone:  cmp.Or(sys.WaID, in.From, c.WaID),
+		bsuid:  cmp.Or(sys.UserID, in.FromUserID, c.UserID),
+		parent: cmp.Or(sys.ParentUserID, in.FromParentUserID, c.ParentUserID),
 	}
-	u.userID = firstNonEmpty(u.phone, u.bsuid, u.parent)
+	u.userID = cmp.Or(u.phone, u.bsuid, u.parent)
 	return u, u.userID != ""
 }
 
@@ -349,14 +350,14 @@ func (a *Adapter) resolve(ctx context.Context, host chat.Host, phoneNumberID str
 	if changed {
 		source = in.From
 	}
-	fallback := firstNonEmpty(source, u.userID)
+	fallback := cmp.Or(source, u.userID)
 	// The number a user changed from is no longer theirs.
 	retire := ""
 	if changed && source != u.phone {
 		retire = source
 	}
 	linked, err := a.link(ctx, host.State(), phoneNumberID, nonEmpty(source, u.bsuid, u.parent, u.phone), fallback, retire, func(r route) route {
-		next := route{BSUID: firstNonEmpty(u.bsuid, r.BSUID), Parent: firstNonEmpty(u.parent, r.Parent), Phone: firstNonEmpty(u.phone, r.Phone)}
+		next := route{BSUID: cmp.Or(u.bsuid, r.BSUID), Parent: cmp.Or(u.parent, r.Parent), Phone: cmp.Or(u.phone, r.Phone)}
 		if changed {
 			// A changed number without a new one means the user hides it now.
 			next.Phone = u.phone
@@ -384,7 +385,7 @@ func (a *Adapter) applyUserIDUpdates(ctx context.Context, host chat.Host, phoneN
 		// The previous ID is the fallback, so a thread keyed by it survives.
 		_, err := a.link(ctx, host.State(), phoneNumberID, ids, ids[0], "", func(r route) route {
 			// The rotation means a new phone number: keep only the update's.
-			return route{BSUID: firstNonEmpty(up.UserID.Current, r.BSUID), Parent: firstNonEmpty(up.ParentUserID.Current, r.Parent), Phone: up.WaID}
+			return route{BSUID: cmp.Or(up.UserID.Current, r.BSUID), Parent: cmp.Or(up.ParentUserID.Current, r.Parent), Phone: up.WaID}
 		})
 		if err != nil {
 			host.Logger().WarnContext(ctx, "whatsapp: applying user ID update", "error", err)
@@ -507,7 +508,7 @@ func (a *Adapter) recipientOf(ctx context.Context, t ThreadID) recipient {
 		if err != nil {
 			host.Logger().WarnContext(ctx, "whatsapp: reading recipient", "threadId", t.String(), "error", err)
 		} else if r.Phone != "" || r.BSUID != "" || r.Parent != "" {
-			return recipient{To: r.Phone, Recipient: firstNonEmpty(r.BSUID, r.Parent)}
+			return recipient{To: r.Phone, Recipient: cmp.Or(r.BSUID, r.Parent)}
 		}
 	}
 	if bsuidPattern.MatchString(t.UserID) {
@@ -544,16 +545,21 @@ func identityKey(kind, phoneNumberID, id string) string {
 	return "whatsapp:identity:" + kind + ":" + phoneNumberID + ":" + id
 }
 
-// findContact returns the contact card of a message's sender.
-func findContact(contacts []Contact, in *InboundMessage) *Contact {
-	for i := range contacts {
-		c := &contacts[i]
+// findContact returns the contact card of the sender of in, one of v's
+// messages, or nil when the webhook does not say whose card is whose: a
+// guess could give one person's messages to another.
+func findContact(v *webhookValue, in *InboundMessage) *Contact {
+	for i := range v.Contacts {
+		c := &v.Contacts[i]
 		if (in.FromUserID != "" && c.UserID == in.FromUserID) || (in.From != "" && c.WaID == in.From) {
 			return c
 		}
+		if in.From == "" && in.FromUserID == "" && in.FromParentUserID != "" && c.ParentUserID == in.FromParentUserID {
+			return c // the parent ID is all the message has
+		}
 	}
-	if len(contacts) > 0 {
-		return &contacts[0]
+	if len(v.Contacts) == 1 && len(v.Messages) == 1 {
+		return &v.Contacts[0]
 	}
 	return nil
 }
@@ -576,15 +582,6 @@ func unixTime(s string) time.Time {
 }
 
 func formatCoordinate(f float64) string { return strconv.FormatFloat(f, 'f', -1, 64) }
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
 
 func nonEmpty(values ...string) []string {
 	var out []string

@@ -1,16 +1,20 @@
 package twilio
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +22,8 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -101,7 +107,7 @@ func TestSMSGetsAReply(t *testing.T) {
 	if got == nil {
 		t.Fatal("handler did not run")
 	}
-	if got.ThreadID != "twilio:%2B15550000001:%2B15550000002" || got.Text != "bold and soft" || got.Author.UserID != "+15550000002" {
+	if got.ThreadID != "twilio:%2B15550000001:%2B15550000002" || got.Text != "**bold** and _soft_" || got.Author.UserID != "+15550000002" {
 		t.Errorf("message %q in %s by %+v", got.Text, got.ThreadID, got.Author)
 	}
 	sends := b.api.callsTo("/2010-04-01/Accounts/AC123/Messages.json")
@@ -186,8 +192,10 @@ func TestButtonTapsBecomeActions(t *testing.T) {
 	var messages int
 	b.chat.OnDirectMessage(func(context.Context, *chat.Thread, *chat.Message) error { messages++; return nil })
 
+	n := 0
 	tap := func(payload, text, body string) {
-		form := smsForm("SM3", body)
+		n++
+		form := smsForm("SM"+strconv.Itoa(n), body)
 		form.Set("SmsStatus", "received")
 		form.Set("ButtonPayload", payload)
 		form.Set("ButtonText", text)
@@ -197,11 +205,112 @@ func TestButtonTapsBecomeActions(t *testing.T) {
 	tap(`chat:{"a":"retry"}`, "Retry", "")                     // ours, no value: the button text
 	tap("LEGACY", "Yes", "")                                   // foreign, no body: an action
 	tap("LEGACY", "Yes", "Yes")                                // foreign with a body: a message
+	n = 0
+	tap(`chat:{"a":"approve","v":"v2"}`, "Approve", "Approve") // Twilio sending the first again
 	if len(got) != 3 || messages != 1 {
 		t.Fatalf("%d actions and %d messages: %+v", len(got), messages, got)
 	}
 	if got[0].ActionID != "approve" || got[0].Value != "v2" || got[1].Value != "Retry" || got[2].ActionID != "LEGACY" {
 		t.Errorf("actions = %+v", got)
+	}
+}
+
+func TestWhatsAppUsesItsOwnMarkup(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got *chat.Message
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		got = m
+		_, err := th.Post(ctx, chat.Markdown("**Total** is ~~5~~ *6*\n\n# Next"))
+		return err
+	})
+	form := smsForm("SM1", "a *bold* move")
+	form.Set("From", "whatsapp:+15550000002")
+	form.Set("To", "whatsapp:+15550000001")
+	form.Set("ProfileName", "Ada")
+	b.mustServe(form)
+	if got == nil {
+		t.Fatal("handler did not run")
+	}
+	if md := markdown.String(got.Formatted); md != "a **bold** move\n" || got.Text != "a bold move" {
+		t.Errorf("text %q, formatted %q", got.Text, md)
+	}
+	if got.Author.FullName != "Ada" || got.Author.UserID != "whatsapp:+15550000002" {
+		t.Errorf("author = %+v", got.Author)
+	}
+	if body := b.api.sends()[0].Get("Body"); body != "*Total* is ~5~ _6_\n\n*Next*" {
+		t.Errorf("sent %q", body)
+	}
+}
+
+func TestPlainTextIsKept(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got string
+	b.chat.OnDirectMessage(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		got = m.Text
+		return nil
+	})
+	const body = "2*3*4 = 24\n#1 my_file_name"
+	b.mustServe(smsForm("SM1", body))
+	if got != body {
+		t.Errorf("text = %q, want %q", got, body)
+	}
+}
+
+func TestMediaIsSpreadOverMessages(t *testing.T) {
+	att := func(urls ...string) (out []chat.Attachment) {
+		for _, u := range urls {
+			out = append(out, chat.Attachment{URL: "https://example.com/" + u})
+		}
+		return out
+	}
+	many := make([]string, 12)
+	for i := range many {
+		many[i] = "a.png"
+	}
+	const sms, wa = "twilio:%2B1:%2B2", "twilio:whatsapp%3A%2B1:whatsapp%3A%2B2"
+	tests := []struct {
+		name, thread, text string
+		atts               []chat.Attachment
+		want               []string // "body|number of media" of each message
+	}{
+		{"SMS puts ten in a message", sms, "hi", att(many...), []string{"hi|10", "|2"}},
+		{"WhatsApp image with a caption", wa, "hi", att("a.PNG?sig=1"), []string{"hi|1"}},
+		{"WhatsApp images", wa, "hi", att("a.png", "b.png"), []string{"hi|1", "|1"}},
+		{"WhatsApp ignores the text of a document", wa, "hi", att("a.pdf"), []string{"hi|0", "|1"}},
+		{"WhatsApp caption too long", wa, strings.Repeat("x", 1025), att("a.png"), []string{strings.Repeat("x", 1025) + "|0", "|1"}},
+		{"blank text", wa, " \n", att("a.png"), []string{"|1"}},
+	}
+	for _, tt := range tests {
+		b := newTestBot(t, Config{})
+		if _, err := b.adapter.PostMessage(t.Context(), tt.thread, chat.PostableMessage{Text: tt.text, Attachments: tt.atts}); err != nil {
+			t.Errorf("%s: %v", tt.name, err)
+		}
+		var got []string
+		for _, f := range b.api.sends() {
+			got = append(got, fmt.Sprintf("%s|%d", f.Get("Body"), len(f["MediaUrl"])))
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("%s: sent %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failSend = 2
+	sent, err := b.adapter.PostMessage(t.Context(), "twilio:%2B1:%2B2", chat.Text(strings.Repeat("word ", 500)))
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || !strings.Contains(err.Error(), "message 2 of 2") {
+		t.Errorf("error = %v", err)
+	}
+	if sent == nil || sent.ID != "SM_sent" || sent.Delivered != strings.TrimSpace(strings.Repeat("word ", 320)) {
+		t.Errorf("sent = %+v, want the first message", sent)
+	}
+	b.api.next, b.api.failSend = 0, 2
+	sent, err = b.adapter.PostMessage(t.Context(), "twilio:whatsapp%3A%2B1:whatsapp%3A%2B2",
+		chat.PostableMessage{Text: "# *bold* 2*3", Attachments: []chat.Attachment{{URL: "https://x.dev/a.pdf"}}})
+	if err == nil || sent == nil || markdown.FromMarkdownToPlainText(sent.Delivered) != "# bold 2*3" {
+		t.Errorf("WhatsApp: sent %+v, error %v", sent, err)
 	}
 }
 
@@ -283,7 +392,7 @@ func TestCardsBecomeRCSOrText(t *testing.T) {
 		t.Fatal(err)
 	}
 	sends = b.api.callsTo("/2010-04-01/Accounts/AC123/Messages.json")
-	if got := sends[2].Form.Get("Body"); got != "Deploy?\nShip v2" {
+	if got := sends[2].Form.Get("Body"); got != "Deploy?\nShip v2\nDocs: https://example.com" {
 		t.Errorf("text card = %q", got)
 	}
 
@@ -294,6 +403,115 @@ func TestCardsBecomeRCSOrText(t *testing.T) {
 	}
 	if got := b.api.callsTo("/2010-04-01/Accounts/AC123/Messages.json")[3].Form.Get("Body"); got != emptyCardText {
 		t.Errorf("buttons-only card = %q", got)
+	}
+}
+
+func TestRichCardKeepsMediaAndEmoji(t *testing.T) {
+	b := newTestBot(t, Config{})
+	m := chat.CardMessage(&card.Card{Children: []card.Child{
+		card.Text{Content: "Pick {{emoji:wave}}"},
+		card.Actions{card.Button{ID: "a", Label: "A"}},
+		card.Actions{card.Button{ID: "b", Label: "B {{emoji:wave}}"}},
+	}})
+	m.Attachments = []chat.Attachment{{URL: "https://example.com/a.png"}}
+	if _, err := b.adapter.PostMessage(t.Context(), "twilio:MG1:%2B15550000002", m); err != nil {
+		t.Fatal(err)
+	}
+	sends := b.api.sends()
+	if len(sends) != 2 || sends[0].Get("MediaUrl") == "" || sends[1].Get("ContentSid") != "HX1" {
+		t.Errorf("sends = %v, want the media and then the card", sends)
+	}
+	created := b.api.callsTo("/v1/Content")
+	if got := string(created[len(created)-1].Body); strings.Contains(got, "{{emoji") || !strings.Contains(got, `"B 👋"`) {
+		t.Errorf("template = %s", got)
+	}
+	m.Files = []chat.FileUpload{{Filename: "a.txt", Data: []byte("x")}}
+	if _, err := b.adapter.PostMessage(t.Context(), "twilio:MG1:%2B15550000002", m); !errors.Is(err, chat.ErrNotSupported) {
+		t.Errorf("a card with a file: error = %v", err)
+	}
+}
+
+func TestDeletedTemplateIsMadeAgain(t *testing.T) {
+	b := newTestBot(t, Config{})
+	m := chat.CardMessage(&card.Card{Children: []card.Child{card.Text{Content: "Pick"}, card.Actions{card.Button{ID: "a", Label: "A"}}}})
+	post := func() {
+		t.Helper()
+		if _, err := b.adapter.PostMessage(t.Context(), "twilio:MG1:%2B15550000002", m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post()
+	b.api.failSend, b.api.failCode = 2, codeInvalidContentSID
+	post()
+	if n := len(b.api.callsTo("/v1/Content")); n != 4 {
+		t.Errorf("%d Content API calls, want a lookup and a creation, twice", n)
+	}
+	if n := len(b.api.sends()); n != 3 {
+		t.Errorf("%d sends, want 3", n)
+	}
+}
+
+func TestCardsLoseNothing(t *testing.T) {
+	image := card.Image{URL: "https://x.dev/b.png", Alt: "Chart"}
+	var manyLinks card.Actions
+	for i := range 12 {
+		manyLinks = append(manyLinks, card.LinkButton{Label: fmt.Sprint("L", i), URL: fmt.Sprint("https://x.dev/", i)})
+	}
+	docs := card.Actions{card.LinkButton{Label: "Docs", URL: "https://x.dev"}}
+	tests := []struct {
+		name, kind string
+		card       *card.Card
+		want       string // body of the template
+	}{
+		{"title, image and text of a link card", "twilio/call-to-action",
+			&card.Card{Title: "Order", ImageURL: "https://x.dev/a.png", Children: []card.Child{card.Text{Content: "Shipped"}, image, docs}},
+			"Order\nhttps://x.dev/a.png\nShipped\nChart: https://x.dev/b.png"},
+		{"links there is no room for", "twilio/card",
+			&card.Card{Title: "Pick", Children: []card.Child{card.Section{image}, card.Actions{card.Button{ID: "a", Label: "A"}}, manyLinks}},
+			"Chart: https://x.dev/b.png\nL10: https://x.dev/10\nL11: https://x.dev/11"},
+	}
+	for _, tt := range tests {
+		data, err := json.Marshal(RenderRichCard(tt.card).Types[tt.kind])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ Body string }
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Body != tt.want {
+			t.Errorf("%s: body = %q, want %q", tt.name, got.Body, tt.want)
+		}
+	}
+	if got, want := CardText(tests[0].card), "Order\nhttps://x.dev/a.png\nShipped\nChart: https://x.dev/b.png\nDocs: https://x.dev"; got != want {
+		t.Errorf("CardText = %q, want %q", got, want)
+	}
+}
+
+func TestSMSHasNoBackslashes(t *testing.T) {
+	b := newTestBot(t, Config{})
+	text := "Status: 2 * 3 [draft] <ok>\n\n--\n\n1\\. not a list"
+	if _, err := b.adapter.PostMessage(t.Context(), "twilio:%2B1:%2B2", chat.Markdown(text)); err != nil {
+		t.Fatal(err)
+	}
+	got := b.api.callsTo("/2010-04-01/Accounts/AC123/Messages.json")[0].Form.Get("Body")
+	if want := "Status: 2 * 3 [draft] <ok>\n\n--\n\n1. not a list"; got != want {
+		t.Errorf("body = %q, want %q", got, want)
+	}
+}
+
+func TestCardText(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"**Bold** and *soft*, ***both***", "Bold and soft, both"},
+		{"2*3*4 and 5 * 3", "2*3*4 and 5 * 3"},
+		{"* one\n* two", "* one\n* two"},
+		{"*open\nline*", "*open\nline*"},
+		{"(**a**)", "(a)"},
+	}
+	for _, tt := range tests {
+		if got := CardText(&card.Card{Children: []card.Child{card.Text{Content: tt.in}}}); got != tt.want {
+			t.Errorf("CardText of %q = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }
 
@@ -363,6 +581,9 @@ func TestTypingIndicators(t *testing.T) {
 	}
 	if got := typing(wa, chat.TypingOptions{MessageID: "action:123"}); got != nil {
 		t.Errorf("typed on a synthetic action ID: %v", got)
+	}
+	if got := typing(wa, chat.TypingOptions{MessageID: "twilio:123"}); got != nil {
+		t.Errorf("typed on a synthetic message ID: %v", got)
 	}
 	if got := typing("twilio:rcs%3Aagent:%2B15550000002", chat.TypingOptions{}); got["channel"] != "RCS" || got["from"] != "rcs:agent" || got["to"] != "rcs:+15550000002" {
 		t.Errorf("RCS typing = %v", got)
@@ -451,10 +672,52 @@ func TestSignedGETWithAConfiguredURL(t *testing.T) {
 	}
 }
 
+func TestSignedURLMayHaveAPort(t *testing.T) {
+	tests := []struct{ configured, signed string }{
+		{"https://bot.example.com/hook?a=1", "https://bot.example.com:443/hook?a=1"},
+		{"https://bot.example.com:8443/hook", "https://bot.example.com/hook"},
+		{"http://[::1]/hook", "http://[::1]:80/hook"},
+		{"https://bot.example.com", "https://bot.example.com:443"},
+	}
+	for _, tt := range tests {
+		if got := togglePort(tt.configured); got != tt.signed {
+			t.Errorf("togglePort(%q) = %q, want %q", tt.configured, got, tt.signed)
+		}
+	}
+	b := newTestBot(t, Config{})
+	form := smsForm("SM1", "hello")
+	r := httptest.NewRequest(http.MethodPost, testWebhookURL, strings.NewReader(form.Encode()))
+	r.Header.Set("X-Twilio-Signature", Signature("auth-token", "https://bot.example.com:443/webhooks/twilio", form))
+	w := httptest.NewRecorder()
+	b.chat.Webhook("twilio").ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Errorf("status %d, want 200", w.Code)
+	}
+}
+
+func TestWebhookURLBehindProxies(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/hook", nil)
+	r.Host = "bot.example.com"
+	r.Header.Set("X-Forwarded-Proto", "https, http")
+	if got := New(Config{}).webhookURL(r); got != "https://bot.example.com/hook" {
+		t.Errorf("webhookURL = %q", got)
+	}
+}
+
+func TestRateLimitedSendIsRepeated(t *testing.T) {
+	t.Parallel()
+	b := newTestBot(t, Config{})
+	b.api.failSend, b.api.failSendStatus = 1, http.StatusTooManyRequests
+	sent, err := b.adapter.PostMessage(t.Context(), "twilio:%2B15550000001:%2B15550000002", chat.Text("x"))
+	if err != nil || sent.ID != "SM_sent" || len(b.api.sends()) != 2 {
+		t.Errorf("sent %+v in %d tries, error %v", sent, len(b.api.sends()), err)
+	}
+}
+
 func TestAPIErrors(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.failStatus = http.StatusTooManyRequests
-	_, err := b.adapter.PostMessage(t.Context(), "twilio:%2B15550000001:%2B15550000002", chat.Text("x"))
+	_, err := b.adapter.PostMessage(oneshot.Context(t.Context()), "twilio:%2B15550000001:%2B15550000002", chat.Text("x"))
 	var apiErr *APIError
 	if !errors.Is(err, chat.ErrRateLimited) || !errors.As(err, &apiErr) || apiErr.Code != 20429 {
 		t.Errorf("error = %v", err)
@@ -529,9 +792,12 @@ func smsForm(sid, body string) url.Values {
 
 // fakeTwilio is the Twilio REST, Messaging and Content APIs.
 type fakeTwilio struct {
-	srv         *httptest.Server
-	failStatus  int
-	failContent bool
+	srv            *httptest.Server
+	failStatus     int
+	failContent    bool
+	failSend       int // the number of the send that fails, from 1
+	failCode       int // its error code
+	failSendStatus int // its HTTP status, 400 when zero
 
 	mu    sync.Mutex
 	calls []apiCall
@@ -599,6 +865,10 @@ func newFakeTwilio(t *testing.T) *fakeTwilio {
 				{"sid":"SM_in1","direction":"inbound","from":"+15550000002","to":"+15550000001","body":"one","date_created":"Mon, 01 Jan 2024 00:00:01 +0000"}]}`)
 		case r.URL.Path == "/2010-04-01/Accounts/AC123/Messages.json":
 			f.next++
+			if f.next == f.failSend {
+				http.Error(w, fmt.Sprintf(`{"code":%d,"message":"refused"}`, f.failCode), cmp.Or(f.failSendStatus, http.StatusBadRequest))
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"sid": "SM_sent", "direction": "outbound-api", "from": call.Form.Get("From"), "to": call.Form.Get("To")})
 		default:
 			http.NotFound(w, r)
@@ -606,6 +876,17 @@ func newFakeTwilio(t *testing.T) *fakeTwilio {
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// sends returns the forms of the messages sent.
+func (f *fakeTwilio) sends() []url.Values {
+	var out []url.Values
+	for _, c := range f.callsTo("/2010-04-01/Accounts/AC123/Messages.json") {
+		if c.Req.Method == http.MethodPost {
+			out = append(out, c.Form)
+		}
+	}
+	return out
 }
 
 func (f *fakeTwilio) callsTo(path string) []apiCall {

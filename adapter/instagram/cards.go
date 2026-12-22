@@ -1,11 +1,14 @@
 package instagram
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/callback"
 	"github.com/autonomousminds/chat-go/internal/linktext"
+	"github.com/autonomousminds/chat-go/internal/meta"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -66,77 +69,130 @@ type TemplateButton struct {
 	URL     string `json:"url,omitempty"`
 }
 
-// CardToMessage renders c for Instagram. When every element of the card's
-// first actions row is a button, and there are at most 13, they become
-// quick replies under the card's text. Otherwise its first three buttons
-// and link buttons go on a template: a generic template when the card has
-// a title or image, a button template when it has only text. A card with
-// no buttons, or with neither title, image nor text, becomes text.
+// CardToMessage renders c for Instagram. When every action of the card is a
+// button, or it has more buttons than a template can hold, and there are at
+// most 13, they become quick replies under the card's text and the URLs of
+// its link buttons. Otherwise its first three buttons and link buttons go on a
+// template: a generic template when the card has a title or image, else a
+// button template. A card with no buttons becomes text.
+//
+// Titles and texts of templates are cut to Instagram's limits; PostMessage
+// sends the card's text first when that would lose some.
 func CardToMessage(c *card.Card) CardMessage {
 	text := CardToText(c)
-	actions := findActions(c.Children)
-	if actions == nil {
-		return CardMessage{Text: text}
-	}
-	if replies := quickReplies(actions); len(replies) > 0 && len(replies) == len(actions) && len(replies) <= maxQuickReplies {
-		if text == "" {
-			text = "Choose an option"
+	actions := allActions(c.Children)
+	replies, buttons := quickReplies(actions), templateButtons(actions)
+	fit := 0 // the buttons that a template would show
+	for _, b := range buttons {
+		if b.Type == "postback" {
+			fit++
 		}
-		return CardMessage{Text: text, QuickReplies: replies}
 	}
-	buttons := templateButtons(actions)
+	if n := len(replies); n > 0 && n <= maxQuickReplies && (n == len(actions) || n > fit) {
+		for _, a := range actions {
+			if l, ok := a.(card.LinkButton); ok {
+				text = joinNonEmpty([]string{text, markdown.LinkText(plain(l.Label), l.URL)})
+			}
+		}
+		return CardMessage{Text: cmp.Or(text, emptyCardText), QuickReplies: replies}
+	}
 	switch {
 	case len(buttons) == 0:
 	case c.Title != "" || c.ImageURL != "":
-		title := plain(c.Title)
+		title, subtitle, body := plain(c.Title), plain(c.Subtitle), bodyText(c.Children)
 		if title == "" {
-			title = text
+			title, body = body, ""
 		}
 		if title == "" {
-			title = "Message"
+			title, subtitle = cmp.Or(subtitle, "Message"), ""
 		}
 		return CardMessage{Template: &Template{TemplateType: "generic", Elements: []TemplateElement{{
 			Title:    linktext.TruncateUTF16(title, maxElementTitle),
-			Subtitle: linktext.TruncateUTF16(plain(c.Subtitle), maxElementSubtitle),
+			Subtitle: linktext.TruncateUTF16(cmp.Or(subtitle, body), maxElementSubtitle),
 			ImageURL: c.ImageURL,
 			Buttons:  buttons,
 		}}}}
-	case text != "":
+	default:
 		return CardMessage{Template: &Template{
 			TemplateType: "button",
-			Text:         linktext.TruncateUTF16(text, maxButtonTemplateText),
+			Text:         linktext.TruncateUTF16(cmp.Or(joinNonEmpty([]string{plain(c.Subtitle), bodyText(c.Children)}), emptyCardText), maxButtonTemplateText),
 			Buttons:      buttons,
 		}}
 	}
 	return CardMessage{Text: text}
 }
 
-// CardToText renders c as plain text: its title, subtitle and elements, one
-// to a line, with links written as "label (url)". Buttons are left out.
+// emptyCardText is the text of a card with buttons and no text: Instagram
+// requires one.
+const emptyCardText = "Choose an option"
+
+// CardToText renders c as plain text: its title, subtitle, image and
+// elements, one to a line, with links and images written as "label (url)".
+// Buttons are left out.
 func CardToText(c *card.Card) string {
-	parts := []string{plain(c.Title), plain(c.Subtitle)}
-	for _, child := range c.Children {
-		parts = append(parts, childText(child))
+	parts := []string{plain(c.Title), plain(c.Subtitle), c.ImageURL, bodyText(c.Children)}
+	return strings.TrimSpace(joinNonEmpty(append(parts, imageLines(c.Children)...)))
+}
+
+// overflowText returns the text of c when tmpl leaves some of it out: text
+// over a limit, a body beside a subtitle, images, or link buttons after the
+// third button.
+func overflowText(c *card.Card, tmpl *Template) string {
+	shown := []string{tmpl.Text}
+	buttons := tmpl.Buttons
+	for _, e := range tmpl.Elements {
+		shown = append(shown, e.Title, e.Subtitle)
+		buttons = append(buttons, e.Buttons...)
+	}
+	for _, b := range buttons {
+		shown = append(shown, b.URL)
+	}
+	texts := []string{plain(c.Title)}
+	if tmpl.Text != "" {
+		texts = append(texts, joinNonEmpty([]string{plain(c.Subtitle), bodyText(c.Children)}))
+	} else {
+		texts = append(texts, plain(c.Subtitle), bodyText(c.Children))
+	}
+	texts = append(texts, imageLines(c.Children)...)
+	for _, a := range allActions(c.Children) {
+		if l, ok := a.(card.LinkButton); ok && !slices.Contains(shown, l.URL) {
+			texts = append(texts, markdown.LinkText(l.Label, l.URL))
+		}
+	}
+	return meta.Overflow(texts, shown)
+}
+
+// bodyText is the text of children other than images and buttons.
+func bodyText(children []card.Child) string {
+	parts := make([]string, len(children))
+	for i, child := range children {
+		switch c := child.(type) {
+		case card.Link:
+			parts[i] = markdown.LinkText(plain(c.Label), c.URL)
+		case card.Section:
+			parts[i] = bodyText(c)
+		default:
+			parts[i] = plain(card.ChildFallbackText(child))
+		}
 	}
 	return joinNonEmpty(parts)
 }
 
-func childText(child card.Child) string {
-	switch c := child.(type) {
-	case card.Link:
-		return markdown.LinkText(plain(c.Label), c.URL)
-	case card.Section:
-		parts := make([]string, len(c))
-		for i, sc := range c {
-			parts[i] = childText(sc)
+// imageLines returns the images among children as text.
+func imageLines(children []card.Child) []string {
+	var lines []string
+	for _, child := range children {
+		switch c := child.(type) {
+		case card.Image:
+			lines = append(lines, markdown.LinkText(plain(c.Alt), c.URL))
+		case card.Section:
+			lines = append(lines, imageLines(c)...)
 		}
-		return joinNonEmpty(parts)
 	}
-	return plain(card.ChildFallbackText(child))
+	return lines
 }
 
-// quickReplies returns the buttons of actions as quick replies, at most
-// maxQuickReplies.
+// quickReplies returns the buttons of actions as quick replies.
 func quickReplies(actions card.Actions) []QuickReply {
 	var replies []QuickReply
 	for _, a := range actions {
@@ -148,7 +204,7 @@ func quickReplies(actions card.Actions) []QuickReply {
 			})
 		}
 	}
-	return replies[:min(len(replies), maxQuickReplies)]
+	return replies
 }
 
 // templateButtons returns the first three buttons and link buttons of
@@ -172,19 +228,18 @@ func templateButtons(actions card.Actions) []TemplateButton {
 	return buttons
 }
 
-// findActions returns the first actions row, looking into sections.
-func findActions(children []card.Child) card.Actions {
+// allActions returns the actions of every row, looking into sections.
+func allActions(children []card.Child) card.Actions {
+	var all card.Actions
 	for _, child := range children {
 		switch c := child.(type) {
 		case card.Actions:
-			return c
+			all = append(all, c...)
 		case card.Section:
-			if a := findActions(c); a != nil {
-				return a
-			}
+			all = append(all, allActions(c)...)
 		}
 	}
-	return nil
+	return all
 }
 
 // plain renders Markdown as plain text with links written out.

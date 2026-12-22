@@ -1,0 +1,250 @@
+package wamarkup
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+func TestRenderKeepsLiteralTextAndFormatting(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"(~80 % easy)", "(~80 % easy)"},
+		{"~45 min, Pace ~6:29/km", "~45 min, Pace ~6:29/km"},
+		{`C:\Users\Luis and foo_bar`, `C:\Users\Luis and foo_bar`},
+		{`A backslash before a tilde: \\\~80`, `A backslash before a tilde: \~80`},
+		{`Literal \*\*stars\*\*`, `Literal \*\*stars\*\*`},
+		{`\_init\_ and \~gone\~`, `\_init\_ and \~gone\~`},
+		{"foo_bar_baz", "foo_bar_baz"},
+		{`a \* b and c \~ d`, "a * b and c ~ d"},
+		{"*un*believable", "_un_believable"},
+		{"line one  \nline two", "line one\nline two"},
+		{`\> not a quote`, `\> not a quote`},
+		{`1\. not a list`, `1\. not a list`},
+		{`\- not a bullet`, `\- not a bullet`},
+		{`\* not a bullet`, `\* not a bullet`},
+		{"soft break\n\\> not a quote", "soft break\n\\> not a quote"},
+		{"`~80 **literal** ~~literal~~`", "`~80 **literal** ~~literal~~`"},
+		{"```\n~80 **literal** ~~literal~~ C:\\Users\\Luis\n```", "```\n~80 **literal** ~~literal~~ C:\\Users\\Luis\n```"},
+		{"- **Monday** — Rest\n- _Tuesday_ — ~~Tempo~~", "- *Monday* — Rest\n- _Tuesday_ — ~Tempo~"},
+		{"**bold _italic_ ~~strike~~**", "*bold _italic_ ~strike~*"},
+		{"_use snake_case here_", "_use snake_case here_"},
+		{"**2 * 3 = 6**", "*2 * 3 = 6*"},
+		{"~~rate ~5 per day~~", "~rate ~5 per day~"},
+		{"_a_b_c_", "_a_b_c_"},
+		{`**\*b**`, `*\*b*`},
+		{`_\_x_`, `_\_x_`},
+		{`~~y\~~~`, `~y\~~`},
+		{`**see \_this\_ too**`, `*see \_this\_ too*`},
+		{"# Main heading", "*Main heading*"},
+		{"## **Choose React if:**", "*Choose React if:*"},
+		{"# The Honest Answer: **It Depends!** 🤷‍♂️", "*The Honest Answer: It Depends! 🤷‍♂️*"},
+		{"See [the **docs**](https://x.dev/a_b_c).", "See the *docs* (https://x.dev/a_b_c)."},
+		{"https://x.dev/a_b_ and [x](#top)", "https://x.dev/a_b_ and x"},
+		{"![Chart](https://x.dev/c.png)", "Chart (https://x.dev/c.png)"},
+		{"above\n\n---\n\nbelow", "above\n\n━━━\n\nbelow"},
+	}
+	for _, tt := range tests {
+		if got := Render(markdown.Parse(tt.in)); got != tt.want {
+			t.Errorf("Render(%q)\n got: %q\nwant: %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestRenderTablesBecomeCodeBlocks(t *testing.T) {
+	got := Render(markdown.Parse("| A | B |\n| --- | --- |\n| 1 | 2 |"))
+	if !strings.HasPrefix(got, "```\n") || strings.Contains(got, "| --- |") {
+		t.Errorf("table rendered as %q", got)
+	}
+}
+
+func TestRenderDeepNestingIsLinear(t *testing.T) {
+	md, want := "end", "end"
+	for depth := range 23 {
+		m := "*"
+		if depth%2 == 1 {
+			m = "~"
+		}
+		md = "text " + m + m + md + " end" + m + m
+		want = "text " + m + want + " end" + m
+	}
+	if got := Render(markdown.Parse(md)); got != want {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+}
+
+func TestRenderAIResponse(t *testing.T) {
+	in := strings.Join([]string{
+		"# The Answer: **It Depends!**",
+		"",
+		"There's no universal *better* choice.",
+		"",
+		"## **Choose React if:**",
+		"- Building **large-scale** apps",
+		"- Need the biggest *ecosystem*",
+		"- **Examples:** Facebook, Netflix",
+		"",
+		"## **Choose Vue if:**",
+		"- Want *faster* learning curve",
+		"- Prefer ~~complex~~ cleaner templates",
+		"",
+		"---",
+		"",
+		"## Real Talk:",
+		"**All three are excellent.** Learn *React* first!",
+	}, "\n")
+	want := `*The Answer: It Depends!*
+
+There's no universal _better_ choice.
+
+*Choose React if:*
+
+- Building *large-scale* apps
+- Need the biggest _ecosystem_
+- *Examples:* Facebook, Netflix
+
+*Choose Vue if:*
+
+- Want _faster_ learning curve
+- Prefer ~complex~ cleaner templates
+
+━━━
+
+*Real Talk:*
+
+*All three are excellent.* Learn _React_ first!`
+	if got := Render(markdown.Parse(in)); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestPlainText(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"*bold* _soft_ ~gone~ *_both_*", "bold soft gone both"},
+		{"2*3*4, 5 * 3 * 2, my_file_name, **x**", "2*3*4, 5 * 3 * 2, my_file_name, **x**"},
+		{"1. one\n2. two\n# three\n---", "1. one\n2. two\n# three\n---"},
+		{"[a](https://x.dev/a_b_c) &amp;", "[a](https://x.dev/a_b_c) &amp;"},
+		{"run `*go* test` now", "run *go* test now"},
+		{"*Use `*` here*", "Use * here"},
+		{"_see_ https://x.dev/_archive_/a, *https://x.dev/~me~/b*", "see https://x.dev/_archive_/a, https://x.dev/~me~/b"},
+		{"```*a* `b```` ok", "*a* `b` ok"},
+		{"*a* ``` *b*", "a ``` b"},
+	}
+	for _, tt := range tests {
+		if got := PlainText(tt.in); got != tt.want {
+			t.Errorf("PlainText(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestLiteral(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"# Order *42*\n---\n```\n    return 2 * 3\n```\ndone", "# Order 42\n---\n\n    return 2 * 3\n\ndone"},
+		{"1. next ``` open", "1. next ``` open"},
+		{"Use --mode=```fast```.", "Use --mode=fast."},
+	}
+	for _, tt := range tests {
+		md := Literal(tt.in)
+		if got := markdown.FromMarkdownToPlainText(md); got != tt.want {
+			t.Errorf("Literal(%q) = %q, which reads %q, want %q", tt.in, md, got, tt.want)
+		}
+	}
+	if got := Literal("a", "b"); got != "a\n\nb" {
+		t.Errorf("two texts = %q", got)
+	}
+}
+
+func TestEscape(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"snake_case 5 * 3 * 2", "snake_case 5 * 3 * 2"},
+		{"*bold*", `\*bold\*`},
+		{"https://x.dev/_archive_/a", "https://x.dev/_archive_/a"},
+		{"_soft_ https://x.dev/_archive_/a", `\_soft\_ https://x.dev/_archive_/a`},
+		{"_https://x.dev/a_b_", `\_https://x.dev/a_b\_`},
+	}
+	for _, tt := range tests {
+		if got := Escape(tt.in, "\n", "\n"); got != tt.want {
+			t.Errorf("Escape(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestSplitKeepsCodeBlocks(t *testing.T) {
+	tests := []struct {
+		name, in string
+		limit    int
+		want     []string
+	}{
+		{"fits", "```\na\n```", 9, []string{"```\na\n```"}},
+		{"no code", "aaaa bbbb", 5, []string{"aaaa", "bbbb"}},
+		{"cut in a block", "```\n| 1 |\n| 2 |\n| 3 |\n```\nend", 24, []string{"```\n| 1 |\n| 2 |\n```", "```\n| 3 |\n```\nend"}},
+		{"cut before the end of a block", "```\n123456789012\n```\nend", 23, []string{"```\n123456789012\n```", "end"}},
+		{"cut after the start of a block", "some text here\n```\n1234567890\n```", 26, []string{"some text here", "```\n1234567890\n```"}},
+		{"a fence that is never closed", "type ``` to start, then some more text", 24, []string{"type ``` to", "start, then some", "more text"}},
+	}
+	for _, tt := range tests {
+		if got := Split(tt.in, tt.limit); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestParse(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"Hello world", "Hello world\n"},
+		{"*bold*", "**bold**\n"},
+		{"_italic_", "*italic*\n"},
+		{"~strike~", "~~strike~~\n"},
+		{"*not\nbold*", "*not\nbold*\n"},
+		{"```const x = 1;\nreturn x;```", "```\nconst x = 1;\nreturn x;\n```\n"},
+		{"```*a* ~b~```", "```\n*a* ~b~\n```\n"},
+		{"use ``` alone", "use \\`\\`\\` alone\n"},
+		{"2*3*4 and 1~2~3", "2\\*3\\*4 and 1\\~2\\~3\n"},
+		{"*Use `*` here*", "**Use `*` here**\n"},
+		{"https://x.dev/_archive_/a", "<https://x.dev/_archive_/a>\n"},
+		{"*2*3*", "**2\\*3**\n"},
+		{"5 * 3 * 2", "5 \\* 3 \\* 2\n"},
+		{"`*a* 2*3`", "`*a* 2*3`\n"},
+		{"**bold**", "**bold**\n"},
+		{"- one\n- two", "* one\n* two\n"},
+	}
+	for _, tt := range tests {
+		if got := markdown.String(Parse(tt.in)); got != tt.want {
+			t.Errorf("Parse(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestParseKeepsLongTextPlain(t *testing.T) {
+	long := strings.Repeat("_a", maxParseLength)
+	root := Parse(long)
+	if got := markdown.PlainText(root); got != long {
+		t.Errorf("long text was changed")
+	}
+}
+
+func FuzzSplit(f *testing.F) {
+	f.Add("intro\n```\none two\n\n  three\n```\nend ```x``` y", 20)
+	f.Fuzz(func(t *testing.T, text string, limit int) {
+		if limit < 16 || limit > 1<<12 || !utf8.ValidString(text) {
+			t.Skip()
+		}
+		var got strings.Builder
+		for _, piece := range Split(text, limit) {
+			if n := utf16.Len(piece); n > limit {
+				t.Fatalf("piece %q is over %d", piece, limit)
+			}
+			got.WriteString(piece)
+		}
+		// Only white space and whole fences may come and go.
+		squash := func(s string) string {
+			return strings.Join(strings.Fields(strings.ReplaceAll(s, "`", "")), "")
+		}
+		if squash(got.String()) != squash(text) {
+			t.Fatalf("pieces hold %q, want %q", got.String(), text)
+		}
+	})
+}

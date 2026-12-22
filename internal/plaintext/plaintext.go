@@ -24,6 +24,12 @@ func Parse(blocks ...string) *markdown.Root {
 	return root
 }
 
+// ToMarkdown returns Markdown that shows blocks of plain text as they are,
+// each as a paragraph.
+func ToMarkdown(blocks ...string) string {
+	return strings.TrimSpace(markdown.String(Parse(blocks...), markdown.StringifyOptions{}))
+}
+
 // Renderer flattens a Markdown tree to plain text: formatting is dropped,
 // lists get "•" and numbers, block quotes become their paragraphs, and links
 // are written as "label (url)". Blocks that render to nothing are left out.

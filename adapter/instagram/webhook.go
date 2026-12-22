@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
@@ -19,7 +20,7 @@ const maxRequestSize = 4 << 20
 
 // ServeHTTP receives the account's webhooks. It answers the GET Meta sends
 // to subscribe the webhook, checks the signature of every POST, and hands
-// messages, button presses and reactions to the Chat. Echoes of the
+// messages, deletions, button presses and reactions to the Chat. Echoes of the
 // account's own messages, deliveries and reads are acknowledged and
 // dropped.
 func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -87,6 +88,11 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, accountID string
 	}
 	threadID := t.String()
 	switch {
+	case e.Message != nil && e.Message.IsDeleted:
+		host.ProcessMessageDeleted(ctx, chat.MessageDeletedEvent{
+			Adapter: a, ThreadID: threadID, ChannelID: threadID, MessageID: e.Message.MID,
+			DeletedAt: time.UnixMilli(e.Timestamp).UTC(), Raw: e,
+		})
 	case e.Message != nil && e.Message.QuickReply != nil:
 		if e.Message.QuickReply.Payload != "" {
 			host.ProcessAction(ctx, a.action(e, threadID, e.Message.QuickReply.Payload, e.Message.MID))
@@ -103,14 +109,15 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, accountID string
 			raw = e.Reaction.Reaction
 		}
 		host.ProcessReaction(ctx, chat.ReactionEvent{
-			Adapter:   a,
-			ThreadID:  threadID,
-			MessageID: e.Reaction.MID,
-			Emoji:     a.emoji.FromUnicode(raw),
-			RawEmoji:  raw,
-			Added:     e.Reaction.Action == "react",
-			User:      author(e.Sender.ID),
-			Raw:       e,
+			Adapter:    a,
+			ThreadID:   threadID,
+			MessageID:  e.Reaction.MID,
+			Emoji:      a.emoji.FromUnicode(raw),
+			RawEmoji:   raw,
+			Added:      e.Reaction.Action == "react",
+			User:       author(e.Sender.ID),
+			Raw:        e,
+			DeliveryID: deliveryID(e, e.Reaction.MID, e.Reaction.Action, raw),
 		})
 	}
 }
@@ -124,8 +131,14 @@ func (a *Adapter) action(e *Event, threadID, payload, messageID string) chat.Act
 	}
 	return chat.ActionEvent{
 		Adapter: a, ThreadID: threadID, MessageID: messageID,
-		ActionID: actionID, Value: value, User: author(e.Sender.ID), Raw: e,
+		ActionID: actionID, Value: value, User: author(e.Sender.ID), Raw: e, DeliveryID: deliveryID(e, messageID, actionID, value),
 	}
+}
+
+// deliveryID identifies an event in Meta's redeliveries of it. Events have no
+// ID of their own, but keep their time and content.
+func deliveryID(e *Event, parts ...string) string {
+	return strings.Join(append(parts, e.Sender.ID, strconv.FormatInt(e.Timestamp, 10)), ":")
 }
 
 // parseMessage converts a message from a person to a chat.Message. Every
@@ -142,7 +155,7 @@ func (a *Adapter) parseMessage(e *Event, threadID string) *chat.Message {
 		Attachments:    a.attachments(e.Message),
 		IsMention:      true,
 		MentionChecked: true,
-		Metadata:       chat.MessageMetadata{DateSent: time.UnixMilli(e.Timestamp)},
+		Metadata:       chat.MessageMetadata{DateSent: time.UnixMilli(e.Timestamp).UTC()},
 	}
 }
 

@@ -1,7 +1,11 @@
 package twilio
 
 import (
+	"cmp"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/callback"
@@ -21,7 +25,8 @@ const (
 const emptyCardText = "Message from bot"
 
 // CardText renders a card as plain text, for SMS and senders without RCS:
-// its title, subtitle and text, without formatting or buttons.
+// its title, subtitle and text, without formatting, and the URLs of its
+// images and link buttons. Other buttons cannot be pressed in a text and are left out.
 func CardText(c *card.Card) string {
 	var parts []string
 	if c.Title != "" {
@@ -30,19 +35,30 @@ func CardText(c *card.Card) string {
 	if c.Subtitle != "" {
 		parts = append(parts, c.Subtitle)
 	}
+	if c.ImageURL != "" {
+		parts = append(parts, c.ImageURL)
+	}
 	for _, child := range c.Children {
 		if _, ok := child.(card.Divider); ok {
 			parts = append(parts, "---")
-		} else if t := card.ChildFallbackText(child); t != "" {
+		} else if t := childText(child); t != "" {
 			parts = append(parts, t)
 		}
 	}
-	return strings.ReplaceAll(strings.Join(parts, "\n"), "*", "")
+	text := stripStars(strings.Join(parts, "\n"))
+	for _, l := range links(actions(c.Children)) {
+		if text != "" {
+			text += "\n"
+		}
+		text += linkLine(l)
+	}
+	return text
 }
 
 // Content is a Twilio Content API template body, with the rich type and a
-// "twilio/text" fallback for devices without RCS. Its JSON matches the
-// TypeScript SDK's, so both find the same template by name.
+// "twilio/text" fallback for devices without RCS. Its JSON has the form of
+// the TypeScript SDK's, so both find the same template by name when they
+// render a card alike.
 //
 // See https://www.twilio.com/docs/content/content-types-overview
 type Content struct {
@@ -86,22 +102,15 @@ type (
 // Buttons become quick replies ("twilio/quick-reply"), or a rich card
 // ("twilio/card") when the card has a title or image or mixes in link
 // buttons; link buttons alone become a call-to-action ("twilio/call-to-
-// action") with at most two links, the rest listed in the body.
+// action") with at most two links. Links there is no room for are listed in
+// the body.
 func RenderRichCard(c *card.Card) *Content {
-	actions, ok := firstActions(c.Children)
-	if !ok {
-		return nil
-	}
+	all := actions(c.Children)
+	links := links(all)
 	var buttons []card.Button
-	var links []card.LinkButton
-	for _, a := range actions {
-		switch a := a.(type) {
-		case card.Button:
-			if a.ID != "" {
-				buttons = append(buttons, a)
-			}
-		case card.LinkButton:
-			links = append(links, a)
+	for _, a := range all {
+		if b, ok := a.(card.Button); ok && b.ID != "" {
+			buttons = append(buttons, b)
 		}
 	}
 	buttons = buttons[:min(len(buttons), maxQuickReplies)]
@@ -112,17 +121,22 @@ func RenderRichCard(c *card.Card) *Content {
 
 	switch {
 	case len(buttons) > 0 && (c.ImageURL != "" || c.Title != "" || len(links) > 0):
+		shown := links[:min(len(links), maxQuickReplies-len(buttons))]
 		var acts []contentAction
 		for _, b := range buttons {
 			acts = append(acts, quickReply(b))
 		}
-		for _, l := range links {
-			acts = append(acts, contentAction{Title: utf16.Truncate(l.Label, maxButtonTitle), Type: "URL", URL: l.URL})
+		for _, l := range shown {
+			acts = append(acts, urlAction(l))
+		}
+		body := joinNonEmpty(bodyText(c), linkLines(links[len(shown):]))
+		if utf16.Len(c.Title) > maxCardTitle {
+			body = joinNonEmpty(c.Title, body) // the title is cut
 		}
 		rc := cardContent{
-			Title:   utf16.Truncate(firstNonEmpty(c.Title, "Menu"), maxCardTitle),
-			Body:    firstNonEmpty(bodyText(c), c.Subtitle, " "),
-			Actions: acts[:min(len(acts), maxQuickReplies)],
+			Title:   utf16.Truncate(cmp.Or(c.Title, "Menu"), maxCardTitle),
+			Body:    cmp.Or(body, " "),
+			Actions: acts,
 		}
 		if c.ImageURL != "" {
 			rc.Media = []string{c.ImageURL}
@@ -134,20 +148,17 @@ func RenderRichCard(c *card.Card) *Content {
 			acts[i] = quickReply(b)
 		}
 		return content("twilio/quick-reply", quickReplyContent{
-			Body:    firstNonEmpty(bodyText(c), c.Title, "Choose an option"),
+			Body:    cmp.Or(bodyText(c), "Choose an option"),
 			Actions: acts,
 		})
 	case len(links) > 0:
 		shown := links[:min(len(links), maxCTAButtons)]
-		lines := []string{firstNonEmpty(bodyText(c), c.Title, "See link")}
-		for _, l := range links[len(shown):] {
-			lines = append(lines, l.Label+": "+l.URL)
-		}
+		text := cmp.Or(joinNonEmpty(c.Title, c.ImageURL, bodyText(c)), "See link")
 		acts := make([]contentAction, len(shown))
 		for i, l := range shown {
-			acts[i] = contentAction{Title: utf16.Truncate(l.Label, maxButtonTitle), Type: "URL", URL: l.URL}
+			acts[i] = urlAction(l)
 		}
-		return content("twilio/call-to-action", callToActionContent{Body: strings.Join(lines, "\n"), Actions: acts})
+		return content("twilio/call-to-action", callToActionContent{Body: joinNonEmpty(text, linkLines(links[len(shown):])), Actions: acts})
 	}
 	return nil
 }
@@ -156,8 +167,12 @@ func quickReply(b card.Button) contentAction {
 	return contentAction{ID: callback.Encode(b.ID, b.Value), Title: utf16.Truncate(b.Label, maxButtonTitle), Type: "quick_reply"}
 }
 
+func urlAction(l card.LinkButton) contentAction {
+	return contentAction{Title: utf16.Truncate(l.Label, maxButtonTitle), Type: "URL", URL: l.URL}
+}
+
 // smsText is a card's text, never empty.
-func smsText(c *card.Card) string { return firstNonEmpty(CardText(c), emptyCardText) }
+func smsText(c *card.Card) string { return cmp.Or(CardText(c), emptyCardText) }
 
 // bodyText is the subtitle and the text of every element but the buttons.
 func bodyText(c *card.Card) string {
@@ -166,45 +181,110 @@ func bodyText(c *card.Card) string {
 		parts = append(parts, c.Subtitle)
 	}
 	for _, child := range c.Children {
-		if t := plainText(child); t != "" {
+		if t := childText(child); t != "" {
 			parts = append(parts, t)
 		}
 	}
 	return strings.Join(parts, "\n")
 }
 
-func plainText(child card.Child) string {
+// childText is the text of an element, with images as their URLs.
+func childText(child card.Child) string {
 	switch c := child.(type) {
-	case card.Text:
-		return c.Content
-	case card.Fields:
-		lines := make([]string, len(c))
-		for i, f := range c {
-			lines[i] = f.Label + ": " + f.Value
+	case card.Image:
+		if c.Alt != "" {
+			return c.Alt + ": " + c.URL
 		}
-		return strings.Join(lines, "\n")
+		return c.URL
 	case card.Section:
-		var lines []string
-		for _, sc := range c {
-			if t := plainText(sc); t != "" {
-				lines = append(lines, t)
-			}
+		parts := make([]string, len(c))
+		for i, sc := range c {
+			parts[i] = childText(sc)
 		}
-		return strings.Join(lines, "\n")
+		return joinNonEmpty(parts...)
 	}
-	return ""
+	return card.ChildFallbackText(child)
 }
 
-func firstActions(children []card.Child) (card.Actions, bool) {
+// linkLines lists links, one to a line.
+func linkLines(links []card.LinkButton) string {
+	lines := make([]string, len(links))
+	for i, l := range links {
+		lines[i] = linkLine(l)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func linkLine(l card.LinkButton) string { return l.Label + ": " + l.URL }
+
+// joinNonEmpty puts each part that is not empty on a line of its own.
+func joinNonEmpty(parts ...string) string {
+	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), "\n")
+}
+
+// actions returns the actions of all rows, in order.
+func actions(children []card.Child) []card.Action {
+	var all []card.Action
 	for _, child := range children {
 		switch c := child.(type) {
 		case card.Actions:
-			return c, true
+			all = append(all, c...)
 		case card.Section:
-			if a, ok := firstActions(c); ok {
-				return a, true
-			}
+			all = append(all, actions(c)...)
 		}
 	}
-	return nil, false
+	return all
 }
+
+func links(actions []card.Action) []card.LinkButton {
+	var out []card.LinkButton
+	for _, a := range actions {
+		if l, ok := a.(card.LinkButton); ok {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// stripStars removes the "*" markers around bold and italic text. Stars that
+// stand for themselves, as in "2*3*4", "5 * 3" or a list, are kept.
+func stripStars(s string) string {
+	var b strings.Builder
+	open, openLen := -1, 0 // the last unmatched opening run, as an offset in b
+	for i := 0; i < len(s); {
+		if s[i] != '*' {
+			if s[i] == '\n' {
+				open = -1
+			}
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		end := i
+		for end < len(s) && s[end] == '*' {
+			end++
+		}
+		before, _ := utf8.DecodeLastRuneInString(s[:i])
+		after, _ := utf8.DecodeRuneInString(s[end:])
+		switch {
+		case open >= 0 && openLen == end-i && !isBlank(before) && !isWord(after):
+			text := b.String()
+			b.Reset()
+			b.WriteString(text[:open] + text[open+openLen:])
+			open = -1
+		case !isWord(before) && !isBlank(after):
+			open, openLen = b.Len(), end-i
+			b.WriteString(s[i:end])
+		default:
+			b.WriteString(s[i:end])
+		}
+		i = end
+	}
+	return b.String()
+}
+
+// isBlank reports whether r is white space or, as RuneError, a missing
+// neighbour at an end of the text.
+func isBlank(r rune) bool { return r == utf8.RuneError || unicode.IsSpace(r) }
+
+func isWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }

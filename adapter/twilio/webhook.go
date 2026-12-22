@@ -1,6 +1,7 @@
 package twilio
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
@@ -8,16 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/callback"
-	"github.com/autonomousminds/chat-go/markdown"
 )
 
 // maxRequestSize caps the size of a webhook body.
@@ -63,21 +63,15 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //
 // See https://www.twilio.com/docs/usage/security#validating-requests
 func Signature(authToken, webhookURL string, params url.Values) string {
-	base := webhookURL
-	names := make([]string, 0, len(params))
-	for name := range params {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
+	mac := hmac.New(sha1.New, []byte(authToken))
+	_, _ = io.WriteString(mac, webhookURL) // a Hash never returns an error
+	for _, name := range slices.Sorted(maps.Keys(params)) {
 		values := slices.Clone(params[name])
 		slices.Sort(values)
 		for _, v := range slices.Compact(values) {
-			base += name + v
+			_, _ = io.WriteString(mac, name+v)
 		}
 	}
-	mac := hmac.New(sha1.New, []byte(authToken))
-	mac.Write([]byte(base))
 	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
@@ -106,11 +100,15 @@ func (a *Adapter) verify(r *http.Request, body []byte) (url.Values, error) {
 	if r.Method == http.MethodGet {
 		signed = nil // a GET's parameters are in the signed URL
 	}
-	want := Signature(a.cfg.AuthToken, a.webhookURL(r), signed)
-	if !hmac.Equal([]byte(want), []byte(signature)) {
-		return nil, chat.ErrUnauthorized
+	// Twilio signs some URLs with the port and others without it, so, as its
+	// own SDKs do, either form is accepted.
+	u := a.webhookURL(r)
+	for _, candidate := range []string{u, togglePort(u)} {
+		if hmac.Equal([]byte(Signature(a.cfg.AuthToken, candidate, signed)), []byte(signature)) {
+			return params, nil
+		}
 	}
-	return params, nil
+	return nil, chat.ErrUnauthorized
 }
 
 // webhookURL is the URL Twilio signed: Config.WebhookURL, or the request's
@@ -125,10 +123,34 @@ func (a *Adapter) webhookURL(r *http.Request) string {
 		return base + "?" + r.URL.RawQuery
 	}
 	scheme := "http"
-	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+	// Behind several proxies the header lists the client's scheme first.
+	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(proto), "https") {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host + r.URL.RequestURI()
+}
+
+// togglePort returns u without its port, or with its scheme's default port
+// when it has none. The rest of u is kept as it is, since it is signed.
+func togglePort(u string) string {
+	scheme, rest, ok := strings.Cut(u, "://")
+	if !ok {
+		return u
+	}
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	host, path := rest[:end], rest[end:]
+	if i := strings.LastIndexByte(host, ':'); i > strings.LastIndexByte(host, ']') {
+		return scheme + "://" + host[:i] + path
+	}
+	port := ":80"
+	if scheme == "https" {
+		port = ":443"
+	}
+	return scheme + "://" + host + port + path
 }
 
 // dispatch hands a webhook to the Chat: a delivery status is only logged, a
@@ -136,10 +158,10 @@ func (a *Adapter) webhookURL(r *http.Request) string {
 // location becomes a message.
 func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 	from, to := p.Get("From"), p.Get("To")
-	sid := firstNonEmpty(p.Get("MessageSid"), p.Get("SmsMessageSid"))
+	sid := cmp.Or(p.Get("MessageSid"), p.Get("SmsMessageSid"))
 	// Inbound messages carry SmsStatus=received: the status's value, not its
 	// presence, tells a delivery status from a message.
-	if status := firstNonEmpty(p.Get("MessageStatus"), p.Get("SmsStatus")); status != "" && status != "received" && status != "receiving" {
+	if status := cmp.Or(p.Get("MessageStatus"), p.Get("SmsStatus")); status != "" && status != "received" && status != "receiving" {
 		host.Logger().DebugContext(ctx, "twilio: status callback", "messageSid", sid, "status", status, "eventType", p.Get("EventType"))
 		return
 	}
@@ -147,11 +169,17 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 		host.Logger().DebugContext(ctx, "twilio: ignoring webhook without addresses", "messageSid", sid)
 		return
 	}
-	threadID := ThreadID{
+	t := ThreadID{
 		Sender:    a.inboundSender(to, p.Get("MessagingServiceSid"), channelMetadataType(p.Get("ChannelMetadata"))),
 		Recipient: from,
-	}.String()
-	author := chat.Author{UserID: from, UserName: from, FullName: from, IsBot: chat.NotBot}
+	}
+	threadID := t.String()
+	author := chat.Author{
+		UserID:   from,
+		UserName: from,
+		FullName: cmp.Or(p.Get("ProfileName"), from), // WhatsApp sends the user's name
+		IsBot:    chat.NotBot,
+	}
 	body := p.Get("Body")
 
 	// Only taps of buttons this SDK made become actions, and taps without
@@ -162,13 +190,14 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 			value = p.Get("ButtonText")
 		}
 		host.ProcessAction(ctx, chat.ActionEvent{
-			Adapter:   a,
-			ThreadID:  threadID,
-			MessageID: firstNonEmpty(sid, "action:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
-			ActionID:  actionID,
-			Value:     value,
-			User:      author,
-			Raw:       p,
+			Adapter:    a,
+			ThreadID:   threadID,
+			MessageID:  cmp.Or(sid, "action:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
+			ActionID:   actionID,
+			Value:      value,
+			User:       author,
+			Raw:        p,
+			DeliveryID: sid,
 		})
 		return
 	}
@@ -178,12 +207,11 @@ func (a *Adapter) dispatch(ctx context.Context, host chat.Host, p url.Values) {
 		host.Logger().DebugContext(ctx, "twilio: ignoring webhook without content", "messageSid", sid)
 		return
 	}
-	formatted := ParseMessage(body)
 	host.ProcessMessage(ctx, a, threadID, &chat.Message{
-		ID:          firstNonEmpty(sid, "twilio:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
+		ID:          cmp.Or(sid, "twilio:"+strconv.FormatInt(a.now().UnixMilli(), 10)),
 		ThreadID:    threadID,
-		Text:        markdown.PlainText(formatted),
-		Formatted:   formatted,
+		Text:        plainBody(t, body),
+		Formatted:   parseBody(t, body),
 		Raw:         p,
 		Author:      author,
 		Metadata:    chat.MessageMetadata{DateSent: a.now().UTC()},
@@ -233,7 +261,7 @@ func (a *Adapter) mediaAttachment(m media) chat.Attachment {
 // after the message was serialised. Other attachments, such as locations,
 // are returned as they are.
 func (a *Adapter) RehydrateAttachment(att chat.Attachment) chat.Attachment {
-	u := firstNonEmpty(att.FetchMetadata["twilioMediaUrl"], att.URL)
+	u := cmp.Or(att.FetchMetadata["twilioMediaUrl"], att.URL)
 	if parsed, err := url.Parse(u); err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") {
 		return att
 	}

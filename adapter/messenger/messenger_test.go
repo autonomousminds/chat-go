@@ -17,6 +17,8 @@ import (
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -132,7 +134,9 @@ func TestPostbacksBecomeActions(t *testing.T) {
 		}
 		return map[string]any{"sender": map[string]any{"id": "USER1"}, "recipient": map[string]any{"id": "PAGE1"}, "timestamp": 1766300000000, "postback": pb}
 	}
-	b.mustServe(pageWebhook(postback("mid.p1", `chat:{"a":"approve","v":"v2"}`), postback("", "GET_STARTED")))
+	for range 2 { // Meta may send a webhook again
+		b.mustServe(pageWebhook(postback("mid.p1", `chat:{"a":"approve","v":"v2"}`), postback("", "GET_STARTED")))
+	}
 	if len(got) != 2 {
 		t.Fatalf("%d actions", len(got))
 	}
@@ -199,6 +203,20 @@ func TestCardsBecomeTemplates(t *testing.T) {
 	}
 }
 
+func TestLinksDoNotPushOutReplies(t *testing.T) {
+	var titles []string
+	tmpl, _ := CardToTemplate(&card.Card{Title: "T", Children: []card.Child{card.Actions{
+		card.LinkButton{Label: "L1", URL: "https://x.dev/longer"}, card.LinkButton{Label: "L2", URL: "https://x.dev"},
+		card.Button{ID: "a", Label: "A"}, card.Button{ID: "b", Label: "B"},
+	}}})
+	for _, b := range tmpl.Elements[0].Buttons {
+		titles = append(titles, b.Title)
+	}
+	if got := strings.Join(titles, " "); got != "A B L1" {
+		t.Errorf("buttons = %s, want A B L1", got)
+	}
+}
+
 func TestCardLimits(t *testing.T) {
 	var buttons card.Actions
 	for _, id := range []string{"a", "b", "c", "d"} {
@@ -217,17 +235,83 @@ func TestCardLimits(t *testing.T) {
 	}
 }
 
-func TestLongTextIsCut(t *testing.T) {
+func TestCardTextATemplateCannotShowIsSentFirst(t *testing.T) {
+	approve := card.Actions{card.Button{ID: "approve", Label: "Approve"}}
+	long := strings.Repeat("word ", 30) + "end"
+	docs := card.LinkButton{Label: "Docs", URL: "https://x.dev"}
+	tests := []struct {
+		name string
+		card *card.Card
+		want string // the first message's text, or "" when the template is alone
+	}{
+		{"all shown", &card.Card{Title: "T", Children: []card.Child{card.Text{Content: "Body {{emoji:wave}}"}, approve}}, ""},
+		{"body beside a subtitle", &card.Card{Title: "T", Subtitle: "S", Children: []card.Child{card.Text{Content: "Body {{emoji:wave}}"}, approve}}, "T\nS\nBody 👋"},
+		{"long body", &card.Card{Title: "T", Children: []card.Child{card.Text{Content: long}, approve}}, "T\n" + long},
+		{"image", &card.Card{Children: []card.Child{card.Text{Content: "Body"}, card.Image{URL: "https://x.dev/a.png"}, approve}}, "Body\nhttps://x.dev/a.png"},
+		{"fourth button", &card.Card{Children: []card.Child{card.Text{Content: "Body"}, approve, approve, approve, card.Actions{docs}}}, "Body\nDocs: https://x.dev"},
+	}
+	for _, tt := range tests {
+		b := newTestBot(t, Config{})
+		if _, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.CardMessage(tt.card)); err != nil {
+			t.Fatal(err)
+		}
+		sends := b.api.callsTo("/v25.0/me/messages")
+		var got string
+		if len(sends) == 2 {
+			got, _ = sends[0].Body["message"].(map[string]any)["text"].(string)
+		}
+		if last := sends[len(sends)-1].Body["message"].(map[string]any); got != tt.want || last["attachment"] == nil {
+			t.Errorf("%s: sent %d messages, the first %q, want %q before the template", tt.name, len(sends), got, tt.want)
+		}
+	}
+}
+
+func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	b.api.pass = 1
+	b.api.fail = func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"no","code":100}}`)
+	}
+	text := "2 * 3 * 4 " + strings.Repeat("a", MessageLimit-20) + "\n\n" + strings.Repeat("b", 100)
+	sent, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.Text(text))
+	if err == nil || !strings.Contains(err.Error(), "message 2 of 2") || sent == nil {
+		t.Fatalf("sent %+v, error %v", sent, err)
+	}
+	if got, want := markdown.FromMarkdownToPlainText(sent.Delivered), text[:MessageLimit-10]; got != want {
+		t.Errorf("Delivered = %q, want %q", got, want)
+	}
+}
+
+func TestLongTextIsSplit(t *testing.T) {
 	b := newTestBot(t, Config{})
-	if _, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.Text(strings.Repeat("a", 2001))); err != nil {
+	text := strings.TrimSpace(strings.Repeat("word ", 500))
+	if _, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.Text(text)); err != nil {
 		t.Fatal(err)
 	}
-	text := b.api.callsTo("/v25.0/me/messages")[0].Body["message"].(map[string]any)["text"].(string)
-	if len([]rune(text)) != MessageLimit || !strings.HasSuffix(text, "…") {
-		t.Errorf("sent %d characters", len([]rune(text)))
+	var pieces []string
+	for _, s := range b.api.callsTo("/v25.0/me/messages") {
+		pieces = append(pieces, s.Body["message"].(map[string]any)["text"].(string))
+	}
+	if len(pieces) != 2 || len(pieces[0]) > MessageLimit || strings.Join(pieces, " ") != text {
+		t.Errorf("sent %q", pieces)
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.Text("  ")); !errors.Is(err, ErrEmptyMessage) {
 		t.Errorf("empty message: %v", err)
+	}
+}
+
+func TestQueuedAttachmentsCanBeDownloaded(t *testing.T) {
+	b := newTestBot(t, Config{})
+	att := b.adapter.RehydrateAttachment(chat.Attachment{URL: "https://evil.example.com/a.png"})
+	if att.Fetch == nil {
+		t.Fatal("no Fetch")
+	}
+	if _, err := att.Fetch(t.Context()); !errors.Is(err, graph.ErrUntrustedURL) {
+		t.Errorf("error = %v", err)
+	}
+	if b.adapter.RehydrateAttachment(chat.Attachment{}).Fetch != nil {
+		t.Error("an attachment without a URL got a Fetch")
 	}
 }
 
@@ -332,7 +416,7 @@ func TestRateLimit(t *testing.T) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = io.WriteString(w, `{"error":{"message":"Calls to this api have exceeded the rate limit.","code":613}}`)
 	}
-	_, err := b.adapter.PostMessage(t.Context(), "messenger:USER1", chat.Text("x"))
+	_, err := b.adapter.PostMessage(oneshot.Context(t.Context()), "messenger:USER1", chat.Text("x"))
 	var rl *chat.RateLimitError
 	if !errors.As(err, &rl) || rl.RetryAfter != 7*time.Second {
 		t.Errorf("error %v", err)
@@ -416,6 +500,7 @@ func echoEvent(mid, text string) map[string]any {
 type fakeGraph struct {
 	srv  *httptest.Server
 	fail func(w http.ResponseWriter) // when set, answers every send
+	pass int                         // sends that succeed before fail answers
 
 	mu    sync.Mutex
 	calls []graphCall
@@ -443,7 +528,7 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, `{"error":{"message":"(#200) Missing permission","code":200}}`)
 		case "/v25.0/me/messages":
-			if f.fail != nil {
+			if f.pass--; f.fail != nil && f.pass < 0 {
 				f.fail(w)
 				return
 			}

@@ -19,6 +19,8 @@ import (
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -126,7 +128,9 @@ func TestQuickRepliesAndPostbacksBecomeActions(t *testing.T) {
 	quick["message"].(map[string]any)["quick_reply"] = map[string]any{"payload": `chat:{"a":"approve","v":"v2"}`}
 	postback := map[string]any{"sender": map[string]any{"id": "USER1"}, "recipient": map[string]any{"id": "ACCT"}, "timestamp": 1766300000000,
 		"postback": map[string]any{"title": "Start", "payload": "GET_STARTED"}}
-	b.mustServe(igWebhook(quick, postback))
+	for range 2 { // Meta may send a webhook again
+		b.mustServe(igWebhook(quick, postback))
+	}
 	if messages != 0 {
 		t.Errorf("a quick reply was also a message")
 	}
@@ -205,6 +209,18 @@ func TestCards(t *testing.T) {
 	}
 }
 
+func TestLinksDoNotPushOutReplies(t *testing.T) {
+	sizes := card.Actions{card.Button{ID: "s", Label: "S"}, card.Button{ID: "m", Label: "M"}, card.Button{ID: "l", Label: "L"}, card.Button{ID: "c", Label: "Custom"}}
+	guide := card.Actions{card.LinkButton{Label: "Guide", URL: "https://x.dev"}}
+	cm := CardToMessage(&card.Card{Title: "Size", Children: []card.Child{sizes, guide}})
+	if len(cm.QuickReplies) != 4 || cm.Text != "Size\nGuide (https://x.dev)" {
+		t.Errorf("four buttons and a link: %+v", cm)
+	}
+	if cm := CardToMessage(&card.Card{Title: "Size", Children: []card.Child{sizes[:2], guide}}); cm.Template == nil {
+		t.Errorf("two buttons and a link: %+v", cm)
+	}
+}
+
 func TestQuickReplyLimits(t *testing.T) {
 	var many card.Actions
 	for range 14 {
@@ -214,7 +230,7 @@ func TestQuickReplyLimits(t *testing.T) {
 	if cm.Template == nil || len(cm.Template.Elements[0].Buttons) != 3 {
 		t.Errorf("14 buttons: %+v", cm)
 	}
-	if cm := CardToMessage(&card.Card{Children: []card.Child{many}}); cm.Template != nil || cm.Text != "" {
+	if cm := CardToMessage(&card.Card{Children: []card.Child{many}}); cm.Template == nil || cm.Template.Text != "Choose an option" {
 		t.Errorf("14 buttons and no text: %+v", cm)
 	}
 	cm = CardToMessage(&card.Card{Children: []card.Child{many[:2]}})
@@ -223,15 +239,111 @@ func TestQuickReplyLimits(t *testing.T) {
 	}
 }
 
-func TestLongTextIsCutWithoutBreakingAURL(t *testing.T) {
+func TestCardTextATemplateCannotShowIsSentFirst(t *testing.T) {
+	docs := card.Actions{card.LinkButton{Label: "Docs", URL: "https://x.dev"}}
+	long := strings.Repeat("word ", 30) + "end"
+	tests := []struct {
+		name string
+		card *card.Card
+		want string // the first message's text, or "" when the template is alone
+	}{
+		{"all shown", &card.Card{Title: "T {{emoji:wave}}", Children: []card.Child{card.Text{Content: "Body"}, docs}}, ""},
+		{"button template", &card.Card{Subtitle: "S", Children: []card.Child{card.Text{Content: "Body"}, docs}}, ""},
+		{"no text", &card.Card{Children: []card.Child{docs}}, ""},
+		{"body beside a subtitle", &card.Card{Title: "T", Subtitle: "S", Children: []card.Child{card.Text{Content: "Body"}, docs}}, "T\nS\nBody"},
+		{"long body", &card.Card{ImageURL: "https://x.dev/a.png", Children: []card.Child{card.Text{Content: long}, docs}}, long},
+		{"image", &card.Card{Children: []card.Child{card.Image{URL: "https://x.dev/a.png", Alt: "Chart"}, docs}}, "Chart (https://x.dev/a.png)"},
+	}
+	for _, tt := range tests {
+		b := newTestBot(t, Config{UserName: "bot"})
+		if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.CardMessage(tt.card)); err != nil {
+			t.Errorf("%s: %v", tt.name, err)
+			continue
+		}
+		sends := b.api.callsTo("/v26.0/ACCT/messages")
+		var got string
+		if len(sends) == 2 {
+			got, _ = sends[0].Body["message"].(map[string]any)["text"].(string)
+		}
+		if last := sends[len(sends)-1].Body["message"].(map[string]any); got != tt.want || last["attachment"] == nil {
+			t.Errorf("%s: sent %d messages, the first %q, want %q before the template", tt.name, len(sends), got, tt.want)
+		}
+	}
+}
+
+func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	b.api.pass = 1
+	b.api.fail = func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"no","code":100}}`)
+	}
+	text := "2 * 3 * 4 " + strings.Repeat("a", MessageLimit-20) + "\n\n" + strings.Repeat("b", 100)
+	sent, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text(text))
+	if err == nil || !strings.Contains(err.Error(), "message 2 of 2") || sent == nil {
+		t.Fatalf("sent %+v, error %v", sent, err)
+	}
+	if got, want := markdown.FromMarkdownToPlainText(sent.Delivered), text[:MessageLimit-10]; got != want {
+		t.Errorf("Delivered = %q, want %q", got, want)
+	}
+}
+
+func TestLongQuickReplyText(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	c := &card.Card{Children: []card.Child{card.Text{Content: strings.Repeat("word ", 300)}, card.Actions{card.Button{ID: "a", Label: "{{emoji:wave}} Hello there, go"}}}}
+	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	sends := b.api.callsTo("/v26.0/ACCT/messages")
+	if len(sends) != 2 || sends[0].Body["message"].(map[string]any)["quick_replies"] != nil {
+		t.Fatalf("sends %+v", sends)
+	}
+	if got := mustJSON(sends[1].Body["message"].(map[string]any)["quick_replies"]); !strings.Contains(got, `"👋 Hello there, go"`) {
+		t.Errorf("quick replies %s", got)
+	}
+}
+
+func TestDeletedMessage(t *testing.T) {
+	b := newTestBot(t, Config{UserName: "bot"})
+	b.chat.OnDirectMessage(func(context.Context, *chat.Thread, *chat.Message) error {
+		t.Error("a deletion reached the message handler")
+		return nil
+	})
+	var got string
+	b.chat.OnMessageDeleted(func(_ context.Context, e *chat.MessageDeletedEvent) error {
+		got = e.ThreadID + " " + e.MessageID
+		return nil
+	})
+	deleted := textEvent("mid.1", "")
+	deleted["message"].(map[string]any)["is_deleted"] = true
+	b.mustServe(igWebhook(deleted))
+	if got != "instagram:ACCT:USER1 mid.1" {
+		t.Errorf("deleted %q", got)
+	}
+}
+
+func TestAttachmentKinds(t *testing.T) {
+	for want, att := range map[string]chat.Attachment{
+		"image": {URL: "https://x.dev/a.PNG?sig=1"},
+		"video": {MIMEType: "video/mp4", URL: "https://x.dev/1"},
+		"audio": {Type: chat.AttachmentAudio, Name: "a.png"},
+		"file":  {URL: "https://x.dev/a"},
+	} {
+		if got := attachmentKind(att); got != want {
+			t.Errorf("%+v is sent as %s, want %s", att, got, want)
+		}
+	}
+}
+
+func TestLongTextIsSplitWithoutBreakingAURL(t *testing.T) {
 	b := newTestBot(t, Config{UserName: "bot"})
 	text := strings.Repeat("a ", 490) + "see https://x.dev/a/very/long/path/that/would/be/cut"
 	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text(text)); err != nil {
 		t.Fatal(err)
 	}
-	sent := b.api.callsTo("/v26.0/ACCT/messages")[0].Body["message"].(map[string]any)["text"].(string)
-	if len(sent) > MessageLimit || !strings.HasSuffix(sent, "see...") {
-		t.Errorf("sent %d bytes ending %q", len(sent), sent[len(sent)-20:])
+	sends := b.api.callsTo("/v26.0/ACCT/messages")
+	if len(sends) != 2 || sends[1].Body["message"].(map[string]any)["text"] != "https://x.dev/a/very/long/path/that/would/be/cut" {
+		t.Errorf("sends %+v", sends)
 	}
 	if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text(" ")); !errors.Is(err, ErrEmptyMessage) {
 		t.Errorf("empty message: %v", err)
@@ -314,7 +426,7 @@ func TestRateLimit(t *testing.T) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = io.WriteString(w, `{"error":{"message":"Too many calls","code":4}}`)
 	}
-	_, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.Text("x"))
+	_, err := b.adapter.PostMessage(oneshot.Context(t.Context()), "instagram:ACCT:USER1", chat.Text("x"))
 	var rl *chat.RateLimitError
 	if !errors.As(err, &rl) || rl.RetryAfter != 7*time.Second {
 		t.Errorf("error %v", err)
@@ -481,6 +593,7 @@ func textEvent(mid, text string) map[string]any {
 type fakeGraph struct {
 	srv  *httptest.Server
 	fail func(w http.ResponseWriter) // when set, answers every send
+	pass int                         // sends that succeed before fail answers
 
 	mu    sync.Mutex
 	calls []graphCall
@@ -525,7 +638,7 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 		case "/v26.0/ACCT/message_attachments":
 			_, _ = io.WriteString(w, `{"attachment_id":"att-1"}`)
 		case "/v26.0/ACCT/messages":
-			if f.fail != nil {
+			if f.pass--; f.fail != nil && f.pass < 0 {
 				f.fail(w)
 				return
 			}

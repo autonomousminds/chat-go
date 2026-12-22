@@ -1,11 +1,13 @@
 package whatsapp
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/callback"
 	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/internal/wamarkup"
 )
 
 // WhatsApp's limits on interactive messages.
@@ -98,16 +100,32 @@ type CardOptions struct {
 // body. A card whose only button is one link button, and whose content the
 // body can carry, becomes a call-to-action URL message. Anything else
 // becomes WhatsApp-formatted text.
+//
+// The body is cut to WhatsApp's limit of 1024 characters; PostMessage sends
+// a longer one as a text message of its own instead.
 func RenderCard(c *card.Card, opts CardOptions) (*Interactive, string) {
+	in, text := renderCard(c, opts)
+	if in != nil {
+		in.Body.Text = utf16.Truncate(in.Body.Text, maxInteractiveBody)
+	}
+	return in, text
+}
+
+// emptyBodies are the bodies of interactive messages, by type, whose card
+// has no text: WhatsApp requires one.
+var emptyBodies = map[string]string{
+	"button":  "Please choose an option",
+	"cta_url": "Open link",
+}
+
+// renderCard is RenderCard without a limit on the body.
+func renderCard(c *card.Card, opts CardOptions) (*Interactive, string) {
 	conv := opts.Emoji
 	if conv == nil {
 		conv = func(s string) string { return s }
 	}
 	if buttons := replyButtons(c); len(buttons) > 0 {
 		body := joinNonEmpty("\n", append([]string{bodyText(c)}, linkButtonLines(c)...)...)
-		if body == "" {
-			body = "Please choose an option"
-		}
 		in := envelope(c, "button", conv(body), conv)
 		for _, b := range buttons {
 			var rb ReplyButton
@@ -120,11 +138,7 @@ func RenderCard(c *card.Card, opts CardOptions) (*Interactive, string) {
 	}
 	if !opts.NoCTAURL {
 		if link, ok := promotableLink(c); ok {
-			body := bodyText(c)
-			if body == "" {
-				body = "Open link"
-			}
-			in := envelope(c, "cta_url", conv(body), conv)
+			in := envelope(c, "cta_url", conv(bodyText(c)), conv)
 			in.Action.Name = "cta_url"
 			in.Action.Parameters = &CTAURL{DisplayText: utf16.Truncate(conv(link.Label), maxButtonTitle), URL: link.URL}
 			return in, ""
@@ -139,7 +153,7 @@ func RenderCard(c *card.Card, opts CardOptions) (*Interactive, string) {
 func CardText(c *card.Card) string {
 	var lines []string
 	if c.Title != "" {
-		lines = append(lines, "*"+escape(c.Title)+"*")
+		lines = append(lines, bold(c.Title))
 	}
 	if c.Subtitle != "" {
 		lines = append(lines, escape(c.Subtitle))
@@ -163,40 +177,20 @@ func CardText(c *card.Card) string {
 	return strings.Join(lines, "\n")
 }
 
-// captionText renders a card as the caption of a file: its fallback text,
-// with the URLs of its link buttons, which the fallback leaves out.
-func captionText(c *card.Card) string {
-	var parts []string
-	if c.Title != "" {
-		parts = append(parts, "*"+c.Title+"*")
-	}
-	if c.Subtitle != "" {
-		parts = append(parts, c.Subtitle)
-	}
-	for _, child := range c.Children {
-		if _, ok := child.(card.Divider); ok {
-			parts = append(parts, "---")
-		} else if t := card.ChildFallbackText(child); t != "" {
-			parts = append(parts, t)
-		}
-	}
-	return joinNonEmpty("\n", append(parts, linkButtonLines(c)...)...)
-}
-
 func childText(child card.Child) []string {
 	switch c := child.(type) {
 	case card.Text:
 		switch c.Style {
 		case card.Bold:
-			return []string{"*" + escape(c.Content) + "*"}
+			return []string{bold(c.Content)}
 		case card.Muted:
-			return []string{"_" + escape(c.Content) + "_"}
+			return []string{"_" + wamarkup.Escape(c.Content, "_", "_") + "_"}
 		}
 		return []string{escape(c.Content)}
 	case card.Fields:
 		lines := make([]string, len(c))
 		for i, f := range c {
-			lines[i] = "*" + escape(f.Label) + ":* " + escape(f.Value)
+			lines[i] = bold(f.Label+":") + " " + escape(f.Value)
 		}
 		return lines
 	case card.Actions:
@@ -208,6 +202,9 @@ func childText(child card.Child) []string {
 			case card.Button:
 				labels = append(labels, "["+escape(a.Label)+"]")
 			}
+		}
+		if len(labels) == 0 {
+			return nil // a select has no text form
 		}
 		return []string{strings.Join(labels, " | ")}
 	case card.Section:
@@ -223,12 +220,22 @@ func childText(child card.Child) []string {
 		return []string{c.URL}
 	case card.Divider:
 		return []string{"---"}
+	case card.Link:
+		return []string{escape(c.Label) + ": " + c.URL}
+	case card.Table, card.Chart:
+		return []string{monospace(c)}
+	case card.TextInput:
+		return []string{escape(c.Label)}
 	}
 	return nil
 }
 
+// monospace renders a table or chart as a block of code, whose columns line
+// up.
+func monospace(c card.Child) string { return "```\n" + card.ChildFallbackText(c) + "\n```" }
+
 // plainText renders the text of an element without formatting, or "" for
-// elements an interactive body cannot carry.
+// buttons and dividers.
 func plainText(child card.Child) string {
 	switch c := child.(type) {
 	case card.Text:
@@ -247,14 +254,21 @@ func plainText(child card.Child) string {
 			}
 		}
 		return strings.Join(lines, "\n")
+	case card.Table, card.Chart:
+		return monospace(c)
+	case card.Image:
+		return strings.Join(childText(c), "")
 	}
-	return ""
+	return card.ChildFallbackText(child)
 }
 
-// bodyText is the body of an interactive message: the subtitle and the
-// text of every element but the buttons.
+// bodyText is the body of an interactive message: the image's URL, the
+// subtitle and the text of every element but the buttons.
 func bodyText(c *card.Card) string {
 	var parts []string
+	if c.ImageURL != "" {
+		parts = append(parts, c.ImageURL)
+	}
 	if c.Subtitle != "" {
 		parts = append(parts, c.Subtitle)
 	}
@@ -266,25 +280,29 @@ func bodyText(c *card.Card) string {
 	return strings.Join(parts, "\n")
 }
 
+// envelope starts an interactive message. A title over the header's limit is
+// cut there and whole in the body.
 func envelope(c *card.Card, kind, body string, conv func(string) string) *Interactive {
-	in := &Interactive{Type: kind, Body: InteractiveText{Text: utf16.Truncate(body, maxInteractiveBody)}}
-	if c.Title != "" {
-		in.Header = &InteractiveHeader{Type: "text", Text: utf16.Truncate(conv(c.Title), maxHeaderText)}
+	title := conv(c.Title)
+	if utf16.Len(title) > maxHeaderText {
+		body = joinNonEmpty("\n", title, body)
+	}
+	in := &Interactive{Type: kind, Body: InteractiveText{Text: cmp.Or(body, emptyBodies[kind])}}
+	if title != "" {
+		in.Header = &InteractiveHeader{Type: "text", Text: utf16.Truncate(title, maxHeaderText)}
 	}
 	return in
 }
 
-// replyButtons returns the first three buttons of the card's first actions
-// row. Link buttons cannot be reply buttons.
+// replyButtons returns the card's first three buttons. Link buttons cannot
+// be reply buttons.
 func replyButtons(c *card.Card) []card.Button {
-	actions, ok := firstActions(c.Children)
-	if !ok {
-		return nil
-	}
 	var buttons []card.Button
-	for _, a := range actions {
-		if b, ok := a.(card.Button); ok && b.ID != "" {
-			buttons = append(buttons, b)
+	for _, actions := range allActions(c.Children) {
+		for _, a := range actions {
+			if b, ok := a.(card.Button); ok && b.ID != "" {
+				buttons = append(buttons, b)
+			}
 		}
 	}
 	return buttons[:min(len(buttons), maxReplyButtons)]
@@ -313,7 +331,7 @@ func promotableLink(c *card.Card) (card.LinkButton, bool) {
 }
 
 // fitsBody reports whether an interactive body can carry every element
-// without loss; images, tables, charts and links would be dropped.
+// well; images, tables, charts and links read better as text.
 func fitsBody(children []card.Child) bool {
 	for _, child := range children {
 		switch c := child.(type) {
@@ -343,20 +361,6 @@ func linkButtonLines(c *card.Card) []string {
 	return lines
 }
 
-func firstActions(children []card.Child) (card.Actions, bool) {
-	for _, child := range children {
-		switch c := child.(type) {
-		case card.Actions:
-			return c, true
-		case card.Section:
-			if a, ok := firstActions(c); ok {
-				return a, true
-			}
-		}
-	}
-	return nil, false
-}
-
 func allActions(children []card.Child) []card.Actions {
 	var found []card.Actions
 	for _, child := range children {
@@ -375,8 +379,11 @@ func isWebURL(u string) bool {
 	return strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")
 }
 
-// escape escapes the WhatsApp formatting characters of text.
-var escape = strings.NewReplacer(`\`, `\\`, "*", `\*`, "_", `\_`, "~", `\~`, "`", "\\`").Replace
+// bold writes s as bold text.
+func bold(s string) string { return "*" + wamarkup.Escape(s, "*", "*") + "*" }
+
+// escape writes s as unformatted text.
+func escape(s string) string { return wamarkup.Escape(s, "\n", "\n") }
 
 func joinNonEmpty(sep string, parts ...string) string {
 	kept := parts[:0:0]

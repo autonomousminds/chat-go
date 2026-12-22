@@ -2,76 +2,82 @@ package twilio
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"sync"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/cardmap"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/utf16"
+	"github.com/autonomousminds/chat-go/internal/wamarkup"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
-// PostMessage sends m. Text longer than 1600 characters is sent as several
-// messages, split at paragraph or line breaks where possible, with any
-// media on the first; the last message is returned. A card from a sender
-// that can send RCS becomes a rich card, and text otherwise. Attachments
-// are sent as MMS media by their public URLs; Twilio cannot upload files.
-// The SentMessage's Raw is the *Message resource.
+// Limits of the media of one message.
+const (
+	maxMedia = 10
+	// maxCaption is the longest text WhatsApp shows under an image, in
+	// UTF-16 code units.
+	maxCaption = 1024
+)
+
+// PostMessage sends m. Text longer than MaxTextLength is sent as several
+// messages, split at paragraph breaks, line breaks or spaces where possible.
+// A card from a sender that can send RCS becomes a rich card, and text
+// otherwise.
+//
+// Attachments are sent as media by their public URLs; Twilio cannot upload
+// files. They go with the text, up to ten in a message, except on WhatsApp,
+// where a message holds one and only an image can have a caption: there,
+// other media follows the text in messages of its own.
+//
+// The last message sent is returned, its Raw the *Message resource. When
+// one of several fails, the last one that was sent is returned with the
+// error, or nil when none was.
 func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	if m.Native != nil {
 		return nil, chat.NotSupported("twilio", "Native messages")
+	}
+	if len(m.Files) > 0 {
+		return nil, fmt.Errorf("twilio: files must be sent as attachments with public URLs: %w", chat.ErrNotSupported)
+	}
+	for _, att := range m.Attachments {
+		if att.URL == "" {
+			return nil, fmt.Errorf("twilio: attachment %q has no public URL: %w", att.Name, chat.ErrNotSupported)
+		}
 	}
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return nil, err
 	}
 	if m.Card != nil && canSendRCS(t.Sender) {
-		if content := RenderRichCard(m.Card); content != nil {
+		if content := RenderRichCard(cardmap.Text(m.Card, a.replaceEmoji)); content != nil {
 			// Only finding the template falls back to text. Once sending
 			// starts, an error is returned: a failed response does not prove
 			// the message was not delivered, and resending could duplicate it.
 			sid, err := a.contentSID(ctx, content)
 			if err == nil {
-				return a.sendContent(ctx, t, sid, "")
+				return a.sendRichCard(ctx, t, content, sid, m.Attachments)
 			}
 			if host, hostErr := a.hostOf(); hostErr == nil {
 				host.Logger().WarnContext(ctx, "twilio: RCS template unavailable, sending the card as text", "error", err)
 			}
 		}
 	}
-	if len(m.Files) > 0 {
-		return nil, fmt.Errorf("twilio: files must be sent as attachments with public URLs: %w", chat.ErrNotSupported)
-	}
-	form := a.senderForm(t)
-	for _, att := range m.Attachments {
-		if att.URL == "" {
-			return nil, fmt.Errorf("twilio: attachment %q has no public URL: %w", att.Name, chat.ErrNotSupported)
-		}
-		form.Add("MediaUrl", att.URL)
-	}
-	text := a.renderText(m)
-	if text == "" && len(m.Attachments) == 0 {
+	forms := a.messageForms(t, a.renderText(t, m), m.Attachments)
+	if len(forms) == 0 {
 		return nil, errEmptyMessage
 	}
-	var sent *chat.SentMessage
-	for i, piece := range utf16.Split(text, MaxTextLength) {
-		if i > 0 {
-			form = a.senderForm(t)
-		}
-		if piece != "" {
-			form.Set("Body", piece)
-		}
-		if sent, err = a.send(ctx, t, form); err != nil {
-			return nil, err
-		}
-	}
-	return sent, nil
+	return a.sendAll(ctx, t, forms)
 }
 
 // Template is a Twilio Content API template to send by its SID, such as an
@@ -118,12 +124,101 @@ func (a *Adapter) sendContent(ctx context.Context, t ThreadID, contentSID, varia
 	return a.send(ctx, t, form)
 }
 
+// sendRichCard sends the template sid, made from content, after any media:
+// a message with a template cannot carry other media.
+func (a *Adapter) sendRichCard(ctx context.Context, t ThreadID, content *Content, sid string, atts []chat.Attachment) (*chat.SentMessage, error) {
+	var media *chat.SentMessage
+	if len(atts) > 0 {
+		var err error
+		if media, err = a.sendAll(ctx, t, a.messageForms(t, "", atts)); err != nil {
+			return media, err
+		}
+	}
+	sent, err := a.sendContent(ctx, t, sid, "")
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Code == codeInvalidContentSID {
+		// The template was deleted since it was found: Twilio refused the
+		// message, so making the template again cannot send it twice.
+		a.contents.forget(sid)
+		if sid, err = a.contentSID(ctx, content); err == nil {
+			sent, err = a.sendContent(ctx, t, sid, "")
+		}
+	}
+	if err != nil {
+		return media, err
+	}
+	return sent, nil
+}
+
+// sendAll sends messages in order. It returns the last one sent, with an
+// error when a later one failed.
+func (a *Adapter) sendAll(ctx context.Context, t ThreadID, forms []url.Values) (*chat.SentMessage, error) {
+	var last *chat.SentMessage
+	for i, form := range forms {
+		sent, err := a.send(ctx, t, form)
+		if err != nil {
+			if len(forms) > 1 {
+				err = fmt.Errorf("twilio: message %d of %d: %w", i+1, len(forms), err)
+			}
+			if last != nil {
+				last.Delivered = deliveredMarkdown(t, forms[:i])
+			}
+			return last, err
+		}
+		last = sent
+	}
+	return last, nil
+}
+
+// deliveredMarkdown returns the text of messages sent in thread t, as the
+// person sees it.
+func deliveredMarkdown(t ThreadID, forms []url.Values) string {
+	bodies := make([]string, len(forms))
+	for i, form := range forms {
+		bodies[i] = form.Get("Body")
+	}
+	if t.isWhatsApp() {
+		return wamarkup.Literal(bodies...)
+	}
+	return plaintext.ToMarkdown(bodies...)
+}
+
 func (a *Adapter) send(ctx context.Context, t ThreadID, form url.Values) (*chat.SentMessage, error) {
 	msg, err := a.sendMessage(ctx, form)
 	if err != nil {
 		return nil, err
 	}
 	return &chat.SentMessage{ID: msg.SID, ThreadID: t.String(), Raw: msg}, nil
+}
+
+// messageForms returns the messages that carry text and media in thread t,
+// or none when there is neither.
+func (a *Adapter) messageForms(t ThreadID, text string, atts []chat.Attachment) []url.Values {
+	var forms []url.Values
+	if strings.TrimSpace(text) != "" {
+		for _, piece := range splitBody(t, text) {
+			form := a.senderForm(t)
+			form.Set("Body", piece)
+			forms = append(forms, form)
+		}
+	}
+	perMessage, together := maxMedia, len(forms) > 0
+	if t.isWhatsApp() {
+		perMessage = 1
+		together = together && len(atts) > 0 && isImage(atts[0]) && utf16.Len(text) <= maxCaption
+	}
+	for i, batch := range slices.Collect(slices.Chunk(atts, perMessage)) {
+		form := a.senderForm(t)
+		if i == 0 && together {
+			form = forms[0]
+		} else {
+			forms = append(forms, form)
+		}
+		for _, att := range batch {
+			form.Add("MediaUrl", att.URL)
+		}
+	}
+	return forms
 }
 
 // senderForm starts the form of a message in the thread: its recipient, its
@@ -144,7 +239,7 @@ func (a *Adapter) senderForm(t ThreadID) url.Values {
 
 // renderText renders m as message text; a card without text becomes
 // "Message from bot", since an SMS cannot be empty.
-func (a *Adapter) renderText(m chat.PostableMessage) string {
+func (a *Adapter) renderText(t ThreadID, m chat.PostableMessage) string {
 	var text string
 	switch {
 	case m.Card != nil:
@@ -152,11 +247,15 @@ func (a *Adapter) renderText(m chat.PostableMessage) string {
 	case m.Text != "":
 		text = m.Text
 	case m.Markdown != "":
-		text = RenderMarkdown(markdown.Parse(m.Markdown))
+		text = renderBody(t, markdown.Parse(m.Markdown))
 	case m.AST != nil:
-		text = RenderMarkdown(m.AST)
+		text = renderBody(t, m.AST)
 	}
-	return chat.ReplaceEmojiPlaceholders(text, a.emoji.Unicode)
+	return a.replaceEmoji(text)
+}
+
+func (a *Adapter) replaceEmoji(s string) string {
+	return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode)
 }
 
 // DeleteMessage deletes a message from the account's logs. It does not
@@ -175,7 +274,7 @@ func (a *Adapter) StartTyping(ctx context.Context, threadID string, opts chat.Ty
 	if err != nil {
 		return err
 	}
-	if IsWhatsAppAddress(t.Sender) || IsWhatsAppAddress(t.Recipient) {
+	if t.isWhatsApp() {
 		id, err := a.inboundMessageID(ctx, threadID, opts)
 		if err != nil || id == "" {
 			return err
@@ -231,10 +330,10 @@ func (a *Adapter) rcsTypingSender(ctx context.Context, t ThreadID, threadID stri
 
 // inboundMessageID returns the ID of the user's message being answered, or
 // else of the user's latest message in the recorded history, or "".
-// Button taps without a Message SID get synthetic "action:" IDs, which
+// Messages and button taps that came without a SID have made-up IDs, which
 // Twilio would refuse.
 func (a *Adapter) inboundMessageID(ctx context.Context, threadID string, opts chat.TypingOptions) (string, error) {
-	if opts.MessageID != "" && !strings.HasPrefix(opts.MessageID, "action:") {
+	if isMessageSID(opts.MessageID) {
 		return opts.MessageID, nil
 	}
 	host, err := a.hostOf()
@@ -245,9 +344,9 @@ func (a *Adapter) inboundMessageID(ctx context.Context, threadID string, opts ch
 	if err != nil {
 		return "", err
 	}
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if !msgs[i].Author.IsMe {
-			return msgs[i].ID, nil
+	for _, m := range slices.Backward(msgs) {
+		if !m.Author.IsMe && isMessageSID(m.ID) {
+			return m.ID, nil
 		}
 	}
 	return "", nil
@@ -286,7 +385,7 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	if err != nil {
 		return nil, err
 	}
-	all := append(outbound, inbound...)
+	all := slices.Concat(outbound, inbound)
 	slices.SortStableFunc(all, func(x, y Message) int { return x.sent().Compare(y.sent()) })
 	all = all[max(0, len(all)-limit):]
 
@@ -298,12 +397,11 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 		if !hasMedia(&all[i]) {
 			continue
 		}
-		wg.Add(1)
 		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem; wg.Done() }()
+		wg.Go(func() {
+			defer func() { <-sem }()
 			attachments[i] = a.resourceMedia(ctx, &all[i])
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -343,7 +441,7 @@ func (a *Adapter) resourceMedia(ctx context.Context, msg *Message) []chat.Attach
 // parseResource turns a stored message into a chat message of thread t.
 func (a *Adapter) parseResource(msg *Message, t ThreadID, attachments []chat.Attachment) (*chat.Message, error) {
 	isMe := strings.HasPrefix(msg.Direction, "outbound")
-	author := firstNonEmpty(msg.From, msg.MessagingServiceSID)
+	author := cmp.Or(msg.From, msg.MessagingServiceSID)
 	if isMe {
 		author = t.Sender
 	} else if author == "" {
@@ -352,7 +450,6 @@ func (a *Adapter) parseResource(msg *Message, t ThreadID, attachments []chat.Att
 	if author == "" {
 		return nil, errors.New("twilio: message " + msg.SID + " has no sender")
 	}
-	formatted := ParseMessage(msg.Body)
 	botness := chat.NotBot
 	if isMe {
 		botness = chat.Bot
@@ -360,8 +457,8 @@ func (a *Adapter) parseResource(msg *Message, t ThreadID, attachments []chat.Att
 	return &chat.Message{
 		ID:          msg.SID,
 		ThreadID:    t.String(),
-		Text:        markdown.PlainText(formatted),
-		Formatted:   formatted,
+		Text:        plainBody(t, msg.Body),
+		Formatted:   parseBody(t, msg.Body),
 		Raw:         msg,
 		Author:      chat.Author{UserID: author, UserName: author, FullName: author, IsBot: botness, IsMe: isMe},
 		Metadata:    chat.MessageMetadata{DateSent: msg.sent()},
@@ -370,3 +467,25 @@ func (a *Adapter) parseResource(msg *Message, t ThreadID, attachments []chat.Att
 }
 
 func hasMedia(m *Message) bool { return m.NumMedia != "" && m.NumMedia != "0" }
+
+// isMessageSID reports whether id is one Twilio gave a message.
+func isMessageSID(id string) bool {
+	return strings.HasPrefix(id, "SM") || strings.HasPrefix(id, "MM")
+}
+
+// isImage reports whether an attachment is known to be an image, by its
+// type or else the extension of its URL.
+func isImage(att chat.Attachment) bool {
+	if att.Type != "" || att.MIMEType != "" {
+		return att.Type == chat.AttachmentImage || strings.HasPrefix(att.MIMEType, "image/")
+	}
+	u, err := url.Parse(att.URL)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(path.Ext(u.Path)) {
+	case ".jpg", ".jpeg", ".png":
+		return true
+	}
+	return false
+}

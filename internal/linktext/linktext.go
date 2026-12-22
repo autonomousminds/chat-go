@@ -9,6 +9,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/autonomousminds/chat-go/internal/utf16"
 )
 
 // maxURLLength bounds how far a parenthesized destination is followed.
@@ -18,51 +20,17 @@ const maxURLLength = 2048
 // linear on a long word.
 const maxScheme = 32
 
-// TruncateBytes cuts s to at most n bytes of UTF-8, ending with "..." when it
-// is cut.
-func TruncateBytes(s string, n int) string {
-	return truncate(s, n, "...", utf8.RuneLen)
-}
-
 // TruncateUTF16 cuts s to at most n UTF-16 code units, the unit JavaScript
 // and many platform limits count in, ending with "…" when it is cut.
 func TruncateUTF16(s string, n int) string {
-	return truncate(s, n, "…", func(r rune) int {
-		if r > 0xFFFF {
-			return 2
-		}
-		return 1
-	})
-}
-
-func truncate(s string, limit int, suffix string, measure func(rune) int) string {
-	size := func(s string) int {
-		n := 0
-		for _, r := range s {
-			n += measure(r)
-		}
-		return n
-	}
-	if size(s) <= limit {
+	switch {
+	case n <= 0:
+		return ""
+	case utf16.Len(s) <= n:
 		return s
 	}
-	available := limit - size(suffix)
-	if available <= 0 {
-		return prefix(suffix, limit, measure)
-	}
-	end := len(prefix(s, available, measure))
-	return s[:endBeforeSplitURL(s, end)] + suffix
-}
-
-// prefix returns the longest start of s that measures at most limit.
-func prefix(s string, limit int, measure func(rune) int) string {
-	used := 0
-	for i, r := range s {
-		if used += measure(r); used > limit {
-			return s[:i]
-		}
-	}
-	return s
+	end := len(utf16.Prefix(s, n-1))
+	return s[:endBeforeSplitURL(s, end)] + "…"
 }
 
 // endBeforeSplitURL moves a cut at end back to before the URL it splits. The

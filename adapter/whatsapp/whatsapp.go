@@ -156,14 +156,14 @@ func (a *Adapter) Traits() chat.Traits {
 
 // Initialize checks the configuration and connects the adapter to host.
 func (a *Adapter) Initialize(_ context.Context, host chat.Host) error {
-	for name, v := range map[string]string{
-		"AccessToken":   a.cfg.AccessToken,
-		"AppSecret":     a.cfg.AppSecret,
-		"PhoneNumberID": a.cfg.PhoneNumberID,
-		"VerifyToken":   a.cfg.VerifyToken,
+	for _, field := range []struct{ name, value string }{
+		{"AccessToken", a.cfg.AccessToken},
+		{"AppSecret", a.cfg.AppSecret},
+		{"PhoneNumberID", a.cfg.PhoneNumberID},
+		{"VerifyToken", a.cfg.VerifyToken},
 	} {
-		if v == "" {
-			return fmt.Errorf("whatsapp: Config.%s is required", name)
+		if field.value == "" {
+			return fmt.Errorf("whatsapp: Config.%s is required", field.name)
 		}
 	}
 	if !isDigits(a.cfg.PhoneNumberID) {

@@ -17,6 +17,7 @@ import (
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/graph"
 	"github.com/autonomousminds/chat-go/internal/meta"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -131,6 +132,45 @@ func TestLongTextIsSplit(t *testing.T) {
 	}
 }
 
+func TestFailureHalfwayReturnsWhatWasSent(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failFrom = 2
+	const thread = "whatsapp:1234567890:15551234567"
+	sent, err := b.adapter.PostMessage(t.Context(), thread, chat.Text(strings.Repeat("word ", 1000)))
+	if err == nil || !strings.Contains(err.Error(), "message 2 of 2") || sent == nil || sent.ID != "wamid.sent1" ||
+		sent.Delivered != strings.TrimSpace(strings.Repeat("word ", 819)) {
+		t.Errorf("text: sent %+v, error %v", sent, err)
+	}
+	b.api.next = 0
+	sent, err = b.adapter.PostMessage(t.Context(), thread, chat.PostableMessage{Text: "both", Files: []chat.FileUpload{
+		{Filename: "a.pdf", Data: []byte("%PDF")}, {Filename: "b.pdf", Data: []byte("%PDF")},
+	}})
+	if err == nil || !strings.Contains(err.Error(), "file 2 of 2") || sent == nil || sent.ID != "wamid.sent1" || sent.Delivered != "both" {
+		t.Errorf("files: sent %+v, error %v", sent, err)
+	}
+	if _, err := b.adapter.PostMessage(t.Context(), thread, chat.Text(" \n")); !errors.Is(err, ErrEmptyMessage) {
+		t.Errorf("blank text: %v", err)
+	}
+}
+
+func TestLongCardTextIsSentBeforeItsButtons(t *testing.T) {
+	b := newTestBot(t, Config{})
+	long := strings.TrimSpace(strings.Repeat("word ", 300))
+	_, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.CardMessage(&card.Card{Children: []card.Child{
+		card.Text{Content: long}, card.Actions{card.Button{ID: "ok", Label: "OK"}},
+	}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sends := b.api.callsTo("/v25.0/1234567890/messages")
+	if len(sends) != 2 || sends[0].Body["text"].(map[string]any)["body"] != long {
+		t.Fatalf("sends = %+v", sends)
+	}
+	if got := mustJSON(sends[1].Body["interactive"].(map[string]any)["body"]); got != `{"text":"Please choose an option"}` {
+		t.Errorf("body = %s", got)
+	}
+}
+
 func TestSplitText(t *testing.T) {
 	tests := []struct {
 		name string
@@ -182,6 +222,11 @@ func TestCardSendsReplyButtonsAndPressRoutesBack(t *testing.T) {
 		"interactive": map[string]any{"type": "button_reply", "button_reply": map[string]any{"id": id, "title": "Approve"}},
 	}
 	b.mustServe(webhook(press))
+	first := got
+	b.mustServe(webhook(press)) // Meta sending it again
+	if got != first {
+		t.Error("a press sent twice ran the handler twice")
+	}
 	if got == nil {
 		t.Fatal("action handler did not run")
 	}
@@ -407,6 +452,98 @@ func TestMediaIsDownloadedAndSent(t *testing.T) {
 	}
 }
 
+func TestCardCaptionKeepsItsImages(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.chat.OnDirectMessage(func(ctx context.Context, th *chat.Thread, m *chat.Message) error {
+		_, err := th.Post(ctx, chat.PostableMessage{
+			Card: &card.Card{Title: "Report", ImageURL: "https://x.dev/a.png", Children: []card.Child{
+				card.Text{Content: "sales_total *final*"}, card.Image{URL: "https://x.dev/b.png", Alt: "Chart"},
+			}},
+			Files: []chat.FileUpload{{Filename: "report.pdf", Data: []byte("%PDF")}},
+		})
+		return err
+	})
+	b.mustServe(webhook(map[string]any{
+		"id": "wamid.1", "from": "15551234567", "timestamp": "1766300000", "type": "text", "text": map[string]any{"body": "hi"},
+	}))
+	sent := b.api.callsTo("/v25.0/1234567890/messages")[0].Body
+	want := "*Report*\n\nhttps://x.dev/a.png\n\nsales_total \\*final\\*\n\nChart: https://x.dev/b.png"
+	if got := sent["document"].(map[string]any)["caption"]; got != want {
+		t.Errorf("caption = %q, want %q", got, want)
+	}
+}
+
+func TestMediaTypes(t *testing.T) {
+	const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	files := []struct{ name, mimeType, data, wantMIME, wantKind string }{
+		{"a.DOCX", "", "PK", docx, "document"},
+		{"a.csv", "", "a,b", "text/plain", "document"},
+		{"a.m4a", "", "x", "audio/mp4", "audio"},
+		{"a.wav", "audio/wav", "x", "audio/wav", "document"},
+		{"image", "", "\x89PNG\r\n\x1a\n", "image/png", "image"},
+		{"note", "", "hello", "text/plain", "document"},
+	}
+	for _, f := range files {
+		mimeType := inferMIMEType(f.name, f.mimeType, []byte(f.data))
+		if kind := MediaType(mimeType); mimeType != f.wantMIME || kind != f.wantKind {
+			t.Errorf("%s is sent as %s %s, want %s %s", f.name, kind, mimeType, f.wantKind, f.wantMIME)
+		}
+	}
+	for want, att := range map[string]chat.Attachment{
+		"image":    {URL: "https://example.com/a.png?sig=1"},
+		"video":    {Name: "a.mp4", URL: "https://example.com/1"},
+		"document": {Type: chat.AttachmentFile, Name: "a.png"},
+	} {
+		if got := attachmentMediaType(att); got != want {
+			t.Errorf("attachment %+v is sent as %s, want %s", att, got, want)
+		}
+	}
+}
+
+func TestContactOfAnotherSenderIsNotUsed(t *testing.T) {
+	first, second := textMessage("wamid.1", "a"), textMessage("wamid.2", "b")
+	second["from"] = "15557654321"
+	b := newTestBot(t, Config{})
+	names := map[string]string{}
+	b.chat.OnDirectMessage(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		names[m.ID] = m.Author.FullName
+		return nil
+	})
+	b.mustServeValue(map[string]any{
+		"messaging_product": "whatsapp",
+		"metadata":          map[string]any{"display_phone_number": "15550000000", "phone_number_id": "1234567890"},
+		"contacts":          []any{map[string]any{"profile": map[string]any{"name": "Alice"}, "wa_id": "15551234567"}},
+		"messages":          []any{first, second},
+	})
+	if names["wamid.1"] != "Alice" || names["wamid.2"] != "15557654321" {
+		t.Errorf("names = %v", names)
+	}
+}
+
+func TestContactIsFoundByParentID(t *testing.T) {
+	first, second := textMessage("wamid.1", "a"), textMessage("wamid.2", "b")
+	delete(second, "from")
+	second["from_parent_user_id"] = "US.ENT.1"
+	b := newTestBot(t, Config{})
+	names := map[string]string{}
+	b.chat.OnDirectMessage(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		names[m.ID] = m.Author.UserID + " " + m.Author.FullName
+		return nil
+	})
+	b.mustServeValue(map[string]any{
+		"messaging_product": "whatsapp",
+		"metadata":          map[string]any{"display_phone_number": "15550000000", "phone_number_id": "1234567890"},
+		"contacts": []any{
+			map[string]any{"profile": map[string]any{"name": "Alice"}, "wa_id": "15551234567"},
+			map[string]any{"profile": map[string]any{"name": "Bob"}, "user_id": "US.2", "parent_user_id": "US.ENT.1"},
+		},
+		"messages": []any{first, second},
+	})
+	if names["wamid.2"] != "US.2 Bob" {
+		t.Errorf("names = %v", names)
+	}
+}
+
 func TestMediaURLMustBeTrusted(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.mediaURL = "https://evil.example.com/steal"
@@ -444,7 +581,7 @@ func TestStatusesReachOnStatus(t *testing.T) {
 func TestAPIErrors(t *testing.T) {
 	b := newTestBot(t, Config{})
 	b.api.fail = `{"error":{"message":"Too many messages","type":"OAuthException","code":"130429","fbtrace_id":"T1"}}`
-	_, err := b.adapter.PostMessage(t.Context(), "whatsapp:1234567890:15551234567", chat.Text("x"))
+	_, err := b.adapter.PostMessage(oneshot.Context(t.Context()), "whatsapp:1234567890:15551234567", chat.Text("x"))
 	var apiErr *APIError
 	if !errors.Is(err, chat.ErrRateLimited) || !errors.As(err, &apiErr) || apiErr.Code != 130429 || apiErr.TraceID != "T1" {
 		t.Errorf("error = %v", err)
@@ -533,6 +670,7 @@ type fakeGraph struct {
 	srv      *httptest.Server
 	mediaURL string
 	fail     string // when set, every send fails with this body
+	failFrom int    // when set, sends fail from this one, counting from 1
 
 	mu    sync.Mutex
 	calls []graphCall
@@ -585,6 +723,10 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 			return
 		}
 		f.next++
+		if f.failFrom != 0 && f.next >= f.failFrom {
+			http.Error(w, `{"error":{"message":"refused","code":100}}`, http.StatusBadRequest)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"messaging_product": "whatsapp",
 			"messages":          []any{map[string]any{"id": "wamid.sent" + string(rune('0'+f.next))}},

@@ -10,6 +10,9 @@ import (
 // its ID.
 var ErrNoMessageID = errors.New("whatsapp: the API returned no message ID")
 
+// ErrEmptyMessage means a message has neither text nor media to send.
+var ErrEmptyMessage = errors.New("whatsapp: message is empty")
+
 // ErrNumberRetired is returned by OpenDM for a phone number whose user has
 // changed to another: WhatsApp may have given it to someone new. Reach the
 // user by their new number or their business-scoped user ID.
