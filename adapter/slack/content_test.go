@@ -1,0 +1,276 @@
+package slack
+
+import (
+	"encoding/json"
+	"net/url"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+func TestMessageContent(t *testing.T) {
+	tests := []struct {
+		name  string
+		event string
+		want  string // as Markdown
+	}{
+		{
+			name:  "text",
+			event: `{"text":"*hi* <@U1>"}`,
+			want:  "**hi** @alice",
+		},
+		{
+			name: "layout blocks stand in for the text",
+			event: `{"text":"fallback","blocks":[
+				{"type":"header","text":{"type":"plain_text","text":"Deploy *failed*"}},
+				{"type":"section","text":{"type":"mrkdwn","text":"by <@U1>"},"fields":[{"type":"mrkdwn","text":"*Env*\nprod"}]},
+				{"type":"divider"},
+				{"type":"context","elements":[{"type":"image","image_url":"x"},{"type":"mrkdwn","text":"at noon"}]},
+				{"type":"image","title":{"type":"plain_text","text":"graph"}},
+				{"type":"actions","elements":[{"type":"button","text":{"type":"plain_text","text":"Retry"}}]}]}`,
+			want: "Deploy \\*failed\\*\n\nby @alice\n\n**Env**\nprod\n\nat noon\n\ngraph",
+		},
+		{
+			name:  "a block of an unknown kind leaves the text",
+			event: `{"text":"fallback","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"shown"}},{"type":"new"}]}`,
+			want:  "fallback",
+		},
+		{
+			name:  "blocks without text leave the text",
+			event: `{"text":"fallback","blocks":[{"type":"divider"},{"type":"section","text":{"type":"mrkdwn","text":" "}}]}`,
+			want:  "fallback",
+		},
+		{
+			name: "attachment with plain and mrkdwn fields",
+			event: `{"text":"alert","attachments":[{"pretext":"rm *.log","title":"Bug","title_link":"https://x.com/1","text":"*down*",
+				"fields":[{"title":"Host","value":"a_b"},{"title":"Up"}],"mrkdwn_in":["text"],"fallback":"unused"}]}`,
+			want: "alert\n\nrm \\*.log\\\n[Bug](https://x.com/1)\n\n**down**\n\nHost: a_b\\\nUp",
+		},
+		{
+			name:  "attachment with only a fallback",
+			event: `{"attachments":[{"fallback":"Build 1 passed"}]}`,
+			want:  "Build 1 passed",
+		},
+		{
+			name:  "previews of links are not content",
+			event: `{"text":"see","attachments":[{"from_url":"https://x.com","text":"theirs"},{"is_msg_unfurl":true,"text":"theirs"},{"is_app_unfurl":true,"text":"theirs"}]}`,
+			want:  "see",
+		},
+		{
+			name: "tables before and after the text",
+			event: `{"text":"between","blocks":[
+				{"type":"data_table","rows":[[{"type":"raw_text","text":"H"}],[{"type":"raw_number","value":2.5}]]},
+				{"type":"rich_text","elements":[]},
+				{"type":"table","rows":[[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"user","user_id":"U1"}]}]}]]}]}`,
+			want: "| H   |\n| --- |\n| 2.5 |\n\nbetween\n\n|        |\n| ------ |\n| @alice |",
+		},
+		{
+			name: "a list keeps its structure",
+			event: `{"text":"• one\n    ◦ two","blocks":[{"type":"rich_text","elements":[
+				{"type":"rich_text_section","elements":[{"type":"text","text":"Steps:\n"}]},
+				{"type":"rich_text_list","style":"ordered","indent":0,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"one "},{"type":"user","user_id":"U1"}]}]},
+				{"type":"rich_text_list","style":"bullet","indent":1,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"two"}]}]}]}]}`,
+			want: "Steps:\n\n1. one @alice\n   * two",
+		},
+	}
+	name := func(s string) string { return strings.ReplaceAll(s, "<@U1>", "<@U1|alice>") }
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := strings.TrimSpace(markdown.String(messageContent(parseEvent(t, tt.event), name))); got != tt.want {
+				t.Errorf("content\n got %q\nwant %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRichTextBody(t *testing.T) {
+	item := func(elements string) string {
+		return `{"type":"rich_text_list","style":"bullet","elements":[{"type":"rich_text_section","elements":[` + elements + `]}]}`
+	}
+	nested := func(style string, indent, offset int, text string) string {
+		b, _ := json.Marshal(map[string]any{"type": "rich_text_list", "style": style, "indent": indent, "offset": offset, "elements": []any{
+			map[string]any{"type": "rich_text_section", "elements": []any{map[string]any{"type": "text", "text": text}}},
+		}})
+		return string(b)
+	}
+	tests := []struct {
+		name     string
+		elements string
+		mrkdwn   string // "" to leave it unchecked
+		text     string // the plain text
+	}{
+		{"nested lists", nested("ordered", 0, 9, "one") + "," + nested("bullet", 1, 0, "two") + "," + nested("bullet", 2, 0, "three"),
+			"10. one\n    - two\n      - three", "one\ntwo\nthree"},
+		{"indent without a parent", nested("bullet", 3, 0, "a"), "- a", "a"},
+		{"two lines", item(`{"type":"text","text":"one\ntwo"}`), "- one\n  two", "one\ntwo"},
+		{"text around a list", `{"type":"rich_text_section","elements":[{"type":"text","text":"before"}]},` + item(`{"type":"text","text":"x"}`) +
+			`,{"type":"rich_text_quote","elements":[{"type":"text","text":"q\nr"}]},{"type":"rich_text_section","elements":[{"type":"text","text":"after"}]}`,
+			"before\n\n- x\n\n&gt; q\n&gt; r\n\nafter", "before\n\nx\n\nq\nr\n\nafter"},
+		{"preformatted", item(`{"type":"text","text":"x"}`) + `,{"type":"rich_text_preformatted","elements":[{"type":"text","text":"a <b> *c*"}]}`,
+			"- x\n\n```\na &lt;b&gt; *c*\n```", "x\n\na <b> *c*"},
+		{"style inside a style", item(`{"type":"text","text":"make ","style":{"bold":true}},{"type":"text","text":"this","style":{"bold":true,"italic":true}},{"type":"text","text":" work","style":{"bold":true}}`),
+			"- *make _this_ work*", "make this work"},
+		{"style that changes within a word", item(`{"type":"text","text":"foo","style":{"bold":true}},{"type":"text","text":"bar","style":{"bold":true,"italic":true}}`),
+			"- *foobar*", "foobar"},
+		{"style that starts within a word", item(`{"type":"text","text":"un"},{"type":"text","text":"bold","style":{"bold":true}},{"type":"text","text":"ed"}`),
+			"- unbolded", "unbolded"},
+		{"blanks stay outside markers", item(`{"type":"text","text":"a "},{"type":"text","text":" b ","style":{"italic":true}},{"type":"text","text":"c"}`),
+			"- a  _b_ c", "a  b c"},
+		{"strike and code", item(`{"type":"text","text":"old","style":{"strike":true}},{"type":"text","text":" "},{"type":"text","text":"run","style":{"bold":true,"code":true}}`),
+			"- ~old~ *`run`*", "old run"},
+		{"broadcast", item(`{"type":"broadcast","range":"here","style":{"code":true}},{"type":"text","text":" and "},{"type":"broadcast","range":"channel"}`),
+			"- `<!here>` and <!channel>", "<!here> and @channel"},
+		{"labels from the text", item(`{"type":"usergroup","usergroup_id":"S1"},{"type":"text","text":" in "},{"type":"channel","channel_id":"C1"}`),
+			"- <!subteam^S1|@devs> in <#C1|general>", "@devs in #general (C1)"},
+	}
+	for _, literal := range []string{
+		"---", "***", "===", "[x] done", "# heading", "> quote", "<b>", "- flag", "1. first", "```", "~~~",
+		"*a* _b_ ~c~ `d`", `\*a*`, "    # heading", "a <b> & c &lt; &#35;",
+	} {
+		b, _ := json.Marshal(literal)
+		tests = append(tests, struct{ name, elements, mrkdwn, text string }{"literal " + literal, item(`{"type":"text","text":` + string(b) + `}`), "", literal})
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ev := parseEvent(t, `{"text":"<!subteam^S1|@devs> in <#C1|general>","blocks":[{"type":"rich_text","elements":[`+tt.elements+`]}]}`)
+			got, ok := richTextBody(ev)
+			if !ok {
+				t.Fatal("not rendered")
+			}
+			if tt.mrkdwn != "" && got != tt.mrkdwn {
+				t.Errorf("mrkdwn\n got %q\nwant %q", got, tt.mrkdwn)
+			}
+			if text := markdown.PlainText(ParseMrkdwn(got)); text != tt.text {
+				t.Errorf("text = %q, want %q", text, tt.text)
+			}
+		})
+	}
+
+	for _, blocks := range []string{
+		`{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"no list"}]}]}`,
+		`{"type":"rich_text","elements":[` + item(`{"type":"new"}`) + `]}`,
+		`{"type":"rich_text","elements":[` + item(`{"type":"text","text":"x"}`) + `,{"type":"new"}]}`,
+		`{"type":"rich_text","elements":[` + item(`{"type":"text","text":"x"}`) + `]},{"type":"section"}`,
+	} {
+		if got, ok := richTextBody(parseEvent(t, `{"blocks":[`+blocks+`]}`)); ok {
+			t.Errorf("rendered %s as %q, want the message's text used", blocks, got)
+		}
+	}
+}
+
+func TestMentionsBot(t *testing.T) {
+	const (
+		user     = `{"type":"user","user_id":"UBOT"}`
+		codeText = `{"type":"text","text":"<@UBOT>","style":{"code":true}}`
+	)
+	richText := func(elements string) string {
+		return `"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[` + elements + `]}]}]`
+	}
+	tests := []struct {
+		name  string
+		event string // with type message unless it says otherwise
+		want  bool
+	}{
+		{"mention", `{"text":"hi <@UBOT>"}`, true},
+		{"labelled mention", `{"text":"hi <@UBOT|bot>"}`, true},
+		{"old form and other case", `{"text":"hi <@!ubot>"}`, true},
+		{"someone else", `{"text":"hi <@U1>"}`, false},
+		{"longer ID", `{"text":"hi <@UBOT2>"}`, false},
+		{"in code", `{"type":"app_mention","text":"run ` + "`<@UBOT>`" + ` for <@U1>"}`, false},
+		{"another ID of the bot", `{"type":"app_mention","text":"hi <@WBOT>"}`, true},
+		{"another ID in code", `{"type":"app_mention","text":"hi ` + "`<@WBOT>`" + `"}`, false},
+		{"rich text", `{"text":"<@UBOT>",` + richText(user) + `}`, true},
+		{"rich text in code", `{"text":"<@UBOT>",` + richText(codeText) + `}`, false},
+		{"rich text in code and outside", `{"text":"<@UBOT>",` + richText(codeText+","+user) + `}`, true},
+		{"text that rich text does not show", `{"text":"<@UBOT>",` + richText(`{"type":"text","text":"x"}`) + `}`, false},
+		{"section", `{"text":"new","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<@UBOT> look"}}]}`, true},
+		{"section in code", `{"text":"<@UBOT>","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"` + "`<@UBOT>`" + `"}}]}`, false},
+		{"plain text object", `{"text":"new","blocks":[{"type":"section","text":{"type":"plain_text","text":"<@UBOT>"}}]}`, false},
+		{"attachment", `{"attachments":[{"text":"<@UBOT> look"}]}`, true},
+		{"attachment in code", `{"attachments":[{"text":"` + "`<@UBOT>`" + `","mrkdwn_in":["text"]}]}`, false},
+		{"attachment blocks", `{"attachments":[{` + richText(user) + `}]}`, true},
+		{"link preview", `{"attachments":[{"from_url":"https://x.com","text":"<@UBOT>"}]}`, false},
+	}
+	for _, tt := range tests {
+		if mentioned, checked := mentionsBot(parseEvent(t, tt.event), "UBOT"); mentioned != tt.want || !checked {
+			t.Errorf("%s: mentionsBot = %v, %v, want %v, true", tt.name, mentioned, checked, tt.want)
+		}
+	}
+
+	// Without the bot's ID only an app_mention can be decided.
+	if _, checked := mentionsBot(parseEvent(t, `{"type":"message","text":"<@UBOT>"}`), ""); checked {
+		t.Error("decided a message without the bot's ID")
+	}
+	if mentioned, checked := mentionsBot(parseEvent(t, `{"type":"app_mention","text":"<@UBOT>"}`), ""); !mentioned || !checked {
+		t.Error("an app_mention without the bot's ID is not a mention")
+	}
+}
+
+func TestLinks(t *testing.T) {
+	a := New(Config{})
+	tests := []struct {
+		name  string
+		event string
+		want  []string
+	}{
+		{"text", `{"text":"<https://a.com|A> <https://b.com?x=1&amp;y=2> <https://a.com>"}`, []string{"https://a.com", "https://b.com?x=1&y=2"}},
+		{"rich text list", `{"text":"x","blocks":[{"type":"rich_text","elements":[{"type":"rich_text_list","elements":[{"type":"rich_text_section","elements":[{"type":"link","url":"https://a.com"}]}]}]}]}`, []string{"https://a.com"}},
+		{"layout blocks, not the fallback", `{"text":"<https://no.com>","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<https://a.com>"}}]}`, []string{"https://a.com"}},
+		{"attachment title", `{"text":"x","attachments":[{"title":"T","title_link":"https://a.com"}]}`, []string{"https://a.com"}},
+	}
+	for _, tt := range tests {
+		var got []string
+		for _, l := range a.links(parseEvent(t, tt.event)) {
+			got = append(got, l.URL)
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("%s: links %v, want %v", tt.name, got, tt.want)
+		}
+	}
+
+	links := a.links(parseEvent(t, `{"text":"<https://a.com/>","attachments":[{"from_url":"https://a.com","title":"T","text":"D","thumb_url":"I","service_name":"S"}]}`))
+	if len(links) != 1 || links[0].URL != "https://a.com/" || links[0].Title != "T" || links[0].Description != "D" || links[0].ImageURL != "I" || links[0].SiteName != "S" {
+		t.Errorf("links = %+v, want one with its preview", links)
+	}
+}
+
+func TestSlackLinksFetchTheirMessage(t *testing.T) {
+	tests := []struct {
+		url    string
+		thread string
+	}{
+		{"https://x.slack.com/archives/C7/p1700000000000100", "1700000000.000100"},
+		{"https://x.slack.com/archives/C7/p1700000000000100?thread_ts=1600000000.000200&amp;cid=C7", "1600000000.000200"},
+	}
+	for _, tt := range tests {
+		b := newTestBot(t, Config{})
+		b.api.respond("conversations.replies", func(v url.Values) any {
+			return map[string]any{"ok": true, "messages": []any{message(v.Get("ts")), message("1700000000.000100")}}
+		})
+		link := b.adapter.links(&event{Text: "<" + tt.url + ">"})[0]
+		if link.FetchMessage == nil {
+			t.Fatalf("%s: no FetchMessage", tt.url)
+		}
+		m, err := link.FetchMessage(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.ID != "1700000000.000100" || m.ThreadID != "slack:C7:"+tt.thread {
+			t.Errorf("%s: message %s in %s", tt.url, m.ID, m.ThreadID)
+		}
+	}
+	if link := New(Config{}).links(&event{Text: "<https://x.com/archives/C7/p1700000000000100>"})[0]; link.FetchMessage != nil {
+		t.Error("FetchMessage set for a link outside Slack")
+	}
+}
+
+func parseEvent(t *testing.T, s string) *event {
+	t.Helper()
+	var ev event
+	if err := json.Unmarshal([]byte(s), &ev); err != nil {
+		t.Fatal(err)
+	}
+	return &ev
+}

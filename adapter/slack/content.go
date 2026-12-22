@@ -1,0 +1,450 @@
+package slack
+
+import (
+	"encoding/json"
+	"strings"
+	"time"
+
+	"github.com/autonomousminds/chat-go/markdown"
+)
+
+// A part is a piece of what a message shows: exactly one of its fields is
+// set.
+type part struct {
+	// mrkdwn is text with markup.
+	mrkdwn string
+	// literal is text in which only Slack's <…> tokens and escapes mean
+	// anything; other punctuation stays as written.
+	literal string
+	table   *slackTable
+}
+
+// slackTable is the content of a table block, each cell as mrkdwn.
+type slackTable struct {
+	rows [][]string
+	// headerless is set when no row is marked as the header.
+	headerless bool
+}
+
+// messageContent renders what a message shows: its blocks or its text, and
+// then its attachments. name labels the mentions in a string with names; see
+// Adapter.mentionNamer.
+func messageContent(ev *event, name func(string) string) *markdown.Root {
+	parts := bodyParts(ev)
+	for _, att := range authorAttachments(ev) {
+		parts = append(parts, attachmentParts(att)...)
+	}
+	size := 0
+	for i := range parts {
+		parts[i] = parts[i].mapText(name)
+		size += parts[i].mrkdwnLen()
+	}
+	parse := ParseMrkdwn
+	if size > maxParseLength {
+		// The limit is for the whole message.
+		parse = func(text string) *markdown.Root {
+			root, _ := mrkdwnFallback(text)
+			return root
+		}
+	}
+	root := markdown.Doc()
+	for _, p := range parts {
+		root.Children = append(root.Children, p.nodes(parse)...)
+	}
+	return root
+}
+
+// bodyParts returns a message's content without its attachments. Slack
+// shows the blocks of a message that has them, and its text only in
+// notifications. A message typed in Slack has rich_text blocks and its text
+// says the same, except that lists have lost their structure and tables are
+// left out.
+func bodyParts(ev *event) []part {
+	if parts := layoutParts(ev.Blocks); parts != nil {
+		return parts
+	}
+	var parts []part
+	text := part{mrkdwn: ev.Text}
+	if body, ok := richTextBody(ev); ok {
+		text.mrkdwn = body
+	}
+	// Where a table stood in the text is not known, only whether it came
+	// before all of it.
+	placed := false
+	for _, b := range ev.Blocks {
+		if t := parseTable(b); t != nil {
+			parts = append(parts, part{table: t})
+		} else if !isTable(b) && !placed {
+			parts, placed = append(parts, text), true
+		}
+	}
+	if !placed {
+		parts = append(parts, text)
+	}
+	return parts
+}
+
+// layoutParts returns the content of a message laid out with blocks, as apps
+// post, in the order of the blocks. It returns nil when the blocks hold no
+// text or something this package cannot read; the message's text then has
+// to do.
+func layoutParts(blocks []Block) []part {
+	var parts []part
+	hasText := false
+	add := func(objects ...any) {
+		for _, o := range objects {
+			o, _ := o.(Block)
+			text := strings.TrimSpace(str(o["text"]))
+			switch {
+			case text == "":
+				continue
+			case o["type"] == "mrkdwn":
+				parts = append(parts, part{mrkdwn: text})
+			case o["type"] == "plain_text":
+				parts = append(parts, part{literal: Escape(text)})
+			default:
+				continue
+			}
+			hasText = true
+		}
+	}
+	for _, b := range blocks {
+		switch b["type"] {
+		case "section":
+			add(b["text"])
+			add(list(b["fields"])...)
+		case "header":
+			add(b["text"])
+		case "context":
+			add(list(b["elements"])...)
+		case "image":
+			add(b["title"])
+		case "table", "data_table":
+			if t := parseTable(b); t != nil {
+				parts = append(parts, part{table: t})
+			}
+		case "divider", "actions":
+		default:
+			return nil
+		}
+	}
+	if !hasText {
+		return nil
+	}
+	return parts
+}
+
+// authorAttachments returns a message's attachments that its author wrote.
+func authorAttachments(ev *event) []Block {
+	var own []Block
+	for _, att := range ev.Attachments {
+		if !isPreview(att) {
+			own = append(own, att)
+		}
+	}
+	return own
+}
+
+// isPreview reports whether Slack or another app added an attachment to
+// preview a link in the message.
+func isPreview(att Block) bool {
+	return att["is_msg_unfurl"] == true || att["is_app_unfurl"] == true || unfurledURL(att) != ""
+}
+
+// unfurledURL returns the link an attachment previews, or "".
+func unfurledURL(att Block) string {
+	return firstNonEmpty(str(att["from_url"]), str(att["original_url"]))
+}
+
+// attachmentParts returns the content of an attachment, the older way for
+// an app to lay out a message. Its texts are plain unless mrkdwn_in lists
+// them.
+func attachmentParts(att Block) []part {
+	var tables []part
+	for _, b := range list(att["blocks"]) {
+		if b, ok := b.(Block); ok {
+			if t := parseTable(b); t != nil {
+				tables = append(tables, part{table: t})
+			}
+		}
+	}
+	if tables != nil {
+		return tables
+	}
+	mrkdwnIn := map[any]bool{}
+	for _, field := range list(att["mrkdwn_in"]) {
+		mrkdwnIn[field] = true
+	}
+	var parts []part
+	add := func(text string, mrkdwn bool) {
+		text = strings.TrimSpace(text)
+		last := len(parts) - 1
+		switch {
+		case text == "":
+		case mrkdwn:
+			parts = append(parts, part{mrkdwn: text})
+		case last >= 0 && parts[last].literal != "":
+			parts[last].literal += "\n" + text
+		default:
+			parts = append(parts, part{literal: text})
+		}
+	}
+	title := strings.TrimSpace(str(att["title"]))
+	if link := str(att["title_link"]); link != "" {
+		if title != "" {
+			title = "|" + Escape(title)
+		}
+		title = "<" + Escape(link) + title + ">"
+	}
+	add(str(att["pretext"]), mrkdwnIn["pretext"])
+	add(title, false)
+	add(str(att["text"]), mrkdwnIn["text"])
+	for _, f := range list(att["fields"]) {
+		f, _ := f.(Block)
+		title, value := strings.TrimSpace(str(f["title"])), strings.TrimSpace(str(f["value"]))
+		if title != "" && value != "" {
+			title += ": "
+		}
+		add(title+value, mrkdwnIn["fields"])
+	}
+	if parts == nil {
+		add(str(att["fallback"]), false)
+	}
+	return parts
+}
+
+// mapText returns p with f applied to each of its strings.
+func (p part) mapText(f func(string) string) part {
+	if p.table == nil {
+		return part{mrkdwn: f(p.mrkdwn), literal: f(p.literal)}
+	}
+	t := &slackTable{headerless: p.table.headerless, rows: make([][]string, len(p.table.rows))}
+	for i, row := range p.table.rows {
+		t.rows[i] = make([]string, len(row))
+		for j, cell := range row {
+			t.rows[i][j] = f(cell)
+		}
+	}
+	return part{table: t}
+}
+
+// mrkdwnLen is the length of the mrkdwn in p.
+func (p part) mrkdwnLen() int {
+	n := len(p.mrkdwn)
+	if p.table != nil {
+		for _, row := range p.table.rows {
+			for _, cell := range row {
+				n += len(cell)
+			}
+		}
+	}
+	return n
+}
+
+// nodes renders p, with parse for its mrkdwn.
+func (p part) nodes(parse func(string) *markdown.Root) []markdown.Node {
+	switch {
+	case p.table != nil:
+		return []markdown.Node{p.table.node(parse)}
+	case strings.TrimSpace(p.mrkdwn) != "":
+		return parse(p.mrkdwn).Children
+	}
+	return literalParagraphs(p.literal)
+}
+
+func (t *slackTable) node(parse func(string) *markdown.Root) *markdown.Table {
+	table := &markdown.Table{}
+	if t.headerless {
+		// The first row of a Markdown table is its header.
+		width := 0
+		for _, row := range t.rows {
+			width = max(width, len(row))
+		}
+		table.Children = append(table.Children, tableRow(make([]string, width), parse))
+	}
+	for _, row := range t.rows {
+		table.Children = append(table.Children, tableRow(row, parse))
+	}
+	return table
+}
+
+func tableRow(cells []string, parse func(string) *markdown.Root) *markdown.TableRow {
+	row := &markdown.TableRow{}
+	for _, text := range cells {
+		cell := &markdown.TableCell{}
+		if text != "" {
+			// A cell holds inline content only.
+			for i, n := range parse(text).Children {
+				if i > 0 {
+					cell.Children = append(cell.Children, markdown.T("\n"))
+				}
+				if p, ok := n.(*markdown.Paragraph); ok {
+					cell.Children = append(cell.Children, p.Children...)
+				} else {
+					cell.Children = append(cell.Children, markdown.T(markdown.PlainText(n)))
+				}
+			}
+		}
+		row.Children = append(row.Children, cell)
+	}
+	return row
+}
+
+// literalParagraphs renders plain text: a blank line separates paragraphs,
+// and a line break stays one.
+func literalParagraphs(text string) []markdown.Node {
+	var paragraphs, line []markdown.Node
+	flush := func() {
+		if line != nil {
+			paragraphs = append(paragraphs, markdown.P(line...))
+			line = nil
+		}
+	}
+	for s := range strings.SplitSeq(text, "\n") {
+		if strings.TrimSpace(s) == "" {
+			flush()
+			continue
+		}
+		if line != nil {
+			line = append(line, &markdown.Break{})
+		}
+		root, _ := mrkdwnFallback(s)
+		line = append(line, markdown.Children(root.Children[0])...)
+	}
+	flush()
+	return paragraphs
+}
+
+func isTable(b Block) bool { return b["type"] == "table" || b["type"] == "data_table" }
+
+// parseTable reads a table block, or returns nil if b is none or is empty.
+func parseTable(b Block) *slackTable {
+	if !isTable(b) {
+		return nil
+	}
+	t := &slackTable{}
+	for _, row := range list(b["rows"]) {
+		row := list(row)
+		if len(row) == 0 {
+			continue
+		}
+		if len(t.rows) == 0 {
+			// A data_table starts with its header. In a table, a header
+			// is bold.
+			t.headerless = b["type"] == "table" && !hasBold(row)
+		}
+		cells := make([]string, len(row))
+		for i, cell := range row {
+			cells[i] = elementText(cell)
+		}
+		t.rows = append(t.rows, cells)
+	}
+	if t.rows == nil {
+		return nil
+	}
+	return t
+}
+
+func hasBold(elements []any) bool {
+	for _, e := range elements {
+		e, _ := e.(Block)
+		if styled(e, "bold") || hasBold(list(e["elements"])) {
+			return true
+		}
+	}
+	return false
+}
+
+// elementText returns a table cell or a rich text element as mrkdwn.
+func elementText(v any) string {
+	e, _ := v.(Block)
+	text := str(e["text"])
+	switch e["type"] {
+	case nil:
+		return ""
+	case "raw_text":
+		return Escape(text)
+	case "link":
+		url := str(e["url"])
+		switch {
+		case url == "":
+			return text
+		case text == "":
+			return "<" + url + ">"
+		}
+		return "<" + url + "|" + Escape(text) + ">"
+	case "emoji":
+		return wrapped(":", str(e["name"]), ":")
+	case "user":
+		return wrapped("<@", str(e["user_id"]), ">")
+	case "broadcast":
+		return wrapped("@", str(e["range"]), "")
+	case "channel":
+		return wrapped("<#", str(e["channel_id"]), ">")
+	case "usergroup":
+		return wrapped("<!subteam^", str(e["usergroup_id"]), ">")
+	case "date":
+		if fallback := str(e["fallback"]); fallback != "" {
+			return fallback
+		}
+		if ts, ok := e["timestamp"].(float64); ok {
+			return time.Unix(int64(ts), 0).UTC().Format(time.DateOnly)
+		}
+		return ""
+	case "color":
+		return str(e["value"])
+	case "team":
+		return str(e["team_id"])
+	}
+	if text := firstNonEmpty(text, str(e["label"]), str(e["url"]), str(e["file_id"]), scalar(e["value"])); text != "" {
+		return text
+	}
+	children := list(e["elements"])
+	texts := make([]string, len(children))
+	for i, child := range children {
+		texts[i] = elementText(child)
+	}
+	separator := ""
+	if e["type"] == "rich_text" || e["type"] == "rich_text_list" {
+		separator = "\n"
+	}
+	return strings.Join(texts, separator)
+}
+
+// styled reports whether a rich text element has a style, such as "bold".
+func styled(e Block, style string) bool {
+	styles, _ := e["style"].(Block)
+	return styles[style] == true
+}
+
+// scalar returns a JSON string, number or boolean as text, and "" for
+// anything else.
+func scalar(v any) string {
+	switch v := v.(type) {
+	case string:
+		return v
+	case float64, bool:
+		b, _ := json.Marshal(v) // both always encode
+		return string(b)
+	}
+	return ""
+}
+
+func wrapped(before, s, after string) string {
+	if s == "" {
+		return ""
+	}
+	return before + s + after
+}
+
+// str returns v if it is a string, and list if it is a list; anything else
+// gives the zero value.
+func str(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func list(v any) []any {
+	l, _ := v.([]any)
+	return l
+}

@@ -96,7 +96,8 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 	}
 	var resp historyResponse
 	ts := firstNonEmpty(t.ThreadTS, messageID)
-	if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": ts, "oldest": messageID, "inclusive": true, "limit": 1}, &resp); err != nil {
+	// The thread's parent comes along with a reply.
+	if err := a.client.Call(ctx, "conversations.replies", Args{"channel": t.Channel, "ts": ts, "oldest": messageID, "inclusive": true, "limit": 2}, &resp); err != nil {
 		return nil, err
 	}
 	for _, m := range resp.Messages {

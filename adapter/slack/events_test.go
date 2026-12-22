@@ -187,33 +187,6 @@ func TestAppHomeOpened(t *testing.T) {
 	}
 }
 
-func TestMentionsBot(t *testing.T) {
-	tests := []struct {
-		name      string
-		typ, text string
-		bot       string
-		mentioned bool
-		checked   bool
-	}{
-		{"mention", "message", "hi <@UBOT>", "UBOT", true, true},
-		{"labelled mention", "message", "hi <@UBOT|bot>", "UBOT", true, true},
-		{"old form and other case", "message", "hi <@!ubot>", "UBOT", true, true},
-		{"someone else", "message", "hi <@U1>", "UBOT", false, true},
-		{"longer ID", "message", "hi <@UBOT2>", "UBOT", false, true},
-		{"in code", "app_mention", "run `<@UBOT>` for <@U1>", "UBOT", false, true},
-		{"by another ID of the bot", "app_mention", "hi <@WBOT>", "UBOT", true, true},
-		{"by another ID, in code", "app_mention", "hi `<@WBOT>`", "UBOT", false, true},
-		{"bot unknown", "message", "hi <@UBOT>", "", false, false},
-		{"bot unknown, app_mention", "app_mention", "hi <@UBOT>", "", true, true},
-	}
-	for _, tt := range tests {
-		mentioned, checked := mentionsBot(&event{Type: tt.typ, Text: tt.text}, tt.bot)
-		if mentioned != tt.mentioned || checked != tt.checked {
-			t.Errorf("%s: mentionsBot(%q) = %v, %v, want %v, %v", tt.name, tt.text, mentioned, checked, tt.mentioned, tt.checked)
-		}
-	}
-}
-
 func TestAttachmentsAreFetchedAgainAfterSerialisation(t *testing.T) {
 	b := newMultiWorkspaceBot(t, installations{"T1": {BotToken: "xoxb-t1"}, "E1": {BotToken: "xoxb-e1"}})
 	fileURL := b.api.srv.URL + "/api/files/F1"

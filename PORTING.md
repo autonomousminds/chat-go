@@ -94,14 +94,24 @@ Slack, not yet ported:
 - Agent view: a session's state is set and its errors returned, not
   logged and skipped; the turn of a stopped session is cancelled before
   the stop handlers run.
-- Link unfurl enrichment; parsing rich_text, layout blocks and legacy
-  attachments into the message body.
+- Waiting for Slack's link previews: a link has the preview only when the
+  message already carries it.
 - Channel and user-group names for incoming `<#C…>` and `<!subteam^…>`
   mentions (user mentions are named).
-- `member_joined_channel`, `app_uninstalled`, `tokens_revoked` and
-  `user_change` events.
 - Configurable feedback buttons and caller-supplied stream-end blocks.
 - The mrkdwn parse budget beyond the 16 KiB length cap.
+
+Slack differs from the TypeScript adapter in these ways:
+
+- Links in rich text lists are in `Links`, and a link to a reply in a thread
+  can fetch it.
+- `ListThreads` pages by timestamp, so threads beyond a page's limit are on
+  the next one, and paging a channel forward starts at its beginning.
+- Cards split fields and actions over as many blocks as Slack's limits need,
+  leave out empty texts, and refuse a menu with too many options.
+- An edit, ephemeral or scheduled message with more Markdown than Slack
+  takes is `ErrTooLong`; a new message is split.
+- `MemberJoinedChannelEvent.ChannelID` is a channel ID, `slack:C1`.
 
 WhatsApp differs from the TypeScript adapter in these ways:
 

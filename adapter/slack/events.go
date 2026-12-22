@@ -5,14 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
-	"github.com/autonomousminds/chat-go/internal/mention"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -39,6 +37,11 @@ type event struct {
 		TS string `json:"ts"`
 	} `json:"edited"`
 	Files []file `json:"files"`
+
+	// What the message shows, as plain JSON: Slack has many kinds of block,
+	// and one of an unexpected shape should not lose the message.
+	Blocks      []Block `json:"blocks"`
+	Attachments []Block `json:"attachments"`
 
 	// Thread parents in conversations.history
 	ReplyCount  int    `json:"reply_count"`
@@ -271,7 +274,7 @@ func (a *Adapter) messageDeleted(ctx context.Context, host chat.Host, ev *event)
 	}
 	if p := ev.PreviousMessage; p != nil {
 		p.Channel = firstNonEmpty(p.Channel, ev.Channel)
-		e.PreviousMessage = a.messageFromEvent(ctx, p, threadID, nil)
+		e.PreviousMessage = a.messageFromEvent(ctx, p, threadID, nil, func(s string) string { return s })
 	}
 	host.ProcessMessageDeleted(ctx, e)
 }
@@ -362,12 +365,7 @@ func (a *Adapter) parseMessage(ctx context.Context, host chat.Host, ev *event, t
 	if ev.User != "" {
 		a.trackParticipant(ctx, host, threadID, ev.User)
 	}
-	m := a.messageFromEvent(ctx, ev, threadID, u)
-	if named := a.nameUserMentions(ctx, host, ev.Text); named != ev.Text {
-		m.Formatted = ParseMrkdwn(named)
-		m.Text = markdown.PlainText(m.Formatted)
-	}
-	return m, nil
+	return a.messageFromEvent(ctx, ev, threadID, u, a.mentionNamer(ctx, host)), nil
 }
 
 // trackParticipant records that userID wrote in the thread, so an @name
@@ -395,8 +393,8 @@ func (a *Adapter) trackParticipant(ctx context.Context, host chat.Host, threadID
 const maxThreadParticipants = 100
 
 // messageFromEvent builds a chat message from a message event. u is the
-// author's profile, if known.
-func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID string, u *cachedUser) *chat.Message {
+// author's profile, if known, and name labels mentions with names.
+func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID string, u *cachedUser, name func(string) string) *chat.Message {
 	botUserID, botID := a.botIdentity(ctx)
 	userID := ev.User
 	if userID == "" && ev.BotProfile != nil {
@@ -415,7 +413,7 @@ func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID stri
 	if u != nil {
 		author.UserName, author.FullName, author.Email = u.DisplayName, u.RealName, u.Email
 	}
-	formatted := ParseMrkdwn(ev.Text)
+	formatted := messageContent(ev, name)
 	m := &chat.Message{
 		ID:        ev.TS,
 		ThreadID:  threadID,
@@ -426,7 +424,7 @@ func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID stri
 		Metadata: chat.MessageMetadata{
 			DateSent: parseTS(ev.TS),
 		},
-		Links: extractLinks(ev.Text),
+		Links: a.links(ev),
 	}
 	if ev.Edited != nil {
 		m.Metadata.Edited = true
@@ -438,39 +436,6 @@ func (a *Adapter) messageFromEvent(ctx context.Context, ev *event, threadID stri
 	}
 	return m
 }
-
-// mentionsBot reports whether a message addresses the bot, and whether
-// that could be decided. Slack fires app_mention even for the bot's ID
-// inside code, so the decision reads the text: a mention outside code
-// counts, one inside code does not.
-//
-// An app_mention that does not name the ID the adapter knows is about
-// another ID of the bot's, as an Enterprise Grid organisation has, so there
-// any mention counts.
-func mentionsBot(ev *event, botUserID string) (mentioned, checked bool) {
-	shown := mentionedUsers(mention.MaskCode(ev.Text, " "))
-	isBot := func(id string) bool { return strings.EqualFold(id, botUserID) }
-	switch {
-	case botUserID == "" && ev.Type != "app_mention":
-		return false, false
-	case botUserID != "" && slices.ContainsFunc(shown, isBot):
-		return true, true
-	case ev.Type == "app_mention" && !slices.ContainsFunc(mentionedUsers(ev.Text), isBot):
-		return len(shown) > 0, true
-	}
-	return false, true
-}
-
-// mentionedUsers returns the user IDs mentioned in mrkdwn text.
-func mentionedUsers(text string) []string {
-	var ids []string
-	for _, m := range userMention.FindAllStringSubmatch(text, -1) {
-		ids = append(ids, m[1])
-	}
-	return ids
-}
-
-var userMention = regexp.MustCompile(`<@!?([A-Za-z0-9_]+)(?:\|[^<>]*)?>`)
 
 // attachment describes a file shared in a message. Fetch downloads it with
 // the token of the workspace the message came from.
@@ -545,23 +510,6 @@ func (a *Adapter) fetcher(fileURL string, authorize func(context.Context) (conte
 		}
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
-}
-
-var linkPattern = regexp.MustCompile(`<(https?://[^|>]+)(?:\|[^>]*)?>`)
-
-// extractLinks returns the links in mrkdwn text, in order and without
-// repeats.
-func extractLinks(text string) []chat.LinkPreview {
-	var links []chat.LinkPreview
-	seen := map[string]bool{}
-	for _, m := range linkPattern.FindAllStringSubmatch(text, -1) {
-		url := Unescape(m[1])
-		if !seen[url] {
-			seen[url] = true
-			links = append(links, chat.LinkPreview{URL: url})
-		}
-	}
-	return links
 }
 
 // parseTS converts a Slack timestamp ("1700000000.000100") to a time.
