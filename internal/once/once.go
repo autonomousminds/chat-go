@@ -36,33 +36,54 @@ func Record(ctx context.Context, s Store, key string, ttl time.Duration, retryin
 		return false, err
 	}
 	for _, d := range []time.Duration{200 * time.Millisecond, time.Second} {
-		first, err := record(ctx, s, key, own, ttl)
-		if err == nil || ctx.Err() != nil {
-			return first, err
+		first, err := s.SetIfNotExists(ctx, key, own, ttl)
+		if first && err == nil {
+			return true, nil
+		}
+		if ctx.Err() != nil {
+			return confirm(ctx, s, key, own, err)
+		}
+		// When the read fails nobody can tell whose the key is, as an earlier
+		// try may have written it.
+		written, readErr := s.Get(ctx, key)
+		if readErr == nil && bytes.Equal(written, own) {
+			return true, nil
+		}
+		if err = cmp.Or(err, readErr); err == nil {
+			return false, nil
 		}
 		retrying(fmt.Errorf("trying to record %s again: %w", key, err))
 		if pause.For(ctx, d) != nil {
-			return false, err
+			return confirm(ctx, s, key, own, err)
 		}
 	}
-	return record(ctx, s, key, own, ttl)
-}
-
-// record is one try of Record, with own as the value. It fails when it cannot
-// tell whose the key is, as an earlier try may have written it.
-func record(ctx context.Context, s Store, key string, own json.RawMessage, ttl time.Duration) (bool, error) {
 	first, err := s.SetIfNotExists(ctx, key, own, ttl)
 	if first && err == nil {
 		return true, nil
 	}
+	return confirm(ctx, s, key, own, err)
+}
+
+// confirm looks whether key is own when there is no try left, although ctx may
+// be done. What failed the write, with err, may last a moment longer, so confirm
+// looks up to three times. If key is not own, it returns err, or the error of
+// the last look.
+func confirm(ctx context.Context, s Store, key string, own json.RawMessage, err error) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ConfirmTimeout)
 	defer cancel()
 	written, readErr := s.Get(ctx, key)
+	for _, d := range []time.Duration{200 * time.Millisecond, time.Second} {
+		if readErr == nil || pause.For(ctx, d) != nil {
+			break
+		}
+		written, readErr = s.Get(ctx, key)
+	}
 	if readErr == nil && bytes.Equal(written, own) {
 		return true, nil
 	}
 	return false, cmp.Or(err, readErr)
 }
 
-// ConfirmTimeout is how long Record looks for what it wrote, after each try.
+// ConfirmTimeout is how long Record looks for what it wrote, once ctx is done or
+// it has no try left.
 const ConfirmTimeout = 5 * time.Second

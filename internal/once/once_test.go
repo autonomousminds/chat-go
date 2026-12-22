@@ -24,9 +24,10 @@ func TestRecordTriesAgain(t *testing.T) {
 		{"written, no answer", true, "x", true},
 		{"written, back after a moment", true, "xxxx", true},
 		{"written, and the store fails now and then", true, "xx.x", true},
+		{"written on the last try, back after a moment", true, "xxxxxxx", true},
 		{"refused", false, "x", true},
 		{"refused, back after a moment", false, "xxxx", true},
-		{"down for longer", false, "xxxxxx", false},
+		{"down for longer", false, "xxxxxxxx", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -46,7 +47,7 @@ func TestRecordTriesAgain(t *testing.T) {
 				if want := min((len(tt.calls)+1)/2, 2); retries < want-1 || retries > want {
 					t.Errorf("heard of %d retries", retries)
 				}
-				if took := time.Since(start); took > 1200*time.Millisecond {
+				if took := time.Since(start); took > 2400*time.Millisecond {
 					t.Errorf("Record took %v", took)
 				}
 			})
@@ -54,16 +55,33 @@ func TestRecordTriesAgain(t *testing.T) {
 	}
 }
 
-// Nobody waits for the record any more once ctx is done, but a write that was
-// made before that still counts.
+// Once ctx is done Record writes no more, but a write that was made before that
+// still counts, also when the store is not back at once.
 func TestRecordStopsWithItsContext(t *testing.T) {
-	for _, writes := range []bool{true, false} {
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		s := &failingStore{Store: memory.New(), writes: writes, calls: "x"}
-		if first, err := once.Record(ctx, s, "k", time.Hour, func(error) {}); first != writes || (err == nil) != writes {
-			t.Errorf("Record = %v, %v; want %v", first, err, writes)
-		}
+	tests := []struct {
+		name   string
+		writes bool
+		calls  string
+		after  time.Duration // when ctx ends
+		first  bool
+	}{
+		{"during the write", true, "xxx", 0, true},
+		{"before the next try", true, "xxxx", 100 * time.Millisecond, true},
+		{"refused", false, "x", 0, false},
+		{"refused, before the next try", false, "xx", 100 * time.Millisecond, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), tt.after)
+				defer cancel()
+				s := &failingStore{Store: memory.New(), writes: tt.writes, calls: tt.calls}
+				first, err := once.Record(ctx, s, "k", time.Hour, func(error) {})
+				if first != tt.first || (err == nil) != tt.first {
+					t.Errorf("Record = %v, %v; want %v", first, err, tt.first)
+				}
+			})
+		})
 	}
 }
 
