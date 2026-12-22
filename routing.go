@@ -233,7 +233,11 @@ func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock,
 			}
 			lock, err = c.waitForLock(ctx, lockKey)
 			if ctx.Err() != nil {
-				return errors.Join(context.Cause(ctx), c.requeue(ctx, lockKey, left))
+				err = errors.Join(context.Cause(ctx), c.requeue(ctx, lockKey, left))
+				if lock != nil { // it came just before the end
+					err = errors.Join(err, c.state.ReleaseLock(context.WithoutCancel(ctx), lock))
+				}
+				return err
 			}
 			if err != nil {
 				// Better answered without the lock than not at all.
@@ -264,17 +268,35 @@ func (c *Chat) withQueue(ctx context.Context, a Adapter, s Strategy, lock *Lock,
 }
 
 // requeue puts messages back in the queue when Shutdown has cancelled ctx,
-// for another process or the next start to handle.
+// for another process or the next start to handle. They go before those that
+// were queued after them, because the last message of a thread is the one
+// that its handler gets.
 func (c *Chat) requeue(ctx context.Context, lockKey string, messages []*Message) error {
+	if len(messages) == 0 {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	cc := c.cfg.Concurrency
-	var errs []error
+	var entries []QueueEntry
 	for _, m := range messages {
 		now := time.Now()
-		e := QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(cc.QueueEntryTTL + cc.Debounce)}
-		if _, err := c.state.Enqueue(ctx, lockKey, e, cc.MaxQueueSize+len(messages)); err != nil {
-			errs = append(errs, fmt.Errorf("chat: queueing message %s again: %w", m.ID, err))
+		ttl := c.cfg.Concurrency.QueueEntryTTL + c.cfg.Concurrency.Debounce
+		entries = append(entries, QueueEntry{Message: m, EnqueuedAt: now, ExpiresAt: now.Add(ttl)})
+	}
+	var errs []error
+	for {
+		later, err := c.state.Dequeue(ctx, lockKey)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("chat: dequeueing %s: %w", lockKey, err))
+		}
+		if later == nil {
+			break
+		}
+		entries = append(entries, *later)
+	}
+	for _, e := range entries {
+		if _, err := c.state.Enqueue(ctx, lockKey, e, c.cfg.Concurrency.MaxQueueSize+len(entries)); err != nil {
+			errs = append(errs, fmt.Errorf("chat: queueing %s again: %w", lockKey, err))
 		}
 	}
 	return errors.Join(errs...)

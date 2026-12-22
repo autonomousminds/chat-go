@@ -221,49 +221,71 @@ func TestLapsedLockIsTakenAgain(t *testing.T) {
 // Shutdown gives up while a message that was taken from the queue waits for
 // its turn. Another process can still handle it.
 func TestShutdownPutsDequeuedMessagesBack(t *testing.T) {
-	for _, lapse := range []bool{true, false} {
-		synctest.Test(t, func(t *testing.T) {
-			a := chattest.New("test")
-			a.TraitsValue.LockScope = chat.LockChannel
-			state := memory.New()
-			bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{
-				Strategy: chat.Queue, MaxLockLifetime: time.Minute,
-			}})
-			var turns callLog
-			bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, m *chat.Message) error {
-				turns.add(m.Text)
-				if m.Text == "a" {
-					time.Sleep(time.Second)
-					return nil
-				}
-				if lapse {
-					time.Sleep(3 * time.Minute)
-					if _, err := state.AcquireLock(ctx, "test:C1", time.Hour); err != nil {
-						t.Error(err)
+	for _, tt := range []string{"batch cut short", "lock held", "lock just taken"} {
+		t.Run(tt, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				a.TraitsValue.LockScope = chat.LockChannel
+				state := &slowAcquire{StateStore: memory.New()}
+				bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{
+					Strategy: chat.Queue, MaxLockLifetime: time.Minute,
+				}})
+				var turns callLog
+				var other *chat.Lock
+				bot.OnMessage(nil, func(ctx context.Context, _ *chat.Thread, m *chat.Message) error {
+					turns.add(m.Text)
+					if m.Text == "a" {
+						time.Sleep(time.Second)
+						return nil
 					}
-					return nil
+					time.Sleep(time.Second)
+					a.Receive(ctx, "test:C1:Tc", "c2")
+					if tt == "batch cut short" {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					time.Sleep(3 * time.Minute)
+					if tt == "lock just taken" {
+						state.slow.Store(true)
+						return nil
+					}
+					var err error
+					other, err = state.AcquireLock(ctx, "test:C1", time.Hour)
+					return err
+				})
+				for _, m := range []string{"a", "b", "c"} {
+					a.Receive(t.Context(), "test:C1:T"+m, m)
+					synctest.Wait()
 				}
-				<-ctx.Done()
-				return ctx.Err()
+				time.Sleep(3*time.Minute + 10*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if err := bot.Shutdown(ctx); err == nil {
+					t.Error("Shutdown did not give up")
+				}
+				time.Sleep(time.Minute)
+				var queued []string
+				for {
+					e, err := state.Dequeue(t.Context(), "test:C1")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if e == nil {
+						break
+					}
+					queued = append(queued, e.Message.Text)
+				}
+				if want := []string{"c", "c2"}; !slices.Equal(queued, want) {
+					t.Errorf("the queue has %q, want %q", queued, want)
+				}
+				if got := turns.sorted(); !slices.Equal(got, []string{"a", "b"}) {
+					t.Errorf("turns = %q", got)
+				}
+				state.slow.Store(false)
+				if lock, err := state.AcquireLock(t.Context(), "test:C1", time.Minute); err != nil || (lock == nil) != (other != nil) {
+					t.Errorf("AcquireLock = %v, %v after Shutdown; the bot should have let go", lock, err)
+				}
 			})
-			for _, m := range []string{"a", "b", "c"} {
-				a.Receive(t.Context(), "test:C1:T"+m, m)
-				synctest.Wait()
-			}
-			time.Sleep(4 * time.Minute)
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
-			if err := bot.Shutdown(ctx); err == nil {
-				t.Error("Shutdown did not give up")
-			}
-			synctest.Wait()
-			e, err := state.Dequeue(t.Context(), "test:C1")
-			if err != nil || e == nil || e.Message.Text != "c" || time.Until(e.ExpiresAt) < time.Minute {
-				t.Errorf("lapse %v: the queue has %+v (%v), want message c", lapse, e, err)
-			}
-			if got := turns.sorted(); !slices.Equal(got, []string{"a", "b"}) {
-				t.Errorf("lapse %v: turns = %q", lapse, got)
-			}
 		})
 	}
 }
@@ -432,4 +454,19 @@ func (s *failRelock) AcquireLock(ctx context.Context, id string, ttl time.Durati
 		return nil, errStore
 	}
 	return s.StateStore.AcquireLock(ctx, id, ttl)
+}
+
+// slowAcquire is a state store that, while slow, takes long to say that it
+// has given out a lock.
+type slowAcquire struct {
+	chat.StateStore
+	slow atomic.Bool
+}
+
+func (s *slowAcquire) AcquireLock(ctx context.Context, id string, ttl time.Duration) (*chat.Lock, error) {
+	lock, err := s.StateStore.AcquireLock(ctx, id, ttl)
+	if s.slow.Load() {
+		time.Sleep(20 * time.Second)
+	}
+	return lock, err
 }
