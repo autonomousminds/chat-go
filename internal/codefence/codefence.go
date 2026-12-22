@@ -86,22 +86,88 @@ func Normalize(text string, convertText func(string) string) string {
 	return out.String()
 }
 
+// MapText returns text with prose applied to each run of it outside inline
+// code and paired fences, and code applied to each run inside them, which
+// keeps its backticks.
+func MapText(text string, prose, code func(string) string) string {
+	var out strings.Builder
+	start := 0
+	for i := 0; i < len(text); {
+		if text[i] != '`' {
+			i++
+			continue
+		}
+		skip, end := 1, -1
+		if strings.HasPrefix(text[i:], fence) {
+			skip = len(fence)
+			if n := strings.Index(text[i+skip:], fence); n >= 0 {
+				end = i + skip + n + len(fence)
+			}
+		} else {
+			end = InlineCodeEnd(text, i)
+		}
+		if end < 0 {
+			i += skip
+			continue
+		}
+		out.WriteString(prose(text[start:i]))
+		out.WriteString(code(text[i:end]))
+		i, start = end, end
+	}
+	out.WriteString(prose(text[start:]))
+	return out.String()
+}
+
+// EscapeBackslashes escapes the backslashes of text without code that
+// Markdown would drop: those before a punctuation character or at the end of
+// a line, and those next to each other, as in \\server\_share. A marker right
+// after one marks nothing in Markdown, and stays that way.
+func EscapeBackslashes(text string) string {
+	if !strings.Contains(text, `\`) {
+		return text
+	}
+	var out strings.Builder
+	for i := 0; i < len(text); {
+		if text[i] != '\\' {
+			out.WriteByte(text[i])
+			i++
+			continue
+		}
+		rest := strings.TrimLeft(text[i:], `\`)
+		n := len(text) - i - len(rest)
+		i += n
+		if n > 1 || rest == "" || rest[0] == '\n' || isPunct(rest[0]) {
+			n *= 2
+		}
+		out.WriteString(strings.Repeat(`\`, n))
+		if rest != "" && strings.IndexByte("*_~", rest[0]) >= 0 {
+			out.WriteByte('\\')
+		}
+	}
+	return out.String()
+}
+
 // EscapeRules escapes the lines of Markdown text, outside code fences, that
-// hold nothing but dashes, equals signs, asterisks or underscores. Markdown
-// reads one as a rule, or as making a heading of the line above, and its
-// characters are then gone from the text.
+// hold nothing but dashes, equals signs, asterisks or underscores, and those
+// that start with number signs and a blank, also in a quote. Markdown reads
+// one as a rule or a heading, or as making a heading of the line above, and
+// its characters are then gone from the text.
 func EscapeRules(text string) string {
 	lines := strings.Split(text, "\n")
 	open := "" // the marker of the fence the line is in
 	for i, line := range lines {
 		rest := strings.TrimLeft(line, " ")
+		indent := len(line) - len(rest)
+		for strings.HasPrefix(rest, ">") {
+			rest = strings.TrimLeft(rest[1:], " ")
+		}
 		if open != "" {
 			if end, ok := strings.CutPrefix(strings.TrimSpace(line), open); ok && strings.Trim(end, open[:1]) == "" {
 				open = ""
 			}
 			continue
 		}
-		if open = opensFence(rest); open == "" && len(line)-len(rest) < 4 && isRule(rest) {
+		if open = opensFence(rest); open == "" && indent < 4 && (isRule(rest) || isHeading(rest)) {
 			lines[i] = line[:len(line)-len(rest)] + `\` + rest
 		}
 	}
@@ -129,6 +195,19 @@ func isRule(line string) bool {
 		return false
 	}
 	return strings.Trim(line, line[:1]+" \t") == "" && (line[0] != '=' || strings.Trim(line, "=") == "")
+}
+
+// isHeading reports whether line starts with the marker of a heading.
+func isHeading(line string) bool {
+	rest := strings.TrimLeft(line, "#")
+	n := len(line) - len(rest)
+	return 1 <= n && n <= 6 && endsMarker(strings.TrimSuffix(rest, "\r"))
+}
+
+// isPunct reports whether c is a character that a backslash escapes in
+// Markdown.
+func isPunct(c byte) bool {
+	return '!' <= c && c <= '/' || ':' <= c && c <= '@' || '[' <= c && c <= '`' || '{' <= c && c <= '~'
 }
 
 // InlineCodeEnd returns the index after the backtick closing the inline code

@@ -236,8 +236,14 @@ Teams, different on purpose:
 - A reaction arrives as the emoji it shows: `1f525_fire` as `fire`, and
   `1f440_eyes` as `eyes`, which is also what sends it. TypeScript knows only
   the six oldest reactions.
-- Line breaks and paragraphs in a message's HTML become newlines, where
-  TypeScript joins the words on either side.
+- The emoji in Microsoft's list of reactions are sent under Teams' own names,
+  such as `no` for `thumbs_down`. TypeScript knows seven of them.
+- Line breaks and blocks in a message's HTML become newlines and table cells
+  are kept apart, where TypeScript joins the words on either side.
+- Backslashes, entities, lines of dashes and number signs that someone typed
+  stay text, and a comparison such as `1 < 2 and 3 > 2` is not a tag. In a
+  sent message, text that would read as Markdown is escaped.
+- A card select can't have an ID that a button's own data uses.
 - Formatted HTML text reads the same as in Teams: nested formatting, spaces
   inside `<b>` and code blocks survive, and formatting Markdown can't express
   is dropped, where TypeScript shows the asterisks.
@@ -310,7 +316,11 @@ Google Chat, not yet ported or different on purpose:
   a space where nobody writes for a day is still heard. TypeScript ignores
   them.
 - All text between code fences is code, also on the line of the opening one,
-  and lines of dashes stay text. TypeScript drops both.
+  and lines of dashes, number signs, backslashes and entities stay text.
+  TypeScript drops them. Stars in a URL are part of it.
+- A message to the app also renews the subscription of its space, so one that
+  lapsed or was suspended comes back.
+- A reaction has the cached name of its user, not only the email.
 - Editing a message to a card clears the text it had.
 - Batched Workspace Events (`message.v1.batchCreated` and those of
   reactions), which Google sends in place of single ones when several happen

@@ -1,6 +1,7 @@
 package gchat
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/autonomousminds/chat-go/internal/codefence"
@@ -29,46 +30,39 @@ func ParseMessage(text string) *markdown.Root {
 
 // ToMarkdown converts Google Chat text to CommonMark: it doubles the markers
 // of *bold* and ~strike~, puts code fences on lines of their own, since
-// Google Chat takes all that is between them as code, and escapes lines of
-// dashes, which are only text there. Italic and inline code are the same in
-// both.
+// Google Chat takes all that is between them as code, and escapes what is
+// only text there: lines of dashes, number signs, backslashes and entities.
+// Italic and inline code are the same in both.
 func ToMarkdown(text string) string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	return codefence.EscapeRules(codefence.Normalize(text, doubleMarkers))
 }
 
-// doubleMarkers doubles the markers of *bold* and ~strike~ in text, except
-// in inline code and in the fences that Normalize leaves alone, those in a
-// quote.
+// doubleMarkers doubles the markers of *bold* and ~strike~ in text and
+// escapes the backslashes and entities that Markdown would read, except in
+// inline code and in the fences that Normalize leaves alone, those in a quote.
+// The markers in a URL are part of it.
 func doubleMarkers(text string) string {
-	masked := []byte(text)
-	for i := 0; i < len(text); {
-		if text[i] != '`' {
-			i++
-			continue
-		}
-		skip, end := 1, -1
-		if strings.HasPrefix(text[i:], codeFence) {
-			skip = len(codeFence)
-			if n := strings.Index(text[i+skip:], codeFence); n >= 0 {
-				end = i + skip + n + len(codeFence)
-			}
-		} else {
-			end = codefence.InlineCodeEnd(text, i)
-		}
-		if end < 0 {
-			i += skip
-			continue
-		}
-		for ; i < end; i++ {
-			masked[i] = 'x'
-		}
-	}
+	mask := func(s string) string { return strings.Repeat("x", len(s)) }
+	same := func(s string) string { return s }
+	text = codefence.MapText(text, func(s string) string {
+		return entity.ReplaceAllString(codefence.EscapeBackslashes(s), `\$0`)
+	}, same)
+	masked := codefence.MapText(text, func(s string) string {
+		return webURL.ReplaceAllStringFunc(s, mask)
+	}, mask)
 	markers := map[int]bool{}
-	emphasis.Find(string(masked), '*', `_*\`, "_*", markers)
-	emphasis.Find(string(masked), '~', "~", "~", markers)
+	emphasis.Find(masked, '*', `_*\`, "_*", markers)
+	emphasis.Find(masked, '~', "~", "~", markers)
 	return emphasis.Double(text, markers)
 }
+
+var (
+	// entity matches what Markdown reads as a character reference.
+	entity = regexp.MustCompile(`&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);`)
+	// webURL matches a URL without the punctuation or markers after it.
+	webURL = regexp.MustCompile(`https?://[^\s<>|]*[^\s<>|*_~.,;:!?'")]`)
+)
 
 // RenderMarkdown renders a Markdown tree as Google Chat text.
 func RenderMarkdown(root *markdown.Root) string {

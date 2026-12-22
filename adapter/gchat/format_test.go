@@ -75,6 +75,13 @@ func TestParseMessageKeepsAllText(t *testing.T) {
 		{"```\n---\n```", "---"},
 		{"> ```\n> *ptr*\n> ```\n*b*", "*ptr*\n\nb"},
 		{"```\r\nx\r\n```", "x"},
+		{"# 1 issue", "# 1 issue"},
+		{"> ---", "---"},
+		{`\\server\_share\`, `\\server\_share\`},
+		{"`C:\\_dir` and *C:\\_dir*", `C:\_dir and C:\_dir`},
+		{"write &amp; not &", "write &amp; not &"},
+		{"see https://x.y/*a*b/~me~/ *now*", "see https://x.y/*a*b/~me~/ now"},
+		{"*https://x.y/z*", "https://x.y/z"},
 	}
 	for _, tt := range tests {
 		if got := markdown.PlainText(ParseMessage(tt.in)); got != tt.want {

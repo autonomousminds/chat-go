@@ -147,6 +147,12 @@ func (r *cardRenderer) child(child card.Child) ([]Object, error) {
 	case card.Divider:
 		return []Object{{"type": "Container", "separator": true, "items": []Object{}}}, nil
 	case card.Actions:
+		for _, a := range c {
+			// The added Submit button has no value of its own.
+			if id := inputID(a); slices.Contains(buttonSubmitKeys, id) && (id != "value" || r.submits) {
+				return nil, fmt.Errorf("teams: a card select can't use the ID %q, which buttons use for their own submit data", id)
+			}
+		}
 		return r.actionsBlock(c), nil
 	case card.Section:
 		var items []Object
@@ -476,6 +482,21 @@ func isInput(a card.Action) bool {
 		return true
 	}
 	return false
+}
+
+// inputID returns the ID of an action that is an input, or "".
+func inputID(a card.Action) string {
+	switch a := a.(type) {
+	case card.Select:
+		return a.ID
+	case card.RadioSelect:
+		return a.ID
+	case card.Checkboxes:
+		return a.ID
+	case card.MultiSelect:
+		return a.ID
+	}
+	return ""
 }
 
 // cardInputValues returns the input values of an Action.Submit payload,
