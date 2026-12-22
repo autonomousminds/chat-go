@@ -360,8 +360,14 @@ func literal(n markdown.Node) string {
 	return quickAction.ReplaceAllString(s, `\/`)
 }
 
+// textIn holds s as text. It is cut after each "[", as the writer keeps
+// "[^1]" and "[!NOTE]" whole for GitHub, where they are markup.
 func textIn(s string) markdown.Container {
-	return markdown.Container{Children: []markdown.Node{&markdown.Text{Value: s}}}
+	var c markdown.Container
+	for part := range strings.SplitAfterSeq(s, "[") {
+		c.Children = append(c.Children, &markdown.Text{Value: part})
+	}
+	return c
 }
 
 var (

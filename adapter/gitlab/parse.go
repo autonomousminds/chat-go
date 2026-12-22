@@ -3,6 +3,7 @@ package gitlab
 import (
 	"regexp"
 	"strconv"
+	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/mdcard"
@@ -73,6 +74,9 @@ var emojiOfAward = func() map[string]chat.Emoji {
 // awardName is GitLab's name for e. A name the resolver does not know is
 // read as a character, such as "👍", or a Slack alias, such as "+1".
 func (a *Adapter) awardName(e chat.Emoji) string {
+	if name, ok := awardOfCharacter[strings.TrimSuffix(string(e), "\uFE0F")]; ok {
+		return name
+	}
 	if a.emoji.Unicode(e) == string(e) {
 		e = a.emoji.FromSlack(string(a.emoji.FromUnicode(string(e))))
 	}
@@ -80,6 +84,13 @@ func (a *Adapter) awardName(e chat.Emoji) string {
 		return name
 	}
 	return a.emoji.Slack(e)
+}
+
+// awardOfCharacter is GitLab's name of the characters whose well-known emoji
+// is awarded as another character: 🥳 and 🎉 are both "party".
+var awardOfCharacter = map[string]string{
+	"👆": "point_up_2", "😊": "blush", "😂": "joy", "🥳": "partying_face", "📅": "date",
+	"⏳": "hourglass_flowing_sand", "📢": "loudspeaker", "✔": "heavy_check_mark", "✖": "heavy_multiplication_x",
 }
 
 // skinTone ends the award name of an emoji with a skin tone.

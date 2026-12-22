@@ -74,6 +74,11 @@ func TestRender(t *testing.T) {
 			"**Issues**  \n\\# 5 open\n\n**Log:** 1. a\n\\- b\n\\---",
 		},
 		{
+			"definitions and footnotes in literal text",
+			&card.Card{Subtitle: "[!NOTE]: https://example.com\n[^1]: a", Children: []card.Child{card.Fields{{Label: "a", Value: "[^1]"}}}},
+			"\\[!NOTE\\]: https://example.com\n\\[^1\\]: a\n\n**a:** \\[^1\\]",
+		},
+		{
 			"no underline in a subtitle",
 			&card.Card{Title: "T", Subtitle: "==="},
 			"**T**  \n\\===",
