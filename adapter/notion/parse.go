@@ -211,7 +211,10 @@ func lineMarkdown(line []RichText) string {
 				line[j].Annotations = *b
 			}
 		case s.url() != "" && last.url() == "" && !a.Code && strings.HasSuffix(last.PlainText, "!"):
-			last.PlainText = strings.TrimSuffix(last.PlainText, "!") + `\!`
+			before := strings.TrimSuffix(last.PlainText, "!")
+			if withoutHardBreak(before) == before { // else it is escaped already
+				last.PlainText = before + `\!`
+			}
 		}
 	}
 	return styledMarkdown(mergeSpans(line), 0, 0, 0)

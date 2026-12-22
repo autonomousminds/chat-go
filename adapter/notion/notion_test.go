@@ -1046,6 +1046,8 @@ func TestRichTextMarkdownIsParsed(t *testing.T) {
 		{"code in two styles on two lines", []RichText{{PlainText: "a\n", Annotations: Annotations{Bold: true, Code: true}}, {PlainText: "b", Annotations: code}}, "**`a`**\n`b`"},
 		{"bold strikethrough beside a letter", []RichText{{PlainText: "a", Annotations: Annotations{Bold: true, Strikethrough: true}}, {PlainText: "b"}}, "~~a~~b"},
 		{"an exclamation mark before a link", []RichText{{PlainText: "Look!"}, {PlainText: "docs", Href: "https://e.com"}}, "Look\\![docs](https://e.com)"},
+		{"an escaped exclamation mark before a link", []RichText{{PlainText: `a\!`}, {PlainText: "docs", Href: "https://e.com"}}, `a\![docs](https://e.com)`},
+		{"an exclamation mark after two backslashes", []RichText{{PlainText: `a\\!`}, {PlainText: "docs", Href: "https://e.com"}}, `a\\\![docs](https://e.com)`},
 		{"parenthesis in a link", []RichText{{PlainText: "x", Href: "https://e.com/a)b"}}, "[x](<https://e.com/a)b>)"},
 	}
 	for _, tt := range tests {
