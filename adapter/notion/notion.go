@@ -264,8 +264,16 @@ func (a *Adapter) IsDM(string) bool { return false }
 // RenderMarkdown implements chat.Adapter: comments take inline Markdown,
 // with equations between dollar signs, as in "$x^2$".
 func (a *Adapter) RenderMarkdown(root *markdown.Root) string {
-	return escapeDollars(flatten(strings.TrimSpace(markdown.String(root)), true))
+	md := flatten(strings.TrimSpace(markdown.String(root)), true)
+	return replaceDollars(md, func(source string, equation bool) string {
+		if equation { // which has no escapes, while markdown.String writes some
+			source = escapedPunctuation.ReplaceAllString(source, "$1")
+		}
+		return dollarText(source, equation)
+	})
 }
+
+var escapedPunctuation = regexp.MustCompile("\\\\([!-/:-@\\[-`{-~])")
 
 // ThreadID identifies a Notion conversation. Its IDs are UUIDs, normalized
 // to lowercase and hyphenated by String and DecodeThreadID.

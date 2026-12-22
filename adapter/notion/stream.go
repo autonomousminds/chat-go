@@ -175,7 +175,7 @@ func (s *stream) edit(ctx context.Context, body string) error {
 // streamedBodies renders streamed Markdown as the bodies of one or more
 // comments, "…" when there is no text.
 func (a *Adapter) streamedBodies(md string) []string {
-	body := chat.ReplaceEmojiPlaceholders(a.RenderMarkdown(markdown.Parse(md)), a.emoji.Unicode)
+	body := chat.ReplaceEmojiPlaceholders(a.renderSource(md), a.emoji.Unicode)
 	if bodies := splitComment(body, maxCommentLength); len(bodies) > 0 {
 		return bodies
 	}

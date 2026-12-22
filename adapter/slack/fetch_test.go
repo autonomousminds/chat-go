@@ -161,6 +161,15 @@ func TestFetchMessageThatIsGone(t *testing.T) {
 	if m, err := b.adapter.FetchMessage(t.Context(), "slack:C1:1.1", "1.1"); m != nil || err != nil {
 		t.Errorf("got %+v, %v; want nothing", m, err)
 	}
+	// With replies, a deleted message leaves a stand-in.
+	b.api.respond("conversations.replies", func(url.Values) any {
+		return map[string]any{"ok": true, "messages": []any{
+			map[string]any{"ts": "1.1", "thread_ts": "1.1", "user": "USLACKBOT", "subtype": "tombstone", "text": "This message was deleted."},
+		}}
+	})
+	if m, err := b.adapter.FetchMessage(t.Context(), "slack:C1:1.1", "1.1"); m != nil || err != nil {
+		t.Errorf("got %+v, %v for a deleted message with replies; want nothing", m, err)
+	}
 }
 
 // fetchAll follows a fetch's cursors to the end and returns the IDs of the

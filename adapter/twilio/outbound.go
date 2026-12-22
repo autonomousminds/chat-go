@@ -250,9 +250,9 @@ func (a *Adapter) renderText(t ThreadID, m chat.PostableMessage) string {
 		text = string(b)
 	case chat.MarkdownBody:
 		// Converted first, as a table is drawn to the width of its text.
-		text = renderBody(t, markdown.Parse(a.replaceEmoji(string(b))))
+		text = renderBody(t, markdown.Parse(a.replaceEmoji(string(b))), a.replaceEmoji)
 	case chat.ASTBody:
-		text = renderBody(t, plaintext.ReplaceInTables(b.Root, a.replaceEmoji))
+		text = renderBody(t, b.Root, a.replaceEmoji)
 	case chat.NativeBody: // PostMessage refuses it
 	}
 	return a.replaceEmoji(text)

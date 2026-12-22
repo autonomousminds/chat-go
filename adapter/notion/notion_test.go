@@ -762,7 +762,7 @@ func TestDollarSigns(t *testing.T) {
 		"from $5 to $10":                    `from \$5 to \$10`,
 		"$5-$10 or $HOME/bin:$PATH":         `\$5-\$10 or \$HOME/bin:\$PATH`,
 		"$5":                                `\$5`,
-		"so $x^2$ and $$E = mc^2$$, for $1": `so $x^2$ and $$E = mc^2$$, for \$1`,
+		"so $x^2$ and $$E = mc^2$$, for $1": `so $x^2$ and $E = mc^2$, for \$1`,
 		"`$a $b` costs $1":                  "`$a $b` costs \\$1",
 		"[a](https://e.com/$x) $1":          `[a](https://e.com/$x) \$1`,
 		`$\alpha \beta$ costs $1`:           `$\alpha \beta$ costs \$1`,
@@ -774,10 +774,54 @@ func TestDollarSigns(t *testing.T) {
 	}
 }
 
+// The backslashes of an equation are LaTeX, not Markdown's escapes, and a
+// comment has equations only on one line, between single dollar signs.
+func TestEquations(t *testing.T) {
+	b := newTestBot(t, Config{})
+	for in, want := range map[string]string{
+		`the set $\{a, b\}$ for $5`:                        `the set $\{a, b\}$ for \$5`,
+		`$$\begin{pmatrix} a & b \\ c & d \end{pmatrix}$$`: `$\begin{pmatrix} a & b \\ c & d \end{pmatrix}$`,
+		`$a_{i}b_{j} * 2 < 3$ in $[0,1]$`:                  `$a_{i}b_{j} * 2 < 3$ in $[0,1]$`,
+		"So:\n\n$$\nE = mc^2\n$$\n\nDone":                  "So:\n\n$E = mc^2$\n\nDone",
+		"- so:\n  $$\n  \\{x\\}\n  $$":                     "so:\n$\\{x\\}$",
+		"`$\\{a\\}$` [x](https://e.com/$a$ \"$b$\") \\$1":  "`$\\{a\\}$` [x](https://e.com/$a$ \"$b$\") \\$1",
+		"```\n$$\nx\n$$\n```":                              "\\$\\$\nx\n\\$\\$",
+		"from \\$5 to 6$":                                  "from \\$5 to 6\\$",
+		"| a | b |\n|---|---|\n| $\\|x\\|$ | $\\{y\\}$ |":  "a — b\n\n$|x|$ — $\\{y\\}$",
+		"&#xE000;0&#57345; $x$":                            "\ue0000\ue001 $x$",
+		"[Budget][$5 plan]\n\n[$5 plan]: https://e.com":    "[Budget](https://e.com)",
+		"$$\r\nx^2\r\n$$":                                  "$x^2$",
+		"$$\na \\\\\n\\text{\\$5}\n$$":                     "$a \\\\ \\text{\\$5}$",
+		"$\\|x\\|$\n\n| a |\n|---|\n| $\\|x\\|$ |":         "$\\|x\\|$\n\na\n\n$|x|$",
+		"\ue0000\ue001 $x$":                                "\ue0000\ue001 $x$",
+	} {
+		if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.Markdown(in)); err != nil {
+			t.Fatal(err)
+		}
+		posts := b.api.calls("POST /comments")
+		if got := posts[len(posts)-1].body["markdown"]; got != want {
+			t.Errorf("PostMessage(%q) sent %q, want %q", in, got, want)
+		}
+	}
+	for _, in := range []string{`$a\*b\*c$`, `$x\_1 + \_y\_$`} {
+		if got, want := New(Config{}).RenderMarkdown(markdown.Parse(in)), strings.ReplaceAll(in, `\`, ""); got != want {
+			t.Errorf("RenderMarkdown(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Code between two backticks may hold one, which must not pair with others.
+func TestDollarSignAfterCodeWithABacktick(t *testing.T) {
+	const in = "``a`b`` and `$c` for $1"
+	if got, want := escapeDollars(in), "``a`b`` and `$c` for \\$1"; got != want {
+		t.Errorf("escapeDollars(%q) = %q, want %q", in, got, want)
+	}
+}
+
 // A card's text is Markdown as written, with its escapes.
 func TestEscapedDollarSigns(t *testing.T) {
 	for in, want := range map[string]string{
-		`$$\text{\$5}$$ or $\$5$, not \$5 or $5`: `$$\text{\$5}$$ or $\$5$, not \$5 or \$5`,
+		`$$\text{\$5}$$ or $\$5$, not \$5 or $5`: `$\text{\$5}$ or $\$5$, not \$5 or \$5`,
 		`in $]0,1[$, for $1`:                     `in $]0,1[$, for \$1`,
 		`Total $5 (was \$10). Change ($-5$).`:    `Total \$5 (was \$10). Change ($-5$).`,
 		`$5\$ and $6`:                            `\$5\$ and \$6`,
@@ -829,6 +873,20 @@ func TestSplitLineKeepsMarkdownWhole(t *testing.T) {
 	long := "**" + strings.Repeat("word ", 60) + "end**"
 	if got := splitComment("a "+long, 200); len(got) != 3 || got[0] != "a" || strings.Join(got[1:], " ") != long {
 		t.Errorf("one long unit %q", got)
+	}
+}
+
+// Styled text, code and links in one another are not cut either.
+func TestSplitLineKeepsNestedMarkdownWhole(t *testing.T) {
+	for _, unit := range []string{
+		"*a **b c** d*", "**a `x*y` b**", "~~a `x~y` b~~", "``a`b c``", "[a `]x` b](https://e.com)", "**a [l](https://e.com/*) b**",
+	} {
+		line := "some words " + unit + " end"
+		for limit := len(unit); limit < len(line); limit++ {
+			if got := splitLine(line, limit); !slices.ContainsFunc(got, func(s string) bool { return strings.Contains(s, unit) }) {
+				t.Errorf("splitLine(%q, %d) = %q", line, limit, got)
+			}
+		}
 	}
 }
 
@@ -1045,6 +1103,7 @@ func TestRichTextMarkdownIsParsed(t *testing.T) {
 		{"code that is partly bold", []RichText{{PlainText: "a", Annotations: code}, {PlainText: "b", Annotations: Annotations{Bold: true, Code: true}}, {PlainText: "c"}}, "`ab`c"},
 		{"code in two styles on two lines", []RichText{{PlainText: "a\n", Annotations: Annotations{Bold: true, Code: true}}, {PlainText: "b", Annotations: code}}, "**`a`**\n`b`"},
 		{"bold strikethrough beside a letter", []RichText{{PlainText: "a", Annotations: Annotations{Bold: true, Strikethrough: true}}, {PlainText: "b"}}, "~~a~~b"},
+		{"strikethrough that is partly italic", []RichText{{PlainText: "a"}, {PlainText: "b", Annotations: Annotations{Italic: true, Strikethrough: true}}, {PlainText: "c", Annotations: Annotations{Strikethrough: true}}}, "a~~bc~~"},
 		{"an exclamation mark before a link", []RichText{{PlainText: "Look!"}, {PlainText: "docs", Href: "https://e.com"}}, "Look\\![docs](https://e.com)"},
 		{"an escaped exclamation mark before a link", []RichText{{PlainText: `a\!`}, {PlainText: "docs", Href: "https://e.com"}}, `a\![docs](https://e.com)`},
 		{"an exclamation mark after two backslashes", []RichText{{PlainText: `a\\!`}, {PlainText: "docs", Href: "https://e.com"}}, `a\\\![docs](https://e.com)`},
@@ -1054,6 +1113,20 @@ func TestRichTextMarkdownIsParsed(t *testing.T) {
 		if got := richTextMarkdown(tt.spans); got != tt.want {
 			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
 		}
+	}
+}
+
+// What an equation or a mention holds is no formatting.
+func TestEquationsAndMentionsAreLiteral(t *testing.T) {
+	const expression = `\{a*b*c\} \\ _d_`
+	eq := RichText{Type: "equation", PlainText: expression}
+	eq.Equation = &struct {
+		Expression string `json:"expression"`
+	}{expression}
+	spans := []RichText{eq, {Type: "mention", PlainText: " *My* page "}, {Type: "mention", PlainText: "https://e.com/a_b"}}
+	got := markdown.PlainText(markdown.Parse(richTextMarkdown(spans)))
+	if want := "$" + expression + "$ *My* page https://e.com/a_b"; got != want {
+		t.Errorf("text %q, want %q", got, want)
 	}
 }
 
