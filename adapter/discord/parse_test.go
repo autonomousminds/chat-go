@@ -162,7 +162,7 @@ func TestMessagesReadAsShown(t *testing.T) {
 // TestHostileMessagesAreReadQuickly sends messages whose marks find no end,
 // or nest.
 func TestHostileMessagesAreReadQuickly(t *testing.T) {
-	for _, s := range []string{">>> \n", "> ", "- ", " - a\n", "*", "* a", "**a_", "__a_", "~~_", "||", "|| ", "[", "[a](", "`", "` ``", "```", "\\", "<", "https://", "*a **b "} {
+	for _, s := range []string{">>> \n", "> ", "- ", " - a\n", "*", "* a", "**a_", "__a_", "~~_", "||", "|| ", "[", "[a](", "[[a](", "`", "` ``", "```", "\\", "<", "https://", "*a **b "} {
 		in := strings.Repeat(s, maxParseLength/len(s))
 		start := time.Now()
 		root := ParseMessage(in)

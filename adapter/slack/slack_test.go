@@ -451,6 +451,7 @@ func newTestBotWith(t *testing.T, cfg Config, change func(*chat.Config)) *testBo
 	cfg.BotUserID = "UBOT"
 	cfg.APIURL = api.srv.URL + "/api/"
 	a := New(cfg)
+	a.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 	config := chat.Config{
 		UserName: "bot",
 		Adapters: []chat.Adapter{a},

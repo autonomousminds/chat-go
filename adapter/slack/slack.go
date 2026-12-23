@@ -25,6 +25,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/internal/secret"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -129,6 +130,8 @@ type Adapter struct {
 	// now is the clock for signature checks and stream segments; tests
 	// replace it.
 	now func() time.Time
+	// sleep waits before a streaming call is repeated; tests replace it.
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 var (
@@ -169,6 +172,7 @@ func New(cfg Config) *Adapter {
 		botUserID: cfg.BotUserID,
 		userName:  cfg.UserName,
 		now:       time.Now,
+		sleep:     pause.For,
 	}
 	if a.emoji == nil {
 		a.emoji = chat.NewEmojiResolver(nil)

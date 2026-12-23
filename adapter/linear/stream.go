@@ -16,9 +16,10 @@ const abandonTimeout = 30 * time.Second
 
 // streamSession streams a reply into an agent session. Activities cannot
 // be edited, so text is sent in pieces as each becomes complete Markdown:
-// before a task update, as a thought, and at the end, as the response. When
-// chunks or a call fails, the text that arrived is still sent, except a piece
-// Linear may already have.
+// before a task update, as a thought, and at the end, as the response. A task,
+// plan title or thought that fails does not end the reply: the text of a
+// refused thought goes with the next piece. When chunks or the response fails,
+// the text that arrived is still sent, except a piece Linear may already have.
 //
 // See https://linear.app/developers/agent-interaction.
 func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string, chunks iter.Seq2[chat.StreamChunk, error]) (*chat.SentMessage, error) {
@@ -27,6 +28,7 @@ func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string
 		sent      string         // the Markdown already sent, answered or not
 		delivered string         // the part of sent that Linear confirmed
 		last      *AgentActivity // the activity that ended it
+		lost      error          // why a thought went unanswered
 	)
 	// flush sends the Markdown after what was sent as an activity of type
 	// typ, unless it is blank and force is not set.
@@ -44,6 +46,7 @@ func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string
 			if _, ok := errors.AsType[*unansweredError](err); ok {
 				// Linear may have it; sending it again could show it twice.
 				sent = text
+				lost = errors.Join(lost, err)
 			}
 			return err
 		}
@@ -69,28 +72,34 @@ func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string
 		if err != nil {
 			return abandon(err)
 		}
+		var failed error
 		switch {
 		case c.Markdown != "":
 			renderer.Push(c.Markdown)
 		case c.Task != nil:
 			// Text before an action is shown as a thought, apart from the
 			// response.
-			if err := flush(ctx, "thought", renderer.Committable(), false); err != nil {
-				return abandon(err)
-			}
-			if err := a.sendTask(ctx, t.AgentSessionID, c.Task); err != nil {
-				return abandon(err)
-			}
+			failed = errors.Join(flush(ctx, "thought", renderer.Committable(), false), a.sendTask(ctx, t.AgentSessionID, c.Task))
 		case c.PlanTitle != "":
-			if err := a.updatePlan(ctx, t.AgentSessionID, c.PlanTitle); err != nil {
-				return abandon(err)
+			failed = a.updatePlan(ctx, t.AgentSessionID, c.PlanTitle)
+		}
+		if failed != nil {
+			if ctx.Err() != nil {
+				return abandon(failed)
+			}
+			if host, err := a.hostOrErr(); err == nil {
+				host.Logger().WarnContext(ctx, "linear: showing the progress of a reply failed", "session", t.AgentSessionID, "error", failed)
 			}
 		}
 	}
 	if err := flush(ctx, "response", renderer.Finish(), true); err != nil {
 		return abandon(err)
 	}
-	return a.sentActivity(ctx, t, threadID, last), nil
+	msg := a.sentActivity(ctx, t, threadID, last)
+	if lost != nil {
+		msg.Delivered = new(delivered)
+	}
+	return msg, lost
 }
 
 // sendTask shows a task update: an error activity when it failed,

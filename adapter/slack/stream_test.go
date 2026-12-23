@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/cutcall"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -471,6 +473,89 @@ func TestStreamOutlivesAFailedCall(t *testing.T) {
 	}
 }
 
+// Slack's short outages last longer than one repeated call.
+func TestStreamOutlivesAShortOutage(t *testing.T) {
+	paragraph := strings.Repeat("Some words. ", 30) + "\n\n"
+	for _, method := range []string{"chat.appendStream", "chat.stopStream", "chat.update"} {
+		t.Run(method, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			if method == "chat.update" {
+				b.api.respond("chat.startStream", func(url.Values) any { return slackError("unknown_method") })
+			}
+			var waits []time.Duration
+			b.adapter.sleep = func(ctx context.Context, d time.Duration) error {
+				waits = append(waits, d)
+				return ctx.Err()
+			}
+			ordinary, calls := b.api.responses[method], 0
+			b.api.respond(method, func(v url.Values) any {
+				if calls++; calls <= 3 {
+					return slackError("internal_error")
+				}
+				return ordinary(v)
+			})
+			chunks := chat.TextChunks(func(yield func(string, error) bool) {
+				for _, text := range []string{paragraph, paragraph, "The end."} {
+					if !yield(text, nil) {
+						return
+					}
+				}
+			})
+			if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", chunks, chat.StreamOptions{UpdateInterval: 1}); err != nil {
+				t.Fatal(err)
+			}
+			got := ""
+			for _, m := range b.api.messages {
+				got += m.text
+			}
+			if bareText(got) != bareText(paragraph+paragraph+"The end.") {
+				t.Errorf("Slack has %d bytes ending %q", len(got), got[max(0, len(got)-20):])
+			}
+			// An edit on the way is not repeated: the next one makes up for it.
+			if method != "chat.update" && !slices.Equal(waits, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}) {
+				t.Errorf("waits %v", waits)
+			}
+		})
+	}
+}
+
+// Stop and Shutdown can come while a call is under way. Slack does its part of
+// that call, so the text must not be sent again.
+func TestStreamStoppedDuringACallShowsItsTextOnce(t *testing.T) {
+	text := strings.Repeat("Some words. ", 30) + "\n\n"
+	for _, method := range []string{"chat.startStream", "chat.appendStream", "chat.postMessage"} {
+		t.Run(method, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cut := &cutcall.Transport{Match: func(r *http.Request) bool { return strings.HasSuffix(r.URL.Path, method) }, Cut: cancel}
+			b := newTestBot(t, Config{HTTPClient: cut.Client()})
+			if method == "chat.postMessage" {
+				b.api.respond("chat.startStream", func(url.Values) any { return slackError("unknown_method") })
+			}
+			want := ""
+			chunks := func(yield func(chat.StreamChunk, error) bool) {
+				for ctx.Err() == nil {
+					want += text
+					if !yield(chat.TextChunk(text), nil) {
+						return
+					}
+				}
+				yield(chat.StreamChunk{}, ctx.Err())
+			}
+			if _, err := b.adapter.Stream(ctx, "slack:D1:1700000000.000100", chunks, chat.StreamOptions{}); !errors.Is(err, context.Canceled) {
+				t.Errorf("error %v, want the cancellation", err)
+			}
+			got := ""
+			for _, m := range b.api.messages {
+				got += m.text
+			}
+			if bareText(got) != bareText(want) {
+				t.Errorf("Slack shows %d bytes of a text of %d", len(got), len(want))
+			}
+		})
+	}
+}
+
 // Text that arrives in one piece when a message is due to end may be more
 // than that message has room for.
 func TestStreamRotatesWithMoreTextThanFits(t *testing.T) {
@@ -737,6 +822,25 @@ func TestFallbackLeavesNoEmptyStream(t *testing.T) {
 	deleted := b.api.callsTo("chat.delete")
 	if len(deleted) != 1 || deleted[0].Args.Get("ts") != "1700000000.000900" {
 		t.Errorf("deleted %v, want the empty stream", deleted)
+	}
+}
+
+func TestFallbackDeletesTheEmptyStreamDespiteAFailure(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("chat.stopStream", func(url.Values) any { return slackError("invalid_blocks") })
+	ordinary, calls := b.api.responses["chat.delete"], 0
+	b.api.respond("chat.delete", func(v url.Values) any {
+		if calls++; calls == 1 {
+			return slackError("internal_error")
+		}
+		return ordinary(v)
+	})
+	opts := chat.StreamOptions{Platform: StreamOptions{EndWith: []Block{{"type": "nonsense"}}}}
+	if _, err := b.adapter.Stream(t.Context(), "slack:D1:1700000000.000100", words("Hello"), opts); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Errorf("%d deletions tried, want 2: an empty message stays", calls)
 	}
 }
 

@@ -56,6 +56,7 @@ func TestErrorKinds(t *testing.T) {
 		{Error{Adapter: "test", Op: "send", StatusCode: 401}, "test: send: HTTP 401", true, false},
 		{Error{Adapter: "test", Op: "send", StatusCode: 403, Body: "<html>"}, "test: send: HTTP 403: <html>", false, true},
 		{Error{Adapter: "test", Op: "send", StatusCode: 400, Code: 10}, "test: send: HTTP 400 (code 10)", false, true},
+		{Error{Adapter: "test", Op: "send", StatusCode: 400, Code: 3}, "test: send: HTTP 400 (code 3)", false, true},
 		{Error{Adapter: "test", Op: "send", StatusCode: 400, Code: 230}, "test: send: HTTP 400 (code 230)", false, true},
 		{Error{Adapter: "test", Op: "send", StatusCode: 400, Code: 300}, "test: send: HTTP 400 (code 300)", false, false},
 	} {
@@ -87,9 +88,25 @@ func TestUnusableAnswers(t *testing.T) {
 	}
 }
 
+func TestRateLimitCodes(t *testing.T) {
+	for _, code := range []int{4, 17, 32, 613, 130429, 131048, 131056, 80000, 80014} {
+		if e := (&Error{StatusCode: 400, Code: code}); !e.RateLimited() {
+			t.Errorf("code %d is not a rate limit", code)
+		}
+	}
+	for _, code := range []int{0, 5, 100, 79999, 80015} {
+		if e := (&Error{StatusCode: 400, Code: code}); e.RateLimited() {
+			t.Errorf("code %d is a rate limit", code)
+		}
+	}
+}
+
 func TestUploadIsRepeatedWhole(t *testing.T) {
 	calls := 0
 	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Content-Type"); got != "text/plain" {
+			t.Errorf("Content-Type %q", got)
+		}
 		data, _ := io.ReadAll(r.Body)
 		if calls++; calls == 1 {
 			w.Header().Set("Retry-After", "0.01")

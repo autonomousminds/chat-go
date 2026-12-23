@@ -57,9 +57,23 @@ func (s *tokenSource) token(ctx context.Context, scope string) (string, error) {
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
-	if t, ok := s.tokens[scope]; ok && s.now().Before(t.expires.Add(-tokenRefreshMargin)) {
-		return t.value, nil
+	old := s.tokens[scope]
+	if s.now().Before(old.expires.Add(-tokenRefreshMargin)) {
+		return old.value, nil
 	}
+	t, err := s.fetch(ctx, scope)
+	if err != nil && s.now().Before(old.expires) {
+		return old.value, nil // it is still good, and the next call tries again
+	}
+	if err != nil {
+		return "", err
+	}
+	s.tokens[scope] = t
+	return t.value, nil
+}
+
+// fetch gets a new access token for scope.
+func (s *tokenSource) fetch(ctx context.Context, scope string) (accessToken, error) {
 	tenant := s.cfg.AppTenantID
 	if tenant == "" {
 		tenant = s.cloud.LoginTenant
@@ -73,12 +87,12 @@ func (s *tokenSource) token(ctx context.Context, scope string) (string, error) {
 	endpoint := s.cloud.LoginEndpoint + "/" + url.PathEscape(tenant) + "/oauth2/v2.0/token"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", err
+		return accessToken{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := s.http.Do(req)
 	if err != nil {
-		return "", &chat.PlatformError{Adapter: "teams", Op: "token", Err: err}
+		return accessToken{}, &chat.PlatformError{Adapter: "teams", Op: "token", Err: err}
 	}
 	defer resp.Body.Close()
 	var body struct {
@@ -88,13 +102,12 @@ func (s *tokenSource) token(ctx context.Context, scope string) (string, error) {
 		Description string `json:"error_description"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
-		return "", &chat.PlatformError{Adapter: "teams", Op: "token", StatusCode: resp.StatusCode, Err: err}
+		return accessToken{}, &chat.PlatformError{Adapter: "teams", Op: "token", StatusCode: resp.StatusCode, Err: err}
 	}
 	if resp.StatusCode != http.StatusOK || body.AccessToken == "" {
-		return "", &chat.PlatformError{Adapter: "teams", Op: "token", Code: body.Error, StatusCode: resp.StatusCode, Err: errors.New(body.Description)}
+		return accessToken{}, &chat.PlatformError{Adapter: "teams", Op: "token", Code: body.Error, StatusCode: resp.StatusCode, Err: errors.New(body.Description)}
 	}
-	s.tokens[scope] = accessToken{value: body.AccessToken, expires: s.now().Add(time.Duration(body.ExpiresIn) * time.Second)}
-	return body.AccessToken, nil
+	return accessToken{value: body.AccessToken, expires: s.now().Add(time.Duration(body.ExpiresIn) * time.Second)}, nil
 }
 
 // tokenVerifier checks the JSON Web Tokens Bot Framework signs inbound

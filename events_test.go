@@ -315,6 +315,20 @@ func TestOptionsLoad(t *testing.T) {
 	}
 }
 
+// An adapter that looked for a mention knows better than the text.
+func TestMentionDecidedByTheAdapter(t *testing.T) {
+	a := chattest.New("test")
+	bot, _ := newBot(t, a, chat.Concurrency{})
+	mentions := 0
+	bot.OnMention(func(context.Context, *chat.Thread, *chat.Message) error { mentions++; return nil })
+	if err := a.Host().HandleMessage(t.Context(), a, "test:C1:T1", &chat.Message{Text: "ask @bot", MentionChecked: true}); err != nil {
+		t.Fatal(err)
+	}
+	if mentions != 0 {
+		t.Error("the text overruled the adapter")
+	}
+}
+
 func TestMentionDetection(t *testing.T) {
 	tests := []struct {
 		text string
@@ -803,9 +817,11 @@ func TestAbortTurnTriedAgainSparesTheNextTurn(t *testing.T) {
 		name     string
 		failures int32
 		from     time.Duration // the first reply ends this long after the stop
+		stopped  bool
 	}{
-		{"the first reply ends by itself", 1, 100 * time.Millisecond},
-		{"the first reply is stopped", 2, time.Minute},
+		{"the first reply ends by itself", 1, 100 * time.Millisecond, false},
+		{"the first reply still runs", 1, time.Minute, true},
+		{"the first reply is stopped", 2, time.Minute, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -844,7 +860,7 @@ func TestAbortTurnTriedAgainSparesTheNextTurn(t *testing.T) {
 					t.Fatal(err)
 				}
 				first, second := <-causes, <-causes
-				if stopped := errors.Is(first, chat.ErrTurnAborted); stopped != (tt.failures == 2) || second != nil {
+				if stopped := errors.Is(first, chat.ErrTurnAborted); stopped != tt.stopped || second != nil {
 					t.Errorf("first ended with %v, second with %v", first, second)
 				}
 				shutdown(t, bot)

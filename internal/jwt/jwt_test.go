@@ -152,6 +152,19 @@ func TestX509Keys(t *testing.T) {
 	}
 }
 
+// A key that cannot be read does not take the others with it.
+func TestUnreadableKeysAreLeftOut(t *testing.T) {
+	keys, err := parseJWKS([]byte(`{"keys":[
+		{"kty":"RSA","kid":"good","n":"AQAB","e":"AQAB"},
+		{"kty":"EC","kid":"another kind","n":"AQAB","e":"AQAB"},
+		{"kty":"RSA","kid":"bad modulus","n":"!","e":"AQAB"},
+		{"kty":"RSA","kid":"bad exponent","n":"AQAB","e":"!"},
+		{"kty":"RSA","kid":"long exponent","n":"AQAB","e":"AQABAQAB"}]}`))
+	if err != nil || len(keys) != 1 || keys["good"] == nil || keys["good"].Public.E != 65537 {
+		t.Errorf("keys %v, %v; want only the good one", keys, err)
+	}
+}
+
 func TestCertificates(t *testing.T) {
 	key := newKey(t)
 	template := &x509.Certificate{SerialNumber: big.NewInt(1)}

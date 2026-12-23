@@ -94,3 +94,20 @@ func TestPostKeepsTheTextOfAStoppedTurn(t *testing.T) {
 		}
 	}
 }
+
+// The caller learns what was posted from the message, so one that was sent only
+// in part does not claim the whole text.
+func TestPostOfAStoppedTurnThatFails(t *testing.T) {
+	errStopped, errPost := errors.New("stopped by the user"), errors.New("refused")
+	for _, partial := range []*chat.SentMessage{nil, {ID: "1"}} {
+		chunks := func(yield func(chat.StreamChunk, error) bool) {
+			_ = yield(chat.TextChunk("Half an"), nil) && yield(chat.StreamChunk{}, errStopped)
+		}
+		sent, err := Post(t.Context(), "t", chunks, func(context.Context, string, chat.PostableMessage) (*chat.SentMessage, error) {
+			return partial, errPost
+		})
+		if sent != partial || sent != nil && sent.Delivered != nil || !errors.Is(err, errStopped) || !errors.Is(err, errPost) {
+			t.Errorf("returned %+v, error %v", sent, err)
+		}
+	}
+}

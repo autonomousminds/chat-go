@@ -253,6 +253,13 @@ func TestDisabledButtonsCannotBePressed(t *testing.T) {
 	}
 }
 
+func TestOnlyButtonsWithAnIDAreQuickReplies(t *testing.T) {
+	got := quickReplies(card.Actions{card.Button{Label: "No ID"}, card.LinkButton{Label: "Docs", URL: "https://example.com"}, card.Button{ID: "ok", Label: "OK"}})
+	if len(got) != 1 || got[0].Title != "OK" {
+		t.Errorf("quickReplies = %+v", got)
+	}
+}
+
 func TestQuickReplyLimits(t *testing.T) {
 	var many card.Actions
 	for range 14 {

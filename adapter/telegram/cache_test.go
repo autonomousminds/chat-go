@@ -20,6 +20,27 @@ func TestPagingEndsWhenTheCursorIsForgotten(t *testing.T) {
 	}
 }
 
+func TestTheLastPageHasNoCursor(t *testing.T) {
+	msgs := []*chat.Message{{ID: "5"}, {ID: "6"}}
+	if page := paginate(msgs, chat.FetchOptions{Limit: 2}); len(page.Messages) != 2 || page.NextCursor != "" {
+		t.Errorf("a page with every message: %+v", page)
+	}
+	if page := paginate(msgs, chat.FetchOptions{Limit: 1}); len(page.Messages) != 1 || page.NextCursor != "6" {
+		t.Errorf("a page with the newest message: %+v", page)
+	}
+}
+
+// A full cache drops the oldest message of the thread that has the most.
+func TestFullCacheDropsTheOldestMessage(t *testing.T) {
+	c := newMessageCache(10, 3)
+	for _, m := range []*chat.Message{{ID: "1:1", ThreadID: "quiet"}, {ID: "2:1", ThreadID: "busy"}, {ID: "2:2", ThreadID: "busy"}, {ID: "2:3", ThreadID: "busy"}} {
+		c.put(m)
+	}
+	if quiet, busy := c.threads["quiet"], c.threads["busy"]; len(quiet) != 1 || len(busy) != 2 || busy[0].ID != "2:2" || c.size != 3 {
+		t.Errorf("kept %v and %v, size %d", quiet, busy, c.size)
+	}
+}
+
 func TestPagingContinuesWhenTheCursorIsDeleted(t *testing.T) {
 	msgs := []*chat.Message{{ID: "-1:8"}, {ID: "-1:9"}, {ID: "-1:11"}, {ID: "-1:12"}}
 	for direction, want := range map[chat.FetchDirection]string{chat.Backward: "-1:9", chat.Forward: "-1:11"} {

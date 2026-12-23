@@ -159,6 +159,8 @@ func TestInstallation(t *testing.T) {
 		act["conversation"] = map[string]any{"id": "a:1", "isGroup": false}
 		act["channelData"] = map[string]any{"tenant": map[string]any{"id": "tenant-2"}}
 		b.mustServe(b.activity(act))
+		act["recipient"] = map[string]any{"id": "29:alice"} // not the bot
+		b.mustServe(b.activity(act))
 	}
 	if len(events) != 2 || events[0].Action != chat.Installed || events[1].Action != chat.Uninstalled {
 		t.Fatalf("events = %+v", events)
@@ -166,6 +168,18 @@ func TestInstallation(t *testing.T) {
 	e := events[0]
 	if e.TenantID != "tenant-2" || e.UserID != "29:alice" || e.Locale != "de-DE" || !b.adapter.IsDM(e.ChannelID) {
 		t.Errorf("event = %+v", e)
+	}
+}
+
+func TestTokenAudience(t *testing.T) {
+	v := &tokenVerifier{appID: "app-1"}
+	for aud, want := range map[string]bool{
+		"app-1": true, "api://app-1": true, "api://botid-app-1": true,
+		"app-2": false, "api://app-2": false, "api://botid-": false, "": false,
+	} {
+		if got := v.isAudience(aud); got != want {
+			t.Errorf("isAudience(%q) = %t, want %t", aud, got, want)
+		}
 	}
 }
 

@@ -27,6 +27,32 @@ func TestFor(t *testing.T) {
 	})
 }
 
+func TestFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		// The answer is on its way when ctx ends.
+		err := Finish(ctx, func(ctx context.Context) error {
+			cancel()
+			return For(ctx, 900*time.Millisecond)
+		})
+		if err != nil {
+			t.Errorf("a call that was nearly done: %v", err)
+		}
+		if err := Finish(ctx, func(context.Context) error { t.Error("called"); return nil }); !errors.Is(err, context.Canceled) {
+			t.Errorf("a context that is done: %v", err)
+		}
+		ctx, cancel = context.WithCancel(t.Context())
+		start := time.Now()
+		err = Finish(ctx, func(ctx context.Context) error {
+			cancel()
+			return For(ctx, time.Hour)
+		})
+		if took := time.Since(start); !errors.Is(err, context.Canceled) || took != time.Second {
+			t.Errorf("a call that hangs: %v after %v", err, took)
+		}
+	})
+}
+
 func TestLinger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeoutCause(t.Context(), time.Minute, errors.New("shutdown"))

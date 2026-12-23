@@ -115,7 +115,8 @@ The core differs from the TypeScript SDK in these ways:
   front, in stores that implement `QueueRestorer`, as all three here do.
 - Messages delivered right after each other keep their order: each waits until
   the one before it in its channel has the lock or its place in the queue, for
-  at most 10 seconds.
+  at most 10 seconds. With several processes, that order is kept in the state
+  store, so messages that come in while it fails can change places.
 - Reactions, button presses and slash commands of one user, and edits and the
   deletion of one message, are handled in the order they came in: each waits
   for the handlers of the one before it, for at most a second. Other events
@@ -161,6 +162,13 @@ The core differs from the TypeScript SDK in these ways:
 - `Reply` and `PostEphemeral` clear the typing indicator, and a thread knows
   that its handler has unsubscribed it.
 - A stream whose first post was cut short does not post its text again.
+- When the first text of a stream cannot be posted, the whole reply is posted
+  once it is complete, instead of leaving only its first words. Telegram and
+  Notion do the same, and repeat a last edit that fails in passing.
+- A call that is under way when a stream is cancelled gets a second to finish.
+  The platform would do its part anyway, and the text would show twice.
+- An access token is renewed before it expires; if that fails, Teams, Google
+  Chat, GitHub and Linear go on with the old one while it lasts.
 
 Slack, not yet ported:
 
@@ -198,8 +206,9 @@ Slack differs from the TypeScript adapter in these ways:
 - A native stream sends its text as chunks only, as Slack rejects a stream
   that mixes them with `markdown_text`, and goes on in a new message before it
   reaches Slack's 12,000 characters or 50 tasks.
-- A streaming call that fails in passing is made once more, and a stream that
-  Slack ended early goes on in a new message, instead of ending the reply.
+- A streaming call that fails in passing is made up to three more times, over
+  seven seconds, and a stream that Slack ended early goes on in a new message,
+  instead of ending the reply.
 - A streamed reply is not cut within a line of code unless the line takes
   longer than a minute, and `@names` in code in lists and quotes stay as they
   are.
@@ -344,6 +353,8 @@ Teams, different on purpose:
   gives `ErrNotSupported`: Teams shows nothing for other images, and takes
   documents only through OneDrive or SharePoint. An edit sends them again,
   since it replaces the message's attachments.
+- Calls that fail with 412, 502 or 504 are made up to three more times, as
+  Microsoft asks.
 - The bot's token is only sent to the connector the message came from.
 - A request whose signature can't be checked because the signing keys are out
   of reach gets a 503, so Teams sends it again, instead of a 401.
@@ -555,6 +566,8 @@ Linear, not yet ported or different on purpose:
   checked against a live workspace.
 - Signed webhooks without a `webhookTimestamp` are refused, and every
   credential type retries learning the bot user on the next webhook.
+- A task, plan or thought that Linear does not take is left out, and the reply
+  goes on.
 - When a stream into an agent session fails, the text that arrived is sent
   as the response.
 - The agent `stop` signal cancels the running turn and is confirmed with a
