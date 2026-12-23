@@ -19,6 +19,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/pause"
+	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/secret"
 )
 
@@ -93,8 +94,13 @@ const (
 // AccessToken returns a usable access token, from memory, the state store
 // or a refresh. Callers share the work of getting one, which goes on when a
 // caller's context ends: a refresh that is cut off loses the refresh token
-// the provider rotated.
+// the provider rotated. A refresh that failed in passing is repeated.
 func (s *Store) AccessToken(ctx context.Context) (string, error) {
+	return retry.Token(ctx, s.accessToken)
+}
+
+// accessToken is AccessToken without repeating a refresh that failed.
+func (s *Store) accessToken(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

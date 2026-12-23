@@ -14,6 +14,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/jwt"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // tokenSource gets and caches the app's access tokens for outbound calls,
@@ -51,6 +52,12 @@ func (s *tokenSource) token(ctx context.Context, scope string) (string, error) {
 		}
 		return t, nil
 	}
+	return retry.Token(ctx, func(ctx context.Context) (string, error) { return s.cached(ctx, scope) })
+}
+
+// cached returns the token kept for scope, or fetches one when it is about to
+// expire.
+func (s *tokenSource) cached(ctx context.Context, scope string) (string, error) {
 	select {
 	case s.lock <- struct{}{}:
 		defer func() { <-s.lock }()

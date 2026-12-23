@@ -28,6 +28,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/cutcall"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -1008,7 +1009,7 @@ func TestFailedRenewalKeepsAValidToken(t *testing.T) {
 		t.Errorf("a minute before it expires: %q, %v", token, err)
 	}
 	now = now.Add(2 * time.Minute)
-	if _, err := tokens.token(t.Context(), "scope"); err == nil {
+	if _, err := tokens.token(oneshot.Context(t.Context()), "scope"); err == nil {
 		t.Error("an expired token was used")
 	}
 }

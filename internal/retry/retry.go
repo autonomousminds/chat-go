@@ -79,6 +79,25 @@ func Persist(ctx context.Context, sleep func(context.Context, time.Duration) err
 	return err
 }
 
+// Token calls get, which returns an access token or what holds one, and
+// repeats it as Persist does while the platform fails in passing or has had too
+// many token requests: without a token, the call that needs it is lost. It
+// calls get once when ctx is marked by package oneshot. get must not hold a lock
+// that other callers need when it returns, as Token waits between its calls.
+func Token[T any](ctx context.Context, get func(context.Context) (T, error)) (T, error) {
+	var token T
+	again := func(err error) bool {
+		pe, ok := errors.AsType[*chat.PlatformError](err)
+		busy := ok && pe.StatusCode == http.StatusTooManyRequests && !errors.Is(err, chat.ErrRateLimited)
+		return !oneshot.Is(ctx) && (busy || InPassing(err))
+	}
+	err := Persist(ctx, pause.For, again, func() (err error) {
+		token, err = get(ctx)
+		return err
+	})
+	return token, err
+}
+
 // InPassing reports whether err is a platform's failure to answer, or an answer
 // that it could not do its part, rather than a refusal.
 func InPassing(err error) bool {

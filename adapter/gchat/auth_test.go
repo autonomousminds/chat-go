@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 )
 
 // Tokens are renewed early. When that fails, the old one still works.
@@ -38,7 +40,7 @@ func TestFailedRenewalKeepsAValidToken(t *testing.T) {
 		t.Errorf("a minute before it expires: %q, %v", token, err)
 	}
 	now = now.Add(2 * time.Minute)
-	if _, err := tokens.token(t.Context(), botScopes, ""); err == nil {
+	if _, err := tokens.token(oneshot.Context(t.Context()), botScopes, ""); err == nil {
 		t.Error("an expired token was used")
 	}
 }

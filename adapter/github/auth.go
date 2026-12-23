@@ -12,6 +12,7 @@ import (
 	"github.com/autonomousminds/chat-go/internal/insist"
 	"github.com/autonomousminds/chat-go/internal/jwt"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // token returns the credential for a request as installation inst: the
@@ -38,7 +39,7 @@ func (a *Adapter) token(ctx context.Context, inst int64, stale string) (string, 
 	if inst <= 0 {
 		return "", ErrNoInstallation
 	}
-	return a.installationToken(ctx, inst, stale)
+	return retry.Token(ctx, func(ctx context.Context) (string, error) { return a.installationToken(ctx, inst, stale) })
 }
 
 // installationTokenMargin is how long before it expires an installation

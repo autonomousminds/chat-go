@@ -14,6 +14,10 @@ minor version may change the API, and this file says how.
   the messages that waited behind it, mostly with PostgreSQL.
 - Slack and Linear try again when the token of a new installation could not be
   stored: the platform gives it only once.
+- One failed request for an access token no longer loses a message on Teams,
+  Google Chat, GitHub, Linear, Gmail, Twitch and X.
+- A line of thousands of backticks or tildes no longer keeps Slack from
+  finishing a message.
 - A rate limit that outlasts the deadline of a stream's context fails at once.
 
 ## v0.1.0 (2026-12-23)

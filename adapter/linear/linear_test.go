@@ -799,7 +799,7 @@ func TestClientCredentials(t *testing.T) {
 	}
 
 	failing := New(Config{ClientCredentials: &ClientCredentials{ClientID: "cid", ClientSecret: "csecret"}, WebhookSecret: "s", TokenURL: "http://127.0.0.1:1/oauth/token"})
-	if err := failing.Initialize(t.Context(), b.adapter.host); err == nil {
+	if err := failing.Initialize(oneshot.Context(t.Context()), b.adapter.host); err == nil {
 		t.Error("Initialize succeeded without a token")
 	}
 }
@@ -1323,7 +1323,7 @@ func TestFailedRenewalKeepsAValidToken(t *testing.T) {
 		t.Errorf("a minute before it expires: %v", err)
 	}
 	b.adapter.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
-	if _, err := b.adapter.ForOrganization(t.Context(), "org-123"); err == nil {
+	if _, err := b.adapter.ForOrganization(oneshot.Context(t.Context()), "org-123"); err == nil {
 		t.Error("an expired token was used")
 	}
 
@@ -1333,7 +1333,7 @@ func TestFailedRenewalKeepsAValidToken(t *testing.T) {
 	if token, err := b.adapter.clientCredentialsToken(t.Context(), false); err != nil || token != "cc-token-1" {
 		t.Errorf("half an hour before it expires: %q, %v", token, err)
 	}
-	if _, err := b.adapter.clientCredentialsToken(t.Context(), true); err == nil {
+	if _, err := b.adapter.clientCredentialsToken(oneshot.Context(t.Context()), true); err == nil {
 		t.Error("a refused token was used again")
 	}
 }

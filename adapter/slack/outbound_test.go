@@ -341,6 +341,20 @@ func TestSplitMarkdownFencesAndTables(t *testing.T) {
 	}
 }
 
+// A code block is closed and opened again in every message, so a fence as long
+// as a message can be no code block.
+func TestSplitMarkdownWithAnEndlessFence(t *testing.T) {
+	for name, line := range map[string]string{
+		"backticks": strings.Repeat("`", 30_000),
+		"tildes":    strings.Repeat("~", 30_000),
+		"quotes":    strings.Repeat(">", 30_000) + "```",
+	} {
+		if n := len(splitMarkdown(line, maxMarkdownText)); n > 4 {
+			t.Errorf("%s: %d messages, want 3 or 4", name, n)
+		}
+	}
+}
+
 func TestNamesInCodeAreNoMentions(t *testing.T) {
 	for _, md := range []string{
 		"````md\n```java\n@Override\n```\n````\nThanks @bob",

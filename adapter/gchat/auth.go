@@ -17,6 +17,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/jwt"
+	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
 // OAuth scopes. The bot's own calls use botScopes; calls made for
@@ -108,6 +109,12 @@ func (s *tokenSource) token(ctx context.Context, scopes []string, subject string
 	if s.key == nil {
 		return "", errors.New("gchat: no credentials")
 	}
+	return retry.Token(ctx, func(ctx context.Context) (string, error) { return s.cached(ctx, scopes, subject) })
+}
+
+// cached returns the token kept for scopes and subject, or fetches one when it
+// is about to expire.
+func (s *tokenSource) cached(ctx context.Context, scopes []string, subject string) (string, error) {
 	cacheKey := strings.Join(scopes, " ") + "|" + subject
 	select {
 	case s.lock <- struct{}{}:

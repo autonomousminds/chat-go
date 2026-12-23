@@ -1373,8 +1373,16 @@ func (t *fenceTracker) after(line string) fenceTracker {
 		next.open.items, next.open.column = next.items, next.items[n-1]
 	}
 	next.open.maxIndent = max(3, len(lists)-next.open.column)
+	if len(next.open.closing()) > maxFence {
+		next.open = nil
+	}
 	return next
 }
+
+// maxFence is the longest line that closes a code block. A longer one leaves
+// no room for text in the messages that a block is split over, where it stands
+// at both ends, so what it opens is not treated as code.
+const maxFence = 1000
 
 // startMessage returns text, which comes after a line break outside code, as
 // the start of a message. Without the list around it, a line indented by four

@@ -373,11 +373,11 @@ func TestFailedRenewalKeepsAValidToken(t *testing.T) {
 	if token, err := b.adapter.token(t.Context(), 77, ""); err != nil || token != "inst-token-77" {
 		t.Errorf("just before it expires: %q, %v", token, err)
 	}
-	if _, err := b.adapter.token(t.Context(), 77, "inst-token-77"); err == nil {
+	if _, err := b.adapter.token(oneshot.Context(t.Context()), 77, "inst-token-77"); err == nil {
 		t.Error("a refused token was used again")
 	}
 	b.adapter.now = func() time.Time { return expires.Add(24 * time.Hour) }
-	if _, err := b.adapter.token(t.Context(), 77, ""); err == nil {
+	if _, err := b.adapter.token(oneshot.Context(t.Context()), 77, ""); err == nil {
 		t.Error("an expired token was used")
 	}
 }
