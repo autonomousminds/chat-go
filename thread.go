@@ -221,6 +221,8 @@ func (t *Thread) PostEphemeral(ctx context.Context, userID string, m PostableMes
 		return nil, err
 	}
 	sent, err := t.adapter.PostMessage(ctx, dm, m)
+	// It is a message like any other there, so it is recorded like one.
+	_, err = t.chat.newThread(ctx, t.adapter, dm, nil).sent(ctx, sent, m, nil, err)
 	return ephemeral(sent, true), err
 }
 
@@ -355,12 +357,12 @@ func (t *Thread) MentionUser(userID string) string {
 // Messages iterates over the thread's messages, newest first, fetching pages
 // as the loop goes.
 func (t *Thread) Messages(ctx context.Context) iter.Seq2[*Message, error] {
-	return t.chat.messages(ctx, t.adapter, t.id, FetchOptions{Direction: Backward}, t.adapter.FetchMessages)
+	return t.messages(ctx, FetchOptions{Direction: Backward}, t.adapter.FetchMessages)
 }
 
 // AllMessages iterates over the thread's messages, oldest first.
 func (t *Thread) AllMessages(ctx context.Context) iter.Seq2[*Message, error] {
-	return t.chat.messages(ctx, t.adapter, t.id, FetchOptions{Direction: Forward, Limit: 100}, t.adapter.FetchMessages)
+	return t.messages(ctx, FetchOptions{Direction: Forward, Limit: 100}, t.adapter.FetchMessages)
 }
 
 // FetchMessages returns one page of the thread's messages, oldest first
@@ -372,7 +374,7 @@ func (t *Thread) FetchMessages(ctx context.Context, opts FetchOptions) (*Message
 	if err != nil {
 		return nil, err
 	}
-	return t.chat.historyPage(ctx, t.adapter, t.id, page, opts)
+	return t.historyPage(ctx, page, opts)
 }
 
 // Participants returns the people, not bots, who wrote in the thread.
@@ -413,9 +415,10 @@ func (t *Thread) Refresh(ctx context.Context) error {
 	}
 	msgs := page.Messages
 	if len(msgs) == 0 && t.chat.traits(t.adapter).PersistThreadHistory {
-		if msgs, err = t.chat.storedHistory(ctx, t.adapter, t.id, 50); err != nil {
+		if msgs, err = t.storedHistory(ctx); err != nil {
 			return err
 		}
+		msgs = msgs[max(0, len(msgs)-50):]
 	}
 	t.mu.Lock()
 	t.recent = msgs

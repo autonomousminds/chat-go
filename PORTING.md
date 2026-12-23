@@ -140,7 +140,10 @@ The core differs from the TypeScript SDK in these ways:
 - The recorded history leaves out messages the bot deleted, listed under
   `msg-history-deleted:{id}`, which TypeScript does not read. The bot's posts
   are recorded for the channel as well as the thread, as incoming messages are.
-  A post to a channel is also recorded for the thread it starts.
+  A post to a channel is also recorded for the thread it starts, a command
+  that was sent as a message (Telegram) like any message, and a direct message
+  in place of an ephemeral one for the direct conversation. A thread that
+  shares its ID with its channel is read without the channel's other threads.
   An edited message keeps its recorded text, as in TypeScript, unless the edit
   gave it another ID. Such an edit is a new entry among the 100 that are kept,
   so in a full history the oldest message makes room for it.

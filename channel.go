@@ -111,7 +111,7 @@ func (ch *Channel) FetchMessages(ctx context.Context, opts FetchOptions) (*Messa
 	if err != nil {
 		return nil, err
 	}
-	return ch.chat.historyPage(ctx, ch.adapter, ch.id, page, opts)
+	return ch.asThread().historyPage(ctx, page, opts)
 }
 
 // ListThreads returns one page of the channel's threads, most recently
@@ -127,7 +127,7 @@ func (ch *Channel) ListThreads(ctx context.Context, cursor string, limit int) (*
 
 // Messages iterates over the channel's top-level messages, newest first.
 func (ch *Channel) Messages(ctx context.Context) iter.Seq2[*Message, error] {
-	return ch.chat.messages(ctx, ch.adapter, ch.id, FetchOptions{Direction: Backward}, ch.fetcher())
+	return ch.asThread().messages(ctx, FetchOptions{Direction: Backward}, ch.fetcher())
 }
 
 // Threads iterates over the channel's threads, most recently active first,

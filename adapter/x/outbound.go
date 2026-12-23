@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -274,13 +275,28 @@ func (a *Adapter) createPost(ctx context.Context, threadID string, body map[stri
 	m := a.postMessage(raw, threadID, true, false)
 	if replaces != "" {
 		m.Metadata.Edited = true
-		if old := a.cache.get(replaces); old != nil {
-			m.Metadata.DateSent = old.Metadata.DateSent
+		if sent, ok := a.sentAt(ctx, threadID, replaces); ok {
+			m.Metadata.DateSent = sent
 		}
 		a.cache.remove(replaces) // first, so that a full thread drops no other
 	}
 	a.cache.put(m)
 	return &chat.SentMessage{ID: data.ID, ThreadID: threadID, Raw: raw}, nil
+}
+
+// sentAt returns when a post of the thread was sent, if this process has seen
+// it or the Chat has recorded it.
+func (a *Adapter) sentAt(ctx context.Context, threadID, messageID string) (time.Time, bool) {
+	if m := a.cache.get(messageID); m != nil {
+		return m.Metadata.DateSent, true
+	}
+	// It is asked for once the edit is out, so a state store that fails must
+	// not make the edit look failed.
+	posts, _ := a.known(ctx, threadID)
+	if i := slices.IndexFunc(posts, func(m *chat.Message) bool { return m.ID == messageID }); i >= 0 {
+		return posts[i].Metadata.DateSent, true
+	}
+	return time.Time{}, false
 }
 
 // sendDM sends a direct message to the thread's person. X keys the send by

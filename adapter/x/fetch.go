@@ -71,6 +71,11 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 		return nil, err
 	}
 	if m := a.cache.get(messageID); m != nil && m.ThreadID == threadID {
+		if host, err := a.hostOf(); err == nil {
+			if gone, err := recorded.Deleted(ctx, host.State(), threadID, messageID); err != nil || gone {
+				return nil, err
+			}
+		}
 		return m, nil
 	}
 	if t.Kind != KindPost {

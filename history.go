@@ -7,6 +7,8 @@ import (
 	"iter"
 	"slices"
 	"time"
+
+	"github.com/autonomousminds/chat-go/internal/deleted"
 )
 
 // Thread history is kept in the state store for adapters whose platform API
@@ -16,12 +18,6 @@ const (
 	historyKeyPrefix = "msg-history:"
 	historyMax       = 100
 	historyTTL       = 7 * 24 * time.Hour
-
-	// The IDs of deleted messages are a list of their own, as the entries of
-	// a list cannot be removed. Every new message keeps the history for
-	// another historyTTL, so an old one can stay in it for long.
-	deletedKeyPrefix = "msg-history-deleted:"
-	deletedTTL       = 365 * 24 * time.Hour
 )
 
 // ThreadHistory returns the newest limit messages the Chat recorded for a
@@ -36,10 +32,10 @@ func ThreadHistory(ctx context.Context, s ListStore, threadID string, limit int)
 // fetchFunc fetches a page of a thread's or channel's messages.
 type fetchFunc func(ctx context.Context, id string, opts FetchOptions) (*MessagePage, error)
 
-// messages iterates over the messages of id in the direction opts asks for,
-// fetching pages as the loop goes. When the platform has none and a has its
-// history in the state store, it iterates over that.
-func (c *Chat) messages(ctx context.Context, a Adapter, id string, opts FetchOptions, fetch fetchFunc) iter.Seq2[*Message, error] {
+// messages iterates over the messages of t in the direction opts asks for,
+// fetching pages as the loop goes. When the platform has none and the adapter
+// has its history in the state store, it iterates over that.
+func (t *Thread) messages(ctx context.Context, opts FetchOptions, fetch fetchFunc) iter.Seq2[*Message, error] {
 	ordered := func(msgs []*Message) []*Message {
 		if opts.Direction == Forward {
 			return msgs
@@ -51,11 +47,11 @@ func (c *Chat) messages(ctx context.Context, a Adapter, id string, opts FetchOpt
 	return paginate(func(cursor string) ([]*Message, string, error) {
 		opts := opts
 		opts.Cursor = cursor
-		page, err := fetch(ctx, id, opts)
+		page, err := fetch(ctx, t.id, opts)
 		if err != nil {
 			return nil, "", err
 		}
-		if page, err = c.historyPage(ctx, a, id, page, FetchOptions{Cursor: cursor}); err != nil {
+		if page, err = t.historyPage(ctx, page, FetchOptions{Cursor: cursor}); err != nil {
 			return nil, "", err
 		}
 		return ordered(page.Messages), page.NextCursor, nil
@@ -88,14 +84,14 @@ func paginate[T any](fetch func(cursor string) (items []T, next string, err erro
 	}
 }
 
-// historyPage returns page, or when it is empty and a has its history in
-// the state store, a page of that history for id: the newest opts.Limit
+// historyPage returns page, or when it is empty and the adapter has its
+// history in the state store, a page of that history: the newest opts.Limit
 // messages going backward, the oldest going forward.
-func (c *Chat) historyPage(ctx context.Context, a Adapter, id string, page *MessagePage, opts FetchOptions) (*MessagePage, error) {
-	if len(page.Messages) > 0 || page.NextCursor != "" || opts.Cursor != "" || !c.traits(a).PersistThreadHistory {
+func (t *Thread) historyPage(ctx context.Context, page *MessagePage, opts FetchOptions) (*MessagePage, error) {
+	if len(page.Messages) > 0 || page.NextCursor != "" || opts.Cursor != "" || !t.chat.traits(t.adapter).PersistThreadHistory {
 		return page, nil
 	}
-	cached, err := c.storedHistory(ctx, a, id, 0)
+	cached, err := t.storedHistory(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -109,17 +105,31 @@ func (c *Chat) historyPage(ctx context.Context, a Adapter, id string, page *Mess
 	return &MessagePage{Messages: cached}, nil
 }
 
-// storedHistory returns the recorded history of id, like history, with
-// each message's attachments rehydrated by a so they can be downloaded.
-func (c *Chat) storedHistory(ctx context.Context, a Adapter, id string, limit int) ([]*Message, error) {
-	msgs, err := history(ctx, c.state, id, limit)
+// storedHistory returns the recorded history of t, oldest first, with each
+// message's attachments rehydrated so they can be downloaded.
+func (t *Thread) storedHistory(ctx context.Context) ([]*Message, error) {
+	msgs, err := history(ctx, t.chat.state, t.id, 0)
 	if err != nil {
 		return nil, err
 	}
+	if !t.wholeChannel {
+		msgs = slices.DeleteFunc(msgs, t.inOtherThread)
+	}
 	for i, m := range msgs {
-		msgs[i] = c.rehydrate(a, m)
+		msgs[i] = t.chat.rehydrate(t.adapter, m)
 	}
 	return msgs, nil
+}
+
+// inOtherThread reports whether m is of another thread of the channel whose
+// ID t has. The two share a record: in a Telegram forum, the chat's ID is also
+// that of its General topic.
+func (t *Thread) inOtherThread(m *Message) bool {
+	if m.ThreadID == "" || m.ThreadID == t.id {
+		return false
+	}
+	channelID, err := t.adapter.ChannelID(m.ThreadID)
+	return err == nil && channelID == t.id
 }
 
 // appendHistory records m in the history of id, without its raw payload.
@@ -164,7 +174,7 @@ func (c *Chat) appendHistory(ctx context.Context, id string, m *Message) error {
 // forgetMessage leaves m out of the history of id from now on.
 func (c *Chat) forgetMessage(ctx context.Context, id string, m *Message) error {
 	err := insistOn(ctx, c, func() error {
-		return c.state.AppendToList(ctx, deletedKeyPrefix+id, mustJSON(m.ID), historyMax, deletedTTL)
+		return deleted.Add(ctx, c.state, id, m.ID)
 	})
 	if err != nil {
 		return fmt.Errorf("chat: recording that %s was deleted from %s: %w", m.ID, id, err)
@@ -182,17 +192,9 @@ func history(ctx context.Context, s ListStore, id string, limit int) ([]*Message
 	if len(raw) == 0 {
 		return nil, nil
 	}
-	rawDeleted, err := s.List(ctx, deletedKeyPrefix+id)
+	gone, err := deleted.IDs(ctx, s, id)
 	if err != nil {
 		return nil, err
-	}
-	deleted := make(map[string]bool, len(rawDeleted))
-	for _, r := range rawDeleted {
-		var messageID string
-		if err := json.Unmarshal(r, &messageID); err != nil {
-			return nil, fmt.Errorf("chat: decoding the deleted messages of %s: %w", id, err)
-		}
-		deleted[messageID] = true
 	}
 	out := make([]*Message, 0, len(raw))
 	for _, r := range raw {
@@ -200,7 +202,7 @@ func history(ctx context.Context, s ListStore, id string, limit int) ([]*Message
 		if err := json.Unmarshal(r, &m); err != nil {
 			return nil, fmt.Errorf("chat: decoding history of %s: %w", id, err)
 		}
-		if !deleted[m.ID] {
+		if !gone[m.ID] {
 			out = append(out, &m)
 		}
 	}
