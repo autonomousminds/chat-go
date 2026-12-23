@@ -239,7 +239,9 @@ func (a *Adapter) OpenDM(_ context.Context, userID string) (string, error) {
 // RenderMarkdown renders Markdown as Markdown text: email is sent as plain
 // text, and Markdown reads well as it is, without the escapes that only a
 // Markdown reader would hide.
-func (a *Adapter) RenderMarkdown(root *markdown.Root) string { return plaintext.Markdown(root) }
+func (a *Adapter) RenderMarkdown(root *markdown.Root) string {
+	return plaintext.MarkdownWithTables(root)
+}
 
 // FetchThread describes a Gmail thread or recipient route. Email may reach
 // anyone, so the visibility is unknown.
