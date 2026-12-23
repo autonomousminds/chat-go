@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/insist"
 	"github.com/autonomousminds/chat-go/internal/secret"
 )
 
@@ -53,7 +54,14 @@ func (a *Adapter) SetInstallation(ctx context.Context, id string, inst Installat
 	if err != nil {
 		return err
 	}
-	return host.State().Set(ctx, a.installationKey(id), raw, 0)
+	// The platform gives the token only once.
+	retrying := func(err error) {
+		host.Logger().WarnContext(ctx, "slack: trying to save an installation again", "error", err)
+	}
+	_, err = insist.On(ctx, retrying, func() (struct{}, error) {
+		return struct{}{}, host.State().Set(ctx, a.installationKey(id), raw, 0)
+	})
+	return err
 }
 
 // DeleteInstallation removes an installation from the Chat's state store.

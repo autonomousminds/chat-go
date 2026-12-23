@@ -12,6 +12,8 @@ minor version may change the API, and this file says how.
   on Notion.
 - A call to the state store that hangs fails after five seconds. It could lose
   the messages that waited behind it, mostly with PostgreSQL.
+- Slack and Linear try again when the token of a new installation could not be
+  stored: the platform gives it only once.
 - A rate limit that outlasts the deadline of a stream's context fails at once.
 
 ## v0.1.0 (2026-12-23)

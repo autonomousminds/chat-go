@@ -26,6 +26,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/cutcall"
+	"github.com/autonomousminds/chat-go/internal/failstore"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
@@ -1229,6 +1230,23 @@ func TestFetchCommentAuthorsAndEdits(t *testing.T) {
 	}
 	if v := b.api.calls("ChatIssueComments")[0].vars["first"]; v != float64(250) {
 		t.Errorf("page size %v, want Linear's maximum", v)
+	}
+}
+
+// Linear gives a token only once, so one that is not stored is lost.
+func TestInstallationSurvivesAFailedStoreCall(t *testing.T) {
+	store := failstore.New(1)
+	a := New(Config{ClientID: "id", ClientSecret: "shh", WebhookSecret: webhookSecret})
+	bot, err := chat.New(t.Context(), chat.Config{UserName: "test-bot", Adapters: []chat.Adapter{a}, State: store, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bot.Shutdown(context.Background()) })
+	if err := a.SetInstallation(t.Context(), Installation{OrganizationID: "org-123", BotUserID: "bot", AccessToken: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	if inst, err := a.Installation(t.Context(), "org-123"); err != nil || inst == nil || inst.AccessToken != "new" || store.Failed() == "" {
+		t.Errorf("Installation = %+v, %v after %q failed", inst, err, store.Failed())
 	}
 }
 

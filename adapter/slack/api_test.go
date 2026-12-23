@@ -16,6 +16,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/failstore"
 )
 
 func TestCallsToSlack(t *testing.T) {
@@ -224,6 +225,19 @@ func TestOAuthInstallsTheApp(t *testing.T) {
 				t.Errorf("after DeleteInstallation: %+v, %v", inst, err)
 			}
 		})
+	}
+}
+
+// The code cannot be exchanged again, so a token that is not stored is lost.
+func TestInstallationSurvivesAFailedStoreCall(t *testing.T) {
+	store := failstore.New(1)
+	b := newTestBotWith(t, Config{}, func(c *chat.Config) { c.State = store })
+	want := Installation{BotToken: "xoxb-new", BotUserID: "UB"}
+	if err := b.adapter.SetInstallation(t.Context(), "T1", want); err != nil {
+		t.Fatal(err)
+	}
+	if inst, err := b.adapter.Installation(t.Context(), "T1", false); err != nil || inst == nil || *inst != want || store.Failed() == "" {
+		t.Errorf("Installation = %+v, %v after %q failed", inst, err, store.Failed())
 	}
 }
 
