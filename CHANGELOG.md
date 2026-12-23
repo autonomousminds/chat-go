@@ -3,7 +3,11 @@
 The versions follow [semantic versioning](https://semver.org). Before v1, a
 minor version may change the API, and this file says how.
 
-## Unreleased
+## v0.1.1 (2026-12-23)
+
+Bug fixes. Code that saves cursors of `FetchMessages` on Notion or X, or reads
+`ThreadInfo.ChannelID` or `ChannelInfo.ID` on Telegram, should look at those
+entries below.
 
 - A reply that was being posted when its stream was cancelled is returned and
   kept in the history, on every platform.
