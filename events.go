@@ -164,7 +164,10 @@ type SlashCommandEvent struct {
 	Text      string
 	TriggerID string
 	User      Author
-	Raw       any
+	// Message is the message that the command was sent as, on Telegram. It is
+	// nil on platforms where a command is no message of the conversation.
+	Message *Message
+	Raw     any
 	// DeliveryID is as in ReactionEvent.
 	DeliveryID string
 

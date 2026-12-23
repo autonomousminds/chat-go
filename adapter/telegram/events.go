@@ -187,6 +187,7 @@ func (a *Adapter) slashCommand(ctx context.Context, host chat.Host, m *Message, 
 		Command:   command,
 		Text:      text,
 		User:      parsed.Author,
+		Message:   parsed,
 		Raw:       m,
 		// A business chat numbers its messages apart from the bot's own.
 		DeliveryID: threadID + ":" + parsed.ID,

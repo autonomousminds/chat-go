@@ -40,7 +40,15 @@ minor version may change the API, and this file says how.
 - On the platforms whose history is kept in the state store, a message the bot
   deletes is left out of it, one that it edits on X takes the place of the old
   one, a channel's history has the bot's replies in Telegram topics, and the
-  thread that a post to a channel starts has that post.
+  thread that a post to a channel starts has that post. On Telegram and X this
+  also holds when another server deletes or edits it.
+- The history kept in the state store has the commands that people send on
+  Telegram, and direct messages sent in place of ephemeral ones. Handlers get
+  such a command's message in the new `SlashCommandEvent.Message`.
+- On X, a loop over `Thread.Messages` that deletes messages no longer ends when
+  it deletes the last one of a page.
+- The General topic of a Telegram forum no longer shows the messages of the
+  other topics when it has none of its own.
 
 ## v0.1.0 (2026-12-23)
 

@@ -70,6 +70,12 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 	if err != nil {
 		return nil, err
 	}
+	// X may still know a post by the ID that it had before an edit.
+	if host, err := a.hostOf(); err == nil {
+		if gone, err := recorded.Deleted(ctx, host.State(), threadID, messageID); err != nil || gone {
+			return nil, err
+		}
+	}
 	if m := a.cache.get(messageID); m != nil && m.ThreadID == threadID {
 		return m, nil
 	}

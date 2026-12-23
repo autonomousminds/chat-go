@@ -129,25 +129,7 @@ func TestLongHistories(t *testing.T) {
 // Platforms without an API for history are asked for nothing: what was written
 // before the bot started, or handled by another server, is in the state store.
 func TestHistoryIsSharedByServers(t *testing.T) {
-	for name, tt := range map[string]struct {
-		thread string
-		new    func(*http.Client) chat.Adapter
-		// update is the webhook of the nth message, sent the text.
-		update string
-		// posted is the platform's answer to a post of the text.
-		posted string
-	}{
-		"telegram": {"telegram:5", func(c *http.Client) chat.Adapter {
-			return telegram.New(telegram.Config{BotToken: "1:t", SecretToken: "s", UserName: "bot", HTTPClient: c})
-		},
-			`{"update_id":%[1]d,"message":{"message_id":%[1]d,"date":%[1]d,"chat":{"id":5,"type":"private"},"from":{"id":5,"first_name":"Al"},"text":%[2]q}}`,
-			`{"ok":true,"result":{"message_id":%[1]d,"date":%[1]d,"chat":{"id":5,"type":"private"},"from":{"id":1,"is_bot":true,"first_name":"bot"},"text":%[2]q}}`},
-		"x": {"x:post:500", func(c *http.Client) chat.Adapter {
-			return x.New(x.Config{ConsumerSecret: "s", AccessToken: "t", UserID: "999", UserName: "bot", HTTPClient: c})
-		},
-			`{"data":{"event_type":"post.mention.create","payload":{"id":"%[1]d","text":%[2]q,"author_id":"5","conversation_id":"500"}}}`,
-			`{"data":{"id":"%[1]d","deleted":true}}`},
-	} {
+	for name, tt := range recordedPlatforms() {
 		t.Run(name, func(t *testing.T) {
 			state := memory.New()
 			sent := 0
@@ -212,6 +194,277 @@ func TestHistoryIsSharedByServers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A server keeps in memory what it has received and sent. It must not show
+// what another server has deleted since, or replaced as an edit on X does.
+func TestHistoryLeavesOutWhatAnotherServerChanged(t *testing.T) {
+	for name, tt := range recordedPlatforms() {
+		t.Run(name, func(t *testing.T) {
+			state := memory.New()
+			first, second := tt.server(t, state), tt.server(t, state)
+			first.receive(1, "@bot first")
+			posted := first.post(2, "Meeting at 3")
+			first.receive(3, "@bot thanks")
+
+			// The second server knows them from the store only.
+			if err := second.thread().Posted(&posted.Message).Delete(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			for name, s := range map[string]*historyServer{"first": first, "second": second} {
+				if got, want := s.texts(), []string{"@bot first", "@bot thanks"}; !slices.Equal(got, want) {
+					t.Errorf("the %s server reads %q, want %q", name, got, want)
+				}
+				m, err := s.adapter.(chat.MessageFetcher).FetchMessage(t.Context(), tt.thread, posted.ID)
+				if err != nil || m != nil {
+					t.Errorf("the %s server still has the deleted message: %v, %v", name, m, err)
+				}
+			}
+		})
+	}
+}
+
+// A handler may delete messages while it goes through them, also the last one of
+// a page.
+func TestMessagesDeletedOnTheWayDoNotEndTheLoop(t *testing.T) {
+	const posts = 120
+	for name, tt := range recordedPlatforms() {
+		for direction, messages := range map[string]func(*chat.Thread, context.Context) iter.Seq2[*chat.Message, error]{
+			"newest first": (*chat.Thread).Messages, "oldest first": (*chat.Thread).AllMessages,
+		} {
+			t.Run(name+" "+direction, func(t *testing.T) {
+				s := tt.server(t, memory.New())
+				for n := range posts {
+					s.post(n+1, "hi")
+				}
+				th := s.thread()
+				seen := map[string]bool{}
+				for m, err := range messages(th, t.Context()) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if seen[m.ID] {
+						t.Fatalf("message %s comes twice", m.ID)
+					}
+					seen[m.ID] = true
+					if err := th.Posted(m).Delete(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if len(seen) != 100 { // as many as are kept
+					t.Errorf("the loop saw %d messages, want 100", len(seen))
+				}
+			})
+		}
+	}
+}
+
+// X can still know the version of a post from before an edit.
+func TestReplacedPostIsNotFoundOnAnyServer(t *testing.T) {
+	state := memory.New()
+	tt := recordedPlatforms()["x"]
+	tt.found = `{"data":{"id":"1","text":"Meeting at 3","author_id":"999","conversation_id":"500"}}`
+	first := tt.server(t, state)
+	posted := first.post(1, "Meeting at 3")
+	first.sent = 2
+	if _, err := posted.Edit(t.Context(), chat.Text("Meeting at 4")); err != nil {
+		t.Fatal(err)
+	}
+	m, err := tt.server(t, state).adapter.(chat.MessageFetcher).FetchMessage(t.Context(), tt.thread, "1")
+	if err != nil || m != nil {
+		t.Errorf("another server finds %v, %v", m, err)
+	}
+}
+
+// On X an edit is a new post. It takes the place of the old one on every
+// server, also when another one than the sender made it.
+func TestEditByAnotherServerKeepsItsPlace(t *testing.T) {
+	state := memory.New()
+	x := recordedPlatforms()["x"]
+	first, second := x.server(t, state), x.server(t, state)
+	posted := first.post(1, "Meeting at 3")
+	first.receive(2, "@bot thanks")
+	second.sent = 3
+	if _, err := second.thread().Posted(&posted.Message).Edit(t.Context(), chat.Text("Meeting at 4")); err != nil {
+		t.Fatal(err)
+	}
+	for name, s := range map[string]*historyServer{"first": first, "second": second, "third": x.server(t, state)} {
+		if got, want := s.texts(), []string{"Meeting at 4", "@bot thanks"}; !slices.Equal(got, want) {
+			t.Errorf("the %s server reads %q, want %q", name, got, want)
+		}
+	}
+}
+
+// A command is a message of the conversation like any other.
+func TestTelegramCommandsAreInTheHistoryAfterARestart(t *testing.T) {
+	state := memory.New()
+	tt := recordedPlatforms()["telegram"]
+	tt.update = strings.Replace(tt.update, `"text"`, `"entities":[{"type":"bot_command","offset":0,"length":4}],"text"`, 1)
+	before := tt.server(t, state)
+	before.receive(1, "/ask what is new?")
+	before.post(2, "Nothing")
+	want := []string{"/ask what is new?", "Nothing"}
+	if got := before.texts(); !slices.Equal(got, want) {
+		t.Errorf("before: %q, want %q", got, want)
+	}
+	if got := tt.server(t, state).texts(); !slices.Equal(got, want) {
+		t.Errorf("after: %q, want %q", got, want)
+	}
+}
+
+// An ephemeral message that falls back to a direct message is one of that
+// conversation.
+func TestEphemeralInDirectMessagesIsInTheHistoryAfterARestart(t *testing.T) {
+	state := memory.New()
+	tt := recordedPlatforms()["telegram"]
+	before := tt.server(t, state)
+	group, err := before.bot.Thread("telegram:-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before.sent, before.text = 1, "only for you"
+	if _, err := group.PostEphemeral(t.Context(), "5", chat.Text("only for you"), chat.EphemeralOptions{FallbackToDM: true}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"only for you"}
+	if got := before.texts(); !slices.Equal(got, want) {
+		t.Errorf("before: %q, want %q", got, want)
+	}
+	if got := tt.server(t, state).texts(); !slices.Equal(got, want) {
+		t.Errorf("after: %q, want %q", got, want)
+	}
+}
+
+// The ID of a Telegram forum is also that of its General topic. When nobody
+// has written there, it has no messages, although the forum has.
+func TestTelegramGeneralTopicLeavesOutTheOthers(t *testing.T) {
+	tt := recordedPlatforms()["telegram"]
+	tt.thread = "telegram:-5"
+	tt.update = `{"update_id":%[1]d,"message":{"message_id":%[1]d,"date":%[1]d,"message_thread_id":7,"is_topic_message":true,"chat":{"id":-5,"type":"supergroup","is_forum":true},"from":{"id":5,"first_name":"Al"},"text":%[2]q}}`
+	s := tt.server(t, memory.New())
+	s.receive(1, "in another topic")
+	if got := s.texts(); len(got) > 0 {
+		t.Errorf("the General topic has %q", got)
+	}
+	general := s.thread()
+	if err := general.Refresh(t.Context()); err != nil || len(general.RecentMessages()) > 0 {
+		t.Errorf("Refresh finds %d messages, %v", len(general.RecentMessages()), err)
+	}
+	if got := len(allIDs(t, general.Channel().Messages(t.Context()))); got != 1 {
+		t.Errorf("the forum has %d messages, want 1", got)
+	}
+}
+
+// recordedPlatform is a platform whose adapter reads history from its memory
+// and the state store.
+type recordedPlatform struct {
+	thread string
+	new    func(*http.Client) chat.Adapter
+	// update is the webhook of the nth message, sent the text.
+	update string
+	// posted is the platform's answer to a post of the text.
+	posted string
+	// found is X's answer when asked for a post. It has none when empty.
+	found string
+}
+
+func recordedPlatforms() map[string]recordedPlatform {
+	return map[string]recordedPlatform{
+		"telegram": {"telegram:5", func(c *http.Client) chat.Adapter {
+			return telegram.New(telegram.Config{BotToken: "1:t", SecretToken: "s", UserName: "bot", HTTPClient: c})
+		},
+			`{"update_id":%[1]d,"message":{"message_id":%[1]d,"date":%[1]d,"chat":{"id":5,"type":"private"},"from":{"id":5,"first_name":"Al"},"text":%[2]q}}`,
+			`{"ok":true,"result":{"message_id":%[1]d,"date":%[1]d,"chat":{"id":5,"type":"private"},"from":{"id":1,"is_bot":true,"first_name":"bot"},"text":%[2]q}}`, ""},
+		"x": {"x:post:500", func(c *http.Client) chat.Adapter {
+			return x.New(x.Config{ConsumerSecret: "s", AccessToken: "t", UserID: "999", UserName: "bot", HTTPClient: c})
+		},
+			`{"data":{"event_type":"post.mention.create","payload":{"id":"%[1]d","text":%[2]q,"author_id":"5","conversation_id":"500"}}}`,
+			`{"data":{"id":"%[1]d","deleted":true}}`, ""},
+	}
+}
+
+// historyServer is one of the servers of a bot, on a fake platform.
+type historyServer struct {
+	t        *testing.T
+	platform recordedPlatform
+	adapter  chat.Adapter
+	bot      *chat.Chat
+	// sent is the number of the message that the platform sends next.
+	sent int
+	text string
+}
+
+func (p recordedPlatform) server(t *testing.T, state chat.StateStore) *historyServer {
+	t.Helper()
+	s := &historyServer{t: t, platform: p}
+	s.adapter = p.new(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, fmt.Sprintf(p.posted, s.sent, s.text)
+		if r.Method == http.MethodGet {
+			body = p.found
+			if body == "" {
+				status = http.StatusNotFound
+			}
+		}
+		resp := response(status, "application/json", body, nil)
+		resp.Request = r
+		return resp, nil
+	})})
+	bot, err := chat.New(t.Context(), chat.Config{UserName: "bot", Adapters: []chat.Adapter{s.adapter}, State: state, Go: func(task func()) { task() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.bot = bot
+	t.Cleanup(func() {
+		if err := bot.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Error(err)
+		}
+	})
+	return s
+}
+
+func (s *historyServer) thread() *chat.Thread {
+	s.t.Helper()
+	th, err := s.bot.Thread(s.platform.thread)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return th
+}
+
+// receive delivers the nth message of the conversation.
+func (s *historyServer) receive(n int, text string) {
+	s.t.Helper()
+	body := fmt.Sprintf(s.platform.update, n, text)
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	signedReceivers()[s.adapter.Name()].sign(r.Header, "", []byte(body))
+	w := httptest.NewRecorder()
+	s.bot.Webhook(s.adapter.Name()).ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		s.t.Fatalf("the webhook answers %d", w.Code)
+	}
+}
+
+// post posts the nth message of the conversation.
+func (s *historyServer) post(n int, text string) *chat.PostedMessage {
+	s.t.Helper()
+	s.sent, s.text = n, text
+	posted, err := s.thread().Post(s.t.Context(), chat.Text(text))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return posted
+}
+
+func (s *historyServer) texts() []string {
+	s.t.Helper()
+	var texts []string
+	for m, err := range s.thread().AllMessages(s.t.Context()) {
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		texts = append(texts, m.Text)
+	}
+	return texts
 }
 
 type roundTrip func(*http.Request) (*http.Response, error)

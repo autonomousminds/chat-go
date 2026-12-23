@@ -1,6 +1,7 @@
 package x
 
 import (
+	"cmp"
 	"container/list"
 	"slices"
 	"sync"
@@ -177,17 +178,11 @@ func shallowCopy(m *chat.Message) *chat.Message {
 // the ID of the message the previous page ended at.
 func paginate(msgs []*chat.Message, opts chat.FetchOptions) *chat.MessagePage {
 	limit := clampLimit(opts.Limit)
-	cursor := -1
-	if opts.Cursor != "" {
-		cursor = slices.IndexFunc(msgs, func(m *chat.Message) bool { return m.ID == opts.Cursor })
-	}
 	page := &chat.MessagePage{}
 	if opts.Direction == chat.Backward {
 		end := len(msgs)
 		if opts.Cursor != "" {
-			// A cursor no longer in memory was among the oldest messages, so
-			// nothing older is left.
-			end = max(cursor, 0)
+			end, _ = position(msgs, opts.Cursor)
 		}
 		start := max(0, end-limit)
 		page.Messages = msgs[start:end]
@@ -196,13 +191,35 @@ func paginate(msgs []*chat.Message, opts chat.FetchOptions) *chat.MessagePage {
 		}
 		return page
 	}
-	start := cursor + 1
+	start := 0
+	if opts.Cursor != "" {
+		var found bool
+		if start, found = position(msgs, opts.Cursor); found {
+			start++
+		}
+	}
 	end := min(len(msgs), start+limit)
 	page.Messages = msgs[start:end]
 	if end < len(msgs) && len(page.Messages) > 0 {
 		page.NextCursor = page.Messages[len(page.Messages)-1].ID
 	}
 	return page
+}
+
+// position returns the index of the message with the ID in msgs. For one that
+// is gone, such as a deleted one, it is where the message was: after the last
+// one with a smaller ID, as X's IDs grow with time. An edited post keeps its
+// place under a larger ID, so the first one with a larger ID does not tell.
+func position(msgs []*chat.Message, id string) (i int, found bool) {
+	if i := slices.IndexFunc(msgs, func(m *chat.Message) bool { return m.ID == id }); i >= 0 {
+		return i, true
+	}
+	for i, m := range slices.Backward(msgs) {
+		if cmp.Or(cmp.Compare(len(m.ID), len(id)), cmp.Compare(m.ID, id)) < 0 {
+			return i + 1, false
+		}
+	}
+	return 0, false
 }
 
 // clampLimit returns a page size from 1 to 100, 50 by default.

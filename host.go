@@ -273,6 +273,11 @@ func (h host) ProcessSlashCommand(ctx context.Context, e SlashCommandEvent) erro
 	}
 	key := eventKey("command", e.Adapter, e.ChannelID, "", e.User.UserID)
 	return h.acceptInOrder(ctx, eventSpan("chat.processSlashCommand", "slash_command", e.Adapter), e.Adapter, "command", e.DeliveryID, key, func(ctx context.Context) error {
+		if e.Message != nil && h.traits(e.Adapter).PersistThreadHistory {
+			if err := h.recordHistory(ctx, e.Adapter, e.Message.ThreadID, e.Message); err != nil {
+				h.reportError(ctx, err) // as for a message, it must still be answered
+			}
+		}
 		e.Channel = h.newChannel(e.Adapter, e.ChannelID)
 		e.openModal = func(modal *card.Modal) (string, error) {
 			return h.openModal(ctx, e.Adapter, e.TriggerID, modal, nil, "", e.Channel)

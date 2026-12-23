@@ -58,6 +58,11 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, msgID string) (*ch
 	}
 	msgID = messageID(t.ChatID, id)
 	if m := a.cache.get(t.String(), msgID); m != nil {
+		if host := a.hostOrNil(); host != nil && !a.cfg.DisableThreadHistory {
+			if gone, err := recorded.Deleted(ctx, host.State(), m.ThreadID, msgID); err != nil || gone {
+				return nil, err
+			}
+		}
 		return m, nil
 	}
 	msgs, err := a.known(ctx, t)
