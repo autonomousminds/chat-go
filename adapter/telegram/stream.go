@@ -9,6 +9,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/insist"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/internal/retry"
@@ -155,7 +156,7 @@ func (e *editedStream) finish(ctx context.Context, source string, streamErr erro
 		sent, err := e.a.PostMessage(ctx, e.threadID, chat.Markdown(source))
 		return sent, errors.Join(streamErr, err)
 	case strings.TrimSpace(final) == "":
-		err := retry.Persist(ctx, e.a.sleep, retry.InPassing, func() error { return e.a.DeleteMessage(ctx, e.posted.ThreadID, e.posted.ID) })
+		err := insist.Persist(ctx, e.a.sleep, retry.InPassing, func() error { return e.a.DeleteMessage(ctx, e.posted.ThreadID, e.posted.ID) })
 		return nil, errors.Join(cmp.Or(streamErr, ErrEmptyMessage), err)
 	case !e.changes(final) && !e.a.splits(final):
 		return e.posted, streamErr
@@ -218,7 +219,7 @@ func (e *editedStream) lastEdit(ctx context.Context, m chat.PostableMessage, con
 	if err := e.a.sleep(ctx, max(blocked, e.interval-e.a.now().Sub(e.at))); err != nil {
 		return err
 	}
-	return retry.Persist(ctx, e.a.sleep, retry.InPassing, func() error { return e.edit(ctx, m, content) })
+	return insist.Persist(ctx, e.a.sleep, retry.InPassing, func() error { return e.edit(ctx, m, content) })
 }
 
 func (e *editedStream) post(ctx context.Context, m chat.PostableMessage, content string) error {

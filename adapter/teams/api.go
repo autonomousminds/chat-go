@@ -12,6 +12,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/insist"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/internal/retry"
 )
@@ -90,7 +91,7 @@ func (a *Adapter) connector(ctx context.Context, op, method, serviceURL, path st
 	if oneshot.Is(ctx) {
 		return call()
 	}
-	return retry.Persist(ctx, a.sleep, isToBeRepeated, call)
+	return insist.Persist(ctx, a.sleep, isToBeRepeated, call)
 }
 
 // isToBeRepeated reports whether err is one of the errors, apart from rate

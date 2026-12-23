@@ -9,7 +9,6 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
-	"github.com/autonomousminds/chat-go/internal/pause"
 )
 
 func TestDo(t *testing.T) {
@@ -73,40 +72,21 @@ func TestDo(t *testing.T) {
 	}
 }
 
-func TestPersist(t *testing.T) {
-	down := &chat.PlatformError{StatusCode: 502}
-	refused := &chat.PlatformError{StatusCode: 403}
-	limited := &chat.RateLimitError{}
-	tests := []struct {
-		name    string
-		results []error // of each call; the last one repeats
-		calls   int
-		took    time.Duration
-		want    error
+func TestInPassing(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+		want bool
 	}{
-		{"success is not repeated", []error{nil}, 1, 0, nil},
-		{"a refusal is not repeated", []error{refused}, 1, 0, refused},
-		{"a rate limit is left to Do", []error{limited}, 1, 0, limited},
-		{"a short outage is outlasted", []error{down, down, nil}, 3, 3 * time.Second, nil},
-		{"no answer counts as one", []error{&chat.PlatformError{Err: errors.New("connection reset")}, nil}, 2, time.Second, nil},
-		{"gives up in the end", []error{down}, 4, 7 * time.Second, down},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				calls, started := 0, time.Now()
-				err := Persist(t.Context(), pause.For, InPassing, func() error {
-					calls++
-					return tt.results[min(calls, len(tt.results))-1]
-				})
-				if !errors.Is(err, tt.want) {
-					t.Errorf("error = %v, want %v", err, tt.want)
-				}
-				if took := time.Since(started); calls != tt.calls || took != tt.took {
-					t.Errorf("%d calls in %v, want %d in %v", calls, took, tt.calls, tt.took)
-				}
-			})
-		})
+		{"an outage", &chat.PlatformError{StatusCode: 502}, true},
+		{"no answer", &chat.PlatformError{Err: errors.New("connection reset")}, true},
+		{"a refusal", &chat.PlatformError{StatusCode: 403}, false},
+		{"a rate limit, which is left to Do", &chat.RateLimitError{Err: &chat.PlatformError{StatusCode: 503}}, false},
+		{"not from the platform", errors.New("no"), false},
+	} {
+		if got := InPassing(tt.err); got != tt.want {
+			t.Errorf("%s: InPassing = %v", tt.name, got)
+		}
 	}
 }
 
@@ -147,18 +127,6 @@ func TestToken(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestPersistStopsWithItsContext(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
-		defer cancel()
-		calls, down := 0, &chat.PlatformError{StatusCode: 503}
-		err := Persist(ctx, pause.For, InPassing, func() error { calls++; return down })
-		if !errors.Is(err, down) || calls != 2 {
-			t.Errorf("%d calls, error %v; want 2 and the platform's error", calls, err)
-		}
-	})
 }
 
 func TestAfter(t *testing.T) {

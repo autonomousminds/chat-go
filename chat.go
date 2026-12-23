@@ -95,7 +95,8 @@ type Concurrency struct {
 	MaxLockLifetime time.Duration
 }
 
-// Strategy is a concurrency strategy.
+// Strategy is a concurrency strategy. With any of them, a message whose handler is
+// running when the process crashes is not handled again.
 type Strategy string
 
 // Concurrency strategies.

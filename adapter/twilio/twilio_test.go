@@ -727,6 +727,12 @@ func TestTypingIndicators(t *testing.T) {
 	if got := typing("twilio:%2B15550000001:%2B15550000002", chat.TypingOptions{MessageID: "SM1"}); got != nil {
 		t.Errorf("typed on SMS: %v", got)
 	}
+
+	b.api.refuseTyping = true
+	var api *APIError
+	if err := b.adapter.StartTyping(t.Context(), wa, chat.TypingOptions{MessageID: "SM9"}); !errors.As(err, &api) {
+		t.Errorf("an indicator that Twilio did not show: %v, want an APIError", err)
+	}
 }
 
 func TestFetchMessagesMergesBothDirections(t *testing.T) {
@@ -1149,9 +1155,10 @@ type fakeTwilio struct {
 	srv            *httptest.Server
 	failStatus     int
 	failContent    bool
-	failSend       int // the number of the send that fails, from 1
-	failCode       int // its error code
-	failSendStatus int // its HTTP status, 400 when zero
+	refuseTyping   bool // answers success=false
+	failSend       int  // the number of the send that fails, from 1
+	failCode       int  // its error code
+	failSendStatus int  // its HTTP status, 400 when zero
 
 	inbound, outbound string // replace the listed messages when set
 
@@ -1197,7 +1204,7 @@ func newFakeTwilio(t *testing.T) *fakeTwilio {
 			}
 			_, _ = io.WriteString(w, `{"sid":"HX1"}`)
 		case r.URL.Path == "/v3/Indicators/Typing.json":
-			_, _ = io.WriteString(w, `{"success":true}`)
+			_, _ = fmt.Fprintf(w, `{"success":%t}`, !f.refuseTyping)
 		case strings.HasSuffix(r.URL.Path, "/Media/ME1"):
 			_, _ = io.WriteString(w, "JPEG")
 		case strings.HasSuffix(r.URL.Path, "/Media.json"):

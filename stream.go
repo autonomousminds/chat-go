@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	again "github.com/autonomousminds/chat-go/internal/insist"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -335,19 +336,16 @@ func (s *editedStream) remove(ctx context.Context) error {
 	return persist(ctx, func() error { return deleteMessage(ctx, s.thread.adapter, s.threadID(), s.msg.ID) })
 }
 
-// persist calls op, a call to the platform that can be repeated, and after one,
-// two and four seconds again while it fails in passing. Nothing later would make
-// up for it, so the reader would be left with an unfinished message.
+// persist calls op, a call to the platform that can be repeated, again while it
+// fails in passing. Nothing later would make up for it, so the reader would be
+// left with an unfinished message.
 func persist(ctx context.Context, op func() error) error {
-	err := op()
-	for wait := time.Second; wait <= 4*time.Second && inPassing(err) && pause.For(ctx, wait) == nil; wait *= 2 {
-		err = op()
-	}
-	return err
+	return again.Persist(ctx, pause.For, inPassing, op)
 }
 
 // inPassing reports whether err is a platform's failure to answer, or an answer
-// that it could not do its part, rather than a refusal.
+// that it could not do its part, rather than a refusal. It is retry.InPassing,
+// whose package imports this one.
 func inPassing(err error) bool {
 	pe, ok := errors.AsType[*PlatformError](err)
 	return ok && pe.StatusCode/100 != 4 && !errors.Is(err, ErrRateLimited)

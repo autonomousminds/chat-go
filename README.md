@@ -156,6 +156,11 @@ chat.Config{
 earlier ones in `Thread.Skipped`. `Debounce` and `Burst` first wait a moment to
 collect messages sent in a row, and `Concurrent` runs handlers in parallel.
 
+With every strategy, a message is lost when the process crashes while its handler
+runs: platforms do not send it again once the webhook is answered. A handler that
+must finish should hand its work to a durable queue. Stop with `Chat.Shutdown`,
+which waits for running handlers.
+
 ### State
 
 Subscriptions, locks, deduplication and queues live in a `StateStore`:

@@ -160,13 +160,14 @@ func TestMessagesReadAsShown(t *testing.T) {
 }
 
 // TestHostileMessagesAreReadQuickly sends messages whose marks find no end,
-// or nest.
+// or nest. The limit is far above the milliseconds each takes, as the race
+// detector and coverage together make them over a hundred times slower.
 func TestHostileMessagesAreReadQuickly(t *testing.T) {
 	for _, s := range []string{">>> \n", "> ", "- ", " - a\n", "*", "* a", "**a_", "__a_", "~~_", "||", "|| ", "[", "[a](", "[[a](", "`", "` ``", "```", "\\", "<", "https://", "*a **b "} {
 		in := strings.Repeat(s, maxParseLength/len(s))
 		start := time.Now()
 		root := ParseMessage(in)
-		if d := time.Since(start); d > 5*time.Second {
+		if d := time.Since(start); d > 20*time.Second {
 			t.Errorf("%q repeated took %v", s, d)
 		}
 		if got := markdown.String(root); len(got) > 4*len(in)+10 {
