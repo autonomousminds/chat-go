@@ -19,6 +19,10 @@ minor version may change the API, and this file says how.
 - A line of thousands of backticks or tildes no longer keeps Slack from
   finishing a message.
 - A rate limit that outlasts the deadline of a stream's context fails at once.
+- Google Chat events whose mention offsets are written as 14.0 are handled. They
+  were refused, so the mention got no answer.
+- A message that has only Attachments, such as a picture without text on Twilio,
+  can be posted.
 
 ## v0.1.0 (2026-12-23)
 

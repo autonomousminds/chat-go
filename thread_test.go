@@ -551,7 +551,7 @@ func TestInvalidMessagesAreRefused(t *testing.T) {
 		_, scheduleErr := th.Schedule(ctx, m, time.Now().Add(time.Hour))
 		_, editErr := th.Posted(&chat.Message{ID: "m1"}).Edit(ctx, m)
 		for _, err := range []error{postErr, replyErr, channelErr, ephemeralErr, scheduleErr, editErr} {
-			if err == nil || !strings.Contains(err.Error(), "needs a Body or Files") {
+			if err == nil || !strings.Contains(err.Error(), "needs a Body, Files or Attachments") {
 				t.Errorf("%+v: error = %v", m, err)
 			}
 		}
@@ -561,6 +561,12 @@ func TestInvalidMessagesAreRefused(t *testing.T) {
 	}
 	if _, err := th.Post(ctx, chat.PostableMessage{Files: []chat.FileUpload{{Filename: "a.txt"}}}); err != nil {
 		t.Errorf("a message of files only: %v", err)
+	}
+	picture := []chat.Attachment{{Type: chat.AttachmentImage, URL: "https://example.com/a.png"}}
+	for _, body := range []chat.Body{nil, chat.TextBody(""), chat.MarkdownBody("")} {
+		if _, err := th.Post(ctx, chat.PostableMessage{Body: body, Attachments: picture}); err != nil {
+			t.Errorf("a message of attachments only, with the body %#v: %v", body, err)
+		}
 	}
 }
 

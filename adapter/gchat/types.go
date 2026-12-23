@@ -1,6 +1,9 @@
 package gchat
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Event is a Google Chat interaction event in the Workspace add-on format,
 // as Google Chat posts it to an HTTP endpoint app. The handler turns a
@@ -215,6 +218,28 @@ type Annotation struct {
 		User *User  `json:"user,omitempty"`
 		Type string `json:"type,omitempty"`
 	} `json:"userMention,omitempty"`
+}
+
+// UnmarshalJSON implements json.Unmarshaler. Google Chat writes the offsets
+// as 14 or as 14.0, which encoding/json does not decode into an int.
+func (a *Annotation) UnmarshalJSON(data []byte) error {
+	type plain Annotation // without this method
+	var v struct {
+		plain
+		StartIndex *float64 `json:"startIndex"`
+		Length     *float64 `json:"length"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*a = Annotation(v.plain)
+	if v.StartIndex != nil {
+		a.StartIndex = new(int(*v.StartIndex))
+	}
+	if v.Length != nil {
+		a.Length = new(int(*v.Length))
+	}
+	return nil
 }
 
 // Attachment is a file attached to a message.

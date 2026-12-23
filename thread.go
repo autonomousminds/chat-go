@@ -656,8 +656,8 @@ func (m PostableMessage) normalize() (PostableMessage, error) {
 	if !empty {
 		return m, nil
 	}
-	if len(m.Files) == 0 {
-		return m, errors.New("chat: a PostableMessage needs a Body or Files")
+	if len(m.Files) == 0 && len(m.Attachments) == 0 {
+		return m, errors.New("chat: a PostableMessage needs a Body, Files or Attachments")
 	}
 	m.Body = nil
 	return m, nil
