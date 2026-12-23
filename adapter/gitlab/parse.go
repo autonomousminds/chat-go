@@ -72,25 +72,22 @@ var emojiOfAward = func() map[string]chat.Emoji {
 	return m
 }()
 
-// awardName is GitLab's name for e. A name the resolver does not know is
-// read as a character, such as "👍", or else a Slack alias, such as "+1".
+// awardName is GitLab's name for e, which may also be a character, such as
+// "👍", or a Slack alias, such as "+1".
 func (a *Adapter) awardName(e chat.Emoji) string {
-	if character := string(e); a.emoji.Unicode(e) == character && a.emoji.Slack(e) == character {
-		e = a.emoji.FromUnicode(character)
-		name, ok := awardOfCharacter[strings.TrimSuffix(character, "\uFE0F")]
-		switch unknown := string(e) == character; {
-		case ok && (unknown || e == wellKnown.FromUnicode(character) && a.emoji.Slack(e) == wellKnown.Slack(e)):
-			// Config.Emoji has not given the character another meaning.
+	if name, ok := awardOfCharacter[strings.TrimSuffix(string(e), "\uFE0F")]; ok {
+		known := a.emoji.FromUnicode(string(e))
+		unknown := a.emoji.Slack(known) == string(e)
+		// Else Config.Emoji has given the character another meaning.
+		if unknown || known != e && known == wellKnown.FromUnicode(string(e)) && a.emoji.Slack(known) == wellKnown.Slack(known) {
 			return name
-		case unknown:
-			e = a.emoji.FromSlack(character)
 		}
 	}
 	if name, ok := awardNames[e]; ok {
 		return name
 	}
 	// Config.Emoji holds Slack's names, such as "+1".
-	name := a.emoji.Slack(e)
+	name := strings.Trim(a.emoji.Slack(e), ":")
 	return cmp.Or(awardNames[wellKnown.FromSlack(name)], name)
 }
 

@@ -62,6 +62,13 @@ func (a *Adapter) PostEphemeral(ctx context.Context, threadID, userID string, m 
 	return a.create(ctx, t, threadID, body)
 }
 
+// MentionUser implements chat.Mentioner for a user, "users/{id}", or
+// "users/all" for everyone in the space. Google documents mentions for the
+// text of a message, not for cards.
+//
+// See https://developers.google.com/workspace/chat/format-messages
+func (a *Adapter) MentionUser(userID string) string { return "<" + userID + ">" }
+
 // create posts body in t's space, replying in its thread when it has one.
 // threadID is the ID the caller knows t by.
 func (a *Adapter) create(ctx context.Context, t ThreadID, threadID string, body *Message) (*chat.SentMessage, error) {

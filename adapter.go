@@ -418,8 +418,9 @@ type TypingStopper interface {
 	StopTyping(ctx context.Context, threadID string, opts PlatformOptions) error
 }
 
-// Mentioner is implemented by adapters with their own mention syntax. The
-// default is "<@" + userID + ">".
+// Mentioner is implemented by adapters whose platform mentions a user by ID in
+// the text of a message. Without it, the mention is "<@" + userID + ">", which
+// other platforms show as it is.
 type Mentioner interface {
 	MentionUser(userID string) string
 }

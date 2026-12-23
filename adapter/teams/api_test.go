@@ -78,6 +78,7 @@ func TestCallsToTeams(t *testing.T) {
 
 // A post to a channel starts a thread, which the returned thread ID names.
 func TestReactionsUseTeamsNames(t *testing.T) {
+	a := New(Config{})
 	for e, want := range map[chat.Emoji]string{
 		chat.EmojiThumbsDown:  "no",
 		chat.EmojiPray:        "praying",
@@ -89,8 +90,13 @@ func TestReactionsUseTeamsNames(t *testing.T) {
 		chat.EmojiWorried:     "worry",
 		chat.EmojiMemo:        "1f4dd_memo",
 		chat.EmojiFire:        "fire",
+		"✅":                   "2705_whiteheavycheckmark",
+		"white_check_mark":    "2705_whiteheavycheckmark",
+		":+1:":                "like",
+		"❤":                   "heart",
+		"1f525_fire":          "1f525_fire",
 	} {
-		if got := reactionType(e); got != want {
+		if got := a.reactionType(e); got != want {
 			t.Errorf("%s is sent as %q, want %q", e, got, want)
 		}
 	}

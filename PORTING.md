@@ -163,6 +163,10 @@ The core differs from the TypeScript SDK in these ways:
 - The callback of a button posted with `Chat.Thread` at the top level of a
   channel works in the thread that the message starts.
 - Messages without an ID are never duplicates.
+- An emoji can also be given as its character or its Slack shortcode, on every
+  platform. TypeScript passes on what is not one of its names.
+- `MentionUser` gives Google Chat's own markup, `<users/{id}>`. TypeScript gives
+  `<@users/{id}>`, which Google Chat shows as text.
 - A reaction with a skin tone is the emoji without it, also when the emoji has
   no mapping, and one that lacks the
   U+FE0F selector is recognised; `RawEmoji` keeps the platform's form. Emoji
@@ -717,7 +721,10 @@ X, not yet ported or different on purpose:
 - Long posts are read whole, from `note_tweet`, and `&amp;`, `&lt;` and
   `&gt;` in posts are unescaped.
 - An edited post replaces the one before it in history and in the reply
-  chain. A delete that X refuses returns `ErrNotDeleted`.
+  chain. When the post to answer is gone, or not known after a restart, a reply
+  answers the latest mention or post of the bot that is recorded and still on X;
+  TypeScript answers the deleted post, or the one that started the
+  conversation. A delete that X refuses returns `ErrNotDeleted`.
 - One unreadable event does not hold up the others in its delivery.
 - Files in an edit return `ErrNotSupported` instead of being dropped.
 - A token refresh is shared by the calls that wait for it and outlives them:

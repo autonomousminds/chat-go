@@ -27,6 +27,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/jwt"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -286,6 +287,17 @@ func TestCardClickBecomesAnAction(t *testing.T) {
 	}
 	if got.Values["notes"] != "bring cake" || strings.Join(got.MultiValues["days"], ",") != "mon,tue" {
 		t.Errorf("values %v, multi %v", got.Values, got.MultiValues)
+	}
+}
+
+func TestMentionUserIsWrittenAsGoogleChatReadsIt(t *testing.T) {
+	a := New(Config{})
+	mention := a.MentionUser("users/123")
+	if mention != "<users/123>" {
+		t.Errorf("MentionUser = %q", mention)
+	}
+	if got := RenderMarkdown(markdown.Parse("**Hi** " + mention + "!")); got != "*Hi* <users/123>!" {
+		t.Errorf("in Markdown it is sent as %q", got)
 	}
 }
 
