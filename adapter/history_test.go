@@ -199,7 +199,7 @@ func TestHistoryIsSharedByServers(t *testing.T) {
 					t.Fatalf("Messages on server %d: %q, want %q", server, got, newest)
 				}
 				if server == 2 {
-					if err := a.(chat.MessageDeleter).DeleteMessage(t.Context(), tt.thread, ids[0]); err != nil {
+					if err := th.Posted(&chat.Message{ID: ids[0]}).Delete(t.Context()); err != nil {
 						t.Fatal(err)
 					}
 					if got, _ := texts(th.Messages(t.Context())); !slices.Equal(got, newest[1:]) {

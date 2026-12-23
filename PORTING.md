@@ -137,6 +137,11 @@ The core differs from the TypeScript SDK in these ways:
   answered when the holder crashed or the store was down for a while, unless
   they have expired by then. A message that the store kept from the queue, or
   a turn that it kept from starting, is tried again for as long.
+- The recorded history leaves out messages the bot deleted, listed under
+  `msg-history-deleted:{id}`, which TypeScript does not read. The bot's posts
+  are recorded for the channel as well as the thread, as incoming messages are.
+  An edited message keeps its recorded text, as in TypeScript, unless the edit
+  gave it another ID.
 - A message whose history cannot be recorded is still handled; the failure goes
   to `Config.OnError`.
 - A `Shutdown` that is cut short waits two seconds more for the handlers it

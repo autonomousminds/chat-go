@@ -6,14 +6,12 @@ package recorded
 
 import (
 	"context"
-	"slices"
-	"sync"
 
 	chat "github.com/autonomousminds/chat-go"
 )
 
 // Merge returns the messages the Chat recorded under id for which keep is
-// true, followed by those in seen that it did not record. A message in both
+// true, or all when keep is nil, followed by those in seen that it did not record. A message in both
 // is the one in seen, which has later edits. a makes the attachments of the
 // recorded ones downloadable again, when it can. The caller sorts them.
 func Merge(ctx context.Context, state chat.ListStore, a chat.Adapter, id string, seen []*chat.Message, keep func(*chat.Message) bool) ([]*chat.Message, error) {
@@ -28,7 +26,7 @@ func Merge(ctx context.Context, state chat.ListStore, a chat.Adapter, id string,
 	var out []*chat.Message
 	for _, m := range recorded {
 		// A failed write that was repeated can record a message twice.
-		if !have[m.ID] && keep(m) {
+		if !have[m.ID] && (keep == nil || keep(m)) {
 			have[m.ID] = true
 			rehydrate(a, m)
 			out = append(out, m)
@@ -45,31 +43,4 @@ func rehydrate(a chat.Adapter, m *chat.Message) {
 			m.Attachments[i] = r.RehydrateAttachment(att)
 		}
 	}
-}
-
-// Deleted remembers the last messages that were deleted, as the Chat's record
-// still has them. The zero value is empty. It is safe for concurrent use.
-type Deleted struct {
-	mu   sync.Mutex
-	keys []string // oldest first
-}
-
-// maxDeleted is how many messages a Deleted remembers.
-const maxDeleted = 1000
-
-// Add records that the message with the key was deleted.
-func (d *Deleted) Add(key string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(d.keys) == maxDeleted {
-		d.keys = slices.Delete(d.keys, 0, 1)
-	}
-	d.keys = append(d.keys, key)
-}
-
-// Has reports whether the message with the key was deleted.
-func (d *Deleted) Has(key string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return slices.Contains(d.keys, key)
 }

@@ -825,8 +825,18 @@ func TestRecordedHistoryKeepsTopicsApart(t *testing.T) {
 	before.mustPost([]byte(`{"update_id":5,"message":{"message_id":10,"date":1,"chat":{"id":-100,"type":"supergroup","is_forum":true},"from":{"id":5,"first_name":"Al"},"text":"general"}}`))
 	before.mustPost([]byte(`{"update_id":6,"message":{"message_id":11,"message_thread_id":7,"is_topic_message":true,"date":2,"chat":{"id":-100,"type":"supergroup","is_forum":true},"from":{"id":5,"first_name":"Al"},"document":{"file_id":"file-1","file_unique_id":"u"}}}`))
 
+	topic, err := before.chat.Thread("telegram:-100:7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The fake numbers what the bot sends from 1, so it comes first.
+	answer, err := topic.Post(t.Context(), chat.Text("answer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	restarted := newTestBot(t, Config{}, func(b *testBot) { b.state = before.state })
-	for thread, want := range map[string]string{"telegram:-100": "[-100:10]", "telegram:-100:7": "[-100:11]"} {
+	for thread, want := range map[string]string{"telegram:-100": "[-100:10]", "telegram:-100:7": "[" + answer.ID + " -100:11]"} {
 		page, err := restarted.adapter.FetchMessages(t.Context(), thread, chat.FetchOptions{})
 		if err != nil {
 			t.Fatal(err)
@@ -836,7 +846,7 @@ func TestRecordedHistoryKeepsTopicsApart(t *testing.T) {
 		}
 	}
 	page, err := restarted.adapter.FetchChannelMessages(t.Context(), "telegram:-100", chat.FetchOptions{})
-	if err != nil || messageIDs(page.Messages) != "[-100:10 -100:11]" {
+	if err != nil || messageIDs(page.Messages) != "["+answer.ID+" -100:10 -100:11]" {
 		t.Errorf("the chat has %s, %v", messageIDs(page.Messages), err)
 	}
 	m, err := restarted.adapter.FetchMessage(t.Context(), "telegram:-100:7", "11")

@@ -129,7 +129,7 @@ func (a *Adapter) known(ctx context.Context, threadID string) ([]*chat.Message, 
 	if err != nil {
 		return seen, nil //nolint:nilerr // there is no record before Initialize
 	}
-	msgs, err := recorded.Merge(ctx, host.State(), a, threadID, seen, func(m *chat.Message) bool { return !a.cache.deleted.Has(m.ID) })
+	msgs, err := recorded.Merge(ctx, host.State(), a, threadID, seen, nil)
 	if err != nil {
 		return nil, err
 	}

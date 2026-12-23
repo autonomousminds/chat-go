@@ -37,7 +37,7 @@ func (a *Adapter) FetchChannelMessages(ctx context.Context, channelID string, op
 		return nil, err
 	}
 	t.TopicID = 0
-	msgs, err := a.withRecorded(ctx, t, a.cache.channel(t), func(*chat.Message) bool { return true })
+	msgs, err := a.withRecorded(ctx, t, a.cache.channel(t), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -151,15 +151,13 @@ func (a *Adapter) known(ctx context.Context, t ThreadID) ([]*chat.Message, error
 }
 
 // withRecorded adds to the messages seen of a conversation those that only
-// the Chat's record of it has and keep wants, oldest first.
+// the Chat's record of it has, oldest first. keep is as for recorded.Merge.
 func (a *Adapter) withRecorded(ctx context.Context, t ThreadID, seen []*chat.Message, keep func(*chat.Message) bool) ([]*chat.Message, error) {
 	host := a.hostOrNil()
 	if host == nil || a.cfg.DisableThreadHistory {
 		return seen, nil
 	}
-	msgs, err := recorded.Merge(ctx, host.State(), a, t.String(), seen, func(m *chat.Message) bool {
-		return keep(m) && !a.cache.deleted.Has(whereKey(t.String(), m.ID))
-	})
+	msgs, err := recorded.Merge(ctx, host.State(), a, t.String(), seen, keep)
 	if err != nil {
 		return nil, err
 	}
