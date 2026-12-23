@@ -218,7 +218,7 @@ func (p *Plan) edit(ctx context.Context) error {
 		_, err := pp.EditPlan(ctx, at.threadID, at.messageID, model)
 		return err
 	}
-	sent, err := editMessage(ctx, at.adapter, at.threadID, at.messageID, Text(model.fallbackText()))
+	sent, err := editMessage(ctx, at.adapter, at.threadID, at.messageID, model.message())
 	if err != nil {
 		return err
 	}
@@ -239,7 +239,7 @@ func (p *Plan) post(a Adapter, threadID string, native func(PlanPoster, PlanMode
 	if pp, ok := a.(PlanPoster); ok {
 		sent, err = native(pp, model)
 	} else {
-		sent, err = fallback(Text(model.fallbackText()))
+		sent, err = fallback(model.message())
 	}
 	if sent == nil {
 		return err
@@ -263,7 +263,7 @@ type postedPlan struct {
 
 // PostPlan posts p in the thread and binds it to the message, so that its
 // later changes edit it. Adapters that implement PlanPoster draw it
-// natively; others post its FallbackText.
+// natively; others post its FallbackText, a line for each task.
 func (t *Thread) PostPlan(ctx context.Context, p *Plan) error {
 	err := p.post(t.adapter, t.id,
 		func(pp PlanPoster, m PlanModel) (*SentMessage, error) { return pp.PostPlan(ctx, t.id, m) },
@@ -465,6 +465,19 @@ func (m PlanModel) fallbackText() string {
 		b.WriteString("\n" + icon + " " + t.Title)
 	}
 	return b.String()
+}
+
+// message is the fallback text as Markdown, in which a line break alone would be
+// a space and a title could hold markup.
+func (m PlanModel) message() PostableMessage {
+	p := markdown.P()
+	for line := range strings.Lines(m.fallbackText()) {
+		if len(p.Children) > 0 {
+			p.Children = append(p.Children, &markdown.Break{})
+		}
+		p.Children = append(p.Children, markdown.T(strings.TrimRight(line, "\r\n")))
+	}
+	return FromAST(markdown.Doc(p))
 }
 
 func (t PlanModelTask) summary() PlanTask {

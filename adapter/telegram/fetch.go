@@ -112,7 +112,7 @@ func (a *Adapter) FetchThread(ctx context.Context, threadID string) (*chat.Threa
 	}
 	return &chat.ThreadInfo{
 		ID:          t.String(),
-		ChannelID:   strconv.FormatInt(c.ID, 10),
+		ChannelID:   ThreadID{ChatID: strconv.FormatInt(c.ID, 10)}.String(),
 		ChannelName: chatName(&c),
 		Visibility:  visibility(&c),
 		IsDM:        c.Type == ChatPrivate,
@@ -132,7 +132,7 @@ func (a *Adapter) FetchChannelInfo(ctx context.Context, channelID string) (*chat
 		return nil, err
 	}
 	info := &chat.ChannelInfo{
-		ID:         strconv.FormatInt(c.ID, 10),
+		ID:         ThreadID{ChatID: strconv.FormatInt(c.ID, 10)}.String(),
 		Name:       chatName(&c),
 		Visibility: visibility(&c),
 		IsDM:       c.Type == ChatPrivate,

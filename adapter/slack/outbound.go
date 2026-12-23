@@ -324,12 +324,21 @@ func (a *Adapter) OpenModal(ctx context.Context, triggerID string, m *card.Modal
 	if err := a.client.Call(ctx, "views.open", Args{"trigger_id": triggerID, "view": view}, &resp); err != nil {
 		return "", err
 	}
-	return resp.View.ID, nil
+	if contextID == "" {
+		return resp.View.ID, nil
+	}
+	return resp.View.ID, a.saveModalContext(ctx, resp.View.ID, contextID)
 }
 
-// UpdateModal replaces an open modal's content.
+// UpdateModal replaces the content of a modal that ActionEvent.OpenModal or
+// SlashCommandEvent.OpenModal opened, given the view ID they return. Its events
+// still have the thread, message or channel that it was opened from.
 func (a *Adapter) UpdateModal(ctx context.Context, viewID string, m *card.Modal) error {
-	view, err := ModalToView(m, modalMetadata{PrivateMetadata: m.PrivateMetadata}.encode(), a.emoji)
+	contextID, err := a.modalContext(ctx, viewID)
+	if err != nil {
+		return err
+	}
+	view, err := ModalToView(m, modalMetadata{ContextID: contextID, PrivateMetadata: m.PrivateMetadata}.encode(), a.emoji)
 	if err != nil {
 		return err
 	}

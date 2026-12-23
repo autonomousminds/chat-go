@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/insist"
 )
 
 // ModalToView renders a modal as a Slack view. privateMetadata becomes the
@@ -63,6 +65,54 @@ func (m modalMetadata) encode() string {
 	}
 	b, _ := json.Marshal(m) // two strings always encode
 	return string(b)
+}
+
+// modalContextTTL is how long an open modal can be updated without losing its
+// context, which the Chat keeps for as long.
+const modalContextTTL = 24 * time.Hour
+
+func modalContextKey(viewID string) string { return "slack:modal-context:" + viewID }
+
+// saveModalContext remembers the context ID of an open modal. An update
+// replaces all of a view, and Slack has no method that reads one.
+func (a *Adapter) saveModalContext(ctx context.Context, viewID, contextID string) error {
+	host, err := a.hostOf()
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(contextID)
+	if err != nil {
+		return err
+	}
+	// The modal is open by now, so its opening can't be tried again.
+	retrying := func(err error) {
+		host.Logger().WarnContext(ctx, "slack: trying to save a modal's context again", "error", err)
+	}
+	_, err = insist.On(ctx, retrying, func() (struct{}, error) {
+		return struct{}{}, host.State().Set(ctx, modalContextKey(viewID), raw, modalContextTTL)
+	})
+	if err != nil {
+		return fmt.Errorf("slack: saving the context of modal %s: %w", viewID, err)
+	}
+	return nil
+}
+
+// modalContext returns the context ID of an open modal, or "" when there is
+// none.
+func (a *Adapter) modalContext(ctx context.Context, viewID string) (string, error) {
+	host, err := a.hostOf()
+	if err != nil {
+		return "", err
+	}
+	raw, err := host.State().Get(ctx, modalContextKey(viewID))
+	if err != nil || raw == nil {
+		return "", err
+	}
+	var contextID string
+	if err := json.Unmarshal(raw, &contextID); err != nil {
+		return "", fmt.Errorf("slack: decoding the context of modal %s: %w", viewID, err)
+	}
+	return contextID, nil
 }
 
 // decodeModalMetadata reads private_metadata. Metadata that is not the

@@ -150,21 +150,21 @@ func TestDescribesChats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if th.ID != topic || th.ChannelName != "Ops" || th.IsDM || th.Metadata["messageThreadId"] != int64(7) {
+	if th.ID != topic || th.ChannelID != "telegram:-100" || th.ChannelName != "Ops" || th.IsDM || th.Metadata["messageThreadId"] != int64(7) {
 		t.Errorf("topic = %+v", th)
 	}
 	dm, err := b.adapter.FetchThread(ctx, "42")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dm.ID != "telegram:42" || dm.ChannelName != "Carol Lee" || !dm.IsDM || dm.Visibility != chat.VisibilityPrivate {
+	if dm.ID != "telegram:42" || dm.ChannelID != "telegram:42" || dm.ChannelName != "Carol Lee" || !dm.IsDM || dm.Visibility != chat.VisibilityPrivate {
 		t.Errorf("private chat = %+v", dm)
 	}
 	channel, err := b.adapter.FetchChannelInfo(ctx, "telegram:-100")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if channel.Name != "Ops" || channel.MemberCount != 9 {
+	if channel.ID != "telegram:-100" || channel.Name != "Ops" || channel.MemberCount != 9 {
 		t.Errorf("channel = %+v", channel)
 	}
 	user, err := b.adapter.FetchUser(ctx, "42")

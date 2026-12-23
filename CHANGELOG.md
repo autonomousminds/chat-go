@@ -59,6 +59,14 @@ minor version may change the API, and this file says how.
   shortcode, most others only the character, and Teams neither.
 - The General topic of a Telegram forum no longer shows the messages of the
   other topics when it has none of its own.
+- A plan has a line for each task on Teams and GitLab too, which showed it on
+  one line, and the text of its titles is no longer read as markup.
+- A modal changed with Slack's `UpdateModal` still has the thread, message or
+  channel that it was opened from, and its `CallbackURL`, when it is submitted
+  or closed.
+- `ThreadInfo.ChannelID` and `ChannelInfo.ID` on Telegram are channel IDs, such
+  as `telegram:-100123`, which `Chat.Channel` and the tools of package `ai`
+  take. They were the bare chat ID.
 
 ## v0.1.0 (2026-12-23)
 
