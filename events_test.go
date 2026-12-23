@@ -1079,6 +1079,7 @@ func TestEmoji(t *testing.T) {
 		"Rocket":             {Slack: []string{"company-launch"}},
 		"dark-ok":            {Unicode: []string{"👌🏿"}},
 		"blush":              {Slack: []string{"team_blush"}, Unicode: []string{"🌸"}},
+		"Partying_Face":      {Slack: []string{"team_party"}, Unicode: []string{"🪅"}},
 	})
 	for _, tt := range []struct{ got, want string }{
 		{string(r.FromSlack(":+1:")), "thumbs_up"}, {string(r.FromSlack("party_parrot")), "parrot"}, {string(r.FromSlack("ours")), "ours"},
@@ -1091,7 +1092,7 @@ func TestEmoji(t *testing.T) {
 		// An agent writes an emoji as it knows it.
 		{r.Slack("👍"), "+1"}, {r.Slack("👍🏽"), "+1"}, {r.Slack("❤"), "heart"}, {r.Slack("🦜"), "Party_Parrot"}, {r.Slack("🫥"), "🫥"}, {r.Slack("joy"), "joy"},
 		{r.Unicode("white_check_mark"), "✅"}, {r.Unicode(":+1:"), "👍"}, {r.Unicode("party_parrot"), "🦜"}, {r.Unicode("😆"), "😆"}, {r.Unicode(":ours:"), ":ours:"},
-		{r.Unicode("blush"), "🌸"}, {r.Unicode(":blush:"), "🌸"},
+		{r.Unicode("blush"), "🌸"}, {r.Unicode(":blush:"), "🌸"}, {r.Unicode("Partying_Face"), "🪅"},
 		// One that shares a name with another stays what it is.
 		{r.Slack("🥳"), "partying_face"}, {r.Slack("🎉"), "tada"}, {r.Slack("✔"), "heavy_check_mark"}, {r.Slack("✅"), "white_check_mark"},
 		{r.Unicode(":partying_face:"), "🥳"}, {r.Unicode("tada"), "🎉"}, {r.Unicode("heavy_check_mark"), "✔️"}, {r.Unicode("party"), "🎉"},
