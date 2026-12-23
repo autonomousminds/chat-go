@@ -543,6 +543,7 @@ func TestAwardNames(t *testing.T) {
 	// want is the emoji's name in GitLab's own list.
 	for e, want := range map[chat.Emoji]string{
 		"thumbs_up": "thumbsup", "+1": "thumbsup", "👍": "thumbsup", "🚀": "rocket", "🎉": "tada", "🥳": "partying_face", "😂": "joy", "😆": "laughing", "✔️": "heavy_check_mark", "thinking": "thinking", "thinking_face": "thinking",
+		":white_check_mark:": "white_check_mark", "✅": "white_check_mark", ":partying_face:": "partying_face",
 		"cry": "sob", "party": "tada", "hug": "hugging", "memo": "pencil", "facepalm": "face_palm",
 		"email": "e-mail", "medal": "first_place", "rain": "cloud_rain", "rocket": "rocket",
 		"green_circle": "green_circle", "yellow_circle": "yellow_circle", "blue_circle": "large_blue_circle",

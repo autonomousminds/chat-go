@@ -722,8 +722,9 @@ X, not yet ported or different on purpose:
   `&gt;` in posts are unescaped.
 - An edited post replaces the one before it in history and in the reply
   chain. When the post to answer is gone, or not known after a restart, a reply
-  answers the latest mention or post of the bot that is recorded; TypeScript
-  answers the deleted post, or the one that started the conversation. A delete that X refuses returns `ErrNotDeleted`.
+  answers the latest mention or post of the bot that is recorded and still on X;
+  TypeScript answers the deleted post, or the one that started the
+  conversation. A delete that X refuses returns `ErrNotDeleted`.
 - One unreadable event does not hold up the others in its delivery.
 - Files in an edit return `ErrNotSupported` instead of being dropped.
 - A token refresh is shared by the calls that wait for it and outlives them:

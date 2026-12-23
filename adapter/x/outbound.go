@@ -67,9 +67,9 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 // replyTarget returns the post that the next reply in a post thread answers.
 // The one this process remembers may be gone, as X refuses a reply to a
 // deleted post, or be from before a restart. Then it is the latest mention or
-// post of the bot that is known, or else the post that started the thread. A
-// state store that fails is no reason to leave the reply out: it answers the
-// post this process knows of.
+// post of the bot that is known and still on X, or else the post that started
+// the thread. A state store that fails is no reason to leave the reply out: it
+// answers the post this process knows of.
 func (a *Adapter) replyTarget(ctx context.Context, threadID, conversationID string) string {
 	if target, ok := a.replyTo.get(threadID); ok {
 		host, err := a.hostOf()
@@ -84,12 +84,26 @@ func (a *Adapter) replyTarget(ctx context.Context, threadID, conversationID stri
 	if err != nil {
 		posts = a.cache.thread(threadID)
 	}
+	tries := 3 // each is a request
 	for _, m := range slices.Backward(posts) {
-		if m.IsMention || m.Author.IsMe {
+		if !m.IsMention && !m.Author.IsMe {
+			continue
+		}
+		if !a.isGone(ctx, m.ID) {
 			return m.ID
+		}
+		if tries--; tries == 0 {
+			break
 		}
 	}
 	return conversationID
+}
+
+// isGone reports whether X says that there is no such post, as when its author
+// deleted it. Any other failure is for the reply to meet.
+func (a *Adapter) isGone(ctx context.Context, postID string) bool {
+	r, err := call[Post](ctx, a, http.MethodGet, "/2/tweets/"+escape(postID), nil)
+	return err != nil && notFound(err) || err == nil && r.Data == nil
 }
 
 // PostChannelMessage posts m as a new top-level post, which starts its own

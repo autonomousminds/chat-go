@@ -1284,6 +1284,8 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		case "GET /2/tweets/777":
 			reply(`{"data":{"id":"777","text":"hello @testbot","author_id":"333","conversation_id":"500","created_at":"2026-07-07T13:00:00.000Z"},
 				"includes":{"users":[{"id":"333","name":"Carol","username":"carol"}]}}`)
+		case "GET /2/tweets/post-2":
+			reply(`{"data":{"id":"post-2","text":"fixed"}}`)
 		case "GET /2/tweets/gone":
 			reply(`{"errors":[{"value":"gone","detail":"Could not find tweet with id: [gone].","title":"Not Found Error","resource_type":"tweet","type":"https://api.twitter.com/2/problems/resource-not-found"}]}`)
 		case "GET /2/users/111":

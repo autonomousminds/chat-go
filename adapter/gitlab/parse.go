@@ -87,7 +87,7 @@ func (a *Adapter) awardName(e chat.Emoji) string {
 		return name
 	}
 	// Config.Emoji holds Slack's names, such as "+1".
-	name := a.emoji.Slack(e)
+	name := strings.Trim(a.emoji.Slack(e), ":")
 	return cmp.Or(awardNames[wellKnown.FromSlack(name)], name)
 }
 

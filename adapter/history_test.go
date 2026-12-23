@@ -321,6 +321,7 @@ func TestReplyAnswersAPostThatStillExists(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			state := memory.New()
 			x := recordedPlatforms()["x"]
+			x.found = `{"data":{"id":"1"}}`
 			first, second := x.server(t, state), x.server(t, state)
 			first.receive(1, "@bot when do we meet?")
 			posted := first.post(2, "Meeting at 3")
@@ -341,6 +342,18 @@ func TestReplyAnswersAPostThatStillExists(t *testing.T) {
 				t.Errorf("after a restart it sends %s, want %s", restarted.request, want)
 			}
 		})
+	}
+}
+
+// X does not tell the bot when someone deletes the post that mentioned it.
+func TestReplyDoesNotAnswerAMentionThatItsAuthorDeleted(t *testing.T) {
+	state := memory.New()
+	x := recordedPlatforms()["x"]
+	x.server(t, state).receive(1, "@bot remind me")
+	restarted := x.server(t, state) // on which X finds no post
+	restarted.post(2, "A reminder")
+	if !strings.Contains(restarted.request, `"in_reply_to_tweet_id":"500"`) {
+		t.Errorf("the server sends %s", restarted.request)
 	}
 }
 

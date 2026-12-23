@@ -148,6 +148,10 @@ type EmojiResolver struct {
 	fromSlack   map[string]Emoji
 	fromUnicode map[string]Emoji
 	fromBare    map[string]Emoji // fromUnicode, by withoutSelector
+	// slackOf and unicodeOf translate the forms in sameEmoji that custom
+	// entries leave alone. The characters are without a selector.
+	slackOf   map[string]string
+	unicodeOf map[string]string
 }
 
 // NewEmojiResolver returns a resolver for the well-known emoji plus custom,
@@ -159,6 +163,12 @@ func NewEmojiResolver(custom map[Emoji]EmojiFormats) *EmojiResolver {
 		fromSlack:   make(map[string]Emoji),
 		fromUnicode: make(map[string]Emoji),
 		fromBare:    make(map[string]Emoji),
+		slackOf:     make(map[string]string),
+		unicodeOf:   make(map[string]string),
+	}
+	for _, e := range sameEmoji {
+		r.slackOf[withoutSelector(e.unicode)] = e.slack
+		r.unicodeOf[e.slack] = e.unicode
 	}
 	for _, e := range wellKnownEmoji {
 		if _, replaced := custom[e.name]; !replaced {
@@ -167,6 +177,12 @@ func NewEmojiResolver(custom map[Emoji]EmojiFormats) *EmojiResolver {
 	}
 	for _, name := range slices.Sorted(maps.Keys(custom)) {
 		r.add(name, custom[name])
+		for _, s := range custom[name].Slack {
+			delete(r.unicodeOf, strings.ToLower(s))
+		}
+		for _, u := range custom[name].Unicode {
+			delete(r.slackOf, withoutSelector(u))
+		}
 	}
 	return r
 }
@@ -234,6 +250,9 @@ func (r *EmojiResolver) FromTeams(reaction string) Emoji {
 func (r *EmojiResolver) Slack(e Emoji) string {
 	f, ok := r.lookup(e)
 	if !ok {
+		if s, ok := r.slackOf[withoutSelector(string(e))]; ok {
+			return s
+		}
 		f = r.formats[r.FromUnicode(string(e))]
 	}
 	if len(f.Slack) > 0 {
@@ -248,6 +267,9 @@ func (r *EmojiResolver) Slack(e Emoji) string {
 func (r *EmojiResolver) Unicode(e Emoji) string {
 	f, ok := r.lookup(e)
 	if !ok {
+		if u, ok := r.unicodeOf[strings.ToLower(strings.Trim(string(e), ":"))]; ok {
+			return u
+		}
 		f = r.formats[r.FromSlack(string(e))]
 	}
 	if len(f.Unicode) > 0 {
@@ -316,6 +338,24 @@ func withoutTone(char string) string {
 		}
 		return r
 	}, char)
+}
+
+// sameEmoji pairs the Slack shortcodes and characters that are the same emoji,
+// but not the first form of the well-known one that they stand for: 🥳 is a
+// "party", which is sent as 🎉.
+var sameEmoji = [...]struct{ slack, unicode string }{
+	{"blush", "😊"},
+	{"date", "📅"},
+	{"heavy_check_mark", "✔️"},
+	{"heavy_multiplication_x", "✖️"},
+	{"hourglass_flowing_sand", "⏳"},
+	{"joy", "😂"},
+	{"laughing", "😆"},
+	{"loudspeaker", "📢"},
+	{"partying_face", "🥳"},
+	{"point_up_2", "👆"},
+	{"slightly_smiling_face", "🙂"},
+	{"white_frowning_face", "☹️"},
 }
 
 var wellKnownEmoji = [...]struct {
