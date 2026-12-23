@@ -167,6 +167,9 @@ func TestDescribesChats(t *testing.T) {
 	if channel.ID != "telegram:-100" || channel.Name != "Ops" || channel.MemberCount != 9 {
 		t.Errorf("channel = %+v", channel)
 	}
+	if customer, err := b.adapter.FetchChannelInfo(ctx, business); err != nil || customer.ID != business {
+		t.Errorf("business chat = %+v, %v; want its ID apart from the direct chat's", customer, err)
+	}
 	user, err := b.adapter.FetchUser(ctx, "42")
 	if err != nil {
 		t.Fatal(err)

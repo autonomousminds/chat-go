@@ -26,6 +26,7 @@ import (
 	"github.com/autonomousminds/chat-go/internal/cutcall"
 	"github.com/autonomousminds/chat-go/internal/jwt"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -885,6 +886,19 @@ func TestMarkdownIsSentAsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := strings.TrimSpace(b.api.sent()[0].Email.Text); got != text {
+		t.Errorf("sent %q", got)
+	}
+}
+
+func TestTextOfATreeIsSentWithoutEscapes(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "", "hi")
+	th := b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"})
+	tree := markdown.Doc(markdown.P(markdown.T("Read *.go [all]"), &markdown.Break{}, markdown.B(markdown.T("now"))))
+	if _, err := b.adapter.PostMessage(t.Context(), th, chat.FromAST(tree)); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(b.api.sent()[0].Email.Text); got != "Read *.go [all]\n**now**" {
 		t.Errorf("sent %q", got)
 	}
 }

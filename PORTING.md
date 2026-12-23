@@ -663,7 +663,8 @@ Gmail, not yet ported or different on purpose:
   ephemeral fallback opens a recipient route, so it starts a new email
   instead of staying in the thread.
 - Markdown is sent as written. TypeScript parses it and writes it again,
-  which puts backslashes such as `5 \* 3` in a plain text email.
+  which puts backslashes such as `5 \* 3` in a plain text email. A tree
+  (`chat.FromAST`) is written without them too.
 - The Chat runs handlers in the background, so a handler that fails is not
   recorded as a `handler` failure: its error goes to `Config.OnError`, and
   the email counts as delivered.
@@ -807,7 +808,7 @@ Notion, not yet ported or different on purpose:
 Telegram, not yet ported or different on purpose:
 
 - `ThreadInfo.ChannelID` and `ChannelInfo.ID` are channel IDs,
-  `telegram:-100123`, not the bare chat ID.
+  `telegram:-100123` or `telegram:biz:conn:42`, not the bare chat ID.
 - A link to an address that a message can't link to, such as `mailto:` or
   `tel:`, is written as "label (address)" in MarkdownV2.
 - A file that Telegram refuses to serve for its size returns `ErrFileTooLarge`.

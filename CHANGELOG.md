@@ -67,6 +67,9 @@ minor version may change the API, and this file says how.
 - `ThreadInfo.ChannelID` and `ChannelInfo.ID` on Telegram are channel IDs, such
   as `telegram:-100123`, which `Chat.Channel` and the tools of package `ai`
   take. They were the bare chat ID.
+- Gmail sends a message built with `chat.FromAST` without the backslashes that
+  only a Markdown reader hides, as it does `chat.Markdown`. Its tables are drawn
+  in monospace, as in an SMS.
 
 ## v0.1.0 (2026-12-23)
 
