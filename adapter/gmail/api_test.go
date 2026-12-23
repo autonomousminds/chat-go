@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -138,6 +140,46 @@ func TestSendLimits(t *testing.T) {
 	}
 	if sends != 1 {
 		t.Errorf("sent %d emails, want 1", sends)
+	}
+}
+
+func TestLargeEmailsAreUploaded(t *testing.T) {
+	email := "Subject: Report\r\n\r\n" + strings.Repeat("a", 2<<20)
+	raw := base64.RawURLEncoding.EncodeToString([]byte(email))
+	reply := &Continuation{Mailbox: "agent@example.com", ThreadID: "t1", MessageID: "m1", InReplyTo: "<m1@example.com>", To: []Address{{Address: "a@example.com"}}}
+	tests := []struct {
+		name, baseURL string
+		send          func(*Client) error
+		url, metadata string
+	}{
+		{"reply", "", func(c *Client) error { _, err := c.SendRaw(t.Context(), raw, "t1"); return err },
+			"https://gmail.googleapis.com/upload/gmail/v1/users/agent@example.com/messages/send?uploadType=multipart", `{"threadId":"t1"}`},
+		{"new email through a proxy", "https://proxy.test/google/gmail/v1/", func(c *Client) error { _, err := c.SendRaw(t.Context(), raw, ""); return err },
+			"https://proxy.test/google/upload/gmail/v1/users/agent@example.com/messages/send?uploadType=multipart", `{}`},
+		{"draft", "", func(c *Client) error {
+			_, err := c.CreateDraft(t.Context(), Outgoing{Continuation: reply, Text: strings.Repeat("a", 2<<20)})
+			return err
+		}, "https://gmail.googleapis.com/upload/gmail/v1/users/agent@example.com/drafts?uploadType=multipart", `{"message":{"threadId":"t1"}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var target, metadata, message string
+			c := testClient(func(r *http.Request) (int, string) {
+				target = r.URL.String()
+				metadata, message = readUpload(t, r)
+				return http.StatusOK, `{"id":"m","threadId":"t1"}`
+			})
+			c.BaseURL = tt.baseURL
+			if err := tt.send(c); err != nil {
+				t.Fatal(err)
+			}
+			if target != tt.url || metadata != tt.metadata {
+				t.Errorf("uploaded to %s with %s, want %s with %s", target, metadata, tt.url, tt.metadata)
+			}
+			if tt.name != "draft" && message != email || len(message) < 2<<20 {
+				t.Errorf("the email arrived changed: %d bytes", len(message))
+			}
+		})
 	}
 }
 
@@ -277,6 +319,31 @@ func TestRequestsTimeOut(t *testing.T) {
 }
 
 // testClient is a Client of a fake API that answers with a status and body.
+// readUpload returns the two parts of a multipart upload.
+func readUpload(t *testing.T, r *http.Request) (metadata, message string) {
+	t.Helper()
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "multipart/related" {
+		t.Errorf("content type %q, %v", r.Header.Get("Content-Type"), err)
+		return "", ""
+	}
+	parts := multipart.NewReader(r.Body, params["boundary"])
+	var out []string
+	for _, want := range []string{"application/json; charset=UTF-8", "message/rfc822"} {
+		p, err := parts.NextPart()
+		if err != nil {
+			t.Error(err)
+			return "", ""
+		}
+		data, err := io.ReadAll(p)
+		if got := p.Header.Get("Content-Type"); err != nil || got != want {
+			t.Errorf("part of type %q, %v, want %q", got, err, want)
+		}
+		out = append(out, string(data))
+	}
+	return out[0], out[1]
+}
+
 func testClient(serve func(r *http.Request) (int, string)) *Client {
 	return &Client{Mailbox: "Agent@example.com", Token: StaticToken("t"), BaseURL: "https://gmail.test/gmail/v1/", HTTP: answer(serve)}
 }

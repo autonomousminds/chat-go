@@ -2,6 +2,7 @@ package instagram
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -319,7 +320,7 @@ func (a *Adapter) upload(ctx context.Context, kind, filename, mimeType string, d
 		return "", err
 	}
 	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", multipart.FileContentDisposition("filedata", filename))
+	h.Set("Content-Disposition", multipart.FileContentDisposition("filedata", cmp.Or(asciiName(filename), "attachment."+extension(kind))))
 	h.Set("Content-Type", mimeType)
 	part, err := w.CreatePart(h)
 	if err != nil {
@@ -341,6 +342,17 @@ func (a *Adapter) upload(ctx context.Context, kind, filename, mimeType string, d
 		return "", errors.New("instagram: upload attachment: the API returned no attachment ID")
 	}
 	return res.AttachmentID, nil
+}
+
+// asciiName replaces the characters of a file name that are not ASCII, which
+// the Attachment Upload API does not support.
+func asciiName(name string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 0x80 {
+			return '_'
+		}
+		return r
+	}, name)
 }
 
 // attachmentKind returns the kind of media to send an attachment as: by its

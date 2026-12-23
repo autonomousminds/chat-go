@@ -25,6 +25,10 @@ minor version may change the API, and this file says how.
   can be posted.
 - A picture sent to Teams by its URL, without a MIME type, is sent as an image.
   Teams does not show one of another type.
+- Emails over about 400 KB, such as one with a PDF, are uploaded to Gmail. They
+  were sent inside a JSON request, which Gmail refuses over 1 MiB.
+- Files whose names have letters such as "ü" can be sent on Instagram, which
+  takes only ASCII names: the others become "_".
 
 ## v0.1.0 (2026-12-23)
 
