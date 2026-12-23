@@ -572,6 +572,11 @@ type refresher struct {
 }
 
 func (r *refresher) Token(ctx context.Context) (string, error) {
+	return retry.Token(ctx, r.cached)
+}
+
+// cached returns the token kept, or a new one when it has expired.
+func (r *refresher) cached(ctx context.Context) (string, error) {
 	select {
 	case r.turn <- struct{}{}:
 	case <-ctx.Done():

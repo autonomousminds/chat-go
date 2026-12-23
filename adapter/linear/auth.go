@@ -14,6 +14,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/insist"
+	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/secret"
 )
 
@@ -256,10 +257,15 @@ func (a *Adapter) refresh(ctx context.Context, inst *Installation) (*Installatio
 	if inst.RefreshToken == "" || !a.expiring(inst.ExpiresAt) {
 		return inst, nil
 	}
+	return retry.Token(ctx, func(ctx context.Context) (*Installation, error) { return a.renew(ctx, inst.OrganizationID) })
+}
+
+// renew returns the organization's installation with a token that is not about
+// to expire.
+func (a *Adapter) renew(ctx context.Context, orgID string) (*Installation, error) {
 	a.refreshMu.Lock()
 	defer a.refreshMu.Unlock()
 	// Another request may have renewed or deleted it while this one waited.
-	orgID := inst.OrganizationID
 	inst, err := a.Installation(ctx, orgID)
 	if err != nil {
 		return nil, err
@@ -306,6 +312,12 @@ const clientCredentialsExpiryMargin = time.Hour
 //
 // See https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens.
 func (a *Adapter) clientCredentialsToken(ctx context.Context, renew bool) (string, error) {
+	return retry.Token(ctx, func(ctx context.Context) (string, error) { return a.tryClientCredentials(ctx, renew) })
+}
+
+// tryClientCredentials is clientCredentialsToken without repeating a request
+// that failed.
+func (a *Adapter) tryClientCredentials(ctx context.Context, renew bool) (string, error) {
 	a.ccMu.Lock()
 	defer a.ccMu.Unlock()
 	if !renew && a.ccToken != "" && (a.ccExpiry.IsZero() || a.now().Before(a.ccExpiry)) {

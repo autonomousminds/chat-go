@@ -173,7 +173,9 @@ The core differs from the TypeScript SDK in these ways:
   message depends on it. A connection that goes silent could hang for many
   minutes, and the messages behind it would expire.
 - An access token is renewed before it expires; if that fails, Teams, Google
-  Chat, GitHub and Linear go on with the old one while it lasts.
+  Chat, GitHub and Linear go on with the old one while it lasts. Without one, a
+  token request that fails in passing is made again, up to three times in seven
+  seconds, also on Gmail, Twitch and X: the message would be lost.
 
 Slack, not yet ported:
 

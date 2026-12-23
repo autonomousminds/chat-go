@@ -1166,7 +1166,7 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 		t.Errorf("an email followed a redirect: %v", err)
 	}
 	src := RefreshTokenSource(OAuthConfig{ClientID: "c", ClientSecret: "s", RefreshToken: "r", TokenURL: api.URL})
-	if _, err := src.Token(t.Context()); err == nil || followed {
+	if _, err := src.Token(oneshot.Context(t.Context())); err == nil || followed {
 		t.Errorf("the client secret followed a redirect: %v", err)
 	}
 }

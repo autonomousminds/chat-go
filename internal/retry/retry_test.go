@@ -110,6 +110,45 @@ func TestPersist(t *testing.T) {
 	}
 }
 
+func TestToken(t *testing.T) {
+	failure := func(status int) error { return &chat.PlatformError{StatusCode: status} }
+	tests := []struct {
+		name  string
+		err   error // of the first call
+		once  bool  // the context's calls are not worth repeating
+		calls int
+	}{
+		{"no answer", failure(0), false, 2},
+		{"an outage", failure(503), false, 2},
+		{"too many requests", failure(429), false, 2},
+		{"too many requests, already waited for", &chat.RateLimitError{Err: failure(429)}, false, 1},
+		{"wrong credentials", failure(401), false, 1},
+		{"not worth repeating", failure(503), true, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, calls := t.Context(), 0
+				if tt.once {
+					ctx = oneshot.Context(ctx)
+				}
+				token, err := Token(ctx, func(context.Context) (string, error) {
+					if calls++; calls == 1 {
+						return "", tt.err
+					}
+					return "token", nil
+				})
+				if calls != tt.calls {
+					t.Errorf("%d calls, want %d", calls, tt.calls)
+				}
+				if repeated := tt.calls > 1; (err == nil) != repeated || (token == "token") != repeated {
+					t.Errorf("token %q, error %v", token, err)
+				}
+			})
+		})
+	}
+}
+
 func TestPersistStopsWithItsContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
