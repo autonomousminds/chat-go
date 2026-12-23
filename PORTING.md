@@ -26,7 +26,7 @@ non-test TypeScript at the time the port started (December 2026).
 | `adapter-twilio` (3k) | `adapter/twilio` | ✅ SMS, MMS, RCS and WhatsApp over Programmable Messaging: signed webhooks, media both ways, rich cards through the Content API (cached by hash, plain-text fallback), templates, button taps, typing on WhatsApp/RCS, two-way history. Voice (TwiML) not yet ported |
 | `adapter-gchat` (≈5k) | `adapter/gchat` | ✅ HTTP endpoint (add-on event format) and Pub/Sub pushes of Workspace Events, each verified by its own token check (endpoint ID token, project-number token, push ID token); mentions, card clicks with form inputs, reactions, cards v2, posting in threads, ephemeral messages, edits, DMs (find or set up), history and thread listing, Workspace Events subscriptions kept alive per space, user name cache |
 | `adapter-discord` (≈4.4k) | `adapter/discord` | ✅ Ed25519-signed interactions (buttons, selects, slash commands answered through the interaction), a native Gateway client (`RunGateway`: identify, heartbeats, resume, per-channel ordering), forwarded Gateway events from a TypeScript listener, mentions that start threads, reactions, embeds and Components v2 cards, files, edits, DMs, history and thread listing |
-| `adapter-telegram` (≈7.3k) | `adapter/telegram` | ✅ Webhook with secret token and update dedupe, long polling (`RunPolling`), mentions and bot commands, inline-keyboard cards and callback queries, reactions, albums collected into one message, Telegram Business accounts, rich messages with MarkdownV2 and plain-text fallbacks, long messages truncated or split, streaming by edits or native drafts, files and albums, forum topics, history from a message cache |
+| `adapter-telegram` (≈7.3k) | `adapter/telegram` | ✅ Webhook with secret token and update dedupe, long polling (`RunPolling`), mentions and bot commands, inline-keyboard cards and callback queries, reactions, albums collected into one message, Telegram Business accounts, rich messages with MarkdownV2 and plain-text fallbacks, long messages truncated or split, streaming by edits or native drafts, files and albums, forum topics, history from a message cache and the state store |
 | `adapter-github` (≈2.4k) | `adapter/github` | ✅ Signed webhooks; new issues, issue and pull request comments, review comment threads; personal access token, GitHub App (one installation or learnt per repository) or installation tokens from a function; cards as Markdown, reactions, edits, history with page cursors, open pull requests as threads |
 | `adapter-gitlab` (≈1.9k) | `adapter/gitlab` | ✅ Webhooks verified by signing token (Standard Webhooks), secret token or a function; comments routed to their discussion, reactions (award emoji) both ways, internal and confidential notes kept out, file uploads, cards as Markdown, history, open merge requests as threads, `Request` for other API calls |
 | `adapter-linear` (≈2.7k) | `adapter/linear` | ✅ Signed webhooks with timestamp check, or a verifier function; comment threads (new, edited and deleted comments, reactions both ways) or agent sessions (prompts as mentions, response activities, thoughts as typing, streamed actions, errors and plans); API key, OAuth token, token function, client credentials (renewed, also after a 401), or OAuth installs per organization with encrypted, refreshed tokens; comment ownership checks, history, `GraphQL` for other calls. Every query is checked against Linear's published schema |
@@ -699,6 +699,10 @@ X, not yet ported or different on purpose:
 - Direct messages are fetched oldest first when asked going forward; TypeScript
   starts at the newest page whatever the direction.
 - The cache's size budget is estimated from Go's byte sizes.
+- A post thread is read from the cache and the history the Chat recorded
+  together, so it is whole after a restart and with several servers.
+  TypeScript reads the record only when the cache has nothing, and the message
+  being handled is always there. `FetchMessage` finds DMs in the record too.
 - A repost of a post that mentions the bot is not a mention.
 - Long posts are read whole, from `note_tweet`, and `&amp;`, `&lt;` and
   `&gt;` in posts are unescaped.
@@ -789,7 +793,8 @@ Telegram, not yet ported or different on purpose:
   Telegram keeps the update offset, so there is no local checkpoint or
   retry state for handler failures (the Chat runs handlers on its own).
 - The message cache holds 100 messages a thread and 20,000 in all, counted
-  by message instead of the TypeScript weight budget.
+  by message instead of the TypeScript weight budget. As on X, history is read
+  from the cache and the Chat's record together.
 - A webhook request before the Chat is initialized gets 503 (Telegram
   retries it) instead of 200.
 - `FetchUser` returns errors instead of null; `Initialize` only warns when

@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/recorded"
 )
 
 // The Bot API cannot read history, so the adapter keeps the messages it has
@@ -29,6 +30,9 @@ type messageCache struct {
 	// where maps a message's key, from whereKey, to its thread.
 	where map[string]string
 	size  int
+
+	// deleted holds the keys, from whereKey, of messages that were removed.
+	deleted recorded.Deleted
 }
 
 func newMessageCache(perThread, total int) *messageCache {
@@ -91,6 +95,7 @@ func (c *messageCache) get(threadID, id string) *chat.Message {
 
 // remove drops the message with the ID in threadID's conversation.
 func (c *messageCache) remove(threadID, id string) {
+	c.deleted.Add(whereKey(threadID, id))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if thread, ok := c.where[whereKey(threadID, id)]; ok {

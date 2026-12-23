@@ -34,6 +34,9 @@ minor version may change the API, and this file says how.
   direct messages on X oldest first beyond the first 100. A cursor saved from
   `FetchMessages` on Notion going backward, or on X going forward, no longer
   works.
+- After a restart, or with several servers, a thread's messages on Telegram, and
+  those of a post on X, are all there. Only what the running process had seen
+  was, though the state store had the rest.
 
 ## v0.1.0 (2026-12-23)
 

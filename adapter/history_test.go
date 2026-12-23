@@ -1,10 +1,15 @@
 package adapter_test
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"iter"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,25 +17,64 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/adapter/discord"
+	"github.com/autonomousminds/chat-go/adapter/gchat"
+	"github.com/autonomousminds/chat-go/adapter/github"
+	"github.com/autonomousminds/chat-go/adapter/gitlab"
+	"github.com/autonomousminds/chat-go/adapter/gmail"
+	"github.com/autonomousminds/chat-go/adapter/linear"
 	"github.com/autonomousminds/chat-go/adapter/notion"
+	"github.com/autonomousminds/chat-go/adapter/slack"
+	"github.com/autonomousminds/chat-go/adapter/telegram"
 	"github.com/autonomousminds/chat-go/adapter/twilio"
 	"github.com/autonomousminds/chat-go/adapter/x"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
-// A long history is read to its end and in order, on the platforms that can
-// list it in one direction only.
+// A long history is read to its end and in order, on every platform that has
+// an API for it.
 func TestLongHistories(t *testing.T) {
 	const page = "11111111-1111-1111-1111-111111111111"
+	newGitHub := func(c *http.Client) chat.Adapter {
+		return github.New(github.Config{Token: "t", WebhookSecret: "s", UserName: "bot", BotUserID: 1, HTTPClient: c})
+	}
+	newGitLab := func(c *http.Client) chat.Adapter {
+		return gitlab.New(gitlab.Config{Token: "t", SecretToken: "s", UserName: "bot", BotUserID: 1, HTTPClient: c})
+	}
+	newLinear := func(c *http.Client) chat.Adapter {
+		return linear.New(linear.Config{APIKey: "k", WebhookSecret: "s", HTTPClient: c})
+	}
+	newSlack := func(c *http.Client) chat.Adapter {
+		return slack.New(slack.Config{BotToken: "xoxb", SigningSecret: "s", BotUserID: "U1", HTTPClient: c})
+	}
 	for name, tt := range map[string]struct {
 		thread string
 		new    func(*http.Client) chat.Adapter
-		list   func(messages int, r *http.Request) any
-		id     func(n int) string
+		// list is the platform's answer to r when the thread has so many
+		// messages.
+		list func(messages int, r *http.Request) any
+		id   func(n int) string
 	}{
+		"discord": {"discord:1:2:3", func(c *http.Client) chat.Adapter {
+			return discord.New(discord.Config{BotToken: "t", ApplicationID: "1", PublicKey: strings.Repeat("ab", 32), HTTPClient: c})
+		}, discordMessages, numericID},
+		"gchat": {"gchat:spaces/A:" + base64.RawURLEncoding.EncodeToString([]byte("spaces/A/threads/T")), func(c *http.Client) chat.Adapter {
+			return gchat.New(gchat.Config{Token: scopedToken, ProjectNumber: "1", HTTPClient: c})
+		}, gchatMessages, func(n int) string { return "spaces/A/messages/" + messageID(n) }},
+		"github":            {"github:o/r:1", newGitHub, githubComments, numericID},
+		"github review":     {"github:o/r:1:rc:" + numericID(0), newGitHub, githubComments, numericID},
+		"gitlab":            {"gitlab:1:issue:2", newGitLab, gitlabNotes, numericID},
+		"gitlab discussion": {"gitlab:1:issue:2:d1", newGitLab, gitlabNotes, numericID},
+		"gmail": {"gmail:Ym90QGV4YW1wbGUuY29t:18c", func(c *http.Client) chat.Adapter {
+			return gmail.New(gmail.Config{Mailbox: "bot@example.com", LabelID: "L", Token: gmail.StaticToken("t"), PubSubAudience: "a", PubSubServiceAccountEmail: "s@example.com", Subscription: "projects/p/subscriptions/s", HTTPClient: c})
+		}, gmailThread, func(n int) string { return "gmail:Ym90QGV4YW1wbGUuY29t:" + messageID(n) }},
+		"linear issue":   {"linear:issue-1", newLinear, linearComments, messageID},
+		"linear comment": {"linear:issue-1:c:" + messageID(0), newLinear, linearComments, messageID},
 		"notion": {"notion:" + page, func(c *http.Client) chat.Adapter {
 			return notion.New(notion.Config{Token: "t", VerificationToken: "v", UserName: "bot", HTTPClient: c, RequestsPerSecond: 1e6})
 		}, notionComments, notionID},
+		"slack":                {"slack:C1:" + slackTS(0), newSlack, slackMessages, slackTS},
+		"slack direct message": {"slack:D1:", newSlack, slackMessages, slackTS},
 		"twilio": {"twilio:%2B15550001:%2B15550002", func(c *http.Client) chat.Adapter {
 			return twilio.New(twilio.Config{AccountSID: "AC1", AuthToken: "s", PhoneNumber: "+15550001", HTTPClient: c})
 		}, twilioMessages, messageID},
@@ -43,12 +87,18 @@ func TestLongHistories(t *testing.T) {
 	} {
 		for _, messages := range []int{0, 1, 50, 100, 101, 2345} {
 			t.Run(fmt.Sprint(name, " ", messages), func(t *testing.T) {
+				t.Parallel()
 				a := tt.new(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
-					body, err := json.Marshal(tt.list(messages, r))
+					answer := tt.list(messages, r)
+					var header http.Header
+					if h, ok := answer.(headed); ok {
+						header, answer = h.header, h.body
+					}
+					body, err := json.Marshal(answer)
 					if err != nil {
 						return nil, err
 					}
-					resp := response(http.StatusOK, "application/json", string(body), nil)
+					resp := response(http.StatusOK, "application/json", string(body), header)
 					resp.Request = r
 					return resp, nil
 				})})
@@ -76,9 +126,103 @@ func TestLongHistories(t *testing.T) {
 	}
 }
 
+// Platforms without an API for history are asked for nothing: what was written
+// before the bot started, or handled by another server, is in the state store.
+func TestHistoryIsSharedByServers(t *testing.T) {
+	for name, tt := range map[string]struct {
+		thread string
+		new    func(*http.Client) chat.Adapter
+		// update is the webhook of the nth message, sent the text.
+		update string
+		// posted is the platform's answer to a post of the text.
+		posted string
+	}{
+		"telegram": {"telegram:5", func(c *http.Client) chat.Adapter {
+			return telegram.New(telegram.Config{BotToken: "1:t", SecretToken: "s", UserName: "bot", HTTPClient: c})
+		},
+			`{"update_id":%[1]d,"message":{"message_id":%[1]d,"date":%[1]d,"chat":{"id":5,"type":"private"},"from":{"id":5,"first_name":"Al"},"text":%[2]q}}`,
+			`{"ok":true,"result":{"message_id":%[1]d,"date":%[1]d,"chat":{"id":5,"type":"private"},"from":{"id":1,"is_bot":true,"first_name":"bot"},"text":%[2]q}}`},
+		"x": {"x:post:500", func(c *http.Client) chat.Adapter {
+			return x.New(x.Config{ConsumerSecret: "s", AccessToken: "t", UserID: "999", UserName: "bot", HTTPClient: c})
+		},
+			`{"data":{"event_type":"post.mention.create","payload":{"id":"%[1]d","text":%[2]q,"author_id":"5","conversation_id":"500"}}}`,
+			`{"data":{"id":"%[1]d","deleted":true}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := memory.New()
+			sent := 0
+			texts := func(msgs iter.Seq2[*chat.Message, error]) (texts, ids []string) {
+				for m, err := range msgs {
+					if err != nil {
+						t.Fatal(err)
+					}
+					texts, ids = append(texts, m.Text), append(ids, m.ID)
+				}
+				return texts, ids
+			}
+			var want []string
+			for server := range 3 {
+				a := tt.new(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+					resp := response(http.StatusOK, "application/json", fmt.Sprintf(tt.posted, sent, fmt.Sprint("answer ", server)), nil)
+					resp.Request = r
+					return resp, nil
+				})})
+				bot, err := chat.New(t.Context(), chat.Config{UserName: "bot", Adapters: []chat.Adapter{a}, State: state, Go: func(task func()) { task() }})
+				if err != nil {
+					t.Fatal(err)
+				}
+				question := fmt.Sprint("@bot question ", server)
+				want = append(want, question)
+				bot.OnMention(func(ctx context.Context, th *chat.Thread, _ *chat.Message) error {
+					if got, _ := texts(th.AllMessages(ctx)); !slices.Equal(got, want) {
+						t.Errorf("server %d reads %q, want %q", server, got, want)
+					}
+					sent++
+					_, err := th.Post(ctx, chat.Text(fmt.Sprint("answer ", server)))
+					return err
+				})
+				sent++
+				body := fmt.Sprintf(tt.update, sent, question)
+				r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+				signedReceivers()[name].sign(r.Header, "", []byte(body))
+				bot.Webhook(name).ServeHTTP(httptest.NewRecorder(), r)
+				want = append(want, fmt.Sprint("answer ", server))
+
+				th, err := bot.Thread(tt.thread)
+				if err != nil {
+					t.Fatal(err)
+				}
+				newest := slices.Clone(want)
+				slices.Reverse(newest)
+				got, ids := texts(th.Messages(t.Context()))
+				if !slices.Equal(got, newest) {
+					t.Fatalf("Messages on server %d: %q, want %q", server, got, newest)
+				}
+				if server == 2 {
+					if err := a.(chat.MessageDeleter).DeleteMessage(t.Context(), tt.thread, ids[0]); err != nil {
+						t.Fatal(err)
+					}
+					if got, _ := texts(th.Messages(t.Context())); !slices.Equal(got, newest[1:]) {
+						t.Errorf("after the last was deleted: %q, want %q", got, newest[1:])
+					}
+				}
+				if err := bot.Shutdown(t.Context()); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+}
+
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// headed is an answer with headers of its own.
+type headed struct {
+	header http.Header
+	body   any
+}
 
 func allIDs(t *testing.T, msgs iter.Seq2[*chat.Message, error]) []string {
 	t.Helper()
@@ -103,7 +247,271 @@ func summary(ids []string) string {
 // oldest.
 func messageID(n int) string { return fmt.Sprintf("SM%06d", n) }
 
+func numericID(n int) string { return strconv.Itoa(1_000_000 + n) }
+
+func slackTS(n int) string { return fmt.Sprintf("17000%05d.000100", n) }
+
 func notionID(n int) string { return fmt.Sprintf("22222222-2222-2222-2222-%012d", n) }
+
+// discordMessages answers like Discord: the newest first, the ones closest to
+// before or after.
+func discordMessages(messages int, r *http.Request) any {
+	q := r.URL.Query()
+	if path.Base(r.URL.Path) != "messages" {
+		return map[string]any{"id": "3", "type": 11, "parent_id": "2"}
+	}
+	size, _ := strconv.Atoi(q.Get("limit"))
+	var start, end int
+	if after := q.Get("after"); after != "" {
+		start = clampIndex(after, messages, 1)
+		end = min(start+size, messages)
+	} else {
+		end = messages
+		if before := q.Get("before"); before != "" {
+			end = clampIndex(before, messages, 0)
+		}
+		start = max(end-size, 0)
+	}
+	list := []any{}
+	for n := end - 1; n >= start; n-- {
+		list = append(list, map[string]any{
+			"id": numericID(n), "channel_id": "3", "type": 0, "content": "hi",
+			"author": map[string]any{"id": "7", "username": "al"}, "timestamp": sentAt(n).Format(time.RFC3339),
+		})
+	}
+	return list
+}
+
+// clampIndex is the number of the message with a numeric ID, plus add, within
+// a history of so many messages.
+func clampIndex(id string, messages, add int) int {
+	n, _ := strconv.Atoi(id)
+	return min(max(n-1_000_000+add, 0), messages)
+}
+
+// gchatMessages answers like Google Chat, in either order.
+func gchatMessages(messages int, r *http.Request) any {
+	q := r.URL.Query()
+	if path.Base(r.URL.Path) != "messages" {
+		return map[string]any{"name": "spaces/A", "spaceType": "SPACE"}
+	}
+	size, _ := strconv.Atoi(q.Get("pageSize"))
+	start, _ := strconv.Atoi(q.Get("pageToken"))
+	end := min(start+size, messages)
+	list := []any{}
+	for i := start; i < end; i++ {
+		n := i
+		if q.Get("orderBy") == "createTime desc" {
+			n = messages - 1 - i
+		}
+		list = append(list, map[string]any{
+			"name": "spaces/A/messages/" + messageID(n), "text": "hi", "createTime": sentAt(n).Format(time.RFC3339),
+			"sender": map[string]any{"name": "users/7", "type": "HUMAN"},
+			"thread": map[string]any{"name": "spaces/A/threads/T"}, "space": map[string]any{"name": "spaces/A"},
+		})
+	}
+	page := map[string]any{"messages": list}
+	if end < messages {
+		page["nextPageToken"] = strconv.Itoa(end)
+	}
+	return page
+}
+
+// githubComments answers like GitHub: the oldest first, by page number, with
+// links to the other pages. A pull request's review comments are those of all
+// its review threads.
+func githubComments(messages int, r *http.Request) any {
+	q := r.URL.Query()
+	size, _ := strconv.Atoi(q.Get("per_page"))
+	page, _ := strconv.Atoi(q.Get("page"))
+	page = max(page, 1)
+	total, review := messages, strings.Contains(r.URL.Path, "/pulls/")
+	if review {
+		total *= 2 // every second one is of another thread
+	}
+	comments := []any{}
+	for i := (page - 1) * size; i < min(page*size, total); i++ {
+		n, root := i, 1_000_000
+		if review {
+			n = i / 2
+			if i%2 == 1 {
+				root = 5_000_000
+			}
+		}
+		c := map[string]any{
+			"id": root + n, "body": "hi", "created_at": sentAt(n), "updated_at": sentAt(n),
+			"user": map[string]any{"id": 7, "login": "al", "type": "User"},
+		}
+		if review && n > 0 {
+			c["in_reply_to_id"] = root
+		}
+		comments = append(comments, c)
+	}
+	last := (total + size - 1) / size
+	link := func(page int, rel string) string {
+		to := url.URL{Scheme: "https", Host: r.URL.Host, Path: r.URL.Path}
+		to.RawQuery = url.Values{"per_page": {strconv.Itoa(size)}, "page": {strconv.Itoa(page)}}.Encode()
+		return fmt.Sprintf("<%s>; rel=%q", to.String(), rel)
+	}
+	var links []string
+	if page > 1 {
+		links = append(links, link(page-1, "prev"))
+	}
+	if page < last {
+		links = append(links, link(page+1, "next"), link(last, "last"))
+	}
+	if page > 1 {
+		links = append(links, link(1, "first"))
+	}
+	return headed{http.Header{"Link": {strings.Join(links, ", ")}}, comments}
+}
+
+// gitlabNotes answers like GitLab: by page number, in either order, or a whole
+// discussion. After the 120 newest messages come 300 of GitLab's own notes.
+func gitlabNotes(messages int, r *http.Request) any {
+	q := r.URL.Query()
+	var all []any
+	note := func(id, n int, system bool) {
+		all = append(all, map[string]any{
+			"id": id, "body": "hi", "system": system, "created_at": sentAt(n), "updated_at": sentAt(n),
+			"author": map[string]any{"id": 7, "username": "al"},
+		})
+	}
+	for n := range messages {
+		if n == messages-120 {
+			for i := range 300 {
+				note(5_000_000+i, n, true)
+			}
+		}
+		note(1_000_000+n, n, false)
+	}
+	if path.Base(r.URL.Path) != "notes" {
+		return map[string]any{"id": "d1", "notes": all}
+	}
+	if q.Get("sort") == "desc" {
+		slices.Reverse(all)
+	}
+	size, _ := strconv.Atoi(q.Get("per_page"))
+	page, _ := strconv.Atoi(q.Get("page"))
+	page = max(page, 1)
+	start := min((page-1)*size, len(all))
+	end := min(start+size, len(all))
+	next := ""
+	if end < len(all) {
+		next = strconv.Itoa(page + 1)
+	}
+	return headed{http.Header{"X-Next-Page": {next}}, append([]any{}, all[start:end]...)}
+}
+
+// gmailThread answers like Gmail: a thread's messages without their content,
+// or one message with it. Every fifth is followed by a draft.
+func gmailThread(messages int, r *http.Request) any {
+	id := path.Base(r.URL.Path)
+	if path.Base(path.Dir(r.URL.Path)) == "messages" {
+		n, _ := strconv.Atoi(strings.TrimPrefix(id, "SM"))
+		mail := "From: al@example.com\r\nTo: bot@example.com\r\nSubject: s\r\nMessage-ID: <" + id + "@example.com>\r\n\r\nhi\r\n"
+		return map[string]any{
+			"id": id, "threadId": "18c", "internalDate": strconv.FormatInt(sentAt(n).UnixMilli(), 10),
+			"raw": base64.URLEncoding.EncodeToString([]byte(mail)),
+		}
+	}
+	list := []any{}
+	for n := range messages {
+		list = append(list, map[string]any{"id": messageID(n), "threadId": "18c", "labelIds": []string{"INBOX"}})
+		if n%5 == 0 {
+			list = append(list, map[string]any{"id": "D" + messageID(n), "threadId": "18c", "labelIds": []string{"DRAFT"}})
+		}
+	}
+	return map[string]any{"id": "18c", "messages": list}
+}
+
+// linearComments answers like Linear: the newest first with first and after,
+// the oldest first with last and before.
+func linearComments(messages int, r *http.Request) any {
+	var req struct {
+		Query     string
+		Variables struct {
+			First, Last   int
+			After, Before string
+		}
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		return nil
+	}
+	comment := func(n int) map[string]any {
+		return map[string]any{
+			"id": messageID(n), "body": "hi", "createdAt": sentAt(n), "updatedAt": sentAt(n), "issue": map[string]any{"id": "issue-1"},
+			"user": map[string]any{"id": "7", "name": "Al", "displayName": "al"},
+		}
+	}
+	v := req.Variables
+	start, _ := strconv.Atoi(v.After + v.Before)
+	end := min(start+v.First+v.Last, messages)
+	nodes := []any{}
+	for i := start; i < end; i++ {
+		if v.Last > 0 {
+			nodes = append(nodes, comment(i))
+		} else {
+			nodes = append(nodes, comment(messages-1-i))
+		}
+	}
+	info := map[string]any{"hasNextPage": v.First > 0 && end < messages, "hasPreviousPage": v.Last > 0 && end < messages, "endCursor": strconv.Itoa(end)}
+	comments := map[string]any{"nodes": nodes, "pageInfo": info}
+	return map[string]any{"data": map[string]any{
+		"issue":    map[string]any{"id": "issue-1", "comments": comments},
+		"comment":  comment(0),
+		"comments": comments,
+		"viewer":   map[string]any{"id": "9", "displayName": "bot", "organization": map[string]any{"id": "org"}},
+	}}
+}
+
+// slackMessages answers like Slack: a thread's replies the oldest first, with
+// its parent on every page, a channel's messages the newest first.
+func slackMessages(messages int, r *http.Request) any {
+	if err := r.ParseForm(); err != nil {
+		return nil
+	}
+	size, _ := strconv.Atoi(r.Form.Get("limit"))
+	message := func(n int) any {
+		return map[string]any{"type": "message", "ts": slackTS(n), "user": "U7", "text": "hi"}
+	}
+	var in []int // within latest and oldest
+	for n := range messages {
+		if latest := r.Form.Get("latest"); latest != "" && slackTS(n) >= latest {
+			continue
+		}
+		if oldest := r.Form.Get("oldest"); oldest != "" && oldest != "1" && slackTS(n) <= oldest {
+			continue
+		}
+		in = append(in, n)
+	}
+	list := []any{}
+	switch path.Base(r.URL.Path) {
+	case "conversations.replies":
+		start, _ := strconv.Atoi(r.Form.Get("cursor"))
+		if start > 0 {
+			list = append(list, message(0))
+		}
+		end := min(start+size, len(in))
+		for _, n := range in[start:end] {
+			list = append(list, message(n))
+		}
+		next := ""
+		if end < len(in) {
+			next = strconv.Itoa(end)
+		}
+		return map[string]any{"ok": true, "messages": list, "has_more": next != "", "response_metadata": map[string]any{"next_cursor": next}}
+	case "conversations.history":
+		for _, n := range slices.Backward(in) {
+			if len(list) == size {
+				break
+			}
+			list = append(list, message(n))
+		}
+		return map[string]any{"ok": true, "messages": list, "has_more": len(list) < len(in)}
+	}
+	return map[string]any{"ok": true, "user": map[string]any{"id": "U7", "name": "al"}, "user_id": "U1", "bot_id": "B1", "team_id": "T1"}
+}
 
 // notionComments answers like Notion: the oldest first, and only forward.
 func notionComments(messages int, r *http.Request) any {

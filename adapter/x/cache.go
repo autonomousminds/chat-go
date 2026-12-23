@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/recorded"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -32,6 +33,9 @@ type messageCache struct {
 	mu      sync.Mutex
 	threads map[string]*cachedThread
 	weight  int
+
+	// deleted holds the IDs of messages that were removed.
+	deleted recorded.Deleted
 }
 
 type cachedThread struct {
@@ -109,6 +113,7 @@ func (c *messageCache) get(id string) *chat.Message {
 
 // remove drops the message with the ID from every thread.
 func (c *messageCache) remove(id string) {
+	c.deleted.Add(id)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for threadID := range c.threads {
