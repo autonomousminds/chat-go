@@ -163,16 +163,16 @@ func (a *Adapter) prepare(thread ThreadID, m chat.PostableMessage) (outgoing, er
 	if err != nil {
 		return outgoing{}, err
 	}
-	plainLimit := MessageLimit
+	limit := MessageLimit
 	if len(m.Files) > 0 || len(m.Attachments) > 0 {
-		plainLimit = CaptionLimit
+		limit = CaptionLimit
 	}
-	full, mode := a.bodies(m), modeOf(m)
+	full := a.bodies(m)
 	return outgoing{
 		thread:   thread,
-		text:     bodies{truncate(full.text, MessageLimit, mode), truncatePlain(full.plain, plainLimit)},
+		text:     bodies{a.cutText(m, limit), truncatePlain(full.plain, limit)},
 		cut:      !fitsRegular(full),
-		mode:     mode,
+		mode:     modeOf(m),
 		rich:     a.richContent(m),
 		keyboard: keyboard,
 	}, nil
@@ -410,13 +410,28 @@ func modeOf(m chat.PostableMessage) parseMode {
 
 // bodies renders a message's text and plain-text fallback, untruncated,
 // with emoji placeholders resolved.
-func (a *Adapter) bodies(m chat.PostableMessage) bodies {
+func (a *Adapter) bodies(m chat.PostableMessage) bodies { return a.bodiesWith(m, plaintext.DrawTables) }
+
+// cutText renders a message's text, cut to limit. The addresses of a table's
+// links are left out when the text would be cut because of them.
+func (a *Adapter) cutText(m chat.PostableMessage, limit int) string {
+	text, mode := a.bodies(m).text, modeOf(m)
+	if !fits(text, limit, mode) {
+		text = a.bodiesWith(m, plaintext.DrawTablesAlone).text
+	}
+	return truncate(text, limit, mode)
+}
+
+// drawTables is plaintext.DrawTables or plaintext.DrawTablesAlone.
+type drawTables func(root *markdown.Root, replace func(string) string) *markdown.Root
+
+func (a *Adapter) bodiesWith(m chat.PostableMessage, draw drawTables) bodies {
 	var b bodies
 	switch body := m.Body.(type) {
 	case chat.CardBody:
 		c := cardmap.Text(body.Card, a.unicode)
 		b = bodies{
-			a.markdownV2(markdown.Parse(cmp.Or(body.FallbackText, cardMarkdown(c)))),
+			a.markdownV2(markdown.Parse(cmp.Or(body.FallbackText, cardMarkdown(c))), draw),
 			cmp.Or(body.FallbackText, card.FallbackText(c)),
 		}
 	case chat.TextBody:
@@ -426,9 +441,9 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 		if strings.TrimSpace(plain) == "" {
 			plain = string(body)
 		}
-		b = bodies{a.markdownV2(markdown.Parse(string(body))), plain}
+		b = bodies{a.markdownV2(markdown.Parse(string(body)), draw), plain}
 	case chat.ASTBody:
-		b = bodies{a.markdownV2(body.Root), plainWithLinks(body.Root)}
+		b = bodies{a.markdownV2(body.Root, draw), plainWithLinks(body.Root)}
 	case chat.NativeBody: // post and EditMessage refuse it
 	}
 	return bodies{a.unicode(b.text), a.unicode(b.plain)}
@@ -436,8 +451,8 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 
 // markdownV2 renders a tree as MarkdownV2 with its emoji placeholders
 // resolved: in tables first, as they are drawn to the width of their text.
-func (a *Adapter) markdownV2(root *markdown.Root) string {
-	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(plaintext.ReplaceInTables(root, a.unicode)), func(s string) string {
+func (a *Adapter) markdownV2(root *markdown.Root, draw drawTables) string {
+	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(draw(root, a.unicode)), func(s string) string {
 		return EscapeMarkdownV2(a.unicode(markdownV2Escape.ReplaceAllString(s, "$1")))
 	}))
 }
@@ -533,7 +548,7 @@ func (a *Adapter) editMessage(ctx context.Context, threadID, msgID string, m cha
 	if strings.TrimSpace(o.text.text) == "" {
 		return nil, false, ErrEmptyMessage
 	}
-	e := &edit{a: a, outgoing: o, id: id}
+	e := &edit{a: a, outgoing: o, m: m, id: id}
 	if err := e.send(ctx); err != nil {
 		return nil, false, err
 	}
@@ -545,6 +560,7 @@ func (a *Adapter) editMessage(ctx context.Context, threadID, msgID string, m cha
 type edit struct {
 	a *Adapter
 	outgoing
+	m  chat.PostableMessage
 	id int64
 
 	asRich    bool            // whether Telegram took the rich message
@@ -559,7 +575,7 @@ func (e *edit) send(ctx context.Context) error {
 		return err
 	}
 	e.asRich, e.rich = false, nil
-	e.text.plain = truncatePlain(e.text.plain, CaptionLimit)
+	e.text = bodies{e.a.cutText(e.m, CaptionLimit), truncatePlain(e.text.plain, CaptionLimit)}
 	return withMarkdownFallback(e.mode, e.text, func(mode parseMode, text string) error {
 		fields := map[string]any{}
 		addCaption(fields, text, mode)

@@ -52,7 +52,7 @@ func renderBody(t ThreadID, root *markdown.Root, emoji func(string) string) stri
 	if t.isWhatsApp() {
 		return wamarkup.RenderEmoji(root, emoji)
 	}
-	return RenderMarkdown(plaintext.ReplaceInTables(root, emoji))
+	return RenderMarkdown(plaintext.DrawTables(root, emoji))
 }
 
 // splitBody splits text for thread t into messages of at most MaxTextLength.

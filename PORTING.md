@@ -512,7 +512,10 @@ Discord, not yet ported or different on purpose:
 - A message with only stickers or a poll is described in its text, and sticker
   images are attachments.
 - Emoji placeholders in tables become emoji before the table is laid out, here
-  and on the other platforms that draw tables in ASCII.
+  and on the other platforms that draw tables in ASCII. There, the addresses of
+  a table's links are listed below it, where TypeScript drops them. A message
+  that Discord or Telegram would cut because of them, or that X refuses, goes
+  without.
 - A select that the user cleared has an empty `Value`, not its action ID.
 - Neither `@name` nor an image in a link's label becomes a mention or a link.
 - A reply sets `ReplyTo` to the message Discord sends with it.
@@ -682,6 +685,8 @@ Gmail, not yet ported or different on purpose:
 - An email whose From names several addresses has no sender (author
   "unknown"), where TypeScript takes the first; answering it needs a
   Reply-To.
+- A card's link buttons and images are written as "label (url)". TypeScript
+  leaves them out, here and on Notion.
 - Emails over about 400 KB use Gmail's upload address, as Google documents for
   attachments. TypeScript sends every email inside JSON, which Gmail has
   refused over 1 MiB.

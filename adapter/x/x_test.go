@@ -814,6 +814,67 @@ func TestManagedRefresh(t *testing.T) {
 	})
 }
 
+// How long a post can be depends on the account, so X is asked first.
+func TestTableAddressesThatXRefusesAreLeftOut(t *testing.T) {
+	b := newTestBot(t, Config{})
+	m := chat.Markdown("| A |\n|---|\n| [b](https://x.dev/" + strings.Repeat("a", 15) + ") |\n\nend")
+	const without = "A\n-\nb\n\nend"
+	var detail string
+	fail := func(w http.ResponseWriter) {
+		b.api.fail = nil
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, mustJSON(map[string]any{"title": "Forbidden", "detail": detail}))
+	}
+	post := func() error { _, err := b.adapter.PostMessage(t.Context(), "x:post:500", m); return err }
+	for name, send := range map[string]func() error{
+		"reply":   post,
+		"DM":      func() error { _, err := b.adapter.PostMessage(t.Context(), "x:dm:111", m); return err },
+		"channel": func() error { _, err := b.adapter.PostChannelMessage(t.Context(), PublicChannel, m); return err },
+		"edit":    func() error { _, err := b.adapter.EditMessage(t.Context(), "x:post:500", "601", m); return err },
+	} {
+		detail = "Your post is too long."
+		b.api.fail = fail
+		if err := send(); err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		path := "POST /2/tweets"
+		if name == "DM" {
+			path = "POST /2/dm_conversations/with/111/messages"
+		}
+		calls := b.api.callsTo(path)
+		if got := calls[len(calls)-1].body(); !strings.Contains(got, strconv.Quote(without)) {
+			t.Errorf("%s: sent %s", name, got)
+		}
+	}
+	if err := post(); err != nil {
+		t.Fatal(err)
+	}
+	calls := b.api.callsTo("POST /2/tweets")
+	if got := calls[len(calls)-1].body(); !strings.Contains(got, "[1] https://x.dev/") {
+		t.Errorf("a post that X takes: %s", got)
+	}
+
+	detail = "You are not allowed to create a Tweet with duplicate content."
+	b.api.fail = fail
+	if err := post(); err == nil {
+		t.Error("a duplicate was posted again without its addresses")
+	}
+
+	before := len(b.api.callsTo("POST /2/tweets"))
+	b.api.fail = func(w http.ResponseWriter) {
+		b.api.fail = nil
+		w.Header().Set("x-rate-limit-reset", fmt.Sprint(time.Now().Add(10*time.Minute).Unix()))
+		w.WriteHeader(http.StatusTooManyRequests)
+	}
+	if err := post(); !errors.Is(err, chat.ErrRateLimited) {
+		t.Errorf("rate limited: %v", err)
+	}
+	if n := len(b.api.callsTo("POST /2/tweets")) - before; n != 1 {
+		t.Errorf("%d requests under a rate limit, want 1", n)
+	}
+}
+
 func TestLongAndEscapedPosts(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var got *chat.Message
@@ -1165,7 +1226,7 @@ func dmEvent(eventType string, dms ...dm) string {
 // fakeAPI is the X API, recording the calls it gets.
 type fakeAPI struct {
 	srv           *httptest.Server
-	fail          func(w http.ResponseWriter) // when set, answers posts and /2/users/me
+	fail          func(w http.ResponseWriter) // when set, answers posts, DMs and /2/users/me
 	refuseRefresh bool
 	deadRefresh   string // a refresh token that is refused
 	rejectToken   string // answered with 401
@@ -1262,6 +1323,10 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 			f.posts++
 			reply(fmt.Sprintf(`{"data":{"id":"post-%d","text":"…"}}`, f.posts))
 		case "POST DM":
+			if f.fail != nil {
+				f.fail(w)
+				return
+			}
 			f.sentDMs++
 			reply(fmt.Sprintf(`{"data":{"dm_conversation_id":"111-999","dm_event_id":"dm-%d"}}`, f.sentDMs))
 		case "POST /2/media/upload/initialize":

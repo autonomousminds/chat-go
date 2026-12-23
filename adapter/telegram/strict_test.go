@@ -161,6 +161,71 @@ func TestACaptionCutShortEndsBeforeAURL(t *testing.T) {
 	}
 }
 
+// The text after a table matters more than the addresses of its links.
+func TestTableAddressesDoNotCutTheText(t *testing.T) {
+	message := func(limit int) chat.PostableMessage {
+		return chat.Markdown("| A |\n|---|\n| [b](https://x.dev/" + strings.Repeat("a", 200) + ") |\n\n" + strings.Repeat("c", limit-200) + "\n\nend")
+	}
+	check := func(t *testing.T, text any) {
+		t.Helper()
+		if s, _ := text.(string); !strings.HasSuffix(s, "end") || strings.Contains(s, "[1") || strings.Contains(s, `\[1`) {
+			t.Errorf("sent %q", s)
+		}
+	}
+	newBot := func(t *testing.T) *testBot {
+		b := newTestBot(t, Config{})
+		b.adapter.richOff.Store(true)
+		return b
+	}
+	withFile := func(m chat.PostableMessage) chat.PostableMessage {
+		m.Files = []chat.FileUpload{{Filename: "a.txt", Data: []byte("a")}}
+		return m
+	}
+	t.Run("message", func(t *testing.T) {
+		b := newBot(t)
+		if _, err := b.adapter.PostMessage(t.Context(), "telegram:-100", message(MessageLimit)); err != nil {
+			t.Fatal(err)
+		}
+		check(t, b.api.callsTo("sendMessage")[0].JSON["text"])
+	})
+	t.Run("caption", func(t *testing.T) {
+		b := newBot(t)
+		if _, err := b.adapter.PostMessage(t.Context(), "telegram:-100", withFile(message(CaptionLimit))); err != nil {
+			t.Fatal(err)
+		}
+		check(t, b.api.callsTo("sendDocument")[0].JSON["caption"])
+	})
+	t.Run("edited caption", func(t *testing.T) {
+		b := newBot(t)
+		sent, err := b.adapter.PostMessage(t.Context(), "telegram:-100", withFile(chat.Markdown("Working")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.adapter.EditMessage(t.Context(), sent.ThreadID, sent.ID, message(CaptionLimit)); err != nil {
+			t.Fatal(err)
+		}
+		check(t, b.api.callsTo("editMessageCaption")[0].JSON["caption"])
+	})
+	t.Run("draft", func(t *testing.T) {
+		d := &draft{a: newBot(t).adapter}
+		check(t, d.markdownV2(string(message(MessageLimit).Body.(chat.MarkdownBody))))
+	})
+	t.Run("split", func(t *testing.T) {
+		b := newTestBot(t, Config{LongMessages: LongMessagesSplit})
+		b.adapter.richOff.Store(true)
+		if _, err := b.adapter.PostMessage(t.Context(), "telegram:-100", message(MessageLimit)); err != nil {
+			t.Fatal(err)
+		}
+		var all strings.Builder
+		for _, c := range b.api.callsTo("sendMessage") {
+			all.WriteString(c.JSON["text"].(string))
+		}
+		if s := all.String(); !strings.HasSuffix(s, "end") || !strings.Contains(s, "x\\.dev") {
+			t.Errorf("sent %q", s)
+		}
+	})
+}
+
 func TestEditsRefuseFiles(t *testing.T) {
 	b := newTestBot(t, Config{})
 	m := chat.Text("new")

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -62,6 +63,50 @@ func TestMarkdownAsItIsShown(t *testing.T) {
 		if got := Markdown(markdown.Parse(in)); got != want {
 			t.Errorf("Markdown(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestCardText(t *testing.T) {
+	got := CardText(&card.Card{Title: "Report", ImageURL: "https://x.dev/top.png", Children: []card.Child{
+		card.Image{URL: "https://x.dev/chart.png", Alt: "Chart"},
+		card.Image{URL: "https://x.dev/logo.png"},
+		card.Section{card.Actions{
+			card.Button{ID: "approve", Label: "Approve"},
+			card.LinkButton{Label: "Open", URL: "https://x.dev/report"},
+			card.LinkButton{Label: "Export", URL: "https://x.dev/export"},
+		}},
+		card.Actions{card.Button{ID: "dismiss", Label: "Dismiss"}},
+		card.Text{Content: "Bye"},
+	}})
+	want := "**Report**\nhttps://x.dev/top.png\nChart (https://x.dev/chart.png)\nhttps://x.dev/logo.png\n" +
+		"Open (https://x.dev/report)\nExport (https://x.dev/export)\nBye"
+	if got != want {
+		t.Errorf("CardText = %q, want %q", got, want)
+	}
+}
+
+func TestDrawTables(t *testing.T) {
+	const in = "| Report | Owner |\n|---|---|\n" +
+		"| [Sales](https://x.dev/sales) | **[Ann](mailto:ann@x.dev)** :wave: |\n" +
+		"| ![Logo](<https://x.dev/my logo.png>) | bob@x.dev |\n" +
+		"| https://x.dev/raw | [again](https://x.dev/sales) [top](#top) |\n\n" +
+		"- item\n\n  | A |\n  |---|\n  | [b](https://x.dev/b) |"
+	root := markdown.Parse(in)
+	before := markdown.String(root)
+	drawn := DrawTables(root, func(s string) string { return strings.ReplaceAll(s, ":wave:", "👋") })
+	r := Renderer{}
+	want := "Report            | Owner\n" +
+		"------------------|--------------\n" +
+		"Sales [1]         | Ann [2] 👋\n" +
+		"Logo [3]          | bob@x.dev\n" +
+		"https://x.dev/raw | again [1] top\n\n" +
+		"[1] https://x.dev/sales\n[2] ann@x.dev\n[3] https://x.dev/my%20logo.png\n\n" +
+		"• item\n\n  A\n  -----\n  b [1]\n\n  [1] https://x.dev/b"
+	if got := r.Render(drawn); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+	if markdown.String(root) != before {
+		t.Error("the tree passed in was changed")
 	}
 }
 

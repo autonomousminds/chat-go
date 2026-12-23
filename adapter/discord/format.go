@@ -10,6 +10,7 @@ import (
 
 	"github.com/autonomousminds/chat-go/internal/linktext"
 	"github.com/autonomousminds/chat-go/internal/mention"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -23,7 +24,7 @@ import (
 // mentions become <@name>, and a link whose text is its URL stays a bare
 // URL, since Discord shows [url](url) literally outside embeds.
 func RenderMarkdown(root *markdown.Root) string {
-	return markdown.RenderBlocks(root, renderer{}.node)
+	return markdown.RenderBlocks(plaintext.DrawTables(root, nil), renderer{}.node)
 }
 
 // renderMarkdownSource renders root, the tree of the Markdown source src, as
@@ -37,7 +38,7 @@ func renderMarkdownSource(src string, root *markdown.Root) string {
 	for _, m := range suppressedMaskedLink.FindAllStringSubmatch(src, -1) {
 		r.suppressedMasked[m[1]] = true
 	}
-	return markdown.RenderBlocks(root, r.node)
+	return markdown.RenderBlocks(plaintext.DrawTables(root, nil), r.node)
 }
 
 // renderer renders Markdown nodes as Discord Markdown. The Markdown tree

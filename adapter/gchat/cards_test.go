@@ -129,6 +129,15 @@ func TestEmojiPlaceholdersInEveryLabel(t *testing.T) {
 	}
 }
 
+func TestLinksInTheTableOfACard(t *testing.T) {
+	got := cardHTML(markdown.Parse("| A |\n|---|\n| [b](https://x.dev) |"))
+	if want := `<pre><code>A
+-----
+b [1]</code></pre><br><br>[1] <a href="https://x.dev">https://x.dev</a>`; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
 func TestListItemBlocksAreKeptApart(t *testing.T) {
 	if got, want := cardHTML(markdown.Parse("- a\n\n  b\n  - c")), "<ul><li>a<br>b<ul><li>c</li></ul></li></ul>"; got != want {
 		t.Errorf("got %s, want %s", got, want)

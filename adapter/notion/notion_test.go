@@ -444,10 +444,10 @@ func TestPostMessage(t *testing.T) {
 	}
 
 	// A card is its fallback text.
-	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.CardMessage(&card.Card{Title: "Status", Children: []card.Child{card.Text{Content: "All good"}}})); err != nil {
+	if _, err := b.adapter.PostMessage(t.Context(), "notion:"+pageID, chat.CardMessage(&card.Card{Title: "Status", Children: []card.Child{card.Text{Content: "All good"}, card.Actions{card.Button{ID: "ok", Label: "OK"}, card.LinkButton{Label: "Report", URL: "https://x.dev/r"}}}})); err != nil {
 		t.Fatal(err)
 	}
-	if got := b.api.calls("POST /comments")[2].body["markdown"]; got != "**Status**\nAll good" {
+	if got := b.api.calls("POST /comments")[2].body["markdown"]; got != "**Status**\nAll good\nReport (https://x.dev/r)" {
 		t.Errorf("card %q", got)
 	}
 
