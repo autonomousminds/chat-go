@@ -1084,6 +1084,9 @@ func TestEmoji(t *testing.T) {
 		{string(r.FromTeams("like")), "thumbs_up"}, {string(r.FromTeams("heart")), "heart"}, {string(r.FromTeams("custom")), "custom"},
 		{r.Slack(chat.EmojiThumbsUp), "+1"}, {r.Slack(chat.EmojiThumbsDown), "nope"}, {r.Slack("ours"), "ours"},
 		{r.Unicode(chat.EmojiThumbsUp), "👍"}, {r.Unicode("ours"), "ours"},
+		// An agent writes an emoji as it knows it.
+		{r.Slack("👍"), "+1"}, {r.Slack("👍🏽"), "+1"}, {r.Slack("❤"), "heart"}, {r.Slack("🦜"), "Party_Parrot"}, {r.Slack("🫥"), "🫥"}, {r.Slack("joy"), "joy"},
+		{r.Unicode("white_check_mark"), "✅"}, {r.Unicode(":+1:"), "👍"}, {r.Unicode("party_parrot"), "🦜"}, {r.Unicode("😆"), "😆"}, {r.Unicode(":ours:"), ":ours:"},
 		{chat.EmojiPizza.String(), "{{emoji:pizza}}"},
 		{chat.ReplaceEmojiPlaceholders("a {{emoji:thumbs_up}} {{EMOJI:Pizza}} b", r.Slack), "a +1 pizza b"},
 		{chat.ReplaceEmojiPlaceholders(chat.Emoji("party-parrot").String()+" "+chat.Emoji("LGTM").String(), r.Slack), "party-parrot LGTM"},

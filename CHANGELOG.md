@@ -47,6 +47,16 @@ minor version may change the API, and this file says how.
   such a command's message in the new `SlashCommandEvent.Message`.
 - On X, a loop over `Thread.Messages` that deletes messages no longer ends when
   it deletes the last one of a page.
+- A reply to a post on X answers the latest mention, or the bot's post after it,
+  that still exists. It could answer a post that another server had deleted or
+  edited, and after the bot deleted its reply, or restarted, it answered the
+  post that started the conversation.
+- `MentionUser` mentions the user on Google Chat. The message showed the text
+  "<@users/123>".
+- `AddReaction` and `RemoveReaction` take the character and the Slack shortcode
+  of a well-known emoji on every platform, such as "✅" and "white_check_mark",
+  as AI agents write them with the tools of package `ai`. Slack took only the
+  shortcode, most others only the character, and Teams neither.
 - The General topic of a Telegram forum no longer shows the messages of the
   other topics when it has none of its own.
 

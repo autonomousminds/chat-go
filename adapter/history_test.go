@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"iter"
 	"net/http"
 	"net/http/httptest"
@@ -295,6 +296,54 @@ func TestEditByAnotherServerKeepsItsPlace(t *testing.T) {
 	}
 }
 
+// A reply on X answers the latest mention or the bot's reply after it. That
+// must be a post that still exists, whichever server has changed it, as X
+// refuses a reply to a deleted one.
+func TestReplyAnswersAPostThatStillExists(t *testing.T) {
+	tests := map[string]struct {
+		change func(first, second *historyServer, posted *chat.PostedMessage) error
+		want   string
+	}{
+		"deleted": {func(_, _ *historyServer, posted *chat.PostedMessage) error {
+			return posted.Delete(t.Context())
+		}, "1"},
+		"deleted by another server": {func(_, second *historyServer, posted *chat.PostedMessage) error {
+			return second.thread().Posted(&posted.Message).Delete(t.Context())
+		}, "1"},
+		"edited by another server": {func(_, second *historyServer, posted *chat.PostedMessage) error {
+			second.sent = 3
+			_, err := second.thread().Posted(&posted.Message).Edit(t.Context(), chat.Text("Meeting at 4"))
+			return err
+		}, "3"},
+		"unchanged": {func(_, _ *historyServer, _ *chat.PostedMessage) error { return nil }, "2"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			state := memory.New()
+			x := recordedPlatforms()["x"]
+			first, second := x.server(t, state), x.server(t, state)
+			first.receive(1, "@bot when do we meet?")
+			posted := first.post(2, "Meeting at 3")
+			if err := tt.change(first, second, posted); err != nil {
+				t.Fatal(err)
+			}
+			want := `"in_reply_to_tweet_id":"` + tt.want + `"`
+			reply := first.post(4, "Bring a pen")
+			if !strings.Contains(first.request, want) {
+				t.Errorf("the server sends %s, want %s", first.request, want)
+			}
+			if err := reply.Delete(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			restarted := x.server(t, state)
+			restarted.post(5, "Bring a pen")
+			if !strings.Contains(restarted.request, want) {
+				t.Errorf("after a restart it sends %s, want %s", restarted.request, want)
+			}
+		})
+	}
+}
+
 // A command is a message of the conversation like any other.
 func TestTelegramCommandsAreInTheHistoryAfterARestart(t *testing.T) {
 	state := memory.New()
@@ -392,12 +441,22 @@ type historyServer struct {
 	// sent is the number of the message that the platform sends next.
 	sent int
 	text string
+	// request is the body of the last request to the platform.
+	request string
 }
 
 func (p recordedPlatform) server(t *testing.T, state chat.StateStore) *historyServer {
 	t.Helper()
 	s := &historyServer{t: t, platform: p}
 	s.adapter = p.new(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		s.request = ""
+		if r.Body != nil {
+			sent, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			s.request = string(sent)
+		}
 		status, body := http.StatusOK, fmt.Sprintf(p.posted, s.sent, s.text)
 		if r.Method == http.MethodGet {
 			body = p.found

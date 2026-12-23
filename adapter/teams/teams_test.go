@@ -338,7 +338,7 @@ func TestDialogWithMultiChoiceInputs(t *testing.T) {
 func TestReactionEmojiReversesReactionType(t *testing.T) {
 	a := New(Config{})
 	for name := range teamsReactions {
-		if got := a.reactionEmoji(reactionType(name)); got != name {
+		if got := a.reactionEmoji(a.reactionType(name)); got != name {
 			t.Errorf("%s comes back as %s", name, got)
 		}
 	}

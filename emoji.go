@@ -229,28 +229,39 @@ func (r *EmojiResolver) FromTeams(reaction string) Emoji {
 }
 
 // Slack returns e's Slack shortcode, without colons. A name that has no mapping
-// as written is looked up in lower case; an emoji with none is returned by name.
+// as written is looked up in lower case, and e may also be a Unicode character,
+// such as "👍"; an emoji with no mapping is returned as it is.
 func (r *EmojiResolver) Slack(e Emoji) string {
-	if f := r.lookup(e); len(f.Slack) > 0 {
+	f, ok := r.lookup(e)
+	if !ok {
+		f = r.formats[r.FromUnicode(string(e))]
+	}
+	if len(f.Slack) > 0 {
 		return f.Slack[0]
 	}
 	return string(e)
 }
 
 // Unicode returns e as a Unicode character. A name that has no mapping as
-// written is looked up in lower case; an emoji with none is returned by name.
+// written is looked up in lower case, and e may also be a Slack shortcode, such
+// as "white_check_mark" or ":+1:"; an emoji with no mapping is returned as it is.
 func (r *EmojiResolver) Unicode(e Emoji) string {
-	if f := r.lookup(e); len(f.Unicode) > 0 {
+	f, ok := r.lookup(e)
+	if !ok {
+		f = r.formats[r.FromSlack(string(e))]
+	}
+	if len(f.Unicode) > 0 {
 		return f.Unicode[0]
 	}
 	return string(e)
 }
 
-func (r *EmojiResolver) lookup(e Emoji) EmojiFormats {
-	if f, ok := r.formats[e]; ok {
-		return f
+func (r *EmojiResolver) lookup(e Emoji) (EmojiFormats, bool) {
+	f, ok := r.formats[e]
+	if !ok {
+		f, ok = r.formats[Emoji(strings.ToLower(string(e)))]
 	}
-	return r.formats[Emoji(strings.ToLower(string(e)))]
+	return f, ok
 }
 
 // Matches reports whether raw, in Slack or Unicode form, is the emoji e.

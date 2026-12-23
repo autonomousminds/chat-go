@@ -346,7 +346,8 @@ func (t *Thread) MarkAsRead(ctx context.Context, messageID string) error {
 }
 
 // MentionUser returns the markup that @-mentions a user on the thread's
-// platform.
+// platform. Slack, Discord and Google Chat have one; elsewhere it is
+// "<@userID>", which is shown as it is.
 func (t *Thread) MentionUser(userID string) string {
 	if m, ok := t.adapter.(Mentioner); ok {
 		return m.MentionUser(userID)

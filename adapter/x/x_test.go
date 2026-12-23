@@ -441,7 +441,7 @@ func TestChannelPostsEditsAndDeletes(t *testing.T) {
 		t.Error("a deleted reply is still remembered")
 	}
 	_, _ = b.adapter.PostMessage(t.Context(), "x:post:500", chat.Text("again"))
-	if got := b.api.callsTo("POST /2/tweets")[3].body(); !strings.Contains(got, `"in_reply_to_tweet_id":"500"`) {
+	if got := b.api.callsTo("POST /2/tweets")[3].body(); !strings.Contains(got, `"in_reply_to_tweet_id":"`+edited.ID+`"`) {
 		t.Errorf("reply after delete %s", got)
 	}
 	if err := b.adapter.DeleteMessage(t.Context(), "x:dm:111", "dm-9"); err != nil || len(b.api.callsTo("DELETE /2/dm_events/dm-9")) != 1 {

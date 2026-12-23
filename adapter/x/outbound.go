@@ -22,6 +22,7 @@ import (
 	"github.com/autonomousminds/chat-go/internal/cardmap"
 	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/poststream"
+	"github.com/autonomousminds/chat-go/internal/recorded"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -53,18 +54,42 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	if t.Kind == KindDM {
 		return a.sendDM(ctx, t, text, mediaIDs)
 	}
-	target, ok := a.replyTo.get(threadID)
-	if !ok {
-		target = t.ConversationID
-	}
 	body := postBody(text, mediaIDs)
-	body["reply"] = map[string]string{"in_reply_to_tweet_id": target}
+	body["reply"] = map[string]string{"in_reply_to_tweet_id": a.replyTarget(ctx, threadID, t.ConversationID)}
 	sent, err := a.createPost(ctx, threadID, body, text, "")
 	if err != nil {
 		return nil, err
 	}
 	a.replyTo.set(threadID, sent.ID)
 	return sent, nil
+}
+
+// replyTarget returns the post that the next reply in a post thread answers.
+// The one this process remembers may be gone, as X refuses a reply to a
+// deleted post, or be from before a restart. Then it is the latest mention or
+// post of the bot that is known, or else the post that started the thread. A
+// state store that fails is no reason to leave the reply out: it answers the
+// post this process knows of.
+func (a *Adapter) replyTarget(ctx context.Context, threadID, conversationID string) string {
+	if target, ok := a.replyTo.get(threadID); ok {
+		host, err := a.hostOf()
+		if err != nil {
+			return target // there is no record before Initialize
+		}
+		if gone, err := recorded.Deleted(ctx, host.State(), threadID, target); err != nil || !gone {
+			return target
+		}
+	}
+	posts, err := a.known(ctx, threadID)
+	if err != nil {
+		posts = a.cache.thread(threadID)
+	}
+	for _, m := range slices.Backward(posts) {
+		if m.IsMention || m.Author.IsMe {
+			return m.ID
+		}
+	}
+	return conversationID
 }
 
 // PostChannelMessage posts m as a new top-level post, which starts its own

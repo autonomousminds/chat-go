@@ -92,7 +92,7 @@ func (a *Adapter) AddReaction(ctx context.Context, threadID, messageID string, e
 	if err != nil {
 		return err
 	}
-	return a.setReaction(ctx, t, messageID, reactionType(e), true)
+	return a.setReaction(ctx, t, messageID, a.reactionType(e), true)
 }
 
 // RemoveReaction removes the bot's reaction from a message.
@@ -101,7 +101,7 @@ func (a *Adapter) RemoveReaction(ctx context.Context, threadID, messageID string
 	if err != nil {
 		return err
 	}
-	return a.setReaction(ctx, t, messageID, reactionType(e), false)
+	return a.setReaction(ctx, t, messageID, a.reactionType(e), false)
 }
 
 // StartTyping shows the typing indicator. Teams has no status line.
@@ -267,12 +267,14 @@ func aiGeneratedEntity() Object {
 }
 
 // reactionType returns the Teams reaction for an emoji: Teams' own ID where
-// it is known to differ from the emoji's name, else the name.
-func reactionType(e chat.Emoji) string {
+// it is known to differ from the emoji's name, else the name. The emoji may also
+// be a character, such as "✅", or a Slack shortcode.
+func (a *Adapter) reactionType(e chat.Emoji) string {
 	if r, ok := teamsReactions[e]; ok {
 		return r
 	}
-	return string(e)
+	name := a.emoji.FromSlack(string(a.emoji.FromUnicode(string(e))))
+	return cmp.Or(teamsReactions[name], string(name))
 }
 
 // teamsReactions are the Teams IDs of emoji that Teams calls otherwise.
