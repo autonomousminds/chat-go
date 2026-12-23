@@ -747,6 +747,16 @@ func TestFetchMessagesMergesBothDirections(t *testing.T) {
 	}
 }
 
+func TestFetchMessagesAfterADeletedMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	for _, dir := range []chat.FetchDirection{chat.Backward, chat.Forward} {
+		opts := chat.FetchOptions{Cursor: "SM_gone", Direction: dir}
+		if page, err := b.adapter.FetchMessages(t.Context(), "twilio:%2B15550000001:%2B15550000002", opts); err == nil {
+			t.Errorf("direction %v: page %+v, want an error", dir, page)
+		}
+	}
+}
+
 func TestFetchMessagesOfAMessagingServiceThread(t *testing.T) {
 	b := newTestBot(t, Config{})
 	page, err := b.adapter.FetchMessages(t.Context(), "twilio:MG1:%2B15550000002", chat.FetchOptions{Limit: 10})
@@ -942,6 +952,26 @@ func TestFetchedPartsOfOneReplyKeepTheirOrder(t *testing.T) {
 		if got := strings.Join(ids, ","); got != want {
 			t.Errorf("limit %d: messages = %s, want %s", limit, got, want)
 		}
+	}
+}
+
+func TestFetchedMessageWithoutASendDateIsPlacedByItsCreation(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.outbound = `{"messages":[
+		{"sid":"SM_3","direction":"outbound-api","body":"three","date_sent":"Mon, 01 Jan 2024 00:03:00 +0000"},
+		{"sid":"SM_1","direction":"outbound-api","body":"one","date_sent":"Mon, 01 Jan 2024 00:01:00 +0000"},
+		{"sid":"SM_2","direction":"outbound-api","body":"two","date_created":"Mon, 01 Jan 2024 00:02:00 +0000"}]}`
+	b.api.inbound = `{"messages":[]}`
+	page, err := b.adapter.FetchMessages(t.Context(), "twilio:%2B15550000001:%2B15550000002", chat.FetchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, m := range page.Messages {
+		ids = append(ids, m.ID)
+	}
+	if got := strings.Join(ids, ","); got != "SM_1,SM_2,SM_3" {
+		t.Errorf("messages = %s", got)
 	}
 }
 

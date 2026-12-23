@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"net/url"
 	"path"
@@ -372,35 +373,19 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 	return a.parseResource(&msg, t, a.resourceMedia(ctx, &msg))
 }
 
-// FetchMessages returns up to opts.Limit (default 50) of the newest
-// messages between the thread's sender and user, oldest first. Paging is
-// not supported: NextCursor is always empty.
+// FetchMessages returns a page of up to opts.Limit (default 50) messages
+// between the thread's sender and user, oldest first. Twilio lists only the
+// newest first, so each page but the newest reads the messages after it
+// again, up to 500 in a request.
 func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return nil, err
 	}
-	limit := opts.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	outbound, err := a.listMessages(ctx, t.Sender, t.Recipient, limit)
+	all, next, err := a.readConversation(ctx, t, opts)
 	if err != nil {
 		return nil, err
 	}
-	inbound, err := a.listMessages(ctx, t.Recipient, t.Sender, limit)
-	if err != nil {
-		return nil, err
-	}
-	// Twilio lists the newest first and gives times in whole seconds, so each
-	// list is turned around to keep the parts of a long reply in order. Which
-	// of a received and a sent message of the same second came first is
-	// unknown; the received one goes first, as the question before its answer.
-	slices.Reverse(inbound)
-	slices.Reverse(outbound)
-	all := slices.Concat(inbound, outbound)
-	slices.SortStableFunc(all, func(x, y Message) int { return x.sent().Compare(y.sent()) })
-	all = all[max(0, len(all)-limit):]
 
 	// Media takes a request per message; a few run at once.
 	attachments := make([][]chat.Attachment, len(all))
@@ -418,7 +403,7 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	}
 	wg.Wait()
 
-	page := &chat.MessagePage{}
+	page := &chat.MessagePage{NextCursor: next}
 	for i := range all {
 		m, err := a.parseResource(&all[i], t, attachments[i])
 		if err != nil {
@@ -427,6 +412,95 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 		page.Messages = append(page.Messages, m)
 	}
 	return page, nil
+}
+
+// readConversation returns a page of a thread's messages, oldest first, and
+// the cursor of the next one: the SID of the message this page ended at.
+func (a *Adapter) readConversation(ctx context.Context, t ThreadID, opts chat.FetchOptions) ([]Message, string, error) {
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	pageSize := maxPageSize
+	if opts.Direction == chat.Backward && opts.Cursor == "" {
+		pageSize = limit + 1 // one more tells whether there is a next page
+	}
+	var page []Message // newest first
+	reached, more := opts.Cursor == "", false
+	for m, err := range a.conversation(ctx, t, pageSize) {
+		if err != nil {
+			return nil, "", err
+		}
+		atCursor := opts.Cursor != "" && m.SID == opts.Cursor
+		reached = reached || atCursor
+		if opts.Direction == chat.Forward {
+			// The page is the oldest of the messages after the cursor.
+			if atCursor {
+				break
+			}
+			page = append(page, m)
+			continue
+		}
+		if !reached || atCursor {
+			continue
+		}
+		if more = len(page) == limit; more {
+			break
+		}
+		page = append(page, m)
+	}
+	if !reached {
+		return nil, "", fmt.Errorf("twilio: message %q of the cursor is not in the conversation", opts.Cursor)
+	}
+	if opts.Direction == chat.Forward && len(page) > limit {
+		// A copy, so that the messages returned don't keep the others alive.
+		page, more = slices.Clone(page[len(page)-limit:]), true
+	}
+	slices.Reverse(page)
+	next := ""
+	if more {
+		next = page[0].SID
+		if opts.Direction == chat.Forward {
+			next = page[len(page)-1].SID
+		}
+	}
+	// Twilio lists by the time of sending. A message not sent yet has only
+	// the time it was created, and may stand elsewhere in the list.
+	slices.SortStableFunc(page, func(x, y Message) int { return x.sent().Compare(y.sent()) })
+	return page, next, nil
+}
+
+// conversation iterates over the messages between a thread's sender and
+// user, newest first. Twilio gives times in whole seconds: which of a
+// received and a sent message of the same second came first is unknown, and
+// the received one counts as the older, as the question before its answer.
+func (a *Adapter) conversation(ctx context.Context, t ThreadID, pageSize int) iter.Seq2[Message, error] {
+	return func(yield func(Message, error) bool) {
+		nextOut, stopOut := iter.Pull2(a.listMessages(ctx, t.Sender, t.Recipient, pageSize))
+		defer stopOut()
+		nextIn, stopIn := iter.Pull2(a.listMessages(ctx, t.Recipient, t.Sender, pageSize))
+		defer stopIn()
+
+		out, outErr, moreOut := nextOut()
+		in, inErr, moreIn := nextIn()
+		for moreOut || moreIn {
+			if err := cmp.Or(outErr, inErr); err != nil {
+				yield(Message{}, err)
+				return
+			}
+			if moreIn && (!moreOut || in.sent().After(out.sent())) {
+				if !yield(in, nil) {
+					return
+				}
+				in, inErr, moreIn = nextIn()
+			} else {
+				if !yield(out, nil) {
+					return
+				}
+				out, outErr, moreOut = nextOut()
+			}
+		}
+	}
 }
 
 // resourceMedia returns the media of a stored message. A message resource

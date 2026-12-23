@@ -144,7 +144,8 @@ type response[T any] struct {
 		Users []User `json:"users"`
 	} `json:"includes"`
 	Meta struct {
-		NextToken string `json:"next_token"`
+		NextToken     string `json:"next_token"`
+		PreviousToken string `json:"previous_token"`
 	} `json:"meta"`
 }
 

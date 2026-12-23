@@ -1550,8 +1550,6 @@ func (f *fakeGmail) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// checkThreading fails the test for a reply that Gmail would not put in the
-// thread: its subject and references must be those of an email there.
 // inlined returns the uploaded email of r as the JSON body of a request that
 // sends one inside it.
 func inlined(t *testing.T, r *http.Request) []byte {
@@ -1565,6 +1563,8 @@ func inlined(t *testing.T, r *http.Request) []byte {
 	return out
 }
 
+// checkThreading fails the test for a reply that Gmail would not put in the
+// thread: its subject and references must be those of an email there.
 func (f *fakeGmail) checkThreading(threadID string, e *Email) {
 	for _, id := range f.threads[threadID] {
 		in, err := ParseMessage(f.messages[id])

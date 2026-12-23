@@ -318,7 +318,6 @@ func TestRequestsTimeOut(t *testing.T) {
 	}
 }
 
-// testClient is a Client of a fake API that answers with a status and body.
 // readUpload returns the two parts of a multipart upload.
 func readUpload(t *testing.T, r *http.Request) (metadata, message string) {
 	t.Helper()
@@ -344,6 +343,7 @@ func readUpload(t *testing.T, r *http.Request) (metadata, message string) {
 	return out[0], out[1]
 }
 
+// testClient is a Client of a fake API that answers with a status and body.
 func testClient(serve func(r *http.Request) (int, string)) *Client {
 	return &Client{Mailbox: "Agent@example.com", Token: StaticToken("t"), BaseURL: "https://gmail.test/gmail/v1/", HTTP: answer(serve)}
 }

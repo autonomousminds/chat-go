@@ -3,6 +3,8 @@ package notion
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 
 	chat "github.com/autonomousminds/chat-go"
 )
@@ -34,9 +36,9 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 // posts; until then such a discussion reads as empty.
 //
 // Notion lists comments oldest first and pages only forward, so Forward
-// reads one page from the cursor, and Backward reads up to 20 pages of 100
-// to return the newest comments; its NextCursor is set only when it stopped
-// before the newest, and continues forward from there.
+// reads one page, and Backward reads all comments up to the page it returns,
+// 100 in a request. A backward cursor is the ID of the oldest comment of the
+// page before.
 func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
@@ -63,23 +65,13 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 			page.NextCursor = list.NextCursor
 		}
 	} else {
-		cursor := opts.Cursor
-		for range maxListPages {
-			list, err := a.listComments(ctx, source, cursor, maxListSize)
-			if err != nil {
-				return nil, err
-			}
-			comments = append(comments, inDiscussion(list.Results, t.DiscussionID)...)
-			comments = comments[max(0, len(comments)-limit):]
-			cursor = ""
-			if list.HasMore {
-				cursor = list.NextCursor
-			}
-			if cursor == "" {
-				break
-			}
+		var older bool
+		if comments, older, err = a.commentsBefore(ctx, source, t.DiscussionID, opts.Cursor, limit); err != nil {
+			return nil, err
 		}
-		page.NextCursor = cursor
+		if older {
+			page.NextCursor = comments[0].ID
+		}
 	}
 	for i := range comments {
 		page.Messages = append(page.Messages, a.commentMessage(&comments[i], t.PageID))
@@ -99,6 +91,40 @@ func (a *Adapter) FetchThread(ctx context.Context, threadID string) (*chat.Threa
 		meta["discussionId"] = t.DiscussionID
 	}
 	return &chat.ThreadInfo{ID: threadID, ChannelID: ThreadID{PageID: t.PageID}.String(), Metadata: meta}, nil
+}
+
+// commentsBefore returns the newest limit comments before the one with ID
+// before, or of all when before is "", oldest first. It reports whether there
+// are older ones.
+func (a *Adapter) commentsBefore(ctx context.Context, source, discussionID, before string, limit int) (comments []Comment, older bool, err error) {
+	for cursor := ""; ; {
+		list, err := a.listComments(ctx, source, cursor, maxListSize)
+		if err != nil {
+			return nil, false, err
+		}
+		found := inDiscussion(list.Results, discussionID)
+		end := -1
+		if before != "" {
+			end = slices.IndexFunc(found, func(c Comment) bool { return c.ID == before })
+		}
+		if end >= 0 {
+			found = found[:end]
+		}
+		comments = append(comments, found...)
+		if extra := len(comments) - limit; extra > 0 {
+			comments, older = comments[extra:], true
+		}
+		if end >= 0 {
+			return comments, older, nil
+		}
+		if !list.HasMore || list.NextCursor == "" {
+			if before != "" {
+				return nil, false, fmt.Errorf("notion: comment %q of the cursor is not in the thread", before)
+			}
+			return comments, older, nil
+		}
+		cursor = list.NextCursor
+	}
 }
 
 // commentSource is the page or block whose comment list holds a thread's

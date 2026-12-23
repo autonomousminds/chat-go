@@ -29,6 +29,11 @@ minor version may change the API, and this file says how.
   were sent inside a JSON request, which Gmail refuses over 1 MiB.
 - Files whose names have letters such as "ü" can be sent on Instagram, which
   takes only ASCII names: the others become "_".
+- `Thread.Messages` and `Thread.AllMessages` read a long conversation to its end
+  on Twilio and Notion, where they stopped after a page, and `AllMessages` gives
+  direct messages on X oldest first beyond the first 100. A cursor saved from
+  `FetchMessages` on Notion going backward, or on X going forward, no longer
+  works.
 
 ## v0.1.0 (2026-12-23)
 
