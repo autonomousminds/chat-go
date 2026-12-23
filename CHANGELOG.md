@@ -39,7 +39,8 @@ minor version may change the API, and this file says how.
   was, though the state store had the rest.
 - On the platforms whose history is kept in the state store, a message the bot
   deletes is left out of it, one that it edits on X takes the place of the old
-  one, and a channel's history has the bot's replies in Telegram topics.
+  one, a channel's history has the bot's replies in Telegram topics, and the
+  thread that a post to a channel starts has that post.
 
 ## v0.1.0 (2026-12-23)
 

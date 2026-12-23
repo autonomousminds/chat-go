@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -486,7 +487,7 @@ func (p *PostedMessage) Edit(ctx context.Context, m PostableMessage) (*PostedMes
 	edited.Metadata = MessageMetadata{DateSent: p.Metadata.DateSent, Edited: true, EditedAt: time.Now()}
 	if id != p.ID {
 		// The edit is a message of its own, in place of the one before.
-		p.thread.forget(ctx, p.ID)
+		p.thread.forget(ctx, &p.Message)
 		p.thread.record(ctx, edited)
 	}
 	return &PostedMessage{Message: *edited, thread: p.thread}, nil
@@ -498,7 +499,7 @@ func (p *PostedMessage) Delete(ctx context.Context) error {
 	if err := deleteMessage(ctx, p.thread.adapter, p.ThreadID, p.ID); err != nil {
 		return err
 	}
-	p.thread.forget(ctx, p.ID)
+	p.thread.forget(ctx, &p.Message)
 	return nil
 }
 
@@ -577,28 +578,32 @@ func (t *Thread) posted(ctx context.Context, sent *SentMessage, m PostableMessag
 // record adds a message the bot sent to the history of the thread and, like
 // an incoming one, of its channel.
 func (t *Thread) record(ctx context.Context, m *Message) {
-	t.changeHistory(ctx, func(ctx context.Context, id string) error { return t.chat.appendHistory(ctx, id, m) })
+	t.changeHistory(ctx, m, t.chat.appendHistory)
 }
 
 // forget leaves a message that no longer exists out of the same histories.
-func (t *Thread) forget(ctx context.Context, messageID string) {
-	t.changeHistory(ctx, func(ctx context.Context, id string) error { return t.chat.forgetMessage(ctx, id, messageID) })
+func (t *Thread) forget(ctx context.Context, m *Message) {
+	t.changeHistory(ctx, m, t.chat.forgetMessage)
 }
 
-// changeHistory calls change for the thread's history and its channel's, when
-// the Chat keeps them. What they record has happened by then, so a failure
-// goes to Config.OnError: returning it would invite the caller to try again.
-func (t *Thread) changeHistory(ctx context.Context, change func(ctx context.Context, id string) error) {
+// changeHistory calls change with m for the histories of the thread and its
+// channel, when the Chat keeps them, and for that of m's own thread, which a
+// post at the top level of a channel starts. What they record has happened by
+// then, so a failure goes to Config.OnError: returning it would invite the
+// caller to try again.
+func (t *Thread) changeHistory(ctx context.Context, m *Message, change func(ctx context.Context, id string, m *Message) error) {
 	if !t.chat.traits(t.adapter).PersistThreadHistory {
 		return
 	}
-	ids := []string{t.id}
-	if t.channelID != "" && t.channelID != t.id {
-		ids = append(ids, t.channelID)
+	var ids []string
+	for _, id := range []string{t.id, m.ThreadID, t.channelID} {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
 	}
 	for _, id := range ids {
 		// The caller's deadline was for the platform, not for this.
-		if err := change(context.WithoutCancel(ctx), id); err != nil {
+		if err := change(context.WithoutCancel(ctx), id, m); err != nil {
 			t.chat.reportError(ctx, err)
 			return // the store is down
 		}

@@ -161,14 +161,13 @@ func (c *Chat) appendHistory(ctx context.Context, id string, m *Message) error {
 	return nil
 }
 
-// forgetMessage leaves the message with an ID out of the history of id from
-// now on.
-func (c *Chat) forgetMessage(ctx context.Context, id, messageID string) error {
+// forgetMessage leaves m out of the history of id from now on.
+func (c *Chat) forgetMessage(ctx context.Context, id string, m *Message) error {
 	err := insistOn(ctx, c, func() error {
-		return c.state.AppendToList(ctx, deletedKeyPrefix+id, mustJSON(messageID), historyMax, deletedTTL)
+		return c.state.AppendToList(ctx, deletedKeyPrefix+id, mustJSON(m.ID), historyMax, deletedTTL)
 	})
 	if err != nil {
-		return fmt.Errorf("chat: recording that %s was deleted from %s: %w", messageID, id, err)
+		return fmt.Errorf("chat: recording that %s was deleted from %s: %w", m.ID, id, err)
 	}
 	return nil
 }

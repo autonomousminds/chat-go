@@ -140,8 +140,10 @@ The core differs from the TypeScript SDK in these ways:
 - The recorded history leaves out messages the bot deleted, listed under
   `msg-history-deleted:{id}`, which TypeScript does not read. The bot's posts
   are recorded for the channel as well as the thread, as incoming messages are.
+  A post to a channel is also recorded for the thread it starts.
   An edited message keeps its recorded text, as in TypeScript, unless the edit
-  gave it another ID.
+  gave it another ID. Such an edit is a new entry among the 100 that are kept,
+  so in a full history the oldest message makes room for it.
 - A message whose history cannot be recorded is still handled; the failure goes
   to `Config.OnError`.
 - A `Shutdown` that is cut short waits two seconds more for the handlers it
