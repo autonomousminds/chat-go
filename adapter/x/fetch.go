@@ -14,9 +14,10 @@ import (
 
 // FetchMessages returns a page of a thread's messages, oldest first. A DM
 // thread is read from X, which starts at the newest message, so the first
-// page going forward takes a request for each page of the conversation. A
-// post thread is read from the posts the adapter has received and sent, the
-// latest 100 per thread: X has no API for reading a conversation back.
+// page going forward takes a request for each page of the conversation, of
+// the 15 that X allows in 15 minutes. A post thread is read from the posts
+// the adapter has received and sent, the latest 100 per thread: X has no API
+// for reading a conversation back.
 func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {

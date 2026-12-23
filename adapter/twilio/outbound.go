@@ -453,17 +453,21 @@ func (a *Adapter) readConversation(ctx context.Context, t ThreadID, opts chat.Fe
 		return nil, "", fmt.Errorf("twilio: message %q of the cursor is not in the conversation", opts.Cursor)
 	}
 	if opts.Direction == chat.Forward && len(page) > limit {
-		page, more = page[len(page)-limit:], true
+		// A copy, so that the messages returned don't keep the others alive.
+		page, more = slices.Clone(page[len(page)-limit:]), true
 	}
 	slices.Reverse(page)
-	switch {
-	case !more:
-		return page, "", nil
-	case opts.Direction == chat.Forward:
-		return page, page[len(page)-1].SID, nil
-	default:
-		return page, page[0].SID, nil
+	next := ""
+	if more {
+		next = page[0].SID
+		if opts.Direction == chat.Forward {
+			next = page[len(page)-1].SID
+		}
 	}
+	// Twilio lists by the time of sending. A message not sent yet has only
+	// the time it was created, and may stand elsewhere in the list.
+	slices.SortStableFunc(page, func(x, y Message) int { return x.sent().Compare(y.sent()) })
+	return page, next, nil
 }
 
 // conversation iterates over the messages between a thread's sender and
