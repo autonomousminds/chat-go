@@ -149,7 +149,8 @@ type EmojiResolver struct {
 	fromUnicode map[string]Emoji
 	fromBare    map[string]Emoji // fromUnicode, by withoutSelector
 	// slackOf and unicodeOf translate the forms in sameEmoji that custom
-	// entries leave alone. The characters are without a selector.
+	// entries leave alone; unicodeOf also has the custom names, as written.
+	// The characters are without a selector.
 	slackOf   map[string]string
 	unicodeOf map[string]string
 }
@@ -175,9 +176,14 @@ func NewEmojiResolver(custom map[Emoji]EmojiFormats) *EmojiResolver {
 			r.add(e.name, EmojiFormats{Slack: e.slack, Unicode: e.unicode})
 		}
 	}
+	for name, f := range custom {
+		delete(r.unicodeOf, string(name))
+		if len(f.Unicode) > 0 {
+			r.unicodeOf[string(name)] = f.Unicode[0]
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(custom)) {
 		r.add(name, custom[name])
-		delete(r.unicodeOf, string(name))
 		for _, s := range custom[name].Slack {
 			delete(r.unicodeOf, strings.ToLower(s))
 		}
@@ -268,8 +274,11 @@ func (r *EmojiResolver) Slack(e Emoji) string {
 func (r *EmojiResolver) Unicode(e Emoji) string {
 	f, ok := r.lookup(e)
 	if !ok {
-		if u, ok := r.unicodeOf[strings.ToLower(strings.Trim(string(e), ":"))]; ok {
-			return u
+		name := strings.Trim(string(e), ":")
+		for _, name := range []string{name, strings.ToLower(name)} {
+			if u, ok := r.unicodeOf[name]; ok {
+				return u
+			}
 		}
 		f = r.formats[r.FromSlack(string(e))]
 	}
