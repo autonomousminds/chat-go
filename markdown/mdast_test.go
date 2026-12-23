@@ -92,6 +92,11 @@ func TestString(t *testing.T) {
 			want: "a **b** c\n",
 		},
 		{
+			name: "heading in a list item",
+			in:   markdown.Doc(&markdown.List{Container: markdown.Container{Children: []markdown.Node{&markdown.ListItem{Container: markdown.Container{Children: []markdown.Node{markdown.H(2, markdown.T("a")), markdown.P(markdown.T("b"))}}}}}}),
+			want: "* ## a\n  b\n",
+		},
+		{
 			name: "newline in a heading",
 			in:   markdown.Doc(&markdown.Heading{Depth: 2, Container: markdown.Container{Children: []markdown.Node{markdown.T("a\nb")}}}),
 			want: "## a b\n",

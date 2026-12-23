@@ -54,6 +54,8 @@ func TestCardJSONRoundTrip(t *testing.T) {
 				card.Chart{Title: "p", Kind: card.Pie, Segments: []card.Point{{Label: "a", Value: 2}}},
 				card.Actions{
 					card.Select{ID: "s", Label: "Pick", Options: []card.Option{{Label: "A", Value: "a", Description: "first"}}, InitialOption: "a"},
+					card.Button{ID: "edit", Label: "Edit", OpensModal: true},
+					card.Button{ID: "go", Label: "Go", Value: "1"},
 					card.RadioSelect{ID: "r", Label: "One", Options: []card.Option{{Label: "B", Value: "b"}}},
 				},
 			},

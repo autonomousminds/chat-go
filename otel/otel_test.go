@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -94,6 +95,54 @@ func TestSpansAndMetrics(t *testing.T) {
 		if sums[name] != n {
 			t.Errorf("%s = %d, want %d (all: %v)", name, sums[name], n, sums)
 		}
+	}
+}
+
+// What the Chat reports besides a handled message.
+func TestDroppedAndRefused(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	tel, err := New(Options{TracerProvider: sdktrace.NewTracerProvider(), MeterProvider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform := slog.String(chat.AttrPlatform, "test")
+	end := func(name string, attrs ...slog.Attr) {
+		_, span := tel.StartSpan(t.Context(), name, platform)
+		span.End(false, attrs...)
+	}
+	end("chat.acquireLock", slog.Bool(chat.AttrLockAcquire, false))
+	end("chat.acquireLock", slog.Bool(chat.AttrLockAcquire, true))
+	end("chat.webhook", slog.Int(chat.AttrStatusCode, 200))
+	end("chat.webhook", slog.Int(chat.AttrStatusCode, 400))
+	end("chat.webhook", slog.Int(chat.AttrStatusCode, 500))
+	tel.Record(t.Context(), chat.TelemetryEvent{Type: chat.EventMessageDropped, Platform: "test", Strategy: chat.Drop, Reason: "lock_conflict"})
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, m := range rm.ScopeMetrics[0].Metrics {
+		sum, ok := m.Data.(metricdata.Sum[int64])
+		if !ok {
+			continue
+		}
+		for _, p := range sum.DataPoints {
+			name := m.Name
+			for _, key := range []attribute.Key{chat.AttrOutcome, "chat.reason"} {
+				if v, ok := p.Attributes.Value(key); ok {
+					name += " " + v.AsString()
+				}
+			}
+			got[name] += p.Value
+		}
+	}
+	want := map[string]int64{
+		"chat.lock.contention": 1, "chat.message.dropped lock_conflict": 1,
+		"chat.webhook.count success": 1, "chat.webhook.count rejected": 1, "chat.webhook.count error": 1,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("counted %v, want %v", got, want)
 	}
 }
 

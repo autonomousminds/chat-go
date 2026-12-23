@@ -346,6 +346,14 @@ func TestEditReplacesACardWithText(t *testing.T) {
 	if string(textOnCard.Body) != `{"components":[{"type":10,"content":"deployed"}],"content":null,"embeds":[],"flags":32768}` {
 		t.Errorf("text edit of a Components v2 card %s", textOnCard.Body)
 	}
+	// So it does on a card that was posted.
+	sent, err := b.adapter.PostMessage(t.Context(), "discord:111:222", chat.CardMessage(&card.Card{Title: "Deploy?"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v2, err := b.adapter.isComponentsV2(t.Context(), sent.ID); !v2 || err != nil {
+		t.Errorf("isComponentsV2 of a posted card = %t, %v", v2, err)
+	}
 }
 
 func TestSubcommandWithoutArguments(t *testing.T) {
@@ -387,6 +395,24 @@ func TestThreadStarterMessageIsEditedInTheChannel(t *testing.T) {
 	inChannel := b.api.callsTo(http.MethodPut, "/channels/222/messages/700/reactions/👍/@me")
 	if len(inThread) != 1 || len(inChannel) != 1 {
 		t.Errorf("tried the thread %d times and the channel %d times", len(inThread), len(inChannel))
+	}
+}
+
+// The first message of a thread started on a message has no content of its own.
+func TestThreadStarterMessageShowsTheMessageItIsFor(t *testing.T) {
+	a := New(Config{ApplicationID: testAppID})
+	original := &Message{ID: "600", ChannelID: "222", Content: "What broke?", Author: User{ID: "1"}}
+	starter := &Message{ID: "700", ChannelID: "600", Type: messageTypeThreadStarter, ReferencedMessage: original}
+	if got := a.parseMessage(starter, "discord:111:222:600"); got.Text != "What broke?" {
+		t.Errorf("thread starter reads %q", got.Text)
+	}
+	reply := &Message{ID: "701", ChannelID: "600", Content: "The build", ReferencedMessage: original}
+	if got := a.parseMessage(reply, "discord:111:222:600"); got.Text != "The build" {
+		t.Errorf("reply reads %q", got.Text)
+	}
+	gone := &Message{ID: "702", ChannelID: "600", Type: messageTypeThreadStarter}
+	if got := a.parseMessage(gone, "discord:111:222:600"); got.Text != "" {
+		t.Errorf("starter of a deleted message reads %q", got.Text)
 	}
 }
 

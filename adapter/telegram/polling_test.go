@@ -8,6 +8,7 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -186,6 +187,37 @@ func TestServiceMessagesAreIgnored(t *testing.T) {
 		`"from":{"id":500,"first_name":"Alice"},"pinned_message":{"message_id":4}}}`))
 	if n := len(b.api.callsTo("sendChatAction")); n != 0 {
 		t.Errorf("typed %d times", n)
+	}
+}
+
+func TestPollingAsksForBusinessUpdates(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		business bool
+		asked    []string
+		want     []string
+	}{
+		{"Telegram's choice", false, nil, nil},
+		{"business mode", true, nil, slices.Concat(defaultUpdates, businessUpdates)},
+		{"business mode with a list", true, []string{"message", "business_message"},
+			[]string{"message", "business_message", "business_connection", "edited_business_message"}},
+	} {
+		a := New(Config{BusinessMode: tt.business})
+		if got := a.pollingDefaults(PollingConfig{AllowedUpdates: tt.asked}).AllowedUpdates; !slices.Equal(got, tt.want) {
+			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestTypingShowsOnlyInPrivateChats(t *testing.T) {
+	for chatType, want := range map[string]int{"private": 1, "group": 0} {
+		b := newTestBot(t, Config{})
+		b.mustPost([]byte(`{"update_id":1,"message":{"message_id":5,"date":1,"chat":{"id":500,"type":"` + chatType + `"},` +
+			`"from":{"id":500,"first_name":"Alice"},"text":"hi"}}`))
+		b.wait()
+		if got := len(b.api.callsTo("sendChatAction")); got != want {
+			t.Errorf("%s: typed %d times, want %d", chatType, got, want)
+		}
 	}
 }
 

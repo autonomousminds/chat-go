@@ -320,6 +320,24 @@ func TestResponseURLMustBeSlacks(t *testing.T) {
 	}
 }
 
+// The bot token goes to Slack's own hosts only.
+func TestTokenIsSentToSlacksHostsOnly(t *testing.T) {
+	c := New(Config{BotToken: "xoxb-test", APIURL: "https://proxy.example/api/"}).Client()
+	for u, want := range map[string]bool{
+		"https://files.slack.com/files-pri/T1-F1/a.png": true,
+		"https://slack-files-gov.com/x":                 true,
+		"https://proxy.example/files/a.png":             true,
+		"http://files.slack.com/files-pri/T1-F1/a.png":  false,
+		"https://files.slack.com.evil.example/a.png":    false,
+		"https://evil.example/files.slack.com":          false,
+		"/files-pri/T1-F1/a.png":                        false,
+	} {
+		if got := c.isAuthURL(u); got != want {
+			t.Errorf("isAuthURL(%q) = %t, want %t", u, got, want)
+		}
+	}
+}
+
 func TestOptionsAreLoaded(t *testing.T) {
 	option := func(s string) card.Option { return card.Option{Label: s, Value: strings.ToLower(s)} }
 	block := func(s string) string {

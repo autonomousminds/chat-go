@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
@@ -459,6 +460,8 @@ func TestEveryRichBlock(t *testing.T) {
 		{`{"type":"collage","blocks":[{"type":"photo","caption":{"text":"left"}}],"caption":{"text":"both","credit":"Ann"}}`, "left\n\nboth\nAnn", "left\n\nboth\nAnn"},
 		{`{"type":"details","summary":"More","blocks":[{"type":"paragraph","text":"inside"}]}`, "More\n\ninside", "More\n\ninside"},
 		{`{"type":"map","caption":{"text":"here"}}`, "here", "here"},
+		{`{"type":"map","location":{"latitude":52.5,"longitude":13.4},"caption":{"text":"here"}}`, "here", "here"},
+		{`{"type":"map"}`, "", ""},
 		{`{"type":"map","location":{"latitude":52.5,"longitude":13.4},"zoom":3}`, "📍 52.5, 13.4", "📍 52.5, 13.4"},
 		{`{"type":"table","caption":"Builds","cells":[[{"text":"a"},{"text":"b"}]]}`, "Builds\n\n| a | b |\n| --- | --- |", "Builds\n\na\tb"},
 		{`{"type":"table","caption":"Empty"}`, "Empty", "Empty"},
@@ -491,6 +494,52 @@ func TestBusinessThreadInfo(t *testing.T) {
 	}
 	if err := b.adapter.AddReaction(t.Context(), business, "42:5", chat.EmojiHeart); !errors.Is(err, chat.ErrNotSupported) {
 		t.Errorf("AddReaction = %v", err)
+	}
+}
+
+func TestTokenFunc(t *testing.T) {
+	broken := errors.New("vault is sealed")
+	tests := []struct {
+		name  string
+		token string
+		err   error
+		ok    bool
+	}{
+		{"a token", "123:abc", nil, true},
+		{"an error", "", broken, false},
+		{"no token", "", nil, false},
+	}
+	for _, tt := range tests {
+		a := New(Config{BotToken: "unused", TokenFunc: func(context.Context) (string, error) { return tt.token, tt.err }})
+		got, err := a.token(t.Context())
+		if got != tt.token || (err == nil) != tt.ok || tt.err != nil && !errors.Is(err, tt.err) {
+			t.Errorf("%s: token = %q, %v", tt.name, got, err)
+		}
+	}
+}
+
+// Telegram says how long to wait in the body, a proxy before it in a header.
+func TestRateLimitSaysHowLongToWait(t *testing.T) {
+	tests := []struct {
+		body, header string
+		want         time.Duration
+	}{
+		{`{"ok":false,"error_code":429,"parameters":{"retry_after":7}}`, "", 7 * time.Second},
+		{`{"ok":false,"error_code":429,"parameters":{"retry_after":7}}`, "30", 7 * time.Second},
+		{`{"ok":false,"error_code":429}`, "30", 30 * time.Second},
+	}
+	for _, tt := range tests {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", tt.header)
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, tt.body)
+		}))
+		err := New(Config{BotToken: "t", APIURL: srv.URL}).doOnce(t.Context(), srv.Client(), "sendMessage", []byte("{}"), "application/json", nil)
+		srv.Close()
+		var limited *chat.RateLimitError
+		if !errors.As(err, &limited) || limited.RetryAfter != tt.want {
+			t.Errorf("%s with Retry-After %q: %v, want a wait of %v", tt.body, tt.header, err, tt.want)
+		}
 	}
 }
 

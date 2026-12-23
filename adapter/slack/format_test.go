@@ -183,6 +183,17 @@ func TestMrkdwnFallback(t *testing.T) {
 	}
 }
 
+func TestIsThematicBreak(t *testing.T) {
+	for line, want := range map[string]bool{
+		"---": true, "* * *": true, "___\ntext": true, "-\t-\t-": true,
+		"--": false, "- -": false, "--- a": false, " ---": false, "": false,
+	} {
+		if got := isThematicBreak(line); got != want {
+			t.Errorf("isThematicBreak(%q) = %t, want %t", line, got, want)
+		}
+	}
+}
+
 func TestRenderMrkdwn(t *testing.T) {
 	root := markdown.Parse("**bold** _it_ ~~gone~~ [link](https://x.com) `c`\n\n- one\n- two\n\n> quote")
 	want := "*bold* _it_ ~gone~ <https://x.com|link> `c`\n\n• one\n• two\n\n> quote"
