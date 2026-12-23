@@ -388,9 +388,9 @@ func (a *Adapter) renderText(b chat.Body) string {
 	unicode := func(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
 	switch b := b.(type) {
 	case chat.MarkdownBody:
-		return unicode(renderMarkdownSource(string(b), plaintext.ReplaceInTables(markdown.Parse(string(b)), unicode)))
+		return unicode(renderMarkdownSource(string(b), plaintext.DrawTables(markdown.Parse(string(b)), unicode)))
 	case chat.ASTBody:
-		return unicode(RenderMarkdown(plaintext.ReplaceInTables(b.Root, unicode)))
+		return unicode(RenderMarkdown(plaintext.DrawTables(b.Root, unicode)))
 	case chat.TextBody:
 		return unicode(mention.ReplaceBare(string(b), func(_, name string) string { return "<@" + name + ">" }))
 	default:

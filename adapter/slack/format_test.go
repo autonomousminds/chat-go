@@ -200,4 +200,9 @@ func TestRenderMrkdwn(t *testing.T) {
 	if got := renderMrkdwn(root, nil); got != want {
 		t.Errorf("renderMrkdwn\n got %q\nwant %q", got, want)
 	}
+	root = markdown.Parse("| A |\n|---|\n| [b](https://x.com) |")
+	want = "```\nA\n-----\nb [1]\n```\n\n[1] <https://x.com|https://x.com>"
+	if got := renderMrkdwn(root, nil); got != want {
+		t.Errorf("renderMrkdwn of a table\n got %q\nwant %q", got, want)
+	}
 }

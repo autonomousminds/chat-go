@@ -110,14 +110,14 @@ func Literal(texts ...string) string {
 // WhatsApp would show as they are. Links
 // and images, which WhatsApp has no markup for, are written "label (url)".
 func Render(root *markdown.Root) string {
-	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{Bullet: '-', Emphasis: '_', Handlers: handlers}))
+	return strings.TrimSpace(markdown.String(plaintext.DrawTables(root, nil), markdown.StringifyOptions{Bullet: '-', Emphasis: '_', Handlers: handlers}))
 }
 
 // RenderEmoji is Render with emoji, which converts the placeholders in a text,
 // applied to the cells of tables before their columns are lined up. Elsewhere
 // placeholders are left as they are.
 func RenderEmoji(root *markdown.Root, emoji func(string) string) string {
-	return Render(plaintext.ReplaceInTables(root, emoji))
+	return Render(plaintext.DrawTables(root, emoji))
 }
 
 // Split splits WhatsApp markup into pieces of at most limit UTF-16 code

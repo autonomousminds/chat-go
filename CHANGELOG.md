@@ -69,6 +69,12 @@ minor version may change the API, and this file says how.
   take. They were the bare chat ID.
 - Gmail sends a message built with `chat.FromAST` without the backslashes that
   only a Markdown reader hides, as it does `chat.Markdown`.
+- The links and images in a table keep their addresses where the table is drawn
+  in monospace: on WhatsApp, Telegram, Discord, Google Chat, Messenger, X and
+  Twilio, and in edits of Slack's ephemeral messages. Each has a number in its
+  cell, and the addresses are listed below the table.
+- A card sent by Gmail or as a Notion comment has the addresses of its link
+  buttons and images. They were left out.
 
 ## v0.1.0 (2026-12-23)
 

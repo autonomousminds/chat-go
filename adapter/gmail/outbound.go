@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
-	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/poststream"
 )
 
@@ -153,15 +153,15 @@ func (a *Adapter) send(ctx context.Context, out Outgoing, m chat.PostableMessage
 	return &chat.SentMessage{ID: a.encodeMessageID(ref.ID), ThreadID: a.encode(ThreadID{ThreadID: ref.ThreadID}), Raw: ref}, nil
 }
 
-// render returns the email body of m: Text and Markdown as written, and a card as its fallback text, all with emoji for the
-// placeholders.
+// render returns the email body of m: Text and Markdown as written, and a card
+// as its fallback text or its own, all with emoji for the placeholders.
 func (a *Adapter) render(m chat.PostableMessage) string {
 	var text string
 	switch b := m.Body.(type) {
 	case chat.CardBody:
 		text = b.FallbackText
 		if text == "" {
-			text = card.FallbackText(b.Card)
+			text = plaintext.CardText(b.Card)
 		}
 	case chat.TextBody:
 		text = string(b)

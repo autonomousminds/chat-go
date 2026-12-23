@@ -38,6 +38,7 @@ import (
 	"github.com/autonomousminds/chat-go/adapter/web"
 	"github.com/autonomousminds/chat-go/adapter/whatsapp"
 	"github.com/autonomousminds/chat-go/adapter/x"
+	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -132,6 +133,21 @@ func TestPlatformFailures(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A link in a table can be followed, also where the table is drawn in
+// monospace.
+func TestLinksInTables(t *testing.T) {
+	root := markdown.Parse("| Report | Owner |\n|---|---|\n| [Sales](https://example.com/sales) | Ann |\n| [Costs](https://example.com/costs) | Bob |")
+	forEach(t, func(t *testing.T, b *bot) {
+		// Telegram's MarkdownV2 escapes the dots.
+		got := strings.ReplaceAll(b.adapter.RenderMarkdown(root), `\.`, ".")
+		for _, want := range []string{"Sales", "https://example.com/sales", "Costs", "https://example.com/costs"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%q is missing in\n%s", want, got)
+			}
+		}
+	})
 }
 
 // A canceled context ends a call.

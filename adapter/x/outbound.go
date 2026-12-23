@@ -275,9 +275,9 @@ func (a *Adapter) render(m chat.PostableMessage) (string, error) {
 	case chat.TextBody:
 		text = string(b)
 	case chat.MarkdownBody:
-		text = RenderMarkdown(plaintext.ReplaceInTables(markdown.Parse(string(b)), unicode))
+		text = RenderMarkdown(plaintext.DrawTables(markdown.Parse(string(b)), unicode))
 	case chat.ASTBody:
-		text = RenderMarkdown(plaintext.ReplaceInTables(b.Root, unicode))
+		text = RenderMarkdown(plaintext.DrawTables(b.Root, unicode))
 	}
 	return unicode(text), nil
 }

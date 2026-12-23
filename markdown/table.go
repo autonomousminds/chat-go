@@ -7,7 +7,8 @@ import (
 )
 
 // TableASCII renders a table as padded plain text, for platforms with no
-// table markup:
+// table markup. Its cells have only text, so the addresses of links are left
+// out:
 //
 //	Name  | Age
 //	------|----

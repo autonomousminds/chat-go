@@ -876,6 +876,21 @@ func TestEmojiPlaceholders(t *testing.T) {
 	}
 }
 
+// A reader of an email can't press a button, but can follow a link.
+func TestACardKeepsItsLinks(t *testing.T) {
+	b := newTestBot(t, nil)
+	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "", "hi")
+	c := &card.Card{Title: "Report", Children: []card.Child{
+		card.Actions{card.Button{ID: "ok", Label: "OK"}, card.LinkButton{Label: "Open", URL: "https://x.dev/r"}},
+	}}
+	if _, err := b.adapter.PostMessage(t.Context(), b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"}), chat.CardMessage(c)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.TrimSpace(b.api.sent()[0].Email.Text), "**Report**\nOpen (https://x.dev/r)"; got != want {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+}
+
 // Email is plain text, so Markdown goes out without the escapes that only a
 // renderer removes.
 func TestMarkdownIsSentAsWritten(t *testing.T) {

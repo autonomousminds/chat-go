@@ -9,6 +9,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -450,7 +451,9 @@ func styleColor(s card.ButtonStyle) *Color {
 // written in.
 //
 // See https://developers.google.com/workspace/chat/format-messages#card-formatting
-func cardHTML(root *markdown.Root) string { return blocksToHTML(root.Children) }
+func cardHTML(root *markdown.Root) string {
+	return blocksToHTML(plaintext.DrawTables(root, nil).Children)
+}
 
 func blocksToHTML(nodes []markdown.Node) string {
 	blocks := make([]string, len(nodes))

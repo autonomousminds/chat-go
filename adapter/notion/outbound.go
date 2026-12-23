@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
-	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 )
 
 const (
@@ -155,8 +155,9 @@ func (a *Adapter) render(ctx context.Context, m chat.PostableMessage, attach boo
 	case chat.NativeBody:
 		return "", nil, chat.NotSupported("notion", "native messages")
 	case chat.CardBody:
-		// Buttons cannot be pressed in a comment; they are left out.
-		body = escapeDollars(flattenMarkdown(card.FallbackText(b.Card)))
+		// Buttons cannot be pressed in a comment; they are left out, but
+		// where they link to is written.
+		body = escapeDollars(flattenMarkdown(plaintext.CardText(b.Card)))
 	case chat.TextBody:
 		body = flattenMarkdown(string(b))
 	case chat.MarkdownBody:

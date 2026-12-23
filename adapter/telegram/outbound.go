@@ -437,7 +437,7 @@ func (a *Adapter) bodies(m chat.PostableMessage) bodies {
 // markdownV2 renders a tree as MarkdownV2 with its emoji placeholders
 // resolved: in tables first, as they are drawn to the width of their text.
 func (a *Adapter) markdownV2(root *markdown.Root) string {
-	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(plaintext.ReplaceInTables(root, a.unicode)), func(s string) string {
+	return a.unicode(escapedPlaceholder.ReplaceAllStringFunc(RenderMarkdown(plaintext.DrawTables(root, a.unicode)), func(s string) string {
 		return EscapeMarkdownV2(a.unicode(markdownV2Escape.ReplaceAllString(s, "$1")))
 	}))
 }

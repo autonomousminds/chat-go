@@ -66,14 +66,18 @@ func (a *Adapter) EnsureSpaceSubscription(ctx context.Context, space string) err
 		return err
 	}
 	key := spaceSubscriptionKey(space)
-	cached, err := readSpaceSubscription(ctx, host.State(), key)
-	if err != nil {
+	subscribed := func(ctx context.Context) (bool, error) {
+		cached, err := readSpaceSubscription(ctx, host.State(), key)
+		return cached != nil && cached.expires().Sub(a.now()) > subscriptionRefresh, err
+	}
+	if ok, err := subscribed(ctx); ok || err != nil {
 		return err
 	}
-	if cached != nil && cached.expires().Sub(a.now()) > subscriptionRefresh {
-		return nil
-	}
 	return a.subs.do(ctx, space, func(ctx context.Context) error {
+		// Another attempt may have ended since the first look.
+		if ok, err := subscribed(ctx); ok || err != nil {
+			return err
+		}
 		sub, err := a.subscribeSpace(ctx, space)
 		if err != nil {
 			return err

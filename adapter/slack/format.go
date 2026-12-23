@@ -9,6 +9,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/emphasis"
 	"github.com/autonomousminds/chat-go/internal/mention"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -55,7 +56,7 @@ var (
 // that do not accept markdown_text: response_url payloads and some Block
 // Kit text objects.
 func renderMrkdwn(root *markdown.Root, emoji *chat.EmojiResolver) string {
-	return emojiToSlack(markdown.RenderBlocks(root, new(mrkdwnRenderer).node), emoji)
+	return emojiToSlack(markdown.RenderBlocks(plaintext.DrawTables(root, nil), new(mrkdwnRenderer).node), emoji)
 }
 
 // mrkdwnRenderer renders the nodes of a tree, in order.

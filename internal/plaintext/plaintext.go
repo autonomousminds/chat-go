@@ -1,14 +1,17 @@
 // Package plaintext reads and writes the plain text of platforms with no
 // markup, such as X and Twitch: incoming text becomes paragraphs with its
-// URLs as links, and a Markdown tree is flattened with its links written
-// out, or written as Markdown that reads well as it is.
+// URLs as links, and a Markdown tree or a card is flattened with its links
+// written out, or written as Markdown that reads well as it is.
 package plaintext
 
 import (
+	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/linktext"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -36,7 +39,7 @@ func ToMarkdown(blocks ...string) string {
 // such as SMS and Messenger: without the backslashes and angle brackets that
 // only a Markdown reader would hide, and with tables as monospace blocks.
 func Markdown(root *markdown.Root) string {
-	return shown(root, map[string]func(*markdown.Writer, markdown.Node) string{
+	return shown(DrawTables(root, nil), map[string]func(*markdown.Writer, markdown.Node) string{
 		"table": func(w *markdown.Writer, n markdown.Node) string {
 			return w.Node(markdown.CodeBlock(markdown.TableASCII(n.(*markdown.Table)), ""))
 		},
@@ -68,17 +71,39 @@ var shownMarkdown = map[string]func(*markdown.Writer, markdown.Node) string{
 	},
 }
 
-// ReplaceInTables returns root with f applied to the text of its tables'
-// cells, which lose their formatting. A table drawn in monospace is laid out
-// around its text, so emoji placeholders in it are resolved before that. The
-// tree passed in is not changed.
-func ReplaceInTables(root *markdown.Root, f func(string) string) *markdown.Root {
-	return &markdown.Root{Container: replaceInTables(root.Container, f)}
+// CardText returns the text of a card as Markdown for platforms with no cards.
+// Buttons that need the bot are left out, as nobody could press them, but link
+// buttons and images are written as "label (url)", like links.
+func CardText(c *card.Card) string {
+	shown := *c
+	shown.Children = writeLinks(c.Children)
+	return card.FallbackText(&shown)
+}
+
+// DrawTables returns root with its tables ready to be drawn in monospace,
+// where nothing can be formatted or opened: cells have only text, and the
+// addresses of their links and images are listed below the table, as in
+//
+//	Report    | Owner
+//	----------|------
+//	Sales [1] | Anna
+//
+//	[1] https://example.com/sales
+//
+// A table is laid out around its text, so replace, unless it is nil, is applied
+// to each cell's text here, to resolve emoji placeholders. The tree passed in
+// is not changed, and drawing the tables of the result again changes nothing.
+func DrawTables(root *markdown.Root, replace func(string) string) *markdown.Root {
+	if replace == nil {
+		replace = func(s string) string { return s }
+	}
+	return &markdown.Root{Container: drawTables(root.Container, replace)}
 }
 
 // Renderer flattens a Markdown tree to plain text: formatting is dropped,
 // lists get "•" and numbers, block quotes become their paragraphs, and links
-// are written as "label (url)". Blocks that render to nothing are left out.
+// are written as "label (url)", or below the table that they are in when it is
+// drawn in ASCII. Blocks that render to nothing are left out.
 // Its fields change how some nodes are written.
 type Renderer struct {
 	// Code renders a code block; nil writes its text as it is.
@@ -90,7 +115,12 @@ type Renderer struct {
 }
 
 // Render renders root.
-func (r *Renderer) Render(root *markdown.Root) string { return r.blocks(root.Children) }
+func (r *Renderer) Render(root *markdown.Root) string {
+	if r.Table == nil {
+		root = DrawTables(root, nil)
+	}
+	return r.blocks(root.Children)
+}
 
 // Inline renders the children of n, such as a table cell, as one string.
 func (r *Renderer) Inline(n markdown.Node) string {
@@ -161,33 +191,115 @@ func (r *Renderer) node(n markdown.Node, inLink bool) string {
 	return b.String()
 }
 
-// replaceInTables does the work of ReplaceInTables for the blocks in c.
-func replaceInTables(c markdown.Container, f func(string) string) markdown.Container {
-	out := make([]markdown.Node, len(c.Children))
-	for i, n := range c.Children {
+// writeLinks returns children with their link buttons and images as text.
+func writeLinks(children []card.Child) []card.Child {
+	out := make([]card.Child, len(children))
+	for i, child := range children {
+		switch c := child.(type) {
+		case card.Image:
+			child = card.Text{Content: markdown.LinkText(c.Alt, c.URL)}
+		case card.Actions:
+			var lines []string
+			for _, action := range c {
+				if l, ok := action.(card.LinkButton); ok {
+					lines = append(lines, markdown.LinkText(l.Label, l.URL))
+				}
+			}
+			child = card.Text{Content: strings.Join(lines, "\n")}
+		case card.Section:
+			child = card.Section(writeLinks(c))
+		}
+		out[i] = child
+	}
+	return out
+}
+
+// drawTables does the work of DrawTables for the blocks in c.
+func drawTables(c markdown.Container, replace func(string) string) markdown.Container {
+	out := make([]markdown.Node, 0, len(c.Children))
+	for _, n := range c.Children {
 		switch b := n.(type) {
 		case *markdown.Blockquote:
-			n = &markdown.Blockquote{Container: replaceInTables(b.Container, f)}
+			n = &markdown.Blockquote{Container: drawTables(b.Container, replace)}
 		case *markdown.List:
 			list := *b
-			list.Container = replaceInTables(b.Container, f)
+			list.Container = drawTables(b.Container, replace)
 			n = &list
 		case *markdown.ListItem:
 			item := *b
-			item.Container = replaceInTables(b.Container, f)
+			item.Container = drawTables(b.Container, replace)
 			n = &item
 		case *markdown.Table:
-			table := *b
-			table.Container = replaceInTables(b.Container, f)
-			n = &table
-		case *markdown.TableRow:
-			n = &markdown.TableRow{Container: replaceInTables(b.Container, f)}
-		case *markdown.TableCell:
-			n = &markdown.TableCell{Container: markdown.Container{Children: []markdown.Node{markdown.T(f(markdown.PlainText(b)))}}}
+			table, addresses := drawTable(b, replace)
+			out = append(out, table)
+			if len(addresses.Children) > 0 {
+				out = append(out, addresses)
+			}
+			continue
 		}
-		out[i] = n
+		out = append(out, n)
 	}
 	return markdown.Container{Children: out}
+}
+
+// drawTable returns t with only text in its cells, and a paragraph with the
+// addresses that the text refers to by number.
+func drawTable(t *markdown.Table, replace func(string) string) (*markdown.Table, *markdown.Paragraph) {
+	var addresses tableAddresses
+	table := *t
+	table.Children = make([]markdown.Node, len(t.Children))
+	for i, row := range t.Children {
+		cells := make([]markdown.Node, 0, len(markdown.Children(row)))
+		for _, cell := range markdown.Children(row) {
+			text := markdown.T(replace(addresses.text(cell)))
+			cells = append(cells, &markdown.TableCell{Container: markdown.Container{Children: []markdown.Node{text}}})
+		}
+		table.Children[i] = &markdown.TableRow{Container: markdown.Container{Children: cells}}
+	}
+	p := markdown.P()
+	for i, url := range addresses {
+		if i > 0 {
+			p.Children = append(p.Children, &markdown.Break{})
+		}
+		label := strings.TrimPrefix(strings.TrimPrefix(url, "mailto:"), "tel:")
+		p.Children = append(p.Children, markdown.T(fmt.Sprintf("[%d] ", i+1)), markdown.A(url, markdown.T(label)))
+	}
+	return &table, p
+}
+
+// tableAddresses are the addresses that the text of a table's cells leaves out,
+// each once.
+type tableAddresses []string
+
+// text returns the text of n, with the number of its address after each link
+// and image whose text does not give it.
+func (a *tableAddresses) text(n markdown.Node) string {
+	label := markdown.PlainText(n)
+	var url string
+	switch n := n.(type) {
+	case *markdown.Link:
+		url = n.URL
+	case *markdown.Image:
+		url = n.URL
+	default:
+		if len(markdown.Children(n)) == 0 {
+			return label
+		}
+		var b strings.Builder
+		for _, c := range markdown.Children(n) {
+			b.WriteString(a.text(c))
+		}
+		return b.String()
+	}
+	if markdown.LinkText(label, url) == strings.TrimSpace(label) {
+		return label // its own address, or one that can't be opened
+	}
+	i := slices.Index(*a, url)
+	if i < 0 {
+		i = len(*a)
+		*a = append(*a, url)
+	}
+	return strings.TrimSpace(fmt.Sprintf("%s [%d]", label, i+1))
 }
 
 var urlPattern = regexp.MustCompile(`https?://[^\s<>"'\]]+`)

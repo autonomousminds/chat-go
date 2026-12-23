@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/autonomousminds/chat-go/internal/linktext"
+	"github.com/autonomousminds/chat-go/internal/plaintext"
 	iutf16 "github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -295,7 +296,7 @@ var entityLabelEscaper = strings.NewReplacer(`\`, `\\`, `[`, `\[`, `]`, `\]`, `(
 //
 // See https://core.telegram.org/bots/api#markdownv2-style
 func RenderMarkdown(root *markdown.Root) string {
-	return strings.TrimSpace(v2Renderer{}.node(root))
+	return strings.TrimSpace(v2Renderer{}.node(plaintext.DrawTables(root, nil)))
 }
 
 // EscapeMarkdownV2 escapes the characters MarkdownV2 reserves in normal
