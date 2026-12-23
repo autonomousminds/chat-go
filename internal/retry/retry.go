@@ -13,6 +13,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/insist"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/internal/pause"
 )
@@ -63,24 +64,8 @@ func Do(ctx context.Context, op func(ctx context.Context) error) error {
 	}
 }
 
-// Persist calls op, and while it fails with an error that again accepts, calls
-// it up to three times more, after one, two and four seconds. It is for a call
-// without which the reader would lose the rest of a reply. The platform may
-// have done its part of a call that failed, so op must be one that is better
-// done twice than not at all. sleep is pause.For, but for tests.
-func Persist(ctx context.Context, sleep func(context.Context, time.Duration) error, again func(error) bool, op func() error) error {
-	err := op()
-	for wait := time.Second; wait <= 4*time.Second && err != nil && again(err) && ctx.Err() == nil; wait *= 2 {
-		if sleep(ctx, wait) != nil {
-			return err
-		}
-		err = op()
-	}
-	return err
-}
-
 // Token calls get, which returns an access token or what holds one, and
-// repeats it as Persist does while the platform fails in passing or has had too
+// repeats it as insist.Persist does while the platform fails in passing or has had too
 // many token requests: without a token, the call that needs it is lost. It
 // calls get once when ctx is marked by package oneshot. get must not hold a lock
 // that other callers need when it returns, as Token waits between its calls.
@@ -91,7 +76,7 @@ func Token[T any](ctx context.Context, get func(context.Context) (T, error)) (T,
 		busy := ok && pe.StatusCode == http.StatusTooManyRequests && !errors.Is(err, chat.ErrRateLimited)
 		return !oneshot.Is(ctx) && (busy || InPassing(err))
 	}
-	err := Persist(ctx, pause.For, again, func() (err error) {
+	err := insist.Persist(ctx, pause.For, again, func() (err error) {
 		token, err = get(ctx)
 		return err
 	})

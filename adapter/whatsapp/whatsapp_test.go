@@ -266,6 +266,32 @@ func TestCardSendsReplyButtonsAndPressRoutesBack(t *testing.T) {
 	}
 }
 
+// A press on a quick reply button of a template has the payload the template
+// was sent with, not a callback of this package.
+func TestTemplateButtonPress(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var got *chat.ActionEvent
+	b.chat.OnAction("confirm-7", func(ctx context.Context, e *chat.ActionEvent) error {
+		got = e
+		return e.Thread.MarkAsRead(ctx, "")
+	})
+	b.mustServe(webhook(map[string]any{
+		"id": "wamid.2", "from": "15551234567", "timestamp": "1766300000", "type": "button",
+		"context": map[string]any{"id": "wamid.template"},
+		"button":  map[string]any{"payload": "confirm-7", "text": "Confirm"},
+	}))
+	if got == nil {
+		t.Fatal("action handler did not run")
+	}
+	if got.Value != "Confirm" || got.MessageID != "wamid.template" || got.User.UserID != "15551234567" || got.Thread.ID() != "whatsapp:1234567890:15551234567" {
+		t.Errorf("action = %+v", got)
+	}
+	calls := b.api.callsTo("/v25.0/1234567890/messages")
+	if len(calls) != 1 || calls[0].Body["status"] != "read" || calls[0].Body["message_id"] != "wamid.2" {
+		t.Errorf("read receipt %v, want one for the press", calls)
+	}
+}
+
 func TestReactionsBothWays(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var got []chat.ReactionEvent

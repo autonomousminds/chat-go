@@ -9,6 +9,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/insist"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/internal/retry"
@@ -103,7 +104,7 @@ func (s *stream) finish(ctx context.Context) (*chat.SentMessage, error) {
 		return s.sent, err
 	}
 	// No later edit makes up for this one.
-	if err := retry.Persist(ctx, s.a.sleep, retry.InPassing, func() error { return s.edit(ctx, bodies[0]) }); err != nil {
+	if err := insist.Persist(ctx, s.a.sleep, retry.InPassing, func() error { return s.edit(ctx, bodies[0]) }); err != nil {
 		s.sent.Delivered = new(s.shown)
 		return s.sent, err
 	}
@@ -154,7 +155,7 @@ func (s *stream) remove(ctx context.Context) error {
 	if s.sent == nil {
 		return nil
 	}
-	return retry.Persist(ctx, s.a.sleep, retry.InPassing, func() error {
+	return insist.Persist(ctx, s.a.sleep, retry.InPassing, func() error {
 		return s.a.request(ctx, http.MethodDelete, "/comments/"+s.sent.ID, nil, nil)
 	})
 }

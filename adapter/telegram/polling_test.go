@@ -111,6 +111,27 @@ func TestPollingWaitsOutARateLimit(t *testing.T) {
 	}
 }
 
+// Each failure in a row doubles the wait, and a poll that works ends the row.
+func TestPollingBacksOff(t *testing.T) {
+	b := newTestBot(t, Config{})
+	for _, poll := range []string{"1", "2", "4"} {
+		b.api.failOnce("getUpdates#"+poll, http.StatusBadGateway, "Bad Gateway")
+	}
+	b.api.updates = func(float64) string { return "[]" }
+	ctx, cancel := context.WithCancel(t.Context())
+	var waits []time.Duration
+	b.adapter.sleep = func(ctx context.Context, d time.Duration) error {
+		if waits = append(waits, d); len(waits) == 3 {
+			cancel()
+		}
+		return ctx.Err()
+	}
+	_ = b.adapter.RunPolling(ctx, PollingConfig{RetryDelay: time.Second, KeepWebhook: true})
+	if want := []time.Duration{time.Second, 2 * time.Second, time.Second}; !slices.Equal(waits, want) {
+		t.Errorf("waited %v, want %v", waits, want)
+	}
+}
+
 func TestPollingOutlastsTheHTTPClientsTimeout(t *testing.T) {
 	// A long poll may last longer than the client allows other calls.
 	b := newTestBot(t, Config{HTTPClient: &http.Client{Timeout: 50 * time.Millisecond}})

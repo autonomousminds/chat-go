@@ -811,6 +811,24 @@ func TestFilesGetTheTokenOnlyFromTheConnector(t *testing.T) {
 	}
 }
 
+// Teams adds the message's own HTML as an attachment, and cards are not files.
+func TestOnlyFilesAreAttachments(t *testing.T) {
+	b := newTestBot(t, Config{})
+	m := b.adapter.message(&Activity{Type: "message", ID: "1", Text: "see", Attachments: []ActivityAttachment{
+		{ContentType: "text/html", Content: json.RawMessage(`"<p>see</p>"`)},
+		{ContentType: adaptiveCardType, Content: json.RawMessage(`{"type":"AdaptiveCard"}`)},
+		{ContentType: "text/html", ContentURL: "https://contoso.sharepoint.com/page.html", Name: "page.html"},
+		{ContentType: "image/png", ContentURL: "https://contoso.sharepoint.com/a.png", Name: "a.png"},
+	}}, b.personalThread())
+	var names []string
+	for _, att := range m.Attachments {
+		names = append(names, att.Name)
+	}
+	if !slices.Equal(names, []string{"page.html", "a.png"}) {
+		t.Errorf("attachments %q, want the two files", names)
+	}
+}
+
 func TestFileDownloadInfo(t *testing.T) {
 	b := newTestBot(t, Config{})
 	att := ActivityAttachment{ContentType: "application/vnd.microsoft.teams.file.download.info", ContentURL: "https://contoso.sharepoint.com/view", Name: "plan.docx"}

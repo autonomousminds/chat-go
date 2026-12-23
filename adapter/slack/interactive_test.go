@@ -66,6 +66,37 @@ func TestPickerValuesReachTheHandler(t *testing.T) {
 	}
 }
 
+// Two inputs of a message with the same action ID can't be told apart, unless
+// one of them is empty.
+func TestInputsWithTheSameActionID(t *testing.T) {
+	tests := []struct {
+		name, first, second string
+		want                map[string]string
+	}{
+		{"one is empty", `"value":"yes"`, `"value":null`, map[string]string{"note": "yes"}},
+		{"both are empty", `"value":null`, `"value":null`, nil},
+		{"both are filled in", `"value":"yes"`, `"value":"no"`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			var action *chat.ActionEvent
+			b.chat.OnAction("send", func(_ context.Context, e *chat.ActionEvent) error {
+				action = e
+				return nil
+			})
+			b.mustServe(b.signedForm(url.Values{"payload": {`{"type":"block_actions","user":{"id":"U1"},"channel":{"id":"C1"},"message":{"ts":"1.1"},
+				"actions":[{"action_id":"send","value":"1"}],"state":{"values":{"b1":{"note":{` + tt.first + `}},"b2":{"note":{` + tt.second + `}}}}}`}}))
+			if action == nil {
+				t.Fatal("no action")
+			}
+			if !reflect.DeepEqual(action.Values, tt.want) {
+				t.Errorf("Values = %v, want %v", action.Values, tt.want)
+			}
+		})
+	}
+}
+
 func TestModalResponses(t *testing.T) {
 	next := &card.Modal{CallbackID: "next", Title: "Step 2", PrivateMetadata: "mine", Children: []card.ModalChild{card.Text{Content: "hi"}}}
 	tests := []struct {

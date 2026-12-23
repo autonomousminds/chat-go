@@ -695,6 +695,9 @@ func TestFetchMessages(t *testing.T) {
 	if _, err := b.adapter.FetchMessages(t.Context(), "linear:other-issue:c:root", chat.FetchOptions{}); !errors.Is(err, ErrNotInThread) {
 		t.Errorf("thread on another issue: %v", err)
 	}
+	if _, err := b.adapter.FetchMessages(t.Context(), "linear:NOPE-9:c:root", chat.FetchOptions{}); !errors.Is(err, ErrNotInThread) {
+		t.Errorf("thread on an issue that does not exist: %v", err)
+	}
 }
 
 func TestFetchAgentSession(t *testing.T) {
