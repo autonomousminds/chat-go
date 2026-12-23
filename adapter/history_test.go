@@ -224,6 +224,58 @@ func TestHistoryLeavesOutWhatAnotherServerChanged(t *testing.T) {
 	}
 }
 
+// A handler may delete messages while it goes through them, also the last one of
+// a page.
+func TestMessagesDeletedOnTheWayDoNotEndTheLoop(t *testing.T) {
+	const posts = 120
+	for name, tt := range recordedPlatforms() {
+		for direction, messages := range map[string]func(*chat.Thread, context.Context) iter.Seq2[*chat.Message, error]{
+			"newest first": (*chat.Thread).Messages, "oldest first": (*chat.Thread).AllMessages,
+		} {
+			t.Run(name+" "+direction, func(t *testing.T) {
+				s := tt.server(t, memory.New())
+				for n := range posts {
+					s.post(n+1, "hi")
+				}
+				th := s.thread()
+				seen := map[string]bool{}
+				for m, err := range messages(th, t.Context()) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if seen[m.ID] {
+						t.Fatalf("message %s comes twice", m.ID)
+					}
+					seen[m.ID] = true
+					if err := th.Posted(m).Delete(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if len(seen) != 100 { // as many as are kept
+					t.Errorf("the loop saw %d messages, want 100", len(seen))
+				}
+			})
+		}
+	}
+}
+
+// X can still know the version of a post from before an edit.
+func TestReplacedPostIsNotFoundOnAnyServer(t *testing.T) {
+	state := memory.New()
+	tt := recordedPlatforms()["x"]
+	tt.found = `{"data":{"id":"1","text":"Meeting at 3","author_id":"999","conversation_id":"500"}}`
+	first := tt.server(t, state)
+	posted := first.post(1, "Meeting at 3")
+	first.sent = 2
+	if _, err := posted.Edit(t.Context(), chat.Text("Meeting at 4")); err != nil {
+		t.Fatal(err)
+	}
+	m, err := tt.server(t, state).adapter.(chat.MessageFetcher).FetchMessage(t.Context(), tt.thread, "1")
+	if err != nil || m != nil {
+		t.Errorf("another server finds %v, %v", m, err)
+	}
+}
+
 // On X an edit is a new post. It takes the place of the old one on every
 // server, also when another one than the sender made it.
 func TestEditByAnotherServerKeepsItsPlace(t *testing.T) {
@@ -312,6 +364,8 @@ type recordedPlatform struct {
 	update string
 	// posted is the platform's answer to a post of the text.
 	posted string
+	// found is X's answer when asked for a post. It has none when empty.
+	found string
 }
 
 func recordedPlatforms() map[string]recordedPlatform {
@@ -320,12 +374,12 @@ func recordedPlatforms() map[string]recordedPlatform {
 			return telegram.New(telegram.Config{BotToken: "1:t", SecretToken: "s", UserName: "bot", HTTPClient: c})
 		},
 			`{"update_id":%[1]d,"message":{"message_id":%[1]d,"date":%[1]d,"chat":{"id":5,"type":"private"},"from":{"id":5,"first_name":"Al"},"text":%[2]q}}`,
-			`{"ok":true,"result":{"message_id":%[1]d,"date":%[1]d,"chat":{"id":5,"type":"private"},"from":{"id":1,"is_bot":true,"first_name":"bot"},"text":%[2]q}}`},
+			`{"ok":true,"result":{"message_id":%[1]d,"date":%[1]d,"chat":{"id":5,"type":"private"},"from":{"id":1,"is_bot":true,"first_name":"bot"},"text":%[2]q}}`, ""},
 		"x": {"x:post:500", func(c *http.Client) chat.Adapter {
 			return x.New(x.Config{ConsumerSecret: "s", AccessToken: "t", UserID: "999", UserName: "bot", HTTPClient: c})
 		},
 			`{"data":{"event_type":"post.mention.create","payload":{"id":"%[1]d","text":%[2]q,"author_id":"5","conversation_id":"500"}}}`,
-			`{"data":{"id":"%[1]d","deleted":true}}`},
+			`{"data":{"id":"%[1]d","deleted":true}}`, ""},
 	}
 }
 
@@ -344,11 +398,14 @@ func (p recordedPlatform) server(t *testing.T, state chat.StateStore) *historySe
 	t.Helper()
 	s := &historyServer{t: t, platform: p}
 	s.adapter = p.new(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
-		status := http.StatusOK
+		status, body := http.StatusOK, fmt.Sprintf(p.posted, s.sent, s.text)
 		if r.Method == http.MethodGet {
-			status = http.StatusNotFound // X, asked for a deleted post
+			body = p.found
+			if body == "" {
+				status = http.StatusNotFound
+			}
 		}
-		resp := response(status, "application/json", fmt.Sprintf(p.posted, s.sent, s.text), nil)
+		resp := response(status, "application/json", body, nil)
 		resp.Request = r
 		return resp, nil
 	})})

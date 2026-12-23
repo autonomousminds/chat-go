@@ -45,6 +45,8 @@ minor version may change the API, and this file says how.
 - The history kept in the state store has the commands that people send on
   Telegram, and direct messages sent in place of ephemeral ones. Handlers get
   such a command's message in the new `SlashCommandEvent.Message`.
+- On X, a loop over `Thread.Messages` that deletes messages no longer ends when
+  it deletes the last one of a page.
 - The General topic of a Telegram forum no longer shows the messages of the
   other topics when it has none of its own.
 
