@@ -23,6 +23,19 @@ func For(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// Finish makes call, a call to a platform, and lets it take up to a second more
+// once ctx is done. The platform is likely to do its part of a call that is cut
+// off, but its answer is lost, and whoever writes the rest of a reply would then
+// write that part twice. A ctx that is done already makes no call.
+func Finish(ctx context.Context, call func(ctx context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, stop := Linger(ctx, time.Second)
+	defer stop()
+	return call(ctx)
+}
+
 // Linger returns a copy of ctx that ends d after ctx does, for work that should
 // not be cut off half-way. The caller calls stop when the work is done.
 func Linger(ctx context.Context, d time.Duration) (_ context.Context, stop context.CancelFunc) {

@@ -357,6 +357,31 @@ func TestRevokedInstallationTokenIsReplaced(t *testing.T) {
 	}
 }
 
+// Tokens are renewed early. When that fails, the old one still works.
+func TestFailedRenewalKeepsAValidToken(t *testing.T) {
+	_, pemKey := rsaKey(t)
+	b := newTestBot(t, Config{AppID: "12", PrivateKey: pemKey, InstallationID: 77, BotUserID: botID})
+	if _, err := b.adapter.token(t.Context(), 77, ""); err != nil {
+		t.Fatal(err)
+	}
+	b.api.override = func(w http.ResponseWriter, r *http.Request) bool {
+		w.WriteHeader(http.StatusBadGateway)
+		return true
+	}
+	expires := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+	b.adapter.now = func() time.Time { return expires.Add(-10 * time.Second) }
+	if token, err := b.adapter.token(t.Context(), 77, ""); err != nil || token != "inst-token-77" {
+		t.Errorf("just before it expires: %q, %v", token, err)
+	}
+	if _, err := b.adapter.token(t.Context(), 77, "inst-token-77"); err == nil {
+		t.Error("a refused token was used again")
+	}
+	b.adapter.now = func() time.Time { return expires.Add(24 * time.Hour) }
+	if _, err := b.adapter.token(t.Context(), 77, ""); err == nil {
+		t.Error("an expired token was used")
+	}
+}
+
 // A slow token request holds up neither other installations nor a caller
 // whose context ends.
 func TestTokenRequestsDoNotBlockEachOther(t *testing.T) {

@@ -584,6 +584,32 @@ func TestAgentSessionStream(t *testing.T) {
 	}
 }
 
+// What only shows progress must not cost the reader the answer.
+func TestAgentStreamOutlivesFailedProgress(t *testing.T) {
+	down := gqlError(http.StatusBadGateway, "", "", "down")
+	for _, tt := range []struct {
+		name, op string
+		progress chat.StreamChunk
+	}{
+		{"task", "ChatAgentActivityCreate", chat.StreamChunk{Task: &chat.TaskUpdate{ID: "t1", Title: "Search", Status: chat.TaskInProgress}}},
+		{"plan", "ChatAgentSessionUpdate", chat.StreamChunk{PlanTitle: "Answer the question"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{Mode: ModeAgentSessions})
+			b.api.failNext(tt.op, down)
+			_, err := b.adapter.Stream(t.Context(), "linear:issue-123:s:session-789", func(yield func(chat.StreamChunk, error) bool) {
+				_ = yield(tt.progress, nil) && yield(chat.TextChunk("The answer."), nil)
+			}, chat.StreamOptions{})
+			if err != nil {
+				t.Errorf("the reply failed: %v", err)
+			}
+			if got := b.api.activityInputs(); len(got) == 0 || !strings.Contains(got[len(got)-1], `"body":"The answer.","type":"response"`) {
+				t.Errorf("activities %v", got)
+			}
+		})
+	}
+}
+
 func TestCommentStreamIsLeftToTheChat(t *testing.T) {
 	b := newTestBot(t, Config{})
 	th := b.thread("linear:issue-123:c:root")
@@ -1019,7 +1045,7 @@ func TestFailedAgentStreamSendsWhatArrived(t *testing.T) {
 		{name: "before any text", err: failed},
 		{"with text", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task, chat.TextChunk("Two")}, gqlResponse{}, failed, []string{"One.", "Search", "Two"}, "One.\n\nTwo"},
 		{"after a thought", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task}, gqlResponse{}, failed, []string{"One.", "Search"}, "One."},
-		{"a refused thought", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task}, gqlError(http.StatusBadGateway, "", "", "down"), nil, []string{"One."}, "One."},
+		{"a refused thought", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task}, gqlError(http.StatusBadGateway, "", "", "down"), failed, []string{"Search", "One."}, "One."},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1073,7 +1099,7 @@ func TestStreamDoesNotRepeatAnUnansweredActivity(t *testing.T) {
 	}{
 		{"the response", []chat.StreamChunk{chat.TextChunk("One.")}, 1, []string{"One."}, ""},
 		{"a response after a thought", []chat.StreamChunk{chat.TextChunk("One.\n\n"), task, chat.TextChunk("Two.")}, 3, []string{"One.", "Search", "Two."}, "One.\n\n"},
-		{"a thought before more text", []chat.StreamChunk{chat.TextChunk("One.\nTwo."), task}, 1, []string{"One.", "Two."}, "Two."},
+		{"a thought before more text", []chat.StreamChunk{chat.TextChunk("One.\nTwo."), task}, 1, []string{"One.", "Search", "Two."}, "Two."},
 	}
 	run := func(t *testing.T, name string, lose func(*http.Response) (*http.Response, error)) {
 		for _, tt := range tests {
@@ -1246,6 +1272,35 @@ func TestRenewedTokensOutliveTheRequest(t *testing.T) {
 	_, _ = b.adapter.ForOrganization(ctx, "org-123")
 	if inst, err := b.adapter.Installation(t.Context(), "org-123"); err != nil || inst.RefreshToken != "refresh-2" {
 		t.Errorf("saved installation %+v, %v", inst, err)
+	}
+}
+
+// Tokens are renewed early. When that fails, the old one still works.
+func TestFailedRenewalKeepsAValidToken(t *testing.T) {
+	down := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("down") })}
+
+	b := newTestBot(t, Config{APIKey: "-", ClientID: "cid", ClientSecret: "csecret"})
+	expiring := Installation{OrganizationID: "org-123", BotUserID: "bot-user-id", AccessToken: "old", RefreshToken: "refresh-1", ExpiresAt: time.Now().Add(time.Minute)}
+	if err := b.adapter.SetInstallation(t.Context(), expiring); err != nil {
+		t.Fatal(err)
+	}
+	b.adapter.http = down
+	if _, err := b.adapter.ForOrganization(t.Context(), "org-123"); err != nil {
+		t.Errorf("a minute before it expires: %v", err)
+	}
+	b.adapter.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	if _, err := b.adapter.ForOrganization(t.Context(), "org-123"); err == nil {
+		t.Error("an expired token was used")
+	}
+
+	b = newTestBot(t, Config{APIKey: "-", ClientCredentials: &ClientCredentials{ClientID: "cid", ClientSecret: "csecret"}})
+	b.adapter.http = down
+	b.adapter.now = func() time.Time { return time.Now().Add(30*24*time.Hour - 30*time.Minute) }
+	if token, err := b.adapter.clientCredentialsToken(t.Context(), false); err != nil || token != "cc-token-1" {
+		t.Errorf("half an hour before it expires: %q, %v", token, err)
+	}
+	if _, err := b.adapter.clientCredentialsToken(t.Context(), true); err == nil {
+		t.Error("a refused token was used again")
 	}
 }
 

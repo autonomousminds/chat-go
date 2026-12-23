@@ -1,5 +1,5 @@
 // Package retry repeats platform calls that were refused because of a rate
-// limit.
+// limit, or that failed in passing.
 package retry
 
 import (
@@ -61,6 +61,29 @@ func Do(ctx context.Context, op func(ctx context.Context) error) error {
 			return fmt.Errorf("%w; stopped waiting: %w", err, context.Cause(ctx))
 		}
 	}
+}
+
+// Persist calls op, and while it fails with an error that again accepts, calls
+// it up to three times more, after one, two and four seconds. It is for a call
+// without which the reader would lose the rest of a reply. The platform may
+// have done its part of a call that failed, so op must be one that is better
+// done twice than not at all. sleep is pause.For, but for tests.
+func Persist(ctx context.Context, sleep func(context.Context, time.Duration) error, again func(error) bool, op func() error) error {
+	err := op()
+	for wait := time.Second; wait <= 4*time.Second && err != nil && again(err) && ctx.Err() == nil; wait *= 2 {
+		if sleep(ctx, wait) != nil {
+			return err
+		}
+		err = op()
+	}
+	return err
+}
+
+// InPassing reports whether err is a platform's failure to answer, or an answer
+// that it could not do its part, rather than a refusal.
+func InPassing(err error) bool {
+	pe, ok := errors.AsType[*chat.PlatformError](err)
+	return ok && pe.StatusCode/100 != 4 && !errors.Is(err, chat.ErrRateLimited)
 }
 
 // After returns how long a Retry-After header asks to wait from now on: a

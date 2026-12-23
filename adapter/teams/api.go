@@ -12,6 +12,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
@@ -78,11 +79,28 @@ func (a *Adapter) createConversation(ctx context.Context, serviceURL, userID, te
 }
 
 // connector calls the Bot Connector API at the conversation's service URL,
-// or at Config.APIURL when set. It waits out rate limits.
+// or at Config.APIURL when set. It waits out rate limits, and makes a call that
+// is to be repeated again.
 func (a *Adapter) connector(ctx context.Context, op, method, serviceURL, path string, body, out any) error {
-	return retry.Do(ctx, func(ctx context.Context) error {
-		return a.connectorOnce(ctx, op, method, serviceURL, path, body, out)
-	})
+	call := func() error {
+		return retry.Do(ctx, func(ctx context.Context) error {
+			return a.connectorOnce(ctx, op, method, serviceURL, path, body, out)
+		})
+	}
+	if oneshot.Is(ctx) {
+		return call()
+	}
+	return retry.Persist(ctx, a.sleep, isToBeRepeated, call)
+}
+
+// isToBeRepeated reports whether err is one of the errors, apart from rate
+// limits, after which Microsoft tells bots to make the call again, although
+// Teams may have done its part before a gateway failed.
+//
+// See https://learn.microsoft.com/microsoftteams/platform/bots/how-to/rate-limit
+func isToBeRepeated(err error) bool {
+	pe, ok := errors.AsType[*chat.PlatformError](err)
+	return ok && (pe.StatusCode == http.StatusPreconditionFailed || pe.StatusCode == http.StatusBadGateway || pe.StatusCode == http.StatusGatewayTimeout)
 }
 
 func (a *Adapter) connectorOnce(ctx context.Context, op, method, serviceURL, path string, body, out any) error {

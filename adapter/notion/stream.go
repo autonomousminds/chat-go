@@ -10,6 +10,8 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/pause"
+	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -46,9 +48,16 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 			return s.abandon(ctx, err)
 		}
 		s.renderer.Push(c.Markdown)
+		if s.late {
+			continue
+		}
 		if s.sent == nil {
 			if err := s.post(ctx, a.streamedBodies(s.renderer.Render())[:1]); err != nil {
-				return nil, err
+				if ctx.Err() != nil {
+					return nil, err
+				}
+				s.late = true
+				a.warn(ctx, "notion: posting the start of a stream failed; the reply will be posted once complete", "thread", threadID, "error", err)
 			}
 			continue
 		}
@@ -78,6 +87,7 @@ type stream struct {
 	sent     *chat.SentMessage // the first comment, nil until it is posted
 	shown    string            // what sent shows
 	editedAt time.Time
+	late     bool // the first comment could not be posted, so finish posts it all
 }
 
 // finish shows the whole reply. When only part of it could be, finish
@@ -94,7 +104,8 @@ func (s *stream) finish(ctx context.Context) (*chat.SentMessage, error) {
 		err := s.post(ctx, bodies)
 		return s.sent, err
 	}
-	if err := s.edit(ctx, bodies[0]); err != nil {
+	// No later edit makes up for this one.
+	if err := retry.Persist(ctx, s.a.sleep, retry.InPassing, func() error { return s.edit(ctx, bodies[0]) }); err != nil {
 		s.sent.Delivered = new(s.shown)
 		return s.sent, err
 	}
@@ -153,8 +164,11 @@ func (s *stream) post(ctx context.Context, bodies []string) error {
 	if err := s.a.checkTarget(ctx, s.thread); err != nil {
 		return err
 	}
-	sent, err := s.a.post(ctx, s.thread, bodies, nil)
-	s.sent, s.shown, s.editedAt = sent, bodies[0], s.a.now()
+	err := pause.Finish(ctx, func(ctx context.Context) (err error) {
+		s.sent, err = s.a.post(ctx, s.thread, bodies, nil)
+		return err
+	})
+	s.shown, s.editedAt = bodies[0], s.a.now()
 	return err
 }
 

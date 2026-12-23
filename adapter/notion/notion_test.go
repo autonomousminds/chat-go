@@ -24,6 +24,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/cutcall"
 	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
@@ -1204,6 +1205,48 @@ func TestStreamEditFailure(t *testing.T) {
 	b.api.status["PATCH /comments/posted-1"] = http.StatusBadGateway
 	if _, err := b.adapter.Stream(t.Context(), "notion:"+pageID, textStream(b.clock, "one", " two"), chat.StreamOptions{}); err == nil {
 		t.Error("a failed last edit is not reported")
+	}
+}
+
+// Neither a failed start nor a failed last edit may cost the reader the reply.
+func TestStreamSurvivesAShortOutage(t *testing.T) {
+	for _, tt := range []struct {
+		name, route string
+		texts       []string
+	}{
+		{"start", "POST /comments", []string{"one", " two", " three"}},
+		{"last edit", "PATCH /comments/posted-1", []string{"one two", " three"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{StreamingEditInterval: time.Hour})
+			b.api.failNext(tt.route, http.StatusBadGateway)
+			none := ""
+			if _, err := b.adapter.Stream(t.Context(), "notion:"+pageID, textStream(b.clock, tt.texts...), chat.StreamOptions{Placeholder: &none}); err != nil {
+				t.Fatal(err)
+			}
+			calls := append(b.api.calls("POST /comments"), b.api.calls("PATCH /comments/")...)
+			if last := calls[len(calls)-1].body["markdown"]; last != "one two three" {
+				t.Errorf("the page shows %q", last)
+			}
+		})
+	}
+}
+
+// Stop can come while Notion answers the first comment.
+func TestStreamStoppedDuringItsFirstPostIsOneComment(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cut := &cutcall.Transport{Match: func(r *http.Request) bool { return r.Method == http.MethodPost }, Cut: cancel}
+	b := newTestBot(t, Config{HTTPClient: cut.Client()})
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk("Hello"), nil) && yield(chat.StreamChunk{}, ctx.Err())
+	}
+	sent, err := b.adapter.Stream(ctx, "notion:"+pageID, chunks, chat.StreamOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error %v, want the cancellation", err)
+	}
+	if n := len(b.api.calls("POST /comments")); n != 1 || sent == nil {
+		t.Errorf("%d comments, returned %+v; want one, and that it is returned", n, sent)
 	}
 }
 

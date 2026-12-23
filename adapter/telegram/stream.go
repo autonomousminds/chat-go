@@ -10,6 +10,8 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/pause"
+	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -87,7 +89,13 @@ func (a *Adapter) editStream(ctx context.Context, threadID string, chunks iter.S
 		text.WriteString(chunk.Markdown)
 		e.text.Push(chunk.Markdown)
 		if err := e.update(ctx); err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			e.late = true
+			if host := a.hostOrNil(); host != nil {
+				host.Logger().WarnContext(ctx, "telegram: posting the start of a stream failed; the reply will be posted once complete", "thread", threadID, "error", err)
+			}
 		}
 	}
 	return e.finish(context.WithoutCancel(ctx), text.String(), streamErr)
@@ -104,6 +112,7 @@ type editedStream struct {
 	content string            // what the message shows
 	at      time.Time         // when it was last written
 	cut     bool              // whether the last edit cut the text
+	late    bool              // the first text could not be posted, so finish posts it all
 
 	// A rate limit, rateErr, holds edits back until blockedUntil.
 	blockedUntil time.Time
@@ -113,6 +122,9 @@ type editedStream struct {
 // update shows the text that has arrived, unless it is too early for the next
 // edit.
 func (e *editedStream) update(ctx context.Context) error {
+	if e.late {
+		return nil
+	}
 	if e.posted == nil {
 		initial := e.text.Render()
 		if !showsText(initial) || e.a.splits(initial) {
@@ -195,7 +207,8 @@ func (e *editedStream) write(ctx context.Context, final string, rich bool) (*cha
 	return sent, err
 }
 
-// lastEdit edits the message once its interval and any rate limit are over.
+// lastEdit edits the message once its interval and any rate limit are over. No
+// later edit makes up for this one, so it is made again if it fails in passing.
 func (e *editedStream) lastEdit(ctx context.Context, m chat.PostableMessage, content string) error {
 	blocked := e.blockedUntil.Sub(e.a.now())
 	if blocked > finalEditMaxWait && e.rateErr != nil {
@@ -204,11 +217,15 @@ func (e *editedStream) lastEdit(ctx context.Context, m chat.PostableMessage, con
 	if err := e.a.sleep(ctx, max(blocked, e.interval-e.a.now().Sub(e.at))); err != nil {
 		return err
 	}
-	return e.edit(ctx, m, content)
+	return retry.Persist(ctx, e.a.sleep, retry.InPassing, func() error { return e.edit(ctx, m, content) })
 }
 
 func (e *editedStream) post(ctx context.Context, m chat.PostableMessage, content string) error {
-	sent, err := e.a.PostMessage(ctx, e.threadID, m)
+	var sent *chat.SentMessage
+	err := pause.Finish(ctx, func(ctx context.Context) (err error) {
+		sent, err = e.a.PostMessage(ctx, e.threadID, m)
+		return err
+	})
 	if err != nil {
 		return err
 	}

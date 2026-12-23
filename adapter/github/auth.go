@@ -83,6 +83,9 @@ func (a *Adapter) installationToken(ctx context.Context, inst int64, stale strin
 	}
 	path := "/app/installations/" + strconv.FormatInt(inst, 10) + "/access_tokens"
 	if _, err := a.send(ctx, "POST", path, "Bearer "+appJWT, nil, &resp); err != nil {
+		if t.token != stale && a.now().Before(t.expires) {
+			return t.token, nil // it is still good, and the next call tries again
+		}
 		return "", err
 	}
 	if resp.Token == "" {

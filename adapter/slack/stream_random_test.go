@@ -14,8 +14,8 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 )
 
-// Whatever a reply looks like, however it arrives, and even if one call to
-// Slack fails or a message expires, its text must reach the reader once and in
+// Whatever a reply looks like, however it arrives, and even if Slack fails for a
+// few seconds or a message expires, its text must reach the reader once and in
 // order, or the caller must learn what is missing.
 func TestRandomStreamsLoseNothing(t *testing.T) {
 	for seed := range uint64(40) {
@@ -26,7 +26,7 @@ func TestRandomStreamsLoseNothing(t *testing.T) {
 			clock := time.Now()
 			now := func() time.Time { return clock }
 			b.adapter.now, b.api.now = now, now
-			failed := b.failOneCall(r)
+			failed := b.failBriefly(r)
 			reply := randomReply(r)
 			modelFails := r.IntN(6) == 0
 			errModel := errors.New("model failed")
@@ -62,6 +62,9 @@ func TestRandomStreamsLoseNothing(t *testing.T) {
 			if err != nil && !errors.Is(err, errModel) && *failed == "" {
 				t.Fatalf("err = %v, and no call failed", err)
 			}
+			if !errors.Is(err, errModel) && taken < len(reply) {
+				t.Errorf("after %q failed the reply was cut off: err = %v", *failed, err)
+			}
 			if sent == nil && strings.TrimSpace(reply[:taken]) != "" {
 				t.Fatalf("no message; err = %v", err)
 			}
@@ -88,9 +91,9 @@ func TestRandomStreamsLoseNothing(t *testing.T) {
 	}
 }
 
-// failOneCall makes the fake Slack refuse one call to some method, or none,
-// and returns where it notes which.
-func (b *testBot) failOneCall(r *rand.Rand) *string {
+// failBriefly makes the fake Slack refuse up to three calls in a row to some
+// method, or none, and returns where it notes which.
+func (b *testBot) failBriefly(r *rand.Rand) *string {
 	failed := new(string)
 	method := []string{"", "", "chat.startStream", "chat.appendStream", "chat.stopStream", "chat.update"}[r.IntN(6)]
 	if method == "" {
@@ -103,9 +106,9 @@ func (b *testBot) failOneCall(r *rand.Rand) *string {
 	ordinary := b.api.responses[method]
 	b.api.mu.Unlock()
 	code := []string{"internal_error", "fatal_error", "service_unavailable"}[r.IntN(3)]
-	at, calls := 1+r.IntN(6), 0
+	at, n, calls := 1+r.IntN(6), 1+r.IntN(3), 0
 	b.api.respond(method, func(v url.Values) any {
-		if calls++; calls == at {
+		if calls++; calls >= at && calls < at+n {
 			*failed = method
 			return slackError(code)
 		}

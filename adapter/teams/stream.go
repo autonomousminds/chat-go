@@ -13,6 +13,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/pause"
 )
 
 // StreamOptions are the options of Thread.Stream that only Teams has. Set them
@@ -234,7 +235,11 @@ func (s *teamsStream) update(ctx context.Context) {
 	if s.id != "" {
 		activity["id"], channelData["streamId"], info["streamId"] = s.id, s.id, s.id
 	}
-	id, err := s.send(ctx, activity)
+	var id string
+	err := pause.Finish(ctx, func(ctx context.Context) (err error) {
+		id, err = s.send(ctx, activity)
+		return err
+	})
 	s.next, s.nextPoll = now.Add(minStreamInterval), now.Add(s.interval)
 	if err == nil && s.id == "" && id == "" {
 		err = errors.New("teams: the stream has no ID")
@@ -347,9 +352,9 @@ func (s *teamsStream) finish(ctx context.Context, threadID string, opts chat.Str
 // post sends the whole reply as an ordinary message.
 func (s *teamsStream) post(ctx context.Context, threadID string, opts chat.StreamOptions) (*chat.SentMessage, error) {
 	var sent *chat.SentMessage
-	// Teams may have posted a message whose request failed some other way, so
-	// only a rate limit makes it safe to post again.
-	err := s.retry(ctx, isRateLimited, func() (err error) {
+	// Teams may have posted a message whose request failed some other way.
+	again := func(err error) bool { return isRateLimited(err) || isToBeRepeated(err) }
+	err := s.retry(ctx, again, func() (err error) {
 		sent, err = s.a.PostMessage(ctx, threadID, chat.PostableMessage{Body: chat.MarkdownBody(s.text.String()), AIGenerated: opts.AIGenerated, FeedbackButtons: opts.FeedbackButtons})
 		return err
 	})
@@ -445,13 +450,13 @@ func isRateLimited(err error) bool { return errors.Is(err, chat.ErrRateLimited) 
 // safe to send twice, may succeed when it is sent again.
 func isTemporary(err error) bool {
 	var pe *chat.PlatformError
-	return isRateLimited(err) || errors.As(err, &pe) && pe.StatusCode/100 != 4
+	return isRateLimited(err) || isToBeRepeated(err) || errors.As(err, &pe) && pe.StatusCode/100 != 4
 }
 
 // isRejected reports whether Teams rejected a request, so it had no effect.
 func isRejected(err error) bool {
 	var pe *chat.PlatformError
-	return !isRateLimited(err) && errors.As(err, &pe) && pe.StatusCode/100 == 4
+	return !isRateLimited(err) && !isToBeRepeated(err) && errors.As(err, &pe) && pe.StatusCode/100 == 4
 }
 
 // withoutOpenPlaceholder cuts text before a trailing "{{" that has not been

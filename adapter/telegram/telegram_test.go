@@ -18,6 +18,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/cutcall"
 	"github.com/autonomousminds/chat-go/internal/failstore"
 	"github.com/autonomousminds/chat-go/internal/once"
 	"github.com/autonomousminds/chat-go/internal/pause"
@@ -596,6 +597,47 @@ func TestStreamWaitsOutARateLimitBeforeTheLastEdit(t *testing.T) {
 	// call.
 	if fmt.Sprint(waits) != "[500ms]" {
 		t.Errorf("waits %v", waits)
+	}
+}
+
+// Neither a failed start nor a failed last edit may cost the reader the reply.
+func TestStreamSurvivesAShortOutage(t *testing.T) {
+	for _, method := range []string{"sendMessage", "editMessageText"} {
+		t.Run(method, func(t *testing.T) {
+			b := newTestBot(t, Config{StreamingEditInterval: time.Hour})
+			b.adapter.richOff.Store(true)
+			b.adapter.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+			b.api.failOnce(method, http.StatusBadGateway, "Bad Gateway")
+			none := ""
+			chunks := chat.TextChunks(textStream("one", " two", " three"))
+			if _, err := b.adapter.Stream(t.Context(), "telegram:-100", chunks, chat.StreamOptions{Placeholder: &none}); err != nil {
+				t.Fatal(err)
+			}
+			calls := append(b.api.callsTo("sendMessage"), b.api.callsTo("editMessageText")...)
+			if last := calls[len(calls)-1].JSON["text"]; last != "one two three" {
+				t.Errorf("the chat shows %q", last)
+			}
+		})
+	}
+}
+
+// Stop can come while Telegram answers the first message.
+func TestStreamStoppedDuringItsFirstPostIsOneMessage(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cut := &cutcall.Transport{Match: func(r *http.Request) bool { return strings.HasSuffix(r.URL.Path, "/sendMessage") }, Cut: cancel}
+	b := newTestBot(t, Config{HTTPClient: cut.Client()})
+	b.adapter.richOff.Store(true)
+	none := ""
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk("Hello"), nil) && yield(chat.StreamChunk{}, ctx.Err())
+	}
+	sent, err := b.adapter.Stream(ctx, "telegram:-100", chunks, chat.StreamOptions{Placeholder: &none})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error %v, want the cancellation", err)
+	}
+	if n := len(b.api.callsTo("sendMessage")); n != 1 || sent == nil {
+		t.Errorf("%d messages, returned %+v; want one, and that it is returned", n, sent)
 	}
 }
 

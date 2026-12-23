@@ -27,6 +27,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/cutcall"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -661,7 +662,7 @@ func TestPostAfterAStreamIsNotRepeatedWhenItMayHaveArrived(t *testing.T) {
 	b := newTestBot(t, Config{})
 	clock := b.fakeClock()
 	b.api.fail = func(w http.ResponseWriter, _ connectorCall) bool {
-		w.WriteHeader(http.StatusBadGateway)
+		w.WriteHeader(http.StatusInternalServerError)
 		return true
 	}
 	if _, err := b.adapter.Stream(t.Context(), b.personalThread(), textEvery(clock, time.Second, "hi"), chat.StreamOptions{}); err == nil {
@@ -702,6 +703,26 @@ func TestStreamSaysWhatWasDelivered(t *testing.T) {
 				t.Errorf("sent %+v, %v; want %q delivered", sent, err, tt.want)
 			}
 		})
+	}
+}
+
+// Stop can come while Teams answers the first update. Without its ID the reply
+// would be posted next to the unfinished one.
+func TestStreamStoppedDuringItsFirstUpdateIsOneMessage(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cut := &cutcall.Transport{Match: func(r *http.Request) bool { return strings.HasSuffix(r.URL.Path, "/activities") }, Cut: cancel}
+	b := newTestBot(t, Config{HTTPClient: cut.Client()})
+	b.adapter.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk("Hello"), nil) && yield(chat.StreamChunk{}, ctx.Err())
+	}
+	if _, err := b.adapter.Stream(ctx, b.personalThread(), chunks, chat.StreamOptions{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("error %v, want the cancellation", err)
+	}
+	calls := b.api.all()
+	if len(calls) != 2 || calls[1].Body["type"] != "message" || !strings.Contains(fmt.Sprint(calls[1].Body["channelData"]), "streamId:act-1") {
+		t.Errorf("calls %+v; want the update and the end of its stream", calls)
 	}
 }
 
@@ -970,6 +991,45 @@ func TestCardHasASummary(t *testing.T) {
 	}
 	if got := b.api.all()[0].Body["summary"]; got != "Order 7\n\nShipped" {
 		t.Errorf("summary = %q, want the card's text for notifications", got)
+	}
+}
+
+// Tokens are renewed early. When that fails, the old one still works.
+func TestFailedRenewalKeepsAValidToken(t *testing.T) {
+	b := newTestBot(t, Config{})
+	tokens, now := b.adapter.tokens, time.Now()
+	tokens.now = func() time.Time { return now }
+	if _, err := tokens.token(t.Context(), "scope"); err != nil {
+		t.Fatal(err)
+	}
+	tokens.http = &http.Client{Transport: roundTripper(func(*http.Request) (*http.Response, error) { return nil, errors.New("down") })}
+	now = now.Add(time.Hour - time.Minute)
+	if token, err := tokens.token(t.Context(), "scope"); err != nil || token != "bot-token" {
+		t.Errorf("a minute before it expires: %q, %v", token, err)
+	}
+	now = now.Add(2 * time.Minute)
+	if _, err := tokens.token(t.Context(), "scope"); err == nil {
+		t.Error("an expired token was used")
+	}
+}
+
+// Microsoft asks bots to repeat calls that fail with these statuses.
+func TestCallsAreRepeatedAsMicrosoftAsks(t *testing.T) {
+	for status, repeated := range map[int]bool{412: true, 502: true, 504: true, 500: false, 403: false} {
+		b := newTestBot(t, Config{})
+		b.adapter.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+		failures := 2
+		b.api.fail = func(w http.ResponseWriter, _ connectorCall) bool {
+			if failures == 0 {
+				return false
+			}
+			failures--
+			w.WriteHeader(status)
+			return true
+		}
+		if _, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.Text("hi")); (err == nil) != repeated {
+			t.Errorf("%d: error %v", status, err)
+		}
 	}
 }
 

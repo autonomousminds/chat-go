@@ -15,6 +15,8 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/pause"
+	"github.com/autonomousminds/chat-go/internal/retry"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
@@ -190,6 +192,7 @@ type nativeStream struct {
 	// rendered is set once Slack accepted a streaming call. Until then a
 	// failure switches the reply to posting and editing.
 	rendered     bool
+	down         bool // the last call failed on every try
 	fallback     bool
 	fallbackMsgs []fallbackMessage
 	lastEdit     time.Time
@@ -1023,16 +1026,42 @@ func (s *nativeStream) start(ctx context.Context, args Args) error {
 	return nil
 }
 
-// call calls Slack, and once more if the call failed in passing: the rest of
-// the reply would be lost with it. Slack may have applied the first call after
-// all, and then a piece shows twice. Before Slack has shown anything there is
-// the fallback instead.
+// call calls Slack, again if the call failed in passing. Before Slack has shown
+// anything there is the fallback instead.
 func (s *nativeStream) call(ctx context.Context, method string, args Args, out any) error {
-	err := s.a.client.Call(ctx, method, args, out)
-	if code := platformCode(err); err != nil && s.rendered && ctx.Err() == nil && (code == "" || slices.Contains(maybeApplied, code)) {
-		s.log.WarnContext(ctx, "slack: repeating a streaming call", "channel", s.thread.Channel, "method", method, "error", err)
-		err = s.a.client.Call(ctx, method, args, out)
+	call := func(ctx context.Context) error { return s.a.client.Call(ctx, method, args, out) }
+	if !s.rendered {
+		return pause.Finish(ctx, call)
 	}
+	return s.persist(ctx, call)
+}
+
+// persist makes a call to Slack again while it fails in passing: the rest of
+// the reply would be lost with it. Slack may have applied a call that failed,
+// and then a piece shows twice. Once Slack has stayed down for all the tries of
+// a call, the next one is only repeated once, without a wait.
+func (s *nativeStream) persist(ctx context.Context, call func(context.Context) error) error {
+	try := func() error { return pause.Finish(ctx, call) }
+	inPassing := func(err error) bool {
+		code := platformCode(err)
+		return code == "" || slices.Contains(maybeApplied, code)
+	}
+	again := func(err error) bool {
+		if !inPassing(err) {
+			return false
+		}
+		s.log.WarnContext(ctx, "slack: repeating a call of a streamed reply", "channel", s.thread.Channel, "error", err)
+		return true
+	}
+	var err error
+	if s.down {
+		if err = try(); err != nil && again(err) && ctx.Err() == nil {
+			err = try()
+		}
+	} else {
+		err = retry.Persist(ctx, s.a.sleep, again, try)
+	}
+	s.down = err != nil && inPassing(err) && ctx.Err() == nil
 	return err
 }
 
@@ -1071,17 +1100,27 @@ func (s *nativeStream) flushFallback(ctx context.Context, force bool) error {
 		text := args["markdown_text"].(string)
 		switch {
 		case i == len(s.fallbackMsgs):
-			sent, err := s.a.post(ctx, s.thread, args)
+			var sent *chat.SentMessage
+			err := s.persist(ctx, func(ctx context.Context) (err error) {
+				sent, err = s.a.post(ctx, s.thread, args)
+				return err
+			})
 			if err != nil {
 				return err
 			}
 			s.fallbackMsgs = append(s.fallbackMsgs, fallbackMessage{sent, text})
 		case s.fallbackMsgs[i].text != text:
-			editCtx := ctx
-			if !force {
-				editCtx = oneshot.Context(ctx) // do not hold up the model
+			edit := func(ctx context.Context) error {
+				_, err := s.a.update(ctx, s.thread, s.fallbackMsgs[i].sent.ID, args)
+				return err
 			}
-			if _, err := s.a.update(editCtx, s.thread, s.fallbackMsgs[i].sent.ID, args); err != nil {
+			var err error
+			if force {
+				err = s.persist(ctx, edit)
+			} else {
+				err = pause.Finish(oneshot.Context(ctx), edit) // do not hold up the model
+			}
+			if err != nil {
 				if force || ctx.Err() != nil {
 					return err
 				}
@@ -1127,7 +1166,7 @@ func (s *nativeStream) switchToFallback(ctx context.Context, err error) {
 	if s.seg.ts != "" {
 		// Slack accepted the start of the stream, so there is an empty
 		// message that would look as if it were still being written.
-		if err := s.a.DeleteMessage(ctx, s.threadID, s.seg.ts); err != nil {
+		if err := s.persist(ctx, func(ctx context.Context) error { return s.a.DeleteMessage(ctx, s.threadID, s.seg.ts) }); err != nil {
 			s.log.WarnContext(ctx, "slack: deleting an empty stream", "channel", s.thread.Channel, "error", err)
 		}
 	}

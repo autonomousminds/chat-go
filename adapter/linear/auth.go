@@ -268,6 +268,9 @@ func (a *Adapter) refresh(ctx context.Context, inst *Installation) (*Installatio
 		"client_id":     {a.cfg.ClientID},
 		"client_secret": {a.cfg.ClientSecret},
 	})
+	if err != nil && a.now().Before(inst.ExpiresAt) {
+		return inst, nil // its token is still good, and the next call tries again
+	}
 	if err != nil {
 		return nil, fmt.Errorf("linear: renewing the token of organization %s: %w", orgID, err)
 	}
@@ -314,6 +317,9 @@ func (a *Adapter) clientCredentialsToken(ctx context.Context, renew bool) (strin
 		"client_secret": {cc.ClientSecret},
 		"scope":         {strings.Join(scopes, ",")},
 	})
+	if err != nil && !renew && a.ccToken != "" && a.now().Before(a.ccExpiry.Add(clientCredentialsExpiryMargin)) {
+		return a.ccToken, nil // it is still good, and the next call tries again
+	}
 	if err != nil {
 		return "", fmt.Errorf("linear: getting a client credentials token: %w", err)
 	}

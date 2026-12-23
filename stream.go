@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/autonomousminds/chat-go/internal/oneshot"
+	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -152,6 +153,7 @@ type editedStream struct {
 	msg     *SentMessage // nil until something is posted
 	shown   string       // what msg shows; the edit loop's while it runs
 	cut     bool         // msg is the last part of a post that failed half-way
+	late    bool         // the first text could not be posted, so finish posts it all
 	stop    chan struct{}
 	stopped chan struct{}
 	failed  error // the edit loop's panic, set before stopped is closed
@@ -168,14 +170,19 @@ func (s *editedStream) consume(ctx context.Context, chunks iter.Seq2[StreamChunk
 		s.mu.Lock()
 		s.renderer.Push(c.Markdown)
 		s.mu.Unlock()
-		if s.msg != nil || !s.canEdit {
+		if s.msg != nil || !s.canEdit || s.late {
 			continue
 		}
 		// A lone "#" or "```" is markup that shows nothing yet, which
 		// platforms refuse as an empty message.
 		if content := s.render(); strings.TrimSpace(markdown.PlainText(markdown.Parse(content))) != "" {
 			if err := s.post(ctx, s.message(content)); err != nil {
-				return err
+				if s.cut || ctx.Err() != nil {
+					return err
+				}
+				// The reader is not to be left with these first words.
+				s.late = true
+				s.thread.chat.log.WarnContext(ctx, "chat: posting the start of a stream failed; the reply will be posted once complete", "thread", s.thread.id, "error", err)
 			}
 		}
 	}
@@ -184,7 +191,11 @@ func (s *editedStream) consume(ctx context.Context, chunks iter.Seq2[StreamChunk
 
 // post sends the message that the edit loop, which it starts, then edits.
 func (s *editedStream) post(ctx context.Context, m PostableMessage) error {
-	sent, err := s.thread.adapter.PostMessage(ctx, s.thread.id, m)
+	var sent *SentMessage
+	err := pause.Finish(ctx, func(ctx context.Context) (err error) {
+		sent, err = s.thread.adapter.PostMessage(ctx, s.thread.id, m)
+		return err
+	})
 	if err != nil {
 		s.msg, s.cut = sent, sent != nil
 		return err

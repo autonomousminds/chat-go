@@ -312,6 +312,26 @@ func TestUnshownStreamIsNotInTheHistory(t *testing.T) {
 	}
 }
 
+// Stop can come while the platform answers the first post.
+func TestStreamStoppedDuringItsFirstPostIsOneMessage(t *testing.T) {
+	for _, placeholder := range []string{"", "..."} {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a := &slowPosts{Adapter: chattest.New("test"), onPost: cancel}
+		bot, _ := newBotWith(t, a, chat.Config{})
+		chunks := chat.TextChunks(func(yield func(string, error) bool) {
+			_ = yield("Hello", nil) && yield("", ctx.Err())
+		})
+		_, err := thread(t, bot, "test:C1:T1").Stream(ctx, chunks, chat.StreamOptions{Placeholder: &placeholder})
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("placeholder %q: error %v, want the cancellation", placeholder, err)
+		}
+		if left := len(a.Posts()) - len(a.Deletes()); left > 1 || placeholder != "" && len(a.Edits())+len(a.Deletes()) == 0 {
+			t.Errorf("placeholder %q: %d messages, %d edits, %d deletions", placeholder, len(a.Posts()), len(a.Edits()), len(a.Deletes()))
+		}
+	}
+}
+
 func TestStreamDoesNotRepeatAPostThatWasCutShort(t *testing.T) {
 	a := newFullAdapter()
 	a.noStreaming, a.sendErr, a.delivered = true, errPlatform, new("One.")
@@ -332,6 +352,24 @@ func TestMissingFeedbackButtonsDoNotFailTheStream(t *testing.T) {
 	sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(oneChunk("Done.")), chat.StreamOptions{Placeholder: &none, FeedbackButtons: true})
 	if err != nil || sent == nil || sent.Text != "Done." || !errors.Is(errors.Join(errs.all()...), errPlatform) {
 		t.Errorf("Stream = %+v, %v, reported %v; want success, and the failure reported", sent, err, errs.all())
+	}
+}
+
+// A stream whose first words could not be posted is posted once it is complete.
+func TestStreamWhoseFirstPostFailsIsPostedWhole(t *testing.T) {
+	a := chattest.New("test")
+	bot, _ := newBot(t, a, chat.Concurrency{})
+	a.FailNext(errors.New("platform is down"))
+	none := ""
+	chunks := chat.TextChunks(func(yield func(string, error) bool) {
+		_ = yield("Let", nil) && yield(" me explain", nil) && yield(" it all.", nil)
+	})
+	_, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chunks, chat.StreamOptions{Placeholder: &none})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if posts := a.Posts(); len(posts) != 1 || posts[0].Message.Body != chat.MarkdownBody("Let me explain it all.") {
+		t.Errorf("posts %+v", posts)
 	}
 }
 
@@ -959,6 +997,22 @@ type fullAdapter struct {
 	partial       bool // a failed Stream returns what it sent
 	postCalls     int
 	editPanic     any // EditMessage panics with it
+}
+
+// slowPosts is a platform that has a message before it says so, unless the call
+// was cut off. onPost runs in between.
+type slowPosts struct {
+	*chattest.Adapter
+	onPost func()
+}
+
+func (a *slowPosts) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	sent, err := a.Adapter.PostMessage(ctx, threadID, m)
+	a.onPost()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return sent, err
 }
 
 // threadDMs is a platform whose channel IDs do not say what is a DM.
