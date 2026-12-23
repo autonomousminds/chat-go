@@ -511,7 +511,7 @@ func (r v2Renderer) list(n *markdown.List) string {
 // Telegram can still parse the result. When that would cost more than maxDropped
 // bytes, such as a long code block, the open entities are closed instead.
 func truncate(text string, limit int, mode parseMode) string {
-	if iutf16.Len(text) <= limit || mode == modeMarkdownV2 && shownLen(text) <= limit {
+	if fits(text, limit, mode) {
 		return text
 	}
 	if mode != modeMarkdownV2 {
@@ -524,6 +524,11 @@ func truncate(text string, limit int, mode parseMode) string {
 		trimmed = closeMarkdownV2(cut)
 	}
 	return trimmed + ellipsis
+}
+
+// fits reports whether truncate leaves text as it is.
+func fits(text string, limit int, mode parseMode) bool {
+	return iutf16.Len(text) <= limit || mode == modeMarkdownV2 && shownLen(text) <= limit
 }
 
 // maxDropped is the most text that a cut gives up to end before an entity.

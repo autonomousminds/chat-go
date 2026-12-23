@@ -23,6 +23,7 @@ import (
 	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/poststream"
 	"github.com/autonomousminds/chat-go/internal/recorded"
+	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -52,11 +53,14 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 		return nil, err
 	}
 	if t.Kind == KindDM {
-		return a.sendDM(ctx, t, text, mediaIDs)
+		return a.sendFitting(m, text, func(text string) (*chat.SentMessage, error) { return a.sendDM(ctx, t, text, mediaIDs) })
 	}
-	body := postBody(text, mediaIDs)
-	body["reply"] = map[string]string{"in_reply_to_tweet_id": a.replyTarget(ctx, threadID, t.ConversationID)}
-	sent, err := a.createPost(ctx, threadID, body, text, "")
+	reply := map[string]string{"in_reply_to_tweet_id": a.replyTarget(ctx, threadID, t.ConversationID)}
+	sent, err := a.sendFitting(m, text, func(text string) (*chat.SentMessage, error) {
+		body := postBody(text, mediaIDs)
+		body["reply"] = reply
+		return a.createPost(ctx, threadID, body, text, "")
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +120,9 @@ func (a *Adapter) PostChannelMessage(ctx context.Context, channelID string, m ch
 	if err != nil {
 		return nil, err
 	}
-	return a.createPost(ctx, "", postBody(text, mediaIDs), text, "")
+	return a.sendFitting(m, text, func(text string) (*chat.SentMessage, error) {
+		return a.createPost(ctx, "", postBody(text, mediaIDs), text, "")
+	})
 }
 
 // EditMessage replaces the text of the bot's post, which gives it a new ID:
@@ -140,10 +146,12 @@ func (a *Adapter) EditMessage(ctx context.Context, threadID, messageID string, m
 	if strings.TrimSpace(text) == "" {
 		return nil, ErrEmptyMessage
 	}
-	sent, err := a.createPost(ctx, threadID, map[string]any{
-		"text":         text,
-		"edit_options": map[string]string{"previous_post_id": messageID},
-	}, text, messageID)
+	sent, err := a.sendFitting(m, text, func(text string) (*chat.SentMessage, error) {
+		return a.createPost(ctx, threadID, map[string]any{
+			"text":         text,
+			"edit_options": map[string]string{"previous_post_id": messageID},
+		}, text, messageID)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -261,8 +269,33 @@ func (a *Adapter) prepare(ctx context.Context, m chat.PostableMessage, kind Kind
 	return text, mediaIDs, nil
 }
 
+// alwaysFits is a length that X never refuses: 280 characters, of which some,
+// such as Chinese ones, count twice. Longer posts depend on the account's plan,
+// which the adapter does not know.
+const alwaysFits = 140
+
+// sendFitting sends text, which is m rendered. When X refuses it and it may be
+// too long because of the addresses of a table's links, it is sent without them.
+func (a *Adapter) sendFitting(m chat.PostableMessage, text string, send func(text string) (*chat.SentMessage, error)) (*chat.SentMessage, error) {
+	sent, err := send(text)
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok || apiErr.StatusCode >= 500 || apiErr.AuthFailed() || utf16.Len(text) <= alwaysFits ||
+		strings.Contains(strings.ToLower(apiErr.Detail), "duplicate") { // it is there already
+		return sent, err
+	}
+	short, renderErr := a.renderWith(m, plaintext.DrawTablesAlone)
+	if renderErr != nil || short == text {
+		return sent, err
+	}
+	return send(short)
+}
+
 // render renders m as plain text, with emoji placeholders replaced.
 func (a *Adapter) render(m chat.PostableMessage) (string, error) {
+	return a.renderWith(m, plaintext.DrawTables)
+}
+
+func (a *Adapter) renderWith(m chat.PostableMessage, drawTables func(*markdown.Root, func(string) string) *markdown.Root) (string, error) {
 	unicode := func(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
 	// Tables have their emoji first, as they are drawn to the width of
 	// their text.
@@ -275,9 +308,9 @@ func (a *Adapter) render(m chat.PostableMessage) (string, error) {
 	case chat.TextBody:
 		text = string(b)
 	case chat.MarkdownBody:
-		text = RenderMarkdown(plaintext.DrawTables(markdown.Parse(string(b)), unicode))
+		text = RenderMarkdown(drawTables(markdown.Parse(string(b)), unicode))
 	case chat.ASTBody:
-		text = RenderMarkdown(plaintext.DrawTables(b.Root, unicode))
+		text = RenderMarkdown(drawTables(b.Root, unicode))
 	}
 	return unicode(text), nil
 }
