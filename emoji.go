@@ -177,6 +177,7 @@ func NewEmojiResolver(custom map[Emoji]EmojiFormats) *EmojiResolver {
 	}
 	for _, name := range slices.Sorted(maps.Keys(custom)) {
 		r.add(name, custom[name])
+		delete(r.unicodeOf, strings.ToLower(string(name)))
 		for _, s := range custom[name].Slack {
 			delete(r.unicodeOf, strings.ToLower(s))
 		}
