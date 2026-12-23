@@ -76,7 +76,7 @@ var shownMarkdown = map[string]func(*markdown.Writer, markdown.Node) string{
 // buttons and images are written as "label (url)", like links.
 func CardText(c *card.Card) string {
 	shown := *c
-	shown.Children = writeLinks(c.Children)
+	shown.Children = writeLinks(append([]card.Child{card.Image{URL: c.ImageURL}}, c.Children...))
 	return card.FallbackText(&shown)
 }
 
@@ -94,10 +94,13 @@ func CardText(c *card.Card) string {
 // to each cell's text here, to resolve emoji placeholders. The tree passed in
 // is not changed, and drawing the tables of the result again changes nothing.
 func DrawTables(root *markdown.Root, replace func(string) string) *markdown.Root {
-	if replace == nil {
-		replace = func(s string) string { return s }
-	}
-	return &markdown.Root{Container: drawTables(root.Container, replace)}
+	return &markdown.Root{Container: tableDrawer{replace, true}.blocks(root.Container)}
+}
+
+// DrawTablesAlone is DrawTables without the addresses, for a message with no
+// room for them.
+func DrawTablesAlone(root *markdown.Root, replace func(string) string) *markdown.Root {
+	return &markdown.Root{Container: tableDrawer{replace, false}.blocks(root.Container)}
 }
 
 // Renderer flattens a Markdown tree to plain text: formatting is dropped,
@@ -214,23 +217,29 @@ func writeLinks(children []card.Child) []card.Child {
 	return out
 }
 
-// drawTables does the work of DrawTables for the blocks in c.
-func drawTables(c markdown.Container, replace func(string) string) markdown.Container {
+// tableDrawer does the work of DrawTables.
+type tableDrawer struct {
+	replace       func(string) string // of a cell's text, or nil
+	withAddresses bool
+}
+
+// blocks draws the tables in c.
+func (d tableDrawer) blocks(c markdown.Container) markdown.Container {
 	out := make([]markdown.Node, 0, len(c.Children))
 	for _, n := range c.Children {
 		switch b := n.(type) {
 		case *markdown.Blockquote:
-			n = &markdown.Blockquote{Container: drawTables(b.Container, replace)}
+			n = &markdown.Blockquote{Container: d.blocks(b.Container)}
 		case *markdown.List:
 			list := *b
-			list.Container = drawTables(b.Container, replace)
+			list.Container = d.blocks(b.Container)
 			n = &list
 		case *markdown.ListItem:
 			item := *b
-			item.Container = drawTables(b.Container, replace)
+			item.Container = d.blocks(b.Container)
 			n = &item
 		case *markdown.Table:
-			table, addresses := drawTable(b, replace)
+			table, addresses := d.table(b)
 			out = append(out, table)
 			if len(addresses.Children) > 0 {
 				out = append(out, addresses)
@@ -242,17 +251,23 @@ func drawTables(c markdown.Container, replace func(string) string) markdown.Cont
 	return markdown.Container{Children: out}
 }
 
-// drawTable returns t with only text in its cells, and a paragraph with the
+// table returns t with only text in its cells, and a paragraph with the
 // addresses that the text refers to by number.
-func drawTable(t *markdown.Table, replace func(string) string) (*markdown.Table, *markdown.Paragraph) {
+func (d tableDrawer) table(t *markdown.Table) (*markdown.Table, *markdown.Paragraph) {
 	var addresses tableAddresses
 	table := *t
 	table.Children = make([]markdown.Node, len(t.Children))
 	for i, row := range t.Children {
 		cells := make([]markdown.Node, 0, len(markdown.Children(row)))
 		for _, cell := range markdown.Children(row) {
-			text := markdown.T(replace(addresses.text(cell)))
-			cells = append(cells, &markdown.TableCell{Container: markdown.Container{Children: []markdown.Node{text}}})
+			text := markdown.PlainText(cell)
+			if d.withAddresses {
+				text = addresses.text(cell)
+			}
+			if d.replace != nil {
+				text = d.replace(text)
+			}
+			cells = append(cells, &markdown.TableCell{Container: markdown.Container{Children: []markdown.Node{markdown.T(text)}}})
 		}
 		table.Children[i] = &markdown.TableRow{Container: markdown.Container{Children: cells}}
 	}
@@ -261,6 +276,7 @@ func drawTable(t *markdown.Table, replace func(string) string) (*markdown.Table,
 		if i > 0 {
 			p.Children = append(p.Children, &markdown.Break{})
 		}
+		url = linktext.Destination(url) // written bare, it would end at a space
 		label := strings.TrimPrefix(strings.TrimPrefix(url, "mailto:"), "tel:")
 		p.Children = append(p.Children, markdown.T(fmt.Sprintf("[%d] ", i+1)), markdown.A(url, markdown.T(label)))
 	}

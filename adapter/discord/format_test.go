@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -93,5 +94,21 @@ func TestRenderMarkdownTableIsAFence(t *testing.T) {
 	got := RenderMarkdown(markdown.Parse("| Name | Age |\n|---|---|\n| Alice | 30 |"))
 	if !strings.HasPrefix(got, "```\n") || !strings.Contains(got, "Alice") {
 		t.Errorf("table rendered as %q", got)
+	}
+}
+
+// Discord takes 2,000 characters, and the text after a table matters more than
+// the addresses of its links.
+func TestTableAddressesDoNotCutTheMessage(t *testing.T) {
+	message := "| A |\n|---|\n| [b](https://x.dev/" + strings.Repeat("a", 150) + ") |\n\n" + strings.Repeat("c", 1700) + "\n\nend"
+	a := New(Config{})
+	if got := a.renderText(chat.MarkdownBody(message)); !strings.Contains(got, "[1] https://x.dev/") {
+		t.Errorf("the address is missing in %q", got)
+	}
+	long := message + "\n\n" + strings.Repeat("d", 150)
+	for _, body := range []chat.Body{chat.MarkdownBody(long), chat.ASTBody{Root: markdown.Parse(long)}} {
+		if got := truncate(a.renderText(body)); strings.Contains(got, "[1]") || !strings.HasSuffix(got, "d") {
+			t.Errorf("%T: got %q", body, got)
+		}
 	}
 }

@@ -383,14 +383,23 @@ func isCard(b chat.Body) bool {
 
 // renderText renders a text body as Discord's Markdown, with its emoji
 // placeholders replaced: in tables first, as they are drawn to the width of
-// their text.
+// their text. The addresses of a table's links are left out when the message
+// would be cut because of them.
 func (a *Adapter) renderText(b chat.Body) string {
+	text := a.renderTextWith(b, plaintext.DrawTables)
+	if utf16.Len(text) > maxContentLength {
+		return a.renderTextWith(b, plaintext.DrawTablesAlone)
+	}
+	return text
+}
+
+func (a *Adapter) renderTextWith(b chat.Body, drawTables func(*markdown.Root, func(string) string) *markdown.Root) string {
 	unicode := func(s string) string { return chat.ReplaceEmojiPlaceholders(s, a.emoji.Unicode) }
 	switch b := b.(type) {
 	case chat.MarkdownBody:
-		return unicode(renderMarkdownSource(string(b), plaintext.DrawTables(markdown.Parse(string(b)), unicode)))
+		return unicode(renderMarkdownSource(string(b), drawTables(markdown.Parse(string(b)), unicode)))
 	case chat.ASTBody:
-		return unicode(RenderMarkdown(plaintext.DrawTables(b.Root, unicode)))
+		return unicode(RenderMarkdown(drawTables(b.Root, unicode)))
 	case chat.TextBody:
 		return unicode(mention.ReplaceBare(string(b), func(_, name string) string { return "<@" + name + ">" }))
 	default:

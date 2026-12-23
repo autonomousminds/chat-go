@@ -513,7 +513,8 @@ Discord, not yet ported or different on purpose:
   images are attachments.
 - Emoji placeholders in tables become emoji before the table is laid out, here
   and on the other platforms that draw tables in ASCII. There, the addresses of
-  a table's links are listed below it, where TypeScript drops them.
+  a table's links are listed below it, where TypeScript drops them. A Discord
+  message that would be cut because of them goes without.
 - A select that the user cleared has an empty `Value`, not its action ID.
 - Neither `@name` nor an image in a link's label becomes a mention or a link.
 - A reply sets `ReplyTo` to the message Discord sends with it.
