@@ -5,6 +5,7 @@
 package plaintext
 
 import (
+	"maps"
 	"regexp"
 	"strings"
 
@@ -35,7 +36,23 @@ func ToMarkdown(blocks ...string) string {
 // such as SMS and Messenger: without the backslashes and angle brackets that
 // only a Markdown reader would hide, and with tables as monospace blocks.
 func Markdown(root *markdown.Root) string {
-	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{Handlers: shownMarkdown}))
+	return shown(root, map[string]func(*markdown.Writer, markdown.Node) string{
+		"table": func(w *markdown.Writer, n markdown.Node) string {
+			return w.Node(markdown.CodeBlock(markdown.TableASCII(n.(*markdown.Table)), ""))
+		},
+	})
+}
+
+// MarkdownWithTables is Markdown, but leaves tables in Markdown, whose cells
+// keep the addresses of their links. It is for platforms with room for them,
+// such as email.
+func MarkdownWithTables(root *markdown.Root) string { return shown(root, nil) }
+
+// shown writes root with the handlers in shownMarkdown and extra.
+func shown(root *markdown.Root, extra map[string]func(*markdown.Writer, markdown.Node) string) string {
+	handlers := maps.Clone(shownMarkdown)
+	maps.Copy(handlers, extra)
+	return strings.TrimSpace(markdown.String(root, markdown.StringifyOptions{Handlers: handlers}))
 }
 
 var shownMarkdown = map[string]func(*markdown.Writer, markdown.Node) string{
@@ -48,9 +65,6 @@ var shownMarkdown = map[string]func(*markdown.Writer, markdown.Node) string{
 			return label
 		}
 		return "[" + label + "](" + linktext.Destination(link.URL) + ")"
-	},
-	"table": func(w *markdown.Writer, n markdown.Node) string {
-		return w.Node(markdown.CodeBlock(markdown.TableASCII(n.(*markdown.Table)), ""))
 	},
 }
 

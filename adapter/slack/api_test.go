@@ -146,6 +146,38 @@ func TestModalIsOpenedAndUpdated(t *testing.T) {
 	}
 }
 
+// An updated modal still knows where it was opened from.
+func TestUpdatedModalKeepsItsThread(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.respond("views.open", func(url.Values) any { return map[string]any{"ok": true, "view": map[string]any{"id": "V1"}} })
+	b.chat.OnAction("open", func(ctx context.Context, e *chat.ActionEvent) error {
+		id, err := e.OpenModal(&card.Modal{CallbackID: "form", Title: "Loading"})
+		if err != nil {
+			return err
+		}
+		return b.adapter.UpdateModal(ctx, id, &card.Modal{CallbackID: "form", Title: "Ready", PrivateMetadata: "note"})
+	})
+	var got *chat.ModalSubmitEvent
+	b.chat.OnModalSubmit("form", func(_ context.Context, e *chat.ModalSubmitEvent) (chat.ModalResponse, error) {
+		got = e
+		return chat.ModalResponse{}, nil
+	})
+	b.mustServe(b.signedForm(url.Values{"payload": {`{"type":"block_actions","user":{"id":"U1"},"team":{"id":"T0"},"trigger_id":"T1","channel":{"id":"C1"},
+		"message":{"ts":"1700000000.000200","thread_ts":"1700000000.000100"},"actions":[{"type":"button","action_id":"open"}]}`}}))
+	updates := b.api.callsTo("views.update")
+	if len(updates) != 1 {
+		t.Fatalf("%d calls to views.update", len(updates))
+	}
+	view := strings.TrimSuffix(updates[0].Args.Get("view"), "}") + `,"id":"V1"}`
+	b.mustServe(b.signedForm(url.Values{"payload": {`{"type":"view_submission","user":{"id":"U1"},"team":{"id":"T0"},"view":` + view + `}`}}))
+	if got == nil || got.PrivateMetadata != "note" {
+		t.Fatalf("submitted %+v", got)
+	}
+	if got.RelatedThread == nil || got.RelatedThread.ID() != "slack:C1:1700000000.000100" {
+		t.Errorf("RelatedThread = %+v", got.RelatedThread)
+	}
+}
+
 func TestFetchThreadAndChannel(t *testing.T) {
 	tests := []struct {
 		channel string

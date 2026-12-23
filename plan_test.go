@@ -27,7 +27,7 @@ func TestPlanFallback(t *testing.T) {
 	if err := th.PostPlan(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if posts := a.Posts(); len(posts) != 1 || posts[0].Message.Body != chat.TextBody("📋 Looking into it\n🔄 Looking into it") {
+	if posts := a.Posts(); len(posts) != 1 || planLines(posts[0].Message) != "📋 Looking into it\n🔄 Looking into it" {
 		t.Fatalf("posts %+v", posts)
 	}
 	if p.ID() != "sent1" || p.ThreadID() != "test:C1:T1" {
@@ -58,10 +58,27 @@ func TestPlanFallback(t *testing.T) {
 		if e.MessageID != "sent1" {
 			t.Errorf("edited %q", e.MessageID)
 		}
-		got = append(got, string(e.Message.Body.(chat.TextBody)))
+		got = append(got, planLines(e.Message))
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("edits\n%q\nwant\n%q", got, want)
+	}
+}
+
+// Markdown takes a line break alone for a space, and the text of a title for
+// markup.
+func TestPlanFallbackIsMarkdown(t *testing.T) {
+	a := chattest.New("test")
+	if err := planThread(t, a).PostPlan(t.Context(), chat.NewPlan(chat.PlanText("Read *.go\nand *.md"))); err != nil {
+		t.Fatal(err)
+	}
+	body, ok := a.Posts()[0].Message.Body.(chat.ASTBody)
+	if !ok {
+		t.Fatalf("posted a %T", a.Posts()[0].Message.Body)
+	}
+	want := "📋 Read \\*.go\\\nand \\*.md\\\n🔄 Read \\*.go\\\nand \\*.md\n"
+	if got := markdown.String(body.Root); got != want {
+		t.Errorf("posted\n%s\nwant\n%s", got, want)
 	}
 }
 
@@ -258,4 +275,12 @@ func (a *planAdapter) EditPlan(_ context.Context, threadID, messageID string, m 
 	defer a.mu.Unlock()
 	a.edited = append(a.edited, planCall{threadID: threadID, messageID: messageID, model: m})
 	return &chat.SentMessage{ID: messageID}, nil
+}
+
+// planLines returns the text of a plan that was posted as Markdown.
+func planLines(m chat.PostableMessage) string {
+	if body, ok := m.Body.(chat.ASTBody); ok {
+		return markdown.PlainText(body.Root)
+	}
+	return fmt.Sprintf("%#v", m.Body)
 }

@@ -53,7 +53,8 @@ non-test TypeScript at the time the port started (December 2026).
   take a `*Plan`, and adapters draw plans through `PlanPoster` (typed
   `PlanModel`, no `kind` string). Plan methods return `ErrPlanNotPosted`
   where TypeScript returns `null`, and return edit errors instead of
-  logging them. `addTask({autoCompletePrevious: false})` is
+  logging them. The text list is posted as Markdown with hard line breaks, not
+  as raw text, which Teams and GitLab show on one line. `addTask({autoCompletePrevious: false})` is
   `AddTaskOptions{KeepPrevious: true}`.
 - `createChatTools` / `createTanStackTools` → `ai.Tools(chat, opts)`,
   returning SDK-neutral `ai.Tool` values (name, description, JSON Schema,
@@ -238,6 +239,9 @@ Slack differs from the TypeScript adapter in these ways:
 - An installation store that fails is a 500 to Slack, also for interactions
   and slash commands.
 - `MemberJoinedChannelEvent.ChannelID` is a channel ID, `slack:C1`.
+- `UpdateModal` keeps the context of a modal, by a record of open views in the
+  state store. TypeScript's `updateModal` drops it, so the submission does not
+  know its thread.
 - A message typed in Slack is read from its rich text blocks, so punctuation
   that looks like Markdown, such as `__init__` or `2.`, stays in its text.
 - Rich text between other blocks, such as a header and buttons, is read with
@@ -659,7 +663,8 @@ Gmail, not yet ported or different on purpose:
   ephemeral fallback opens a recipient route, so it starts a new email
   instead of staying in the thread.
 - Markdown is sent as written. TypeScript parses it and writes it again,
-  which puts backslashes such as `5 \* 3` in a plain text email.
+  which puts backslashes such as `5 \* 3` in a plain text email. A tree
+  (`chat.FromAST`) is written without them too.
 - The Chat runs handlers in the background, so a handler that fails is not
   recorded as a `handler` failure: its error goes to `Config.OnError`, and
   the email counts as delivered.
@@ -802,6 +807,8 @@ Notion, not yet ported or different on purpose:
 
 Telegram, not yet ported or different on purpose:
 
+- `ThreadInfo.ChannelID` and `ChannelInfo.ID` are channel IDs,
+  `telegram:-100123` or `telegram:biz:conn:42`, not the bare chat ID.
 - A link to an address that a message can't link to, such as `mailto:` or
   `tel:`, is written as "label (address)" in MarkdownV2.
 - A file that Telegram refuses to serve for its size returns `ErrFileTooLarge`.
