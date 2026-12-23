@@ -747,6 +747,16 @@ func TestFetchMessagesMergesBothDirections(t *testing.T) {
 	}
 }
 
+func TestFetchMessagesAfterADeletedMessage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	for _, dir := range []chat.FetchDirection{chat.Backward, chat.Forward} {
+		opts := chat.FetchOptions{Cursor: "SM_gone", Direction: dir}
+		if page, err := b.adapter.FetchMessages(t.Context(), "twilio:%2B15550000001:%2B15550000002", opts); err == nil {
+			t.Errorf("direction %v: page %+v, want an error", dir, page)
+		}
+	}
+}
+
 func TestFetchMessagesOfAMessagingServiceThread(t *testing.T) {
 	b := newTestBot(t, Config{})
 	page, err := b.adapter.FetchMessages(t.Context(), "twilio:MG1:%2B15550000002", chat.FetchOptions{Limit: 10})

@@ -13,9 +13,10 @@ import (
 )
 
 // FetchMessages returns a page of a thread's messages, oldest first. A DM
-// thread is read from X, newest page first, whatever opts.Direction says.
-// A post thread is read from the posts the adapter has received and sent,
-// the latest 100 per thread: X has no API for reading a conversation back.
+// thread is read from X, which starts at the newest message, so the first
+// page going forward takes a request for each page of the conversation. A
+// post thread is read from the posts the adapter has received and sent, the
+// latest 100 per thread: X has no API for reading a conversation back.
 func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
@@ -24,19 +25,27 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	if t.Kind == KindPost {
 		return paginate(a.cache.thread(threadID), opts), nil
 	}
-	q := url.Values{
-		"dm_event.fields": {"id,text,sender_id,created_at,dm_conversation_id"},
-		"event_types":     {"MessageCreate"},
-		"max_results":     {strconv.Itoa(clampLimit(opts.Limit))},
-	}
-	if opts.Cursor != "" {
-		q.Set("pagination_token", opts.Cursor)
-	}
-	r, err := call[[]DMEvent](ctx, a, http.MethodGet, "/2/dm_conversations/with/"+escape(t.ConversationID)+"/dm_events?"+q.Encode(), nil)
+	r, err := a.listDMs(ctx, t, opts.Cursor, opts.Limit)
 	if err != nil {
 		return nil, err
 	}
-	page := &chat.MessagePage{NextCursor: r.Meta.NextToken}
+	next := r.Meta.NextToken
+	if opts.Direction == chat.Forward {
+		if opts.Cursor == "" {
+			// The oldest page is the last one; from there on the pages before
+			// it lead to the newest.
+			for r.Meta.NextToken != "" {
+				if r, err = a.listDMs(ctx, t, r.Meta.NextToken, opts.Limit); err != nil {
+					return nil, err
+				}
+			}
+		}
+		next = r.Meta.PreviousToken
+		if opts.Cursor != "" && (r.Data == nil || len(*r.Data) == 0) {
+			next = "" // past the newest message
+		}
+	}
+	page := &chat.MessagePage{NextCursor: next}
 	if r.Data != nil {
 		for i := range *r.Data {
 			e := &(*r.Data)[i]
@@ -99,6 +108,20 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 		FullName:  cmp.Or(u.Name, u.Username, u.ID),
 		AvatarURL: u.ProfileImageURL,
 	}, nil
+}
+
+// listDMs reads a page of a DM conversation, newest first. The token is one
+// from the page before or after it, or "" for the newest page.
+func (a *Adapter) listDMs(ctx context.Context, t ThreadID, token string, limit int) (*response[[]DMEvent], error) {
+	q := url.Values{
+		"dm_event.fields": {"id,text,sender_id,created_at,dm_conversation_id"},
+		"event_types":     {"MessageCreate"},
+		"max_results":     {strconv.Itoa(clampLimit(limit))},
+	}
+	if token != "" {
+		q.Set("pagination_token", token)
+	}
+	return call[[]DMEvent](ctx, a, http.MethodGet, "/2/dm_conversations/with/"+escape(t.ConversationID)+"/dm_events?"+q.Encode(), nil)
 }
 
 func notFound(err error) bool {

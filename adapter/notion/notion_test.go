@@ -668,8 +668,18 @@ func TestFetchMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := msgIDs(page.Messages); !slices.Equal(got, []string{id(3), id(4)}) || page.NextCursor != "" {
+	if got := msgIDs(page.Messages); !slices.Equal(got, []string{id(3), id(4)}) || page.NextCursor != id(3) {
 		t.Errorf("backward %v %q", got, page.NextCursor)
+	}
+	older, err := b.adapter.FetchMessages(t.Context(), "notion:"+pageID+":"+discussionID, chat.FetchOptions{Limit: 2, Cursor: page.NextCursor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := msgIDs(older.Messages); !slices.Equal(got, []string{id(1)}) || older.NextCursor != "" {
+		t.Errorf("before that %v %q", got, older.NextCursor)
+	}
+	if _, err := b.adapter.FetchMessages(t.Context(), "notion:"+pageID+":"+discussionID, chat.FetchOptions{Cursor: id(9)}); err == nil {
+		t.Error("the cursor of a deleted comment gave no error")
 	}
 	if page.Messages[0].ThreadID != "notion:"+pageID+":"+discussionID {
 		t.Errorf("thread %q", page.Messages[0].ThreadID)

@@ -385,6 +385,8 @@ Twilio, not yet ported or different on purpose:
 - Fetched messages of the same second keep the order they were sent in.
   Twilio does not tell which of a received and a sent one came first, so the
   received one goes first.
+- `FetchMessages` pages through the whole conversation in both directions.
+  TypeScript returns the newest messages and no cursor.
 - Each WhatsApp message holds one media file, and text goes with it only
   when it is a JPEG or PNG, since WhatsApp drops the text of other media.
 - Rich cards keep their title, attachments, images, tables, links and every
@@ -694,6 +696,8 @@ X, not yet ported or different on purpose:
   uploaded; a URL-only attachment returns `ErrNoMediaSource`.
 - A post that X reports missing with HTTP 200 and a resource-not-found
   problem counts as not found, as does a 404.
+- Direct messages are fetched oldest first when asked going forward; TypeScript
+  starts at the newest page whatever the direction.
 - The cache's size budget is estimated from Go's byte sizes.
 - A repost of a post that mentions the bot is not a mention.
 - Long posts are read whole, from `note_tweet`, and `&amp;`, `&lt;` and
@@ -754,6 +758,8 @@ Notion, not yet ported or different on purpose:
 - An inline discussion's history is read from its block, recorded under the
   state key `notion:discussion-block:{id}`, which TypeScript ignores. Until a
   webhook or the bot's own post records the block, that history is empty.
+- `FetchMessages` going backward pages to a thread's first comment, where
+  TypeScript returns the newest and no cursor.
 - A streamed reply over 1,900 characters continues in further comments once
   complete. Attachments with only `Fetch` are uploaded and count towards the
   three files.
