@@ -186,8 +186,17 @@ func (a *Adapter) sendOnce(ctx context.Context, method, path, target string, bod
 	return nil, apiErr
 }
 
-// token returns the token for a call of the kind.
-func (a *Adapter) token(ctx context.Context, kind tokenKind) (string, error) {
+// token returns the token for a call of the kind. A request for one that was
+// refused because of a rate limit is made again, as send does.
+func (a *Adapter) token(ctx context.Context, kind tokenKind) (token string, err error) {
+	err = retry.Do(ctx, func(ctx context.Context) error {
+		token, err = a.tokenOnce(ctx, kind)
+		return err
+	})
+	return token, err
+}
+
+func (a *Adapter) tokenOnce(ctx context.Context, kind tokenKind) (string, error) {
 	if kind == appToken {
 		token, err := a.appTokens.AccessToken(ctx)
 		if err != nil {
