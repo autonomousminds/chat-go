@@ -934,8 +934,14 @@ func TestLookups(t *testing.T) {
 	ctx := t.Context()
 	a := newFullAdapter()
 	bot, state := newFullBot(t, a, chat.Config{})
-	if bot.Adapter("test") != chat.Adapter(a) || bot.Adapter("other") != nil || a.Host().State() != state || a.Host().Logger() == nil {
+	if bot.Adapter("test") != chat.Adapter(a) || bot.Adapter("other") != nil || a.Host().Logger() == nil {
 		t.Error("accessors do not return what the Chat was made with")
+	}
+	if err := state.Set(ctx, "key", json.RawMessage(`1`), 0); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := a.Host().State().Get(ctx, "key"); err != nil || string(v) != "1" {
+		t.Errorf("the host's store has %s, %v; want what the Chat's has", v, err)
 	}
 	for _, id := range []string{"other:C1", "nonsense", ""} {
 		if _, err := bot.Thread(id); err == nil {

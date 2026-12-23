@@ -10,6 +10,8 @@ minor version may change the API, and this file says how.
 - A short outage of the platform no longer cuts the end off a streamed reply,
   leaves its placeholder behind, or hides what arrived before the stream failed
   on Notion.
+- A call to the state store that hangs fails after five seconds. It could lose
+  the messages that waited behind it, mostly with PostgreSQL.
 - A rate limit that outlasts the deadline of a stream's context fails at once.
 
 ## v0.1.0 (2026-12-23)

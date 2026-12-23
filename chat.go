@@ -191,7 +191,7 @@ func New(ctx context.Context, cfg Config) (*Chat, error) {
 	c := &Chat{
 		cfg:      cfg,
 		log:      cfg.Logger,
-		state:    cfg.State,
+		state:    limitedStore{cfg.State},
 		adapters: make(map[string]Adapter, len(cfg.Adapters)),
 		turns:    make(map[string]map[*turn]struct{}),
 		slots:    make(map[string]*slot),

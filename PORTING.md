@@ -169,6 +169,9 @@ The core differs from the TypeScript SDK in these ways:
 - A call that is under way when a stream is cancelled gets a second to finish.
   The platform would do its part anyway, and the text would show twice. This
   includes the post of a complete reply, on the platforms that cannot edit too.
+- A call to the state store fails after five seconds, and is made again where a
+  message depends on it. A connection that goes silent could hang for many
+  minutes, and the messages behind it would expire.
 - An access token is renewed before it expires; if that fails, Teams, Google
   Chat, GitHub and Linear go on with the old one while it lasts.
 
