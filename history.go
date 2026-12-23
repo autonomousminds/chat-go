@@ -16,6 +16,12 @@ const (
 	historyKeyPrefix = "msg-history:"
 	historyMax       = 100
 	historyTTL       = 7 * 24 * time.Hour
+
+	// The IDs of deleted messages are a list of their own, as the entries of
+	// a list cannot be removed. Every new message keeps the history for
+	// another historyTTL, so an old one can stay in it for long.
+	deletedKeyPrefix = "msg-history-deleted:"
+	deletedTTL       = 365 * 24 * time.Hour
 )
 
 // ThreadHistory returns the newest limit messages the Chat recorded for a
@@ -155,15 +161,38 @@ func (c *Chat) appendHistory(ctx context.Context, id string, m *Message) error {
 	return nil
 }
 
-// history returns the newest limit recorded messages of id, oldest first;
-// limit 0 returns all.
+// forgetMessage leaves m out of the history of id from now on.
+func (c *Chat) forgetMessage(ctx context.Context, id string, m *Message) error {
+	err := insistOn(ctx, c, func() error {
+		return c.state.AppendToList(ctx, deletedKeyPrefix+id, mustJSON(m.ID), historyMax, deletedTTL)
+	})
+	if err != nil {
+		return fmt.Errorf("chat: recording that %s was deleted from %s: %w", m.ID, id, err)
+	}
+	return nil
+}
+
+// history returns the newest limit recorded messages of id that were not
+// deleted, oldest first; limit 0 returns all.
 func history(ctx context.Context, s ListStore, id string, limit int) ([]*Message, error) {
 	raw, err := s.List(ctx, historyKeyPrefix+id)
 	if err != nil {
 		return nil, err
 	}
-	if limit > 0 && len(raw) > limit {
-		raw = raw[len(raw)-limit:]
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	rawDeleted, err := s.List(ctx, deletedKeyPrefix+id)
+	if err != nil {
+		return nil, err
+	}
+	deleted := make(map[string]bool, len(rawDeleted))
+	for _, r := range rawDeleted {
+		var messageID string
+		if err := json.Unmarshal(r, &messageID); err != nil {
+			return nil, fmt.Errorf("chat: decoding the deleted messages of %s: %w", id, err)
+		}
+		deleted[messageID] = true
 	}
 	out := make([]*Message, 0, len(raw))
 	for _, r := range raw {
@@ -171,7 +200,12 @@ func history(ctx context.Context, s ListStore, id string, limit int) ([]*Message
 		if err := json.Unmarshal(r, &m); err != nil {
 			return nil, fmt.Errorf("chat: decoding history of %s: %w", id, err)
 		}
-		out = append(out, &m)
+		if !deleted[m.ID] {
+			out = append(out, &m)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
 	}
 	return out, nil
 }

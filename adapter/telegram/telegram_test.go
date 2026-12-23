@@ -814,13 +814,58 @@ func TestMessagesAreRememberedForHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ids []string
-	for _, m := range page.Messages {
-		ids = append(ids, m.ID)
+	if ids := messageIDs(page.Messages); ids != "[-100:10 -100:11]" {
+		t.Errorf("messages %s", ids)
 	}
-	if fmt.Sprint(ids) != "[-100:10 -100:11]" {
-		t.Errorf("messages %v", ids)
+}
+
+// The state store keeps the messages of a chat's topics with those of the chat.
+func TestRecordedHistoryKeepsTopicsApart(t *testing.T) {
+	before := newTestBot(t, Config{})
+	before.mustPost([]byte(`{"update_id":5,"message":{"message_id":10,"date":1,"chat":{"id":-100,"type":"supergroup","is_forum":true},"from":{"id":5,"first_name":"Al"},"text":"general"}}`))
+	before.mustPost([]byte(`{"update_id":6,"message":{"message_id":11,"message_thread_id":7,"is_topic_message":true,"date":2,"chat":{"id":-100,"type":"supergroup","is_forum":true},"from":{"id":5,"first_name":"Al"},"document":{"file_id":"file-1","file_unique_id":"u"}}}`))
+
+	topic, err := before.chat.Thread("telegram:-100:7")
+	if err != nil {
+		t.Fatal(err)
 	}
+	// The fake numbers what the bot sends from 1, so it comes first.
+	answer, err := topic.Post(t.Context(), chat.Text("answer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := newTestBot(t, Config{}, func(b *testBot) { b.state = before.state })
+	for thread, want := range map[string]string{"telegram:-100": "[-100:10]", "telegram:-100:7": "[" + answer.ID + " -100:11]"} {
+		page, err := restarted.adapter.FetchMessages(t.Context(), thread, chat.FetchOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := messageIDs(page.Messages); got != want {
+			t.Errorf("%s has %s, want %s", thread, got, want)
+		}
+	}
+	page, err := restarted.adapter.FetchChannelMessages(t.Context(), "telegram:-100", chat.FetchOptions{})
+	if err != nil || messageIDs(page.Messages) != "["+answer.ID+" -100:10 -100:11]" {
+		t.Errorf("the chat has %s, %v", messageIDs(page.Messages), err)
+	}
+	m, err := restarted.adapter.FetchMessage(t.Context(), "telegram:-100:7", "11")
+	if err != nil || m == nil || len(m.Attachments) != 1 || m.Attachments[0].Fetch == nil {
+		t.Errorf("the message with a file is %+v, %v", m, err)
+	}
+
+	unrecorded := newTestBot(t, Config{DisableThreadHistory: true}, func(b *testBot) { b.state = before.state })
+	if page, err := unrecorded.adapter.FetchMessages(t.Context(), "telegram:-100", chat.FetchOptions{}); err != nil || len(page.Messages) != 0 {
+		t.Errorf("with DisableThreadHistory: %s, %v", messageIDs(page.Messages), err)
+	}
+}
+
+func messageIDs(msgs []*chat.Message) string {
+	ids := make([]string, len(msgs))
+	for i, m := range msgs {
+		ids[i] = m.ID
+	}
+	return fmt.Sprint(ids)
 }
 
 // testBot is a Chat with the Telegram adapter, talking to a fake Bot API.

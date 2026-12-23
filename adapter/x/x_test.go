@@ -449,6 +449,45 @@ func TestChannelPostsEditsAndDeletes(t *testing.T) {
 	}
 }
 
+func TestAChannelPostIsInItsThreadAfterARestart(t *testing.T) {
+	b := newTestBot(t, Config{})
+	th, err := b.chat.Thread("x:post:post-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect := func(want ...string) {
+		t.Helper()
+		b.adapter.cache = newMessageCache(defaultCachePerThread, defaultCacheWeight) // as after a restart
+		var got []string
+		for m, err := range th.Messages(t.Context()) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, m.Text)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("the thread has %q, want %q", got, want)
+		}
+	}
+	ch, err := b.chat.Channel(PublicChannel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post, err := ch.Post(t.Context(), chat.Text("launch day"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect("launch day")
+	if post, err = post.Edit(t.Context(), chat.Text("launch week")); err != nil {
+		t.Fatal(err)
+	}
+	expect("launch week")
+	if err := post.Delete(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	expect()
+}
+
 func TestLikes(t *testing.T) {
 	b := newTestBot(t, Config{})
 	ctx := t.Context()
@@ -1231,7 +1270,7 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 			w.WriteHeader(http.StatusNoContent)
 		case "POST /2/media/upload/media-1/finalize":
 			reply(`{"data":{"id":"media-1","media_key":"3_1"}}`)
-		case "DELETE /2/tweets/post-3", "DELETE /2/dm_events/dm-9":
+		case "DELETE /2/tweets/post-2", "DELETE /2/tweets/post-3", "DELETE /2/dm_events/dm-9":
 			reply(`{"data":{"deleted":true}}`)
 		case "DELETE /2/tweets/kept":
 			reply(`{"data":{"deleted":false}}`)

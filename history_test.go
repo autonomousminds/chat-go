@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -99,6 +100,65 @@ func TestMessageSentAgainIsRecordedAgain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// What the bot deletes, or edits into a message with another ID as on X, is
+// not in the history any more, on any server.
+func TestHistoryLeavesOutWhatIsGone(t *testing.T) {
+	state := memory.New()
+	newServer := func() *chat.Thread {
+		a := chattest.New("test")
+		a.TraitsValue.PersistThreadHistory = true
+		bot, _ := newBotWith(t, &renumbering{&noHistoryAPI{Adapter: a}}, chat.Config{State: state})
+		th, err := bot.Thread("test:C1:T1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return th
+	}
+	th := newServer()
+	posted, err := th.Post(t.Context(), chat.Text("Meeting at 3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited, err := posted.Edit(t.Context(), chat.Text("Meeting at 4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(want ...string) {
+		t.Helper()
+		other := newServer()
+		for name, th := range map[string]*chat.Thread{"this server": th, "another server": other} {
+			var got []string
+			for m, err := range th.Messages(t.Context()) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, m.Text)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%s reads %q, want %q", name, got, want)
+			}
+		}
+		if ms, err := chat.ThreadHistory(t.Context(), state, "test:C1", 0); err != nil || len(ms) != len(want) {
+			t.Errorf("the channel has %d messages, want %d; %v", len(ms), len(want), err)
+		}
+	}
+	read("Meeting at 4")
+	if err := edited.Delete(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	read()
+}
+
+// renumbering gives an edited message another ID, as X does.
+type renumbering struct{ *noHistoryAPI }
+
+func (a *renumbering) EditMessage(ctx context.Context, threadID, messageID string, m chat.PostableMessage) (*chat.SentMessage, error) {
+	if _, err := a.noHistoryAPI.EditMessage(ctx, threadID, messageID, m); err != nil {
+		return nil, err
+	}
+	return &chat.SentMessage{ID: messageID + "-edited", ThreadID: threadID}, nil
 }
 
 // noHistoryAPI is an adapter whose platform has no history API but can

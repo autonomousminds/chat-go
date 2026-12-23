@@ -4,37 +4,50 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/recorded"
 )
 
 // FetchMessages implements chat.Adapter. The Bot API cannot read history,
-// so it pages through the messages this process has seen and sent; the
-// Chat falls back to the history it records when there are none.
-func (a *Adapter) FetchMessages(_ context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
+// so it pages through the messages this process has seen and sent and, unless
+// Config.DisableThreadHistory is set, those the Chat has recorded.
+func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := resolveThreadID(threadID)
 	if err != nil {
 		return nil, err
 	}
-	return paginate(a.cache.thread(t.String()), opts), nil
+	msgs, err := a.known(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	return paginate(msgs, opts), nil
 }
 
 // FetchChannelMessages implements chat.ChannelFetcher, from the messages
-// this process has seen in every thread of the chat. A business chat is
-// kept apart from the customer's own chat with the bot.
-func (a *Adapter) FetchChannelMessages(_ context.Context, channelID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
+// this process has seen in every thread of the chat and those the Chat has
+// recorded. A business chat is kept apart from the customer's own chat with
+// the bot.
+func (a *Adapter) FetchChannelMessages(ctx context.Context, channelID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := resolveThreadID(channelID)
 	if err != nil {
 		return nil, err
 	}
-	return paginate(a.cache.channel(t), opts), nil
+	t.TopicID = 0
+	msgs, err := a.withRecorded(ctx, t, a.cache.channel(t), nil)
+	if err != nil {
+		return nil, err
+	}
+	return paginate(msgs, opts), nil
 }
 
 // FetchMessage implements chat.MessageFetcher, from the messages this
-// process has seen. It returns nil when the message is not among them.
-func (a *Adapter) FetchMessage(_ context.Context, threadID, msgID string) (*chat.Message, error) {
+// process has seen and those the Chat has recorded. It returns nil when the
+// message is not among them.
+func (a *Adapter) FetchMessage(ctx context.Context, threadID, msgID string) (*chat.Message, error) {
 	t, err := resolveThreadID(threadID)
 	if err != nil {
 		return nil, err
@@ -43,7 +56,15 @@ func (a *Adapter) FetchMessage(_ context.Context, threadID, msgID string) (*chat
 	if err != nil {
 		return nil, err
 	}
-	return a.cache.get(t.String(), messageID(t.ChatID, id)), nil
+	msgID = messageID(t.ChatID, id)
+	if m := a.cache.get(t.String(), msgID); m != nil {
+		return m, nil
+	}
+	msgs, err := a.known(ctx, t)
+	if i := slices.IndexFunc(msgs, func(m *chat.Message) bool { return m.ID == msgID }); i >= 0 {
+		return msgs[i], nil
+	}
+	return nil, err
 }
 
 // FetchThread implements chat.Adapter.
@@ -118,6 +139,32 @@ func (a *Adapter) FetchChannelInfo(ctx context.Context, channelID string) (*chat
 		info.MemberCount = count
 	}
 	return info, nil
+}
+
+// known returns the messages of a thread that this process has seen or the
+// Chat has recorded, oldest first.
+func (a *Adapter) known(ctx context.Context, t ThreadID) ([]*chat.Message, error) {
+	return a.withRecorded(ctx, t, a.cache.thread(t.String()), func(m *chat.Message) bool {
+		// The record of a chat also has the messages of its topics.
+		return m.ThreadID == t.String()
+	})
+}
+
+// withRecorded adds to the messages seen of a conversation those that only
+// the Chat's record of it has, oldest first. keep is as for recorded.Merge.
+func (a *Adapter) withRecorded(ctx context.Context, t ThreadID, seen []*chat.Message, keep func(*chat.Message) bool) ([]*chat.Message, error) {
+	host := a.hostOrNil()
+	if host == nil || a.cfg.DisableThreadHistory {
+		return seen, nil
+	}
+	msgs, err := recorded.Merge(ctx, host.State(), a, t.String(), seen, keep)
+	if err != nil {
+		return nil, err
+	}
+	// The Chat records the time of a post by its own clock, so the order is
+	// that of the message numbers.
+	slices.SortStableFunc(msgs, func(x, y *chat.Message) int { return cmp.Compare(sequence(x.ID), sequence(y.ID)) })
+	return msgs, nil
 }
 
 func visibility(c *Chat) chat.ChannelVisibility {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -484,13 +485,22 @@ func (p *PostedMessage) Edit(ctx context.Context, m PostableMessage) (*PostedMes
 	threadID, id := afterEdit(sent, p.ThreadID, p.ID)
 	edited := p.thread.sentMessage(&SentMessage{ID: id, ThreadID: threadID}, m, p.ReplyTo)
 	edited.Metadata = MessageMetadata{DateSent: p.Metadata.DateSent, Edited: true, EditedAt: time.Now()}
+	if id != p.ID {
+		// The edit is a message of its own, in place of the one before.
+		p.thread.forget(ctx, &p.Message)
+		p.thread.record(ctx, edited)
+	}
 	return &PostedMessage{Message: *edited, thread: p.thread}, nil
 }
 
 // Delete deletes the message. It returns an error wrapping ErrNotSupported
 // on platforms where messages cannot be deleted.
 func (p *PostedMessage) Delete(ctx context.Context) error {
-	return deleteMessage(ctx, p.thread.adapter, p.ThreadID, p.ID)
+	if err := deleteMessage(ctx, p.thread.adapter, p.ThreadID, p.ID); err != nil {
+		return err
+	}
+	p.thread.forget(ctx, &p.Message)
+	return nil
 }
 
 // AddReaction adds the bot's reaction. It returns an error wrapping
@@ -554,20 +564,50 @@ func (t *Thread) sent(ctx context.Context, sent *SentMessage, m PostableMessage,
 }
 
 // posted builds the PostedMessage for a sent message and records it in the
-// thread's history when the Chat keeps one. The message is out by then, so a
-// history that cannot be written goes to Config.OnError: returning it would
-// invite the caller to post again.
+// thread's history when the Chat keeps one.
 func (t *Thread) posted(ctx context.Context, sent *SentMessage, m PostableMessage, replyTo *Message) *PostedMessage {
 	msg := t.sentMessage(sent, m, replyTo)
 	// A stream without text, or one of which none arrived.
 	unsent := (sent.ID == "" || sent.Delivered != nil) && strings.TrimSpace(msg.Text) == ""
-	if t.chat.traits(t.adapter).PersistThreadHistory && !unsent {
-		// The caller's deadline was for the post, not for this.
-		if err := t.chat.appendHistory(context.WithoutCancel(ctx), t.id, msg); err != nil {
-			t.chat.reportError(ctx, err)
-		}
+	if !unsent {
+		t.record(ctx, msg)
 	}
 	return &PostedMessage{Message: *msg, thread: t}
+}
+
+// record adds a message the bot sent to the history of the thread and, like
+// an incoming one, of its channel.
+func (t *Thread) record(ctx context.Context, m *Message) {
+	t.changeHistory(ctx, m, t.chat.appendHistory)
+}
+
+// forget leaves a message that no longer exists out of the same histories.
+func (t *Thread) forget(ctx context.Context, m *Message) {
+	t.changeHistory(ctx, m, t.chat.forgetMessage)
+}
+
+// changeHistory calls change with m for the histories of the thread and its
+// channel, when the Chat keeps them, and for that of m's own thread, which a
+// post at the top level of a channel starts. What they record has happened by
+// then, so a failure goes to Config.OnError: returning it would invite the
+// caller to try again.
+func (t *Thread) changeHistory(ctx context.Context, m *Message, change func(ctx context.Context, id string, m *Message) error) {
+	if !t.chat.traits(t.adapter).PersistThreadHistory {
+		return
+	}
+	var ids []string
+	for _, id := range []string{t.id, m.ThreadID, t.channelID} {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	for _, id := range ids {
+		// The caller's deadline was for the platform, not for this.
+		if err := change(context.WithoutCancel(ctx), id, m); err != nil {
+			t.chat.reportError(ctx, err)
+			return // the store is down
+		}
+	}
 }
 
 func (t *Thread) sentMessage(sent *SentMessage, m PostableMessage, replyTo *Message) *Message {

@@ -10,21 +10,26 @@ import (
 	"strconv"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/recorded"
 )
 
 // FetchMessages returns a page of a thread's messages, oldest first. A DM
 // thread is read from X, which starts at the newest message, so the first
 // page going forward takes a request for each page of the conversation, of
-// the 15 that X allows in 15 minutes. A post thread is read from the posts
-// the adapter has received and sent, the latest 100 per thread: X has no API
-// for reading a conversation back.
+// the 15 that X allows in 15 minutes. X has no API for reading a post thread
+// back: it is read from the posts this process has received and sent, the
+// latest 100 per thread, and those the Chat has recorded.
 func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.FetchOptions) (*chat.MessagePage, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
 		return nil, err
 	}
 	if t.Kind == KindPost {
-		return paginate(a.cache.thread(threadID), opts), nil
+		posts, err := a.known(ctx, threadID)
+		if err != nil {
+			return nil, err
+		}
+		return paginate(posts, opts), nil
 	}
 	r, err := a.listDMs(ctx, t, opts.Cursor, opts.Limit)
 	if err != nil {
@@ -57,8 +62,9 @@ func (a *Adapter) FetchMessages(ctx context.Context, threadID string, opts chat.
 	return page, nil
 }
 
-// FetchMessage returns one message, from the adapter's memory or, for a
-// post, from X. It returns nil and no error when there is no such message.
+// FetchMessage returns one message: a post from the adapter's memory or X, a
+// DM from that memory or what the Chat has recorded. It returns nil and no
+// error when there is no such message.
 func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) (*chat.Message, error) {
 	t, err := DecodeThreadID(threadID)
 	if err != nil {
@@ -68,7 +74,11 @@ func (a *Adapter) FetchMessage(ctx context.Context, threadID, messageID string) 
 		return m, nil
 	}
 	if t.Kind != KindPost {
-		return nil, nil
+		dms, err := a.known(ctx, threadID)
+		if i := slices.IndexFunc(dms, func(m *chat.Message) bool { return m.ID == messageID }); i >= 0 {
+			return dms[i], nil
+		}
+		return nil, err
 	}
 	q := url.Values{
 		"expansions":   {"author_id"},
@@ -109,6 +119,22 @@ func (a *Adapter) FetchUser(ctx context.Context, userID string) (*chat.UserInfo,
 		FullName:  cmp.Or(u.Name, u.Username, u.ID),
 		AvatarURL: u.ProfileImageURL,
 	}, nil
+}
+
+// known returns the messages of a thread that this process has seen or the
+// Chat has recorded, oldest first.
+func (a *Adapter) known(ctx context.Context, threadID string) ([]*chat.Message, error) {
+	seen := a.cache.thread(threadID)
+	host, err := a.hostOf()
+	if err != nil {
+		return seen, nil //nolint:nilerr // there is no record before Initialize
+	}
+	msgs, err := recorded.Merge(ctx, host.State(), a, threadID, seen, nil)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortStableFunc(msgs, compareSent)
+	return msgs, nil
 }
 
 // listDMs reads a page of a DM conversation, newest first. The token is one
