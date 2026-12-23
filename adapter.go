@@ -59,7 +59,8 @@ type Adapter interface {
 // PostableMessage is what a bot posts: a body, plus optional files and
 // flags. Text, Markdown, FromAST, CardMessage and NativeMessage build one.
 type PostableMessage struct {
-	// Body is what the message says. It may be nil when there are Files.
+	// Body is what the message says. It may be nil when there are Files or
+	// Attachments.
 	Body Body
 	// Files are uploaded with the message.
 	Files []FileUpload

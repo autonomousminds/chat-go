@@ -137,6 +137,27 @@ func TestMentionGetsAThreadedReply(t *testing.T) {
 	}
 }
 
+// Google Chat also writes the offsets of a mention as 0.0 and 14.0. The
+// annotation is from an event it sent to an add-on in February 2026.
+func TestMentionWithFractionalOffsets(t *testing.T) {
+	b := newTestBot(t, Config{})
+	var mentions []*chat.Message
+	b.chat.OnMention(func(_ context.Context, _ *chat.Thread, m *chat.Message) error {
+		mentions = append(mentions, m)
+		return nil
+	})
+	annotation := json.RawMessage(`{
+		"type": "USER_MENTION", "startIndex": 0.0, "length": 14.0,
+		"userMention": {"user": {"name": "` + testBotUserID + `", "displayName": "Chat SDK Demo", "type": "BOT"}, "type": "MENTION"}
+	}`)
+	msg := message("spaces/S1/messages/M1", "spaces/S1/threads/T1", "@Chat SDK Demo Hey")
+	msg["annotations"] = []json.RawMessage{annotation}
+	b.mustServe(messageEvent("spaces/S1", "SPACE", msg))
+	if len(mentions) != 1 || mentions[0].Text != "@Bot Hey" {
+		t.Errorf("mentions = %+v, want one that says %q", mentions, "@Bot Hey")
+	}
+}
+
 func TestLegacyEventsOfAChatAppThatIsNotAnAddOn(t *testing.T) {
 	b := newTestBot(t, Config{})
 	var mentioned *chat.Message
