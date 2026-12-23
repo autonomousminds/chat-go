@@ -8,6 +8,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -38,10 +39,11 @@ func (a *Adapter) streamSession(ctx context.Context, t ThreadID, threadID string
 		if body == "" && !force {
 			return nil
 		}
-		if err := ctx.Err(); err != nil {
+		var act *AgentActivity
+		err := pause.Finish(ctx, func(ctx context.Context) (err error) {
+			act, err = a.createActivity(ctx, t.AgentSessionID, bodyContent(typ, body), false)
 			return err
-		}
-		act, err := a.createActivity(ctx, t.AgentSessionID, bodyContent(typ, body), false)
+		})
 		if err != nil {
 			if _, ok := errors.AsType[*unansweredError](err); ok {
 				// Linear may have it; sending it again could show it twice.

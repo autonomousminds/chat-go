@@ -1232,6 +1232,37 @@ func TestStreamSurvivesAShortOutage(t *testing.T) {
 	}
 }
 
+// The first comment could not be posted, and then the model fails too.
+func TestStreamThatFailsAfterAFailedStartShowsWhatArrived(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failNext("POST /comments", http.StatusBadGateway)
+	errModel := errors.New("the model failed")
+	chunks := func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.TextChunk("one"), nil) && yield(chat.TextChunk(" two"), nil) && yield(chat.StreamChunk{}, errModel)
+	}
+	sent, err := b.adapter.Stream(t.Context(), "notion:"+pageID, chunks, chat.StreamOptions{})
+	if !errors.Is(err, errModel) || sent == nil {
+		t.Errorf("returned %+v, %v; want the comment and why the stream ended", sent, err)
+	}
+	calls := b.api.calls("POST /comments")
+	if last := calls[len(calls)-1].body["markdown"]; len(calls) != 2 || last != "one two" {
+		t.Errorf("%d attempts to comment, the last with %q", len(calls), last)
+	}
+}
+
+// The "…" left behind would look like a reply that never comes.
+func TestPlaceholderOfAFailedStreamGoesInAShortOutage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.api.failNext("DELETE /comments/posted-1", http.StatusBadGateway)
+	errModel := errors.New("the model failed")
+	_, err := b.adapter.Stream(t.Context(), "notion:"+pageID, func(yield func(chat.StreamChunk, error) bool) {
+		_ = yield(chat.StreamChunk{Task: &chat.TaskUpdate{ID: "1"}}, nil) && yield(chat.StreamChunk{}, errModel)
+	}, chat.StreamOptions{})
+	if n := len(b.api.calls("DELETE /comments/")); n != 2 || !errors.Is(err, errModel) {
+		t.Errorf("%d attempts to delete the placeholder, error %v", n, err)
+	}
+}
+
 // Stop can come while Notion answers the first comment.
 func TestStreamStoppedDuringItsFirstPostIsOneComment(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())

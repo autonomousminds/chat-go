@@ -23,6 +23,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/cutcall"
 	"github.com/autonomousminds/chat-go/internal/jwt"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
@@ -777,6 +778,20 @@ func TestStreamSendsOnce(t *testing.T) {
 	}
 	if sent := b.api.sent(); len(sent) != 1 || strings.TrimSpace(sent[0].Email.Text) != "Part one, part two." {
 		t.Errorf("sent %+v", sent)
+	}
+}
+
+// Stop can come while Gmail answers the post.
+func TestStreamStoppedWhileItIsPostedIsReturned(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	cut := &cutcall.Transport{Match: func(r *http.Request) bool { return strings.HasSuffix(r.URL.Path, "/messages/send") }, Cut: stop}
+	b := newTestBot(t, func(cfg *Config) { cfg.HTTPClient = cut.Client() })
+	b.api.addEmail("m1", "t1", []string{"INBOX"}, "Message-ID: <m1@example.com>", "From: ann@example.com", "", "hi")
+	chunks := func(yield func(chat.StreamChunk, error) bool) { yield(chat.TextChunk("Hello"), nil) }
+	sent, err := b.adapter.Stream(ctx, b.adapter.ThreadIDString(ThreadID{ThreadID: "t1"}), chunks, chat.StreamOptions{})
+	if n := len(b.api.sent()); n != 1 || err != nil || sent == nil {
+		t.Errorf("%d posts, returned %+v, %v; want one, and that it is returned", n, sent, err)
 	}
 }
 

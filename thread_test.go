@@ -373,6 +373,44 @@ func TestStreamWhoseFirstPostFailsIsPostedWhole(t *testing.T) {
 	}
 }
 
+// The platform is down for the last edit and for posting the reply instead of it.
+func TestStreamWhoseEndMeetsAShortOutageIsWhole(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := chattest.New("test")
+		bot, _ := newBot(t, a, chat.Concurrency{})
+		none := ""
+		chunks := chat.TextChunks(func(yield func(string, error) bool) {
+			if yield("One.", nil) {
+				down := &chat.PlatformError{Adapter: "test", Op: "edit", StatusCode: 503}
+				a.FailNext(down, down)
+				yield(" Two.", nil)
+			}
+		})
+		sent, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chunks, chat.StreamOptions{Placeholder: &none})
+		if err != nil || sent == nil || sent.Text != "One. Two." {
+			t.Errorf("Stream = %+v, %v; want the whole reply", sent, err)
+		}
+		if posts, edits := a.Posts(), a.Edits(); len(posts) != 1 || len(edits) != 1 || edits[0].Message.Body != chat.MarkdownBody("One. Two.") {
+			t.Errorf("posts %+v, edits %+v; want one message, edited to the whole reply", posts, edits)
+		}
+		shutdown(t, bot)
+	})
+}
+
+// A placeholder left behind would look like a reply that never comes.
+func TestPlaceholderOfAFailedStreamGoesInAShortOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &downForDeletes{Adapter: chattest.New("test"), times: 2}
+		bot, _ := newBotWith(t, a, chat.Config{})
+		chunks := func(yield func(string, error) bool) { yield("", errModel) }
+		_, err := thread(t, bot, "test:C1:T1").Stream(t.Context(), chat.TextChunks(chunks), chat.StreamOptions{})
+		if len(a.Deletes()) != 1 || !errors.Is(err, errModel) {
+			t.Errorf("%d placeholders deleted, error %v", len(a.Deletes()), err)
+		}
+		shutdown(t, bot)
+	})
+}
+
 func TestStreamStopsWhileTheProducerIsBusy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, native := range []bool{true, false} {
@@ -997,6 +1035,19 @@ type fullAdapter struct {
 	partial       bool // a failed Stream returns what it sent
 	postCalls     int
 	editPanic     any // EditMessage panics with it
+}
+
+// downForDeletes is a platform that fails to delete a message a few times.
+type downForDeletes struct {
+	*chattest.Adapter
+	times int
+}
+
+func (a *downForDeletes) DeleteMessage(ctx context.Context, threadID, messageID string) error {
+	if a.times--; a.times >= 0 {
+		return &chat.PlatformError{Adapter: "test", Op: "delete", StatusCode: 503}
+	}
+	return a.Adapter.DeleteMessage(ctx, threadID, messageID)
 }
 
 // slowPosts is a platform that has a message before it says so, unless the call

@@ -25,6 +25,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/cutcall"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
@@ -607,6 +608,21 @@ func TestAgentStreamOutlivesFailedProgress(t *testing.T) {
 				t.Errorf("activities %v", got)
 			}
 		})
+	}
+}
+
+// Stop can come while Linear answers the response.
+func TestAgentStreamStoppedDuringItsResponseIsReturned(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	cut := &cutcall.Transport{Match: func(*http.Request) bool { return true }, Cut: stop}
+	b := newTestBot(t, Config{Mode: ModeAgentSessions})
+	b.adapter.http = cut.Client()
+	sent, err := b.adapter.Stream(ctx, "linear:issue-123:s:session-789", func(yield func(chat.StreamChunk, error) bool) {
+		yield(chat.TextChunk("The answer."), nil)
+	}, chat.StreamOptions{})
+	if n := len(b.api.activityInputs()); n != 1 || err != nil || sent == nil {
+		t.Errorf("%d activities, returned %+v, %v; want one, and that it is returned", n, sent, err)
 	}
 }
 

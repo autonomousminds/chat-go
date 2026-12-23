@@ -3,6 +3,15 @@
 The versions follow [semantic versioning](https://semver.org). Before v1, a
 minor version may change the API, and this file says how.
 
+## Unreleased
+
+- A reply that was being posted when its stream was cancelled is returned and
+  kept in the history, on every platform.
+- A short outage of the platform no longer cuts the end off a streamed reply,
+  leaves its placeholder behind, or hides what arrived before the stream failed
+  on Notion.
+- A rate limit that outlasts the deadline of a stream's context fails at once.
+
 ## v0.1.0 (2026-12-23)
 
 The first release: a Go port of Vercel's [Chat SDK](https://github.com/vercel/chat)

@@ -72,11 +72,9 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 			a.warn(ctx, "notion: streaming edit failed", "thread", s.sent.ThreadID, "error", err)
 		}
 	}
-	if s.sent != nil {
-		// Part of the reply is showing, so it must be completed.
-		ctx = context.WithoutCancel(ctx)
-	}
-	return s.finish(ctx)
+	// Part of the reply is showing, or will be once its first comment is posted,
+	// so it must be completed.
+	return s.finish(context.WithoutCancel(ctx))
 }
 
 // stream is a reply being streamed.
@@ -131,7 +129,7 @@ func (s *stream) finish(ctx context.Context) (*chat.SentMessage, error) {
 // abandon ends a reply that cause cut short, and returns what is left of it
 // with cause.
 func (s *stream) abandon(ctx context.Context, cause error) (*chat.SentMessage, error) {
-	if s.sent == nil {
+	if s.sent == nil && !s.late {
 		return nil, cause
 	}
 	// cause is often that ctx was cancelled.
@@ -156,7 +154,9 @@ func (s *stream) remove(ctx context.Context) error {
 	if s.sent == nil {
 		return nil
 	}
-	return s.a.request(ctx, http.MethodDelete, "/comments/"+s.sent.ID, nil, nil)
+	return retry.Persist(ctx, s.a.sleep, retry.InPassing, func() error {
+		return s.a.request(ctx, http.MethodDelete, "/comments/"+s.sent.ID, nil, nil)
+	})
 }
 
 // post posts the first comment, and more when bodies has them.

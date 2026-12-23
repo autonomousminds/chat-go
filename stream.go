@@ -277,7 +277,7 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 		// Nothing arrived. A placeholder left behind would look like a
 		// reply that never comes.
 		if s.msg != nil {
-			if err := deleteMessage(ctx, t.adapter, s.threadID(), s.msg.ID); err != nil {
+			if err := s.remove(ctx); err != nil {
 				streamErr = errors.Join(streamErr, fmt.Errorf("chat: deleting the stream placeholder: %w", err))
 			}
 		}
@@ -290,13 +290,19 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 		m.Body = MarkdownBody(text)
 	}
 	if s.msg == nil {
-		sent, err := t.adapter.PostMessage(ctx, t.id, m)
+		var sent *SentMessage
+		err := pause.Finish(ctx, func(ctx context.Context) (err error) {
+			sent, err = t.adapter.PostMessage(ctx, t.id, m)
+			return err
+		})
 		return sent, m, errors.Join(streamErr, err)
 	}
 	if text == s.shown && !m.FeedbackButtons {
 		return s.msg, m, streamErr // some platforms refuse an edit that changes nothing
 	}
-	err := guard(ctx, func(ctx context.Context) error { return s.edit(ctx, m) })
+	err := persist(ctx, func() error {
+		return guard(ctx, func(ctx context.Context) error { return s.edit(ctx, m) })
+	})
 	if err != nil {
 		if text == s.shown {
 			// Only the buttons are missing, which is no reason to answer again.
@@ -304,7 +310,7 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 			return s.msg, m, streamErr
 		}
 		if empty {
-			if derr := deleteMessage(ctx, t.adapter, s.threadID(), s.msg.ID); derr != nil {
+			if derr := s.remove(ctx); derr != nil {
 				return s.msg, m, errors.Join(err, fmt.Errorf("chat: deleting the stream placeholder: %w", derr))
 			}
 			return &SentMessage{ThreadID: s.threadID()}, m, nil
@@ -324,6 +330,29 @@ func (s *editedStream) finish(ctx context.Context, streamErr error) (*SentMessag
 	return s.msg, m, streamErr
 }
 
+// remove deletes the message.
+func (s *editedStream) remove(ctx context.Context) error {
+	return persist(ctx, func() error { return deleteMessage(ctx, s.thread.adapter, s.threadID(), s.msg.ID) })
+}
+
+// persist calls op, a call to the platform that can be repeated, and after one,
+// two and four seconds again while it fails in passing. Nothing later would make
+// up for it, so the reader would be left with an unfinished message.
+func persist(ctx context.Context, op func() error) error {
+	err := op()
+	for wait := time.Second; wait <= 4*time.Second && inPassing(err) && pause.For(ctx, wait) == nil; wait *= 2 {
+		err = op()
+	}
+	return err
+}
+
+// inPassing reports whether err is a platform's failure to answer, or an answer
+// that it could not do its part, rather than a refusal.
+func inPassing(err error) bool {
+	pe, ok := errors.AsType[*PlatformError](err)
+	return ok && pe.StatusCode/100 != 4 && !errors.Is(err, ErrRateLimited)
+}
+
 // repost replaces the streamed message with a new one, for a reply that the
 // platform does not take as an edit, such as one longer than a message:
 // PostMessage splits those. If that fails it returns nil and leaves the
@@ -337,7 +366,7 @@ func (s *editedStream) repost(ctx context.Context, m PostableMessage) (sent *Sen
 	if sent == nil || err != nil && s.shown != "" {
 		return nil, err
 	}
-	if derr := deleteMessage(ctx, a, s.threadID(), s.msg.ID); derr != nil {
+	if derr := s.remove(ctx); derr != nil {
 		s.thread.chat.reportError(ctx, fmt.Errorf("chat: deleting the unfinished stream %s: %w", s.msg.ID, derr))
 	}
 	return sent, err

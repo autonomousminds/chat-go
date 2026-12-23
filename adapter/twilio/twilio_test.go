@@ -23,6 +23,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/cutcall"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
@@ -806,6 +807,35 @@ func TestStoppedStreamSendsWhatArrived(t *testing.T) {
 	sends := b.api.callsTo("/2010-04-01/Accounts/AC123/Messages.json")
 	if len(sends) != 1 || sends[0].Form.Get("Body") != "Your order" {
 		t.Errorf("sends %+v, want one with the text that arrived", sends)
+	}
+}
+
+// Stop can come while the first message of a complete reply is on its way.
+func TestStreamStoppedWhileItIsSentArrivesWhole(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	cut := &cutcall.Transport{Match: func(r *http.Request) bool { return r.Method == http.MethodPost }, Cut: stop}
+	b := newTestBot(t, Config{PhoneNumber: "+15550000001", HTTPClient: cut.Client()})
+	const threadID = "twilio:%2B15550000001:%2B15550000002"
+	th, err := b.chat.Thread(threadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := strings.Repeat("word ", MaxTextLength/4)
+	sent, err := th.Stream(ctx, func(yield func(chat.StreamChunk, error) bool) { yield(chat.TextChunk(reply), nil) }, chat.StreamOptions{})
+	if err != nil || sent == nil {
+		t.Errorf("sent %+v, error %v, want the reply", sent, err)
+	}
+	if sends := b.api.sends(); len(sends) != 2 {
+		t.Errorf("%d of 2 messages were sent", len(sends))
+	}
+	host, err := b.adapter.hostOf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := chat.ThreadHistory(t.Context(), host.State(), threadID, 0)
+	if err != nil || len(history) != 1 || history[0].Text != strings.TrimSpace(reply) {
+		t.Errorf("the history has %+v, error %v, want the reply", history, err)
 	}
 }
 
