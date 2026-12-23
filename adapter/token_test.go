@@ -60,7 +60,7 @@ func TestOneFailedTokenRequestLosesNoMessage(t *testing.T) {
 		}},
 	}
 	for name, s := range senders {
-		for how, status := range map[string]int{"no connection": 0, "unavailable": http.StatusServiceUnavailable} {
+		for how, status := range map[string]int{"no connection": 0, "unavailable": http.StatusServiceUnavailable, "too many requests": http.StatusTooManyRequests} {
 			t.Run(name+"/"+how, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					tokens := &firstTokenFails{status: status, next: &platform{}}
