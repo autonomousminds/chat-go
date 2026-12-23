@@ -20,6 +20,7 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/cardmap"
 	"github.com/autonomousminds/chat-go/internal/plaintext"
+	"github.com/autonomousminds/chat-go/internal/poststream"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -201,7 +202,7 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 		}
 		text.WriteString(c.Markdown)
 	}
-	return a.PostMessage(ctx, threadID, chat.Markdown(text.String()))
+	return poststream.Whole(ctx, threadID, chat.Markdown(text.String()), a.PostMessage)
 }
 
 // prepare renders m and uploads its media for a post or DM.

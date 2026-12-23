@@ -164,9 +164,14 @@ The core differs from the TypeScript SDK in these ways:
 - A stream whose first post was cut short does not post its text again.
 - When the first text of a stream cannot be posted, the whole reply is posted
   once it is complete, instead of leaving only its first words. Telegram and
-  Notion do the same, and repeat a last edit that fails in passing.
+  Notion do the same. A last edit, or the deletion of a placeholder, that fails
+  in passing is repeated for up to seven seconds.
 - A call that is under way when a stream is cancelled gets a second to finish.
-  The platform would do its part anyway, and the text would show twice.
+  The platform would do its part anyway, and the text would show twice. This
+  includes the post of a complete reply, on the platforms that cannot edit too.
+- A call to the state store fails after five seconds, and is made again where a
+  message depends on it. A connection that goes silent could hang for many
+  minutes, and the messages behind it would expire.
 - An access token is renewed before it expires; if that fails, Teams, Google
   Chat, GitHub and Linear go on with the old one while it lasts.
 

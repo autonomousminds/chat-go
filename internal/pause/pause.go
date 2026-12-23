@@ -44,8 +44,21 @@ func Linger(ctx context.Context, d time.Duration) (_ context.Context, stop conte
 		_ = For(lingering, d) // over early when the work is done
 		cancel(context.Cause(ctx))
 	})
-	return lingering, func() {
+	stop = func() {
 		unhook()
 		cancel(context.Canceled)
 	}
+	if end, ok := ctx.Deadline(); ok {
+		return withDeadline{lingering, end.Add(d)}, stop
+	}
+	return lingering, stop
 }
+
+// withDeadline is a context that tells when it will end, so that a call which
+// would have to wait for longer, such as for a rate limit, need not start to.
+type withDeadline struct {
+	context.Context
+	end time.Time
+}
+
+func (c withDeadline) Deadline() (time.Time, bool) { return c.end, true }

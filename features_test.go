@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/chattest"
@@ -161,30 +163,36 @@ func TestFilesWithAnEmptyBody(t *testing.T) {
 	}
 }
 
-// Stopping a turn stops the post of a complete reply, but not that of what
-// had arrived when the turn was stopped.
+// Stopping a turn stops the post of a complete reply, unless that is done within
+// a second, but not that of what had arrived when the turn was stopped.
 func TestCancelledStreamToAPlatformThatCanOnlyPost(t *testing.T) {
-	a := &contextual{Adapter: chattest.New("test")}
-	bot, _ := newBot(t, postOnly{a}, chat.Concurrency{})
-	th := thread(t, bot, "test:C1:T1")
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	a.posting = cancel
-	if _, err := th.Stream(ctx, chat.TextChunks(text("Hello")), chat.StreamOptions{}); !errors.Is(err, context.Canceled) {
-		t.Errorf("stopped while posting: %v", err)
+	for _, tt := range []struct {
+		takes  time.Duration
+		posted bool
+	}{{900 * time.Millisecond, true}, {time.Hour, false}} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			a := &contextual{Adapter: chattest.New("test"), takes: tt.takes, posting: cancel}
+			bot, _ := newBot(t, postOnly{a}, chat.Concurrency{})
+			m, err := thread(t, bot, "test:C1:T1").Stream(ctx, chat.TextChunks(text("Hello")), chat.StreamOptions{})
+			if (m != nil) != tt.posted || errors.Is(err, context.Canceled) == tt.posted {
+				t.Errorf("stopped during a post that takes %v: %+v, %v", tt.takes, m, err)
+			}
+			shutdown(t, bot)
+		})
 	}
 
-	ctx, cancel = context.WithCancel(t.Context())
+	a := &contextual{Adapter: chattest.New("test"), posting: func() {}}
+	bot, _ := newBot(t, postOnly{a}, chat.Concurrency{})
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	a.posting = func() {}
 	stopped := func(yield func(string, error) bool) {
 		if yield("Half an", nil) {
 			cancel()
 			yield(" answer", nil)
 		}
 	}
-	m, err := th.Stream(ctx, chat.TextChunks(stopped), chat.StreamOptions{})
+	m, err := thread(t, bot, "test:C1:T1").Stream(ctx, chat.TextChunks(stopped), chat.StreamOptions{})
 	if !errors.Is(err, context.Canceled) || m == nil || !a.deadline {
 		t.Errorf("stopped while streaming: %+v, %v; the post had a deadline: %v", m, err, a.deadline)
 	}
@@ -240,14 +248,17 @@ func (a *moving) check(threadID, messageID string) error {
 type contextual struct {
 	chat.Adapter
 	posting  func() // called at the start of a post
-	deadline bool   // whether the last post had one
+	takes    time.Duration
+	deadline bool // whether the last post had one
 }
 
 func (a *contextual) PostMessage(ctx context.Context, threadID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	a.posting()
 	_, a.deadline = ctx.Deadline()
-	if ctx.Err() != nil {
+	select {
+	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-time.After(a.takes):
 	}
 	return a.Adapter.PostMessage(ctx, threadID, m)
 }

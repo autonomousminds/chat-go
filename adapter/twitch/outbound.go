@@ -12,6 +12,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/poststream"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -72,7 +73,7 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 		}
 		text.WriteString(c.Markdown)
 	}
-	return a.PostMessage(ctx, threadID, chat.Markdown(text.String()))
+	return poststream.Whole(ctx, threadID, chat.Markdown(text.String()), a.PostMessage)
 }
 
 // SubscribeToChat subscribes callbackURL, the adapter's webhook, to a

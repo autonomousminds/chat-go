@@ -13,6 +13,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/insist"
 	"github.com/autonomousminds/chat-go/internal/secret"
 )
 
@@ -146,7 +147,14 @@ func (a *Adapter) SetInstallation(ctx context.Context, inst Installation) error 
 	if err != nil {
 		return err
 	}
-	return host.State().Set(ctx, installationKey(inst.OrganizationID), raw, 0)
+	// The platform gives the token only once.
+	retrying := func(err error) {
+		host.Logger().WarnContext(ctx, "linear: trying to save an installation again", "error", err)
+	}
+	_, err = insist.On(ctx, retrying, func() (struct{}, error) {
+		return struct{}{}, host.State().Set(ctx, installationKey(inst.OrganizationID), raw, 0)
+	})
+	return err
 }
 
 // Installation returns the saved installation for an organization, or nil

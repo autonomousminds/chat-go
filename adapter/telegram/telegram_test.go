@@ -621,6 +621,20 @@ func TestStreamSurvivesAShortOutage(t *testing.T) {
 	}
 }
 
+// A placeholder left behind would look like a reply that never comes.
+func TestPlaceholderOfAFailedStreamGoesInAShortOutage(t *testing.T) {
+	b := newTestBot(t, Config{})
+	b.adapter.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	b.api.failOnce("deleteMessage", http.StatusBadGateway, "Bad Gateway")
+	errModel := errors.New("the model failed")
+	_, err := b.adapter.Stream(t.Context(), "telegram:-100", func(yield func(chat.StreamChunk, error) bool) {
+		yield(chat.StreamChunk{}, errModel)
+	}, chat.StreamOptions{})
+	if n := len(b.api.callsTo("deleteMessage")); n != 2 || !errors.Is(err, errModel) {
+		t.Errorf("%d attempts to delete the placeholder, error %v", n, err)
+	}
+}
+
 // Stop can come while Telegram answers the first message.
 func TestStreamStoppedDuringItsFirstPostIsOneMessage(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())

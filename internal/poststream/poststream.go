@@ -10,6 +10,7 @@ import (
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/pause"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -23,7 +24,7 @@ const abandonTimeout = 30 * time.Second
 // When chunks fails or ctx is done, such as when the turn is stopped, Post
 // posts the text that arrived, if any, and returns that message together with
 // the error, as chat.Streamer asks. That post has a time limit of its own,
-// and not the cancellation of ctx.
+// and not the cancellation of ctx. A complete reply is posted as Whole does.
 func Post(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChunk, error], post func(context.Context, string, chat.PostableMessage) (*chat.SentMessage, error)) (*chat.SentMessage, error) {
 	var text markdown.StreamRenderer
 	var streamErr error
@@ -47,7 +48,18 @@ func Post(ctx context.Context, threadID string, chunks iter.Seq2[chat.StreamChun
 	case blank:
 		return &chat.SentMessage{ThreadID: threadID}, nil
 	}
-	return post(ctx, threadID, chat.Markdown(text.Text()))
+	return Whole(ctx, threadID, chat.Markdown(text.Text()), post)
+}
+
+// Whole posts m, a complete reply, with post. When ctx is done meanwhile, such
+// as when the turn is stopped, post gets a second to finish: the platform would
+// do its part of a call that is cut off, and nobody would know of the message.
+func Whole(ctx context.Context, threadID string, m chat.PostableMessage, post func(context.Context, string, chat.PostableMessage) (*chat.SentMessage, error)) (sent *chat.SentMessage, err error) {
+	err = pause.Finish(ctx, func(ctx context.Context) error {
+		sent, err = post(ctx, threadID, m)
+		return err
+	})
+	return sent, err
 }
 
 // postPartial posts the text of a stream that ended with streamErr.

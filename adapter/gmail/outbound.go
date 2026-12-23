@@ -9,6 +9,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/poststream"
 )
 
 // privateNotice opens a private email, so it reads as one if forwarded.
@@ -93,7 +94,7 @@ func (a *Adapter) Stream(ctx context.Context, threadID string, chunks iter.Seq2[
 	if strings.TrimSpace(text.String()) == "" {
 		return &chat.SentMessage{ThreadID: threadID}, nil
 	}
-	return a.PostMessage(ctx, threadID, chat.Text(text.String()))
+	return poststream.Whole(ctx, threadID, chat.Text(text.String()), a.PostMessage)
 }
 
 // continuation returns the reply context in a Gmail thread: the email

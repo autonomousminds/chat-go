@@ -22,6 +22,10 @@
 //
 // The braces are part of the name. They put a note in the hash slot of its
 // key, so the store also works with Redis Cluster.
+//
+// go-redis ends a call that hangs after its ReadTimeout, three seconds unless
+// set. If you make that longer or turn it off, set ContextTimeoutEnabled too:
+// otherwise the client ignores the time limit that a Chat gives each call.
 package redis
 
 import (

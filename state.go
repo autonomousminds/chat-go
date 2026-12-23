@@ -16,7 +16,8 @@ import (
 // layout matches the TypeScript SDK's, so a Go and a TypeScript bot can share
 // one store.
 //
-// StateStore methods must be safe for concurrent use. Code that needs only
+// StateStore methods must be safe for concurrent use and return when their
+// context is done: a Chat gives each call five seconds. Code that needs only
 // some of them, such as an adapter that keeps tokens, takes the smaller
 // interface.
 type StateStore interface {

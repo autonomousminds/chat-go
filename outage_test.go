@@ -52,6 +52,46 @@ func TestQueuedMessagesSurviveAnOutage(t *testing.T) {
 	}
 }
 
+// A connection to the state store that goes silent makes one call hang for many
+// minutes. Whatever call it is, no message waits behind it until it expires.
+func TestMessagesSurviveACallThatHangs(t *testing.T) {
+	want := []string{"one", "three", "two"}
+	for _, strategy := range []chat.Strategy{chat.Drop, chat.Queue} {
+		for n := 1; ; n++ {
+			hung := ""
+			synctest.Test(t, func(t *testing.T) {
+				a := chattest.New("test")
+				state := &silentStore{StateStore: memory.New(), nth: n}
+				bot, _ := newBotWith(t, a, chat.Config{State: state, OnError: (&errorLog{}).add, Concurrency: chat.Concurrency{Strategy: strategy}})
+				var turns callLog
+				bot.OnMessage(nil, func(_ context.Context, th *chat.Thread, m *chat.Message) error {
+					for _, s := range th.Skipped() {
+						_ = turns.add(s.Text)
+					}
+					return turns.add(m.Text)
+				})
+				start := time.Now()
+				for _, text := range want {
+					a.Receive(t.Context(), "test:C1:T1", text)
+					// Drop turns away what comes in during a turn.
+					time.Sleep(map[chat.Strategy]time.Duration{chat.Drop: 10 * time.Second, chat.Queue: 2 * time.Second}[strategy])
+				}
+				time.Sleep(time.Until(start.Add(80 * time.Second))) // less than QueueEntryTTL
+				hung = state.which()
+				got := turns.all()
+				slices.Sort(got)
+				if !slices.Equal(got, want) {
+					t.Errorf("%s, call %d (%s) hangs: turns = %q, want each message once", strategy, n, hung, got)
+				}
+				shutdown(t, bot)
+			})
+			if hung == "" {
+				break // there are no more calls
+			}
+		}
+	}
+}
+
 // The store goes down between recording a message, after which the platform
 // does not send it again, and giving it a place in the queue.
 func TestMessageSurvivesAnOutageOnArrival(t *testing.T) {
@@ -644,6 +684,111 @@ func (s *silentEnqueue) Enqueue(ctx context.Context, id string, e chat.QueueEntr
 		return 0, errStoreDown
 	}
 	return depth, err
+}
+
+// silentStore is a state store whose nth call gets no answer for as long as TCP
+// may take to give up.
+type silentStore struct {
+	chat.StateStore
+	mu    sync.Mutex
+	calls int
+	nth   int
+	hung  string // the name of the call that hung
+}
+
+func (s *silentStore) call(ctx context.Context, op string) error {
+	s.mu.Lock()
+	s.calls++
+	hangs := s.calls == s.nth
+	if hangs {
+		s.hung = op
+	}
+	s.mu.Unlock()
+	if !hangs {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(15 * time.Minute):
+		return errStoreDown
+	}
+}
+
+func (s *silentStore) which() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hung
+}
+
+func (s *silentStore) IsSubscribed(ctx context.Context, id string) (bool, error) {
+	if err := s.call(ctx, "IsSubscribed"); err != nil {
+		return false, err
+	}
+	return s.StateStore.IsSubscribed(ctx, id)
+}
+
+func (s *silentStore) AcquireLock(ctx context.Context, id string, ttl time.Duration) (*chat.Lock, error) {
+	if err := s.call(ctx, "AcquireLock"); err != nil {
+		return nil, err
+	}
+	return s.StateStore.AcquireLock(ctx, id, ttl)
+}
+
+func (s *silentStore) ReleaseLock(ctx context.Context, lock *chat.Lock) error {
+	if err := s.call(ctx, "ReleaseLock"); err != nil {
+		return err
+	}
+	return s.StateStore.ReleaseLock(ctx, lock)
+}
+
+func (s *silentStore) Get(ctx context.Context, key string) (json.RawMessage, error) {
+	if err := s.call(ctx, "Get"); err != nil {
+		return nil, err
+	}
+	return s.StateStore.Get(ctx, key)
+}
+
+func (s *silentStore) Set(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) error {
+	if err := s.call(ctx, "Set"); err != nil {
+		return err
+	}
+	return s.StateStore.Set(ctx, key, value, ttl)
+}
+
+func (s *silentStore) SetIfNotExists(ctx context.Context, key string, value json.RawMessage, ttl time.Duration) (bool, error) {
+	if err := s.call(ctx, "SetIfNotExists"); err != nil {
+		return false, err
+	}
+	return s.StateStore.SetIfNotExists(ctx, key, value, ttl)
+}
+
+func (s *silentStore) Delete(ctx context.Context, key string) error {
+	if err := s.call(ctx, "Delete"); err != nil {
+		return err
+	}
+	return s.StateStore.Delete(ctx, key)
+}
+
+func (s *silentStore) Enqueue(ctx context.Context, id string, e chat.QueueEntry, maxSize int) (int, error) {
+	if err := s.call(ctx, "Enqueue"); err != nil {
+		return 0, err
+	}
+	return s.StateStore.Enqueue(ctx, id, e, maxSize)
+}
+
+func (s *silentStore) Dequeue(ctx context.Context, id string) (*chat.QueueEntry, error) {
+	if err := s.call(ctx, "Dequeue"); err != nil {
+		return nil, err
+	}
+	return s.StateStore.Dequeue(ctx, id)
+}
+
+func (s *silentStore) QueueDepth(ctx context.Context, id string) (int, error) {
+	if err := s.call(ctx, "QueueDepth"); err != nil {
+		return 0, err
+	}
+	return s.StateStore.QueueDepth(ctx, id)
 }
 
 // busyLock is a state store that calls locked once somebody has a lock.

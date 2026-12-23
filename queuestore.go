@@ -92,7 +92,7 @@ func (q *threadQueue) requeue(ctx context.Context, messages []*QueueEntry) error
 		entries[i] = newEntry(e.Message, q.ttl())
 		entries[i].EnqueuedAt = putBack
 	}
-	if s, ok := q.c.state.(QueueRestorer); ok {
+	if s, ok := q.c.cfg.State.(QueueRestorer); ok {
 		if err := s.RestoreQueue(ctx, q.key, entries); err != nil {
 			return fmt.Errorf("chat: queueing %d messages again: %w", len(messages), err)
 		}

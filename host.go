@@ -104,7 +104,8 @@ type TaskRunner interface {
 // Services are what a Chat shares with its adapters.
 type Services interface {
 	// State is the Chat's state store, for adapters that keep their own
-	// records such as installation tokens.
+	// records such as installation tokens. A call that takes longer than five
+	// seconds fails.
 	State() StateStore
 	// Logger is the Chat's logger.
 	Logger() *slog.Logger

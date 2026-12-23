@@ -25,6 +25,7 @@ import (
 
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
+	"github.com/autonomousminds/chat-go/internal/cutcall"
 	"github.com/autonomousminds/chat-go/internal/secret"
 	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
@@ -487,6 +488,19 @@ func TestStreamPostsOnce(t *testing.T) {
 	posts := b.api.callsTo("POST /2/tweets")
 	if len(posts) != 1 || !strings.Contains(posts[0].body(), `"text":"Hello world"`) {
 		t.Errorf("posts %+v", posts)
+	}
+}
+
+// Stop can come while X answers the post.
+func TestStreamStoppedWhileItIsPostedIsReturned(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	cut := &cutcall.Transport{Match: func(r *http.Request) bool { return strings.HasSuffix(r.URL.Path, "/2/tweets") }, Cut: stop}
+	b := newTestBot(t, Config{HTTPClient: cut.Client()})
+	chunks := func(yield func(chat.StreamChunk, error) bool) { yield(chat.TextChunk("Hello"), nil) }
+	sent, err := b.adapter.Stream(ctx, "x:post:500", chunks, chat.StreamOptions{})
+	if n := len(b.api.callsTo("POST /2/tweets")); n != 1 || err != nil || sent == nil {
+		t.Errorf("%d posts, returned %+v, %v; want one, and that it is returned", n, sent, err)
 	}
 }
 
