@@ -106,7 +106,7 @@ func (a *Adapter) download(ctx context.Context, fileURL string, authenticated bo
 func outboundAttachments(ctx context.Context, attachments []chat.Attachment) ([]Object, error) {
 	var out []Object
 	for _, att := range attachments {
-		o := Object{"contentType": cmp.Or(att.MIMEType, "application/octet-stream"), "contentUrl": att.URL, "name": att.Name}
+		o := Object{"contentType": linkedMIMEType(att), "contentUrl": att.URL, "name": att.Name}
 		switch {
 		case att.Fetch != nil:
 			mimeType, data, err := fetchImage(ctx, att)
@@ -120,6 +120,28 @@ func outboundAttachments(ctx context.Context, attachments []chat.Attachment) ([]
 		out = append(out, o)
 	}
 	return out, nil
+}
+
+// linkedMIMEType returns the MIME type of an attachment sent by its URL.
+// Teams shows an image only when its type is one of an image, so an image
+// that names none gets that of its name or URL, or else PNG.
+func linkedMIMEType(att chat.Attachment) string {
+	if att.MIMEType != "" && att.MIMEType != "image/*" {
+		return att.MIMEType
+	}
+	if att.Type != chat.AttachmentImage && att.MIMEType == "" {
+		return "application/octet-stream"
+	}
+	names := []string{att.Name}
+	if u, err := url.Parse(att.URL); err == nil {
+		names = append(names, u.Path)
+	}
+	for _, name := range names {
+		if mimeType := fileMIMEType(name, ""); strings.HasPrefix(mimeType, "image/") {
+			return mimeType
+		}
+	}
+	return "image/png"
 }
 
 // fetchImage downloads an image to send inline.

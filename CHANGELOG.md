@@ -23,6 +23,8 @@ minor version may change the API, and this file says how.
   were refused, so the mention got no answer.
 - A message that has only Attachments, such as a picture without text on Twilio,
   can be posted.
+- A picture sent to Teams by its URL, without a MIME type, is sent as an image.
+  Teams does not show one of another type.
 
 ## v0.1.0 (2026-12-23)
 

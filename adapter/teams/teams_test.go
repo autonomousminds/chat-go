@@ -855,6 +855,33 @@ func TestReceivedAttachmentIsSentInline(t *testing.T) {
 	}
 }
 
+func TestLinkedImageHasAnImageType(t *testing.T) {
+	tests := []struct {
+		name string
+		att  chat.Attachment
+		want string
+	}{
+		{"given", chat.Attachment{Type: chat.AttachmentImage, MIMEType: "image/gif", URL: "https://example.com/a.png"}, "image/gif"},
+		{"from the name", chat.Attachment{Type: chat.AttachmentImage, Name: "a.JPG", URL: "https://example.com/a.png"}, "image/jpeg"},
+		{"from the URL", chat.Attachment{Type: chat.AttachmentImage, URL: "https://example.com/a.gif?v=1.2"}, "image/gif"},
+		{"from the URL, with a name that says nothing", chat.Attachment{Type: chat.AttachmentImage, MIMEType: "image/*", Name: "Sales in v1.2", URL: "https://example.com/a.jpg"}, "image/jpeg"},
+		{"unknown", chat.Attachment{Type: chat.AttachmentImage, URL: "https://example.com/chart?id=1"}, "image/png"},
+		{"not an image", chat.Attachment{Type: chat.AttachmentFile, URL: "https://example.com/a.png"}, "application/octet-stream"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot(t, Config{})
+			if _, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.PostableMessage{Attachments: []chat.Attachment{tt.att}}); err != nil {
+				t.Fatal(err)
+			}
+			got := mustJSON(t, b.api.all()[0].Body["attachments"])
+			if !strings.Contains(got, `"contentType":"`+tt.want+`"`) || !strings.Contains(got, `"contentUrl":"`+tt.att.URL+`"`) {
+				t.Errorf("attachments = %s, want %s with its URL", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFilesMustBeImagesTeamsTakesInline(t *testing.T) {
 	small := pngImage(t, 800, 600)
 	tests := []struct {

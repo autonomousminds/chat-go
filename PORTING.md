@@ -360,6 +360,8 @@ Teams, different on purpose:
   gives `ErrNotSupported`: Teams shows nothing for other images, and takes
   documents only through OneDrive or SharePoint. An edit sends them again,
   since it replaces the message's attachments.
+- An image sent by its URL without a MIME type gets that of its name or URL, or
+  else PNG, as in TypeScript.
 - Calls that fail with 412, 502 or 504 are made up to three more times, as
   Microsoft asks.
 - The bot's token is only sent to the connector the message came from.
