@@ -23,7 +23,6 @@ import (
 	"github.com/autonomousminds/chat-go/internal/plaintext"
 	"github.com/autonomousminds/chat-go/internal/poststream"
 	"github.com/autonomousminds/chat-go/internal/recorded"
-	"github.com/autonomousminds/chat-go/internal/utf16"
 	"github.com/autonomousminds/chat-go/markdown"
 )
 
@@ -269,17 +268,14 @@ func (a *Adapter) prepare(ctx context.Context, m chat.PostableMessage, kind Kind
 	return text, mediaIDs, nil
 }
 
-// alwaysFits is a length that X never refuses: 280 characters, of which some,
-// such as Chinese ones, count twice. Longer posts depend on the account's plan,
-// which the adapter does not know.
-const alwaysFits = 140
-
-// sendFitting sends text, which is m rendered. When X refuses it and it may be
-// too long because of the addresses of a table's links, it is sent without them.
+// sendFitting sends text, which is m rendered. When X refuses it, it is sent
+// without the addresses of its tables' links, if it has any: it may be too long
+// because of them. How long a post can be depends on the account's plan, which
+// the adapter does not know.
 func (a *Adapter) sendFitting(m chat.PostableMessage, text string, send func(text string) (*chat.SentMessage, error)) (*chat.SentMessage, error) {
 	sent, err := send(text)
 	apiErr, ok := errors.AsType[*APIError](err)
-	if !ok || apiErr.StatusCode >= 500 || apiErr.AuthFailed() || utf16.Len(text) <= alwaysFits ||
+	if !ok || errors.Is(err, chat.ErrRateLimited) || apiErr.StatusCode >= 500 || apiErr.AuthFailed() ||
 		strings.Contains(strings.ToLower(apiErr.Detail), "duplicate") { // it is there already
 		return sent, err
 	}

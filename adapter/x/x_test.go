@@ -817,7 +817,7 @@ func TestManagedRefresh(t *testing.T) {
 // How long a post can be depends on the account, so X is asked first.
 func TestTableAddressesThatXRefusesAreLeftOut(t *testing.T) {
 	b := newTestBot(t, Config{})
-	m := chat.Markdown("| A |\n|---|\n| [b](https://x.dev/" + strings.Repeat("a", 150) + ") |\n\nend")
+	m := chat.Markdown("| A |\n|---|\n| [b](https://x.dev/" + strings.Repeat("a", 15) + ") |\n\nend")
 	const without = "A\n-\nb\n\nend"
 	var detail string
 	fail := func(w http.ResponseWriter) {
@@ -859,6 +859,19 @@ func TestTableAddressesThatXRefusesAreLeftOut(t *testing.T) {
 	b.api.fail = fail
 	if err := post(); err == nil {
 		t.Error("a duplicate was posted again without its addresses")
+	}
+
+	before := len(b.api.callsTo("POST /2/tweets"))
+	b.api.fail = func(w http.ResponseWriter) {
+		b.api.fail = nil
+		w.Header().Set("x-rate-limit-reset", fmt.Sprint(time.Now().Add(10*time.Minute).Unix()))
+		w.WriteHeader(http.StatusTooManyRequests)
+	}
+	if err := post(); !errors.Is(err, chat.ErrRateLimited) {
+		t.Errorf("rate limited: %v", err)
+	}
+	if n := len(b.api.callsTo("POST /2/tweets")) - before; n != 1 {
+		t.Errorf("%d requests under a rate limit, want 1", n)
 	}
 }
 
