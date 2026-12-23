@@ -584,6 +584,18 @@ func TestFilesAreUploadedFirst(t *testing.T) {
 	}
 }
 
+func TestUploadedFileNamesAreASCII(t *testing.T) {
+	for name, want := range map[string]string{"Müller 2026.pdf": "M_ller 2026.pdf", "报告.pdf": "__.pdf", "": "attachment.pdf"} {
+		b := newTestBot(t, Config{UserName: "bot"})
+		if _, err := b.adapter.PostMessage(t.Context(), "instagram:ACCT:USER1", chat.PostableMessage{Files: []chat.FileUpload{{Filename: name, MIMEType: "application/pdf", Data: []byte("%PDF")}}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := b.api.callsTo("/v26.0/ACCT/message_attachments")[0].FileName; got != want {
+			t.Errorf("%q is uploaded as %q, want %q", name, got, want)
+		}
+	}
+}
+
 func TestMediaChecks(t *testing.T) {
 	b := newTestBot(t, Config{UserName: "bot"})
 	th := "instagram:ACCT:USER1"
@@ -813,9 +825,10 @@ type fakeGraph struct {
 type graphCall struct {
 	Path, Auth string
 	Body       map[string]any
-	// Form and FileType are the fields and file type of a multipart upload.
-	Form     map[string]string
-	FileType string
+	// Form, FileName and FileType are the fields, file name and file type of
+	// a multipart upload.
+	Form               map[string]string
+	FileName, FileType string
 }
 
 func newFakeGraph(t *testing.T) *fakeGraph {
@@ -830,8 +843,8 @@ func newFakeGraph(t *testing.T) *fakeGraph {
 			for p, err := mr.NextPart(); err == nil; p, err = mr.NextPart() {
 				data, _ := io.ReadAll(p)
 				call.Form[p.FormName()] = string(data)
-				if p.FileName() != "" {
-					call.FileType = p.Header.Get("Content-Type")
+				if p.FormName() == "filedata" {
+					call.FileName, call.FileType = p.FileName(), p.Header.Get("Content-Type")
 				}
 			}
 		} else {

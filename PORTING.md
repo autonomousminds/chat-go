@@ -613,6 +613,8 @@ Instagram, not yet ported or different on purpose:
   first when a template would leave some of it out.
 - Lists keep their numbers and bullets, which TypeScript drops with the rest
   of the formatting.
+- Characters of an uploaded file's name that are not ASCII become "_", since
+  Meta does not support them.
 - Link buttons go into the text when a template would otherwise drop reply
   buttons, which then become quick replies, or when it is not to a web page.
 - A person's picture is read from `profile_pic`; Instagram refuses
@@ -659,6 +661,9 @@ Gmail, not yet ported or different on purpose:
 - An email whose From names several addresses has no sender (author
   "unknown"), where TypeScript takes the first; answering it needs a
   Reply-To.
+- Emails over about 400 KB use Gmail's upload address, as Google documents for
+  attachments. TypeScript sends every email inside JSON, which Gmail has
+  refused over 1 MiB.
 - A stream that fails sends nothing: half an email cannot be taken back or
   completed.
 - Blank streams send nothing, malformed reply-all and Reply-To addresses are

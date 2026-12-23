@@ -2,13 +2,16 @@ package gmail
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"regexp"
 	"slices"
@@ -31,6 +34,10 @@ const (
 	// maxResponseSize caps a JSON response, which holds a message's MIME
 	// source base64-encoded.
 	maxResponseSize = 40 << 20
+	// maxInlineRaw is the longest base64url-encoded email sent inside a JSON
+	// request. Gmail has refused such requests over 1 MiB, so a longer one is
+	// uploaded.
+	maxInlineRaw = 512 << 10
 	// maxErrorSize caps the error body read.
 	maxErrorSize = 64 << 10
 )
@@ -50,7 +57,8 @@ type Client struct {
 	// HTTP makes the requests, without following redirects. Nil means a
 	// client with a 30 second timeout.
 	HTTP *http.Client
-	// BaseURL is the API's base URL. Empty means DefaultAPIURL.
+	// BaseURL is the API's base URL. Empty means DefaultAPIURL. Large emails
+	// go to its upload address, with "/upload" before the final "/gmail/v1".
 	BaseURL string
 }
 
@@ -331,7 +339,7 @@ func (c *Client) Send(ctx context.Context, out Outgoing) (*Reference, error) {
 // not empty. A reply must carry matching Subject, In-Reply-To and
 // References headers to join the thread.
 func (c *Client) SendRaw(ctx context.Context, raw, threadID string) (*Reference, error) {
-	body, err := prepared(raw, threadID)
+	body, err := prepared(raw, threadID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -348,12 +356,12 @@ func (c *Client) CreateDraft(ctx context.Context, out Outgoing) (*Draft, error) 
 	if err != nil {
 		return nil, err
 	}
-	body, err := prepared(raw, threadID)
+	body, err := prepared(raw, threadID, true)
 	if err != nil {
 		return nil, err
 	}
 	var d Draft
-	if err := c.do(ctx, "create draft", http.MethodPost, "drafts", map[string]any{"message": body}, &d); err != nil {
+	if err := c.do(ctx, "create draft", http.MethodPost, "drafts", body, &d); err != nil {
 		return nil, err
 	}
 	return &d, nil
@@ -396,25 +404,25 @@ func (c *Client) send(ctx context.Context, op, method, path string, body, out an
 	if err != nil {
 		return fmt.Errorf("gmail: %s: getting an access token: %w", op, err)
 	}
-	var reader io.Reader
-	if body != nil {
-		data, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		reader = bytes.NewReader(data)
+	base := strings.TrimSuffix(cmp.Or(c.BaseURL, DefaultAPIURL), "/")
+	var data []byte
+	contentType := "application/json"
+	if u, ok := body.(upload); ok {
+		base, path = uploadURL(base), path+"?uploadType=multipart"
+		data, contentType, err = u.encode()
+	} else if body != nil {
+		data, err = json.Marshal(body)
 	}
-	base := c.BaseURL
-	if base == "" {
-		base = DefaultAPIURL
+	if err != nil {
+		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimSuffix(base, "/")+"/users/"+url.PathEscape(mailbox)+"/"+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, base+"/users/"+url.PathEscape(mailbox)+"/"+path, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 	}
 	res, err := httpClient(c.HTTP).Do(req)
 	if err != nil {
@@ -644,22 +652,78 @@ func pageSize(n int) (string, error) {
 	return strconv.Itoa(n), nil
 }
 
-// prepared is the body of a send or draft: a raw message and its thread.
-func prepared(raw, threadID string) (map[string]string, error) {
+// prepared is the body of a request that sends a raw message in a thread, or
+// saves it there as a draft.
+func prepared(raw, threadID string, draft bool) (any, error) {
 	if !rawPattern.MatchString(raw) {
 		return nil, errors.New("gmail: the raw message is not base64url")
 	}
 	if base64.RawURLEncoding.DecodedLen(len(strings.TrimRight(raw, "="))) > MaxMessageSize {
 		return nil, fmt.Errorf("%w: over the 25 MB sending limit", ErrTooLarge)
 	}
-	body := map[string]string{"raw": raw}
+	message := map[string]string{}
 	if threadID != "" {
 		if !validIdentifier(threadID) {
 			return nil, fmt.Errorf("gmail: invalid thread ID %q", threadID)
 		}
-		body["threadId"] = threadID
+		message["threadId"] = threadID
 	}
-	return body, nil
+	var body any = message
+	if draft {
+		body = map[string]any{"message": message}
+	}
+	if len(raw) <= maxInlineRaw {
+		message["raw"] = raw
+		return body, nil
+	}
+	src, err := decodeRaw(raw)
+	if err != nil {
+		return nil, err
+	}
+	return upload{metadata: body, email: src}, nil
+}
+
+// upload is the body of a request that carries an email's MIME source beside
+// its JSON instead of inside it.
+//
+// See https://developers.google.com/workspace/gmail/api/guides/uploads#multipart
+type upload struct {
+	metadata any
+	email    []byte
+}
+
+func (u upload) encode() (data []byte, contentType string, err error) {
+	metadata, err := json.Marshal(u.metadata)
+	if err != nil {
+		return nil, "", err
+	}
+	var b bytes.Buffer
+	w := multipart.NewWriter(&b)
+	for _, part := range []struct {
+		contentType string
+		data        []byte
+	}{{"application/json; charset=UTF-8", metadata}, {"message/rfc822", u.email}} {
+		pw, err := w.CreatePart(textproto.MIMEHeader{"Content-Type": {part.contentType}})
+		if err != nil {
+			return nil, "", err
+		}
+		if _, err := pw.Write(part.data); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := w.Close(); err != nil {
+		return nil, "", err
+	}
+	return b.Bytes(), "multipart/related; boundary=" + w.Boundary(), nil
+}
+
+// uploadURL returns the address that takes uploads for the API at base.
+func uploadURL(base string) string {
+	const service = "/gmail/v1"
+	if root, ok := strings.CutSuffix(base, service); ok {
+		return root + "/upload" + service
+	}
+	return base + "/upload"
 }
 
 // httpClient returns a client like c, or the default one, that does not

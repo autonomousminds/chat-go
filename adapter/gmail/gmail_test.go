@@ -1448,14 +1448,21 @@ func (f *fakeGmail) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	path, ok := strings.CutPrefix(r.URL.Path, "/gmail/v1/users/agent@example.com/")
+	path, uploaded := strings.CutPrefix(r.URL.Path, "/upload")
+	path, ok := strings.CutPrefix(path, "/gmail/v1/users/agent@example.com/")
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
 	call := r.Method + " " + path
 	f.log = append(f.log, call+"?"+r.URL.RawQuery)
-	body, _ := io.ReadAll(r.Body)
+	var body []byte
+	if uploaded {
+		body = inlined(f.t, r)
+	} else if body, _ = io.ReadAll(r.Body); len(body) > 1<<20 {
+		http.Error(w, "Request payload size exceeds the limit: 1048576 bytes.", http.StatusBadRequest)
+		return
+	}
 	f.bodies[call] = append(f.bodies[call], string(body))
 	reply := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	q := r.URL.Query()
@@ -1545,6 +1552,19 @@ func (f *fakeGmail) serve(w http.ResponseWriter, r *http.Request) {
 
 // checkThreading fails the test for a reply that Gmail would not put in the
 // thread: its subject and references must be those of an email there.
+// inlined returns the uploaded email of r as the JSON body of a request that
+// sends one inside it.
+func inlined(t *testing.T, r *http.Request) []byte {
+	metadata, email := readUpload(t, r)
+	body := map[string]any{}
+	if err := json.Unmarshal([]byte(metadata), &body); err != nil {
+		t.Error(err)
+	}
+	body["raw"] = base64.RawURLEncoding.EncodeToString([]byte(email))
+	out, _ := json.Marshal(body)
+	return out
+}
+
 func (f *fakeGmail) checkThreading(threadID string, e *Email) {
 	for _, id := range f.threads[threadID] {
 		in, err := ParseMessage(f.messages[id])
