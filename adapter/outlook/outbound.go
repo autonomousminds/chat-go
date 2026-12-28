@@ -45,7 +45,7 @@ func (a *Adapter) PostMessage(ctx context.Context, threadID string, m chat.Posta
 	if t.Recipient != "" {
 		return a.sendNew(ctx, t.Recipient, m)
 	}
-	e, err := a.answered(ctx, t.ConversationID)
+	e, err := a.answered(ctx, t.ConversationID, func(*Email) bool { return true })
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +66,8 @@ func (a *Adapter) Reply(ctx context.Context, threadID, messageID string, m chat.
 }
 
 // PostEphemeral sends m in the conversation to the address userID alone. It is
-// an email like any other: it stays, and can be forwarded.
+// an email like any other: it stays, and can be forwarded. The email it answers
+// and quotes is one that this address wrote or received.
 func (a *Adapter) PostEphemeral(ctx context.Context, threadID, userID string, m chat.PostableMessage) (*chat.SentMessage, error) {
 	if !validEmail(userID) {
 		return nil, fmt.Errorf("outlook: %q is not a single email address", userID)
@@ -81,7 +82,7 @@ func (a *Adapter) PostEphemeral(ctx context.Context, threadID, userID string, m 
 	if t.Recipient != "" {
 		return a.sendNew(ctx, userID, m)
 	}
-	e, err := a.answered(ctx, t.ConversationID)
+	e, err := a.answered(ctx, t.ConversationID, func(e *Email) bool { return e.isOn(userID) })
 	if err != nil {
 		return nil, err
 	}
@@ -106,15 +107,21 @@ func supported(m chat.PostableMessage) error {
 }
 
 // answered returns the email that a post in a conversation answers: the one
-// being handled, or the newest that the mailbox did not send.
-func (a *Adapter) answered(ctx context.Context, conversationID string) (*Email, error) {
+// being handled, or the newest that the mailbox did not send. It must be one
+// that may accepts.
+func (a *Adapter) answered(ctx context.Context, conversationID string, may func(*Email) bool) (*Email, error) {
 	threadID := a.encode(ThreadID{ConversationID: conversationID})
 	if m := chat.MessageFrom(ctx); m != nil && m.ThreadID == threadID {
-		if e, ok := m.Raw.(*Email); ok {
+		e, ok := m.Raw.(*Email)
+		if !ok { // a message that was queued comes back without its email
+			var err error
+			if e, err = a.loadIn(ctx, threadID, m.ID); err != nil {
+				return nil, err
+			}
+		}
+		if may(e) {
 			return e, nil
 		}
-		// A message that was queued comes back without its email.
-		return a.loadIn(ctx, threadID, m.ID)
 	}
 	refs, err := a.list(ctx, conversationID)
 	if err != nil {
@@ -125,7 +132,7 @@ func (a *Adapter) answered(ctx context.Context, conversationID string) (*Email, 
 		if err != nil {
 			return nil, err
 		}
-		if !a.parse(e).Author.IsMe {
+		if !a.parse(e).Author.IsMe && may(e) {
 			return e, nil
 		}
 	}

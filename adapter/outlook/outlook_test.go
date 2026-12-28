@@ -426,6 +426,17 @@ func TestPostEphemeralGoesToOnePerson(t *testing.T) {
 		if got := b.graph.sent()[0]; addresses(got.To) != "ann@example.com" || len(got.Cc) != 0 {
 			t.Errorf("sent to %s, cc %s", addresses(got.To), addresses(got.Cc))
 		}
+		// A later email that Ann is not on is not quoted to her.
+		b.graph.receive(email("m2", "c1", "bob@partner.test", "just us", at(1)))
+		if _, err := b.adapter.PostEphemeral(t.Context(), b.thread("c1"), "Ann@example.com", chat.Text("again")); err != nil {
+			t.Fatal(err)
+		}
+		if got := b.graph.sent()[1]; !strings.Contains(got.Body.Content, "quoted m1") {
+			t.Errorf("sent %s", got.Body.Content)
+		}
+		if _, err := b.adapter.PostEphemeral(t.Context(), b.thread("c1"), "eve@example.com", chat.Text("hi")); !errors.Is(err, ErrNoIncomingMessage) {
+			t.Errorf("err = %v", err)
+		}
 	})
 }
 

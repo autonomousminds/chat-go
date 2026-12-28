@@ -95,6 +95,15 @@ func (e *Email) Text() string {
 	return cmp.Or(cleanText(e.UniqueBody.Content), cleanText(e.Body.Content))
 }
 
+// isOn reports whether address wrote the email or is one of its recipients.
+func (e *Email) isOn(address string) bool {
+	all := slices.Concat(e.To, e.Cc)
+	if e.From != nil {
+		all = append(all, *e.From)
+	}
+	return slices.ContainsFunc(all, func(r Recipient) bool { return strings.EqualFold(r.EmailAddress.Address, address) })
+}
+
 // IsAutomatic reports whether the email says that no person wrote it: an
 // out-of-office reply, a delivery report or a mailing. Answering one can start
 // an endless exchange.
