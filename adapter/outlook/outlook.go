@@ -85,6 +85,12 @@ type Config struct {
 	// ReplyAll sends answers to everyone on the email, not only its sender.
 	ReplyAll bool
 
+	// HTML lets the Markdown of a message hold HTML, for what Markdown cannot
+	// say, such as colored cells. Only tags, attributes and styles that format
+	// text are kept: no scripts, style sheets or pictures from the web.
+	// Without it, HTML is shown as it is written.
+	HTML bool
+
 	// NotificationURL is the public HTTPS address of the webhook, for
 	// Subscribe.
 	NotificationURL string

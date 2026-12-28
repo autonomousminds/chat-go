@@ -665,6 +665,47 @@ func TestHTML(t *testing.T) {
 	}
 }
 
+func TestHTMLInMarkdown(t *testing.T) {
+	a := New(Config{Mailbox: mailbox, HTML: true})
+	const logo = `<img src="cid:image1@chat-go"`
+	for name, tt := range map[string]struct {
+		text string
+		want []string
+		not  string
+	}{
+		"block":           {"<table><tr><td style=\"background:#0a0;color:white\">Up **7**</td></tr></table>\n\n**Next**", []string{`<td style="background:#0a0;color:white">Up **7**</td>`, "<strong>Next</strong>"}, "&lt;"},
+		"inline":          {`Sales are <span style="color:red">down</span>.`, []string{`<span style="color:red">down</span>.`}, "&lt;"},
+		"Markdown inside": {"<div align=\"center\">\n\n**a**\n\n</div>\n\nb", []string{`<div align="center">`, "<strong>a</strong>", "</div>"}, "&lt;"},
+		"text":            {"1 < 2 & `<b>`", []string{"1 &lt; 2 &amp; <code", "&lt;b&gt;</code>"}, "<b>"},
+		"script":          {"a <b onclick=\"x()\">b</b>\n\n<script>alert(1)</script>\n\n<style>p{}</style>", []string{"a <b>b</b>"}, "alert"},
+		"tags left open":  {"<div><b>a\n\nb", []string{"<b>"}, "&lt;"},
+		"tags to close":   {"</div></body>\n\na", []string{">a</p>"}, "body"},
+		"unknown tag":     {"<article>a</article>", []string{"a"}, "article"},
+		"bad link":        {`<a href="javascript:x">a</a>`, []string{"<a>a</a>"}, "javascript"},
+		"styles":          {`<p style="COLOR: red; position:fixed; background:url(https://x.test/a); width:9px/**/">a</p>`, []string{`<p style="color:red">a</p>`}, "url"},
+		"web picture":     {`<img src="https://x.test/a.png" alt="pic">`, []string{`<a href="https://x.test/a.png">pic</a>`}, "<img src=\"https"},
+		"own picture":     {`<img src="logo.png" width="90" onerror="x">`, []string{`<img width="90" src="cid:image1@chat-go"`}, "onerror"},
+		"Markdown one":    {"![Our logo](/out/logo.png)\n\nend", []string{`<img alt="Our logo"`, `src="cid:image1@chat-go"`, ">end</p></div>"}, "https"},
+		"no picture":      {"end", []string{">end</p><p ", logo}, "https"},
+	} {
+		m := chat.Markdown(tt.text)
+		m.Files = []chat.FileUpload{{Filename: "logo.png", MIMEType: "image/png"}}
+		got := a.render(m).html
+		for _, want := range tt.want {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: %q is missing in\n%s", name, want, got)
+			}
+		}
+		if strings.Contains(got, tt.not) || strings.Count(got, "cid:image1@") != 1 {
+			t.Errorf("%s: %s", name, got)
+		}
+	}
+	deep := strings.Repeat("<div>", 5000) + "a"
+	if got := a.render(chat.Markdown(deep)).html; !strings.Contains(got, "a") {
+		t.Error("deeply nested HTML lost its text")
+	}
+}
+
 func TestWebhook(t *testing.T) {
 	const state = "secret"
 	synctest.Test(t, func(t *testing.T) {

@@ -7,7 +7,8 @@ minor version may change the API, and this file says how.
 
 - New adapter `adapter/outlook` for Outlook mailboxes of Microsoft 365, through
   Microsoft Graph: people write to the bot by email or put it on copy, and it
-  answers in the conversation, to the sender or to everyone.
+  answers in the conversation, to the sender or to everyone, with files,
+  pictures in the text and, with `Config.HTML`, formatting in HTML.
 
 ## v0.1.1 (2026-12-23)
 
