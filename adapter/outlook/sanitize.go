@@ -69,6 +69,11 @@ func (r *renderer) cleanImage(n *html.Node) []*html.Node {
 		return []*html.Node{text}
 	}
 	text.Data = cmp.Or(alt, src)
+	for parent := range n.Ancestors() {
+		if parent.DataAtom == atom.A { // links don't nest
+			return []*html.Node{text}
+		}
+	}
 	link := &html.Node{Type: html.ElementNode, Data: "a", DataAtom: atom.A, Attr: []html.Attribute{{Key: "href", Val: src}}}
 	link.AppendChild(text)
 	return []*html.Node{link}

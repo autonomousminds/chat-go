@@ -68,6 +68,7 @@ type renderer struct {
 	html     bool              // whether HTML in the text counts
 	pictures map[string]string // the content ID of each attached picture, by file name
 	shown    map[string]bool   // the content IDs that the text shows
+	inLink   bool
 }
 
 func (r *renderer) render(nodes []markdown.Node) string {
@@ -224,14 +225,21 @@ func (r *renderer) renderInline(nodes []markdown.Node) string {
 		case *markdown.Break:
 			s.WriteString("<br>")
 		case *markdown.Link:
-			s.WriteString(renderLink(n.URL, r.renderInline(n.Children)))
+			r.inLink = mayLink(n.URL)
+			label := r.renderInline(n.Children)
+			r.inLink = false
+			s.WriteString(renderLink(n.URL, label))
 		case *markdown.Image:
 			if id := r.picture(n.URL); id != "" {
 				s.WriteString(imageTag(id, n.Alt))
 				continue
 			}
 			// Mail programs block pictures from elsewhere, so it is a link.
-			s.WriteString(renderLink(n.URL, html.EscapeString(cmp.Or(n.Alt, n.URL))))
+			label := html.EscapeString(cmp.Or(n.Alt, n.URL))
+			if !r.inLink { // links don't nest
+				label = renderLink(n.URL, label)
+			}
+			s.WriteString(label)
 		case *markdown.HTML:
 			if r.html {
 				s.WriteString(n.Value) // render cleans it
