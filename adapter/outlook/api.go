@@ -24,7 +24,7 @@ const maxResponse = 32 << 20
 // client calls Microsoft Graph for one mailbox.
 type client struct {
 	base    string // such as https://graph.microsoft.com/v1.0
-	mailbox string
+	mailbox string // its principal name or object ID
 	token   func(ctx context.Context) (string, error)
 	http    *http.Client
 }

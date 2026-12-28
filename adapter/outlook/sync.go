@@ -26,6 +26,9 @@ const (
 	// rescanMargin is how far before the last Sync the inbox is read again when
 	// Graph has forgotten the saved place.
 	rescanMargin = time.Hour
+	// maxFiltered is how many emails Graph gives at most when it is asked for
+	// those since a time.
+	maxFiltered = 5000
 )
 
 // syncState is the saved place in the inbox's changes.
@@ -100,15 +103,20 @@ func (a *Adapter) changes(ctx context.Context, st syncState) ([]reference, strin
 	}
 	refs, link, err := a.readChanges(ctx, st.Link)
 	if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.placeForgotten() {
-		return a.readChanges(ctx, arrivedSince(st.Since.Add(-rescanMargin)))
+		since := st.Since.Add(-rescanMargin)
+		refs, link, err = a.readChanges(ctx, arrivedSince(since))
+		if err == nil && len(refs) >= maxFiltered { // there may be more
+			refs, link, err = a.readChanges(ctx, wholeInbox)
+			refs = slices.DeleteFunc(refs, func(r reference) bool { return r.Received.Before(since) })
+		}
 	}
 	return refs, link, err
 }
 
+const wholeInbox = "/mailFolders/inbox/messages/delta?$select=id,receivedDateTime,isDraft&changeType=created"
+
 func arrivedSince(t time.Time) string {
-	q := "$select=id,receivedDateTime,isDraft&changeType=created&$filter=" +
-		url.QueryEscape("receivedDateTime ge "+t.UTC().Format(time.RFC3339))
-	return "/mailFolders/inbox/messages/delta?" + q
+	return wholeInbox + "&$filter=" + url.QueryEscape("receivedDateTime ge "+t.UTC().Format(time.RFC3339))
 }
 
 func (a *Adapter) readChanges(ctx context.Context, path string) (refs []reference, link string, err error) {

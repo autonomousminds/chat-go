@@ -60,6 +60,14 @@ type Config struct {
 	// own emails come from. Required.
 	Mailbox string
 
+	// MailboxID is the mailbox's user principal name or object ID in Entra ID.
+	// Set it when the mailbox signs in with a name that is not Mailbox. Empty
+	// means Mailbox.
+	MailboxID string
+
+	// Aliases are the other addresses at which the mailbox gets mail.
+	Aliases []string
+
 	// UserName is the name that "@name" in an email mentions. Empty means
 	// chat.Config.UserName. "@" and the address always works.
 	UserName string
@@ -148,7 +156,7 @@ func New(cfg Config) *Adapter {
 	return &Adapter{
 		cfg:     cfg,
 		mailbox: mailbox,
-		client:  &client{base: base, mailbox: mailbox, token: token, http: httpClient},
+		client:  &client{base: base, mailbox: cmp.Or(cfg.MailboxID, mailbox), token: token, http: httpClient},
 		now:     time.Now,
 		emoji:   chat.NewEmojiResolver(nil),
 	}
@@ -162,6 +170,12 @@ func (a *Adapter) UserName() string { return a.cfg.UserName }
 
 // BotUserID returns the mailbox's address.
 func (a *Adapter) BotUserID() string { return a.mailbox }
+
+// IsOwnAddress reports whether address is the mailbox's, or one of its aliases.
+func (a *Adapter) IsOwnAddress(address string) bool {
+	return strings.EqualFold(address, a.mailbox) ||
+		slices.ContainsFunc(a.cfg.Aliases, func(alias string) bool { return strings.EqualFold(address, alias) })
+}
 
 // Traits reports that each conversation is handled one message at a time.
 func (a *Adapter) Traits() chat.Traits { return chat.Traits{LockScope: chat.LockThread} }

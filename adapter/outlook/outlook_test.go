@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -136,6 +137,32 @@ func TestForgottenPlace(t *testing.T) {
 			if want := []string{"one", "two"}; !slices.Equal(*got, want) {
 				t.Errorf("%d: handed off %q, want %q", status, *got, want)
 			}
+		}
+	})
+}
+
+// Asked for the mail since a time, Graph gives 5,000 emails at most.
+func TestForgottenPlaceWithManyEmails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot(t, Config{})
+		st := syncState{Link: b.adapter.client.base + "/old?$deltatoken=x", Since: time.Now()}
+		all := make([]map[string]any, maxFiltered+2)
+		for i := range all {
+			all[i] = map[string]any{"id": fmt.Sprint(i), "receivedDateTime": time.Now()}
+		}
+		all[0]["receivedDateTime"] = time.Now().Add(-48 * time.Hour)
+		b.graph.replace = func(r *http.Request) *http.Response {
+			switch q := r.URL.Query(); {
+			case q.Has("$deltatoken"):
+				return reply(http.StatusGone, map[string]any{})
+			case q.Has("$filter"):
+				return reply(200, map[string]any{"value": all[1 : 1+maxFiltered], "@odata.deltaLink": "short"})
+			}
+			return reply(200, map[string]any{"value": all, "@odata.deltaLink": "whole"})
+		}
+		refs, link, err := b.adapter.changes(t.Context(), st)
+		if err != nil || len(refs) != maxFiltered+1 || link != "whole" {
+			t.Errorf("%d emails and the link %q, %v", len(refs), link, err)
 		}
 	})
 }
@@ -326,7 +353,9 @@ func TestAttachmentsAreDownloaded(t *testing.T) {
 			e.Attachments = []File{
 				{Kind: fileAttachment, ID: "a1", Name: "sales.csv", MIMEType: "text/csv", Size: 3},
 				{Kind: fileAttachment, ID: "a2", Name: "shot.png", MIMEType: "image/png", IsInline: true},
-				{Kind: itemAttachment, ID: "a3", Name: "Re: offer"},
+				{Kind: itemAttachment, ID: "a3", Name: "Re: offer", Item: &Item{"#microsoft.graph.message"}},
+				{Kind: itemAttachment, ID: "a5", Name: "Ann", Item: &Item{"#microsoft.graph.contact"}},
+				{Kind: itemAttachment, ID: "a6", Name: "Thing"},
 				{Kind: referenceAttachment, ID: "a4", Name: "plan.docx"},
 			}
 		}))
@@ -349,7 +378,7 @@ func TestAttachmentsAreDownloaded(t *testing.T) {
 			}
 			got = append(got, fmt.Sprintf("%s %s %s %s", att.Type, att.Name, att.FetchMetadata["inline"], content))
 		}
-		want := []string{"file sales.csv  content of a1", "image shot.png true content of a2", "file Re: offer.eml  content of a3", "file plan.docx  none"}
+		want := []string{"file sales.csv  content of a1", "image shot.png true content of a2", "file Re: offer.eml  content of a3", "file Ann.vcf  content of a5", "file Thing  content of a6", "file plan.docx  none"}
 		if !slices.Equal(got, want) {
 			t.Errorf("got %q\nwant %q", got, want)
 		}
@@ -440,6 +469,23 @@ func TestPostEphemeralGoesToOnePerson(t *testing.T) {
 	})
 }
 
+func TestAliases(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot(t, Config{ReplyAll: true, Aliases: []string{"help@example.com"}})
+		b.graph.receive(
+			email("m1", "c1", "ann@example.com", "hi", func(e *Email) { e.To = people("Help@example.com") }),
+			email("m2", "c2", "ann@example.com", "hi", func(e *Email) { e.To, e.Cc = people("bob@example.com"), people("help@example.com") }),
+		)
+		if m, err := b.adapter.FetchMessage(t.Context(), b.thread("c1"), "m1"); err != nil || !m.IsMention {
+			t.Errorf("an email to the alias alone is no mention: %v", err)
+		}
+		b.post("c2", chat.Text("hello"))
+		if got := b.graph.sent()[0]; addresses(got.To) != "ann@example.com bob@example.com" || len(got.Cc) != 0 {
+			t.Errorf("sent to %s, cc %s", addresses(got.To), addresses(got.Cc))
+		}
+	})
+}
+
 func TestNewConversation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newTestBot(t, Config{})
@@ -520,6 +566,48 @@ func TestFailedSend(t *testing.T) {
 			if got := b.graph.drafts(); got != tt.drafts {
 				t.Errorf("%s with %d: %d drafts left, want %d", tt.path, tt.status, got, tt.drafts)
 			}
+		}
+	})
+}
+
+// A send that is cut off may have gone through, so its email is left alone.
+func TestSendCutOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot(t, Config{})
+		b.graph.receive(email("m1", "c1", "ann@example.com", "hi"))
+		ctx, cancel := context.WithCancel(t.Context())
+		b.graph.lose = func(r *http.Request) error {
+			if strings.HasSuffix(r.URL.Path, "/send") {
+				cancel()
+				return context.Canceled
+			}
+			return nil
+		}
+		if _, err := b.adapter.PostMessage(ctx, b.thread("c1"), chat.Text("hello")); !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v", err)
+		}
+		if sent := b.graph.sent(); len(sent) != 1 || sent[0] == nil {
+			t.Errorf("the sent email was deleted: %v", sent)
+		}
+	})
+}
+
+// The address of an upload is all it takes to upload.
+func TestUploadAddressStaysSecret(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot(t, Config{})
+		b.graph.receive(email("m1", "c1", "ann@example.com", "hi"))
+		b.graph.lose = func(r *http.Request) error {
+			if r.URL.Host == "upload.test" {
+				return errors.New("connection reset")
+			}
+			return nil
+		}
+		m := chat.Text("see")
+		m.Files = []chat.FileUpload{{Filename: "big.pdf", Data: make([]byte, maxDirectFile)}}
+		_, err := b.adapter.PostMessage(t.Context(), b.thread("c1"), m)
+		if err == nil || strings.Contains(err.Error(), "upload.test") || !strings.Contains(err.Error(), "connection reset") {
+			t.Errorf("err = %v", err)
 		}
 	})
 }
@@ -669,10 +757,52 @@ func TestSubscribe(t *testing.T) {
 		if sub := subscribe(); sub.ID != "s2" {
 			t.Errorf("subscription %s, want a new one in place of the one that ended", sub.ID)
 		}
+		// Graph has no second subscription for the inbox, and cannot give one
+		// another client state.
+		var deleted []string
+		b.graph.fail = func(r *http.Request) (int, string) {
+			if r.Method == http.MethodDelete {
+				deleted = append(deleted, path.Base(r.URL.Path))
+			}
+			return 0, ""
+		}
+		b.adapter.cfg.ClientState = "rotated"
+		b.adapter.cfg.NotificationURL = "https://new.example.com/outlook"
+		if sub := subscribe(); sub.ID != "s3" || sub.URL != "https://new.example.com/outlook" || !slices.Equal(deleted, []string{"s2"}) {
+			t.Errorf("subscription %+v after deleting %q", sub, deleted)
+		}
 		if _, err := newTestBot(t, Config{}).adapter.Subscribe(t.Context()); err == nil {
 			t.Error("subscribed without an address")
 		}
 	})
+}
+
+// The first notification can come some seconds after its email.
+func TestFirstEmailAfterSubscribing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot(t, Config{ClientState: "s", NotificationURL: "https://bot.example.com/outlook"})
+		got := b.collect()
+		if _, err := b.adapter.Subscribe(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		b.graph.receive(email("m1", "c1", "ann@example.com", "one"))
+		time.Sleep(5 * time.Second)
+		b.sync()
+		if !slices.Equal(*got, []string{"one"}) {
+			t.Errorf("handed off %q", *got)
+		}
+	})
+}
+
+func TestMailboxID(t *testing.T) {
+	a := New(Config{Mailbox: mailbox, MailboxID: "bot@tenant.example"})
+	if got, err := a.client.url("/messages"); err != nil || got != DefaultAPIURL+"/users/bot@tenant.example/messages" {
+		t.Errorf("%s, %v", got, err)
+	}
+	if a.BotUserID() != mailbox {
+		t.Errorf("the bot is %s", a.BotUserID())
+	}
 }
 
 func TestConfigIsChecked(t *testing.T) {
@@ -837,6 +967,10 @@ type fakeGraph struct {
 
 	// fail returns the status and code to refuse a request with, or 0.
 	fail func(r *http.Request) (int, string)
+	// replace answers requests to Graph in place of the mailbox, when set.
+	replace func(r *http.Request) *http.Response
+	// lose returns the error that the bot gets in place of the answer, or nil.
+	lose func(r *http.Request) error
 	// replay makes every delta start from the beginning.
 	replay bool
 	// folders has the folders of messages that are not in the inbox.
@@ -883,6 +1017,16 @@ func (g *fakeGraph) drafts() int {
 func (g *fakeGraph) RoundTrip(r *http.Request) (*http.Response, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	res, err := g.roundTrip(r)
+	if g.lose != nil && err == nil {
+		if lost := g.lose(r); lost != nil {
+			return nil, lost
+		}
+	}
+	return res, err
+}
+
+func (g *fakeGraph) roundTrip(r *http.Request) (*http.Response, error) {
 	var body []byte
 	if r.Body != nil {
 		body, _ = io.ReadAll(r.Body)
@@ -907,6 +1051,9 @@ func (g *fakeGraph) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if !slices.Contains(r.Header["Prefer"], `IdType="ImmutableId"`) {
 		g.t.Error("request without immutable IDs")
+	}
+	if g.replace != nil {
+		return g.replace(r), nil
 	}
 	if g.fail != nil {
 		if status, code := g.fail(r); status != 0 {
@@ -977,7 +1124,17 @@ func (g *fakeGraph) answer(r *http.Request, path string, body []byte) *http.Resp
 		g.sentIDs = append(g.sentIDs, e.ID)
 		return &http.Response{StatusCode: http.StatusAccepted, Header: http.Header{}, Body: http.NoBody}
 	case action == "attachments" && r.Method == http.MethodGet:
-		return reply(200, map[string]any{"value": e.Attachments})
+		list := slices.Clone(e.Attachments)
+		for i := range list {
+			list[i].Item = nil // Graph gives it only when asked to expand it
+		}
+		return reply(200, map[string]any{"value": list})
+	case len(parts) == 3 && parts[1] == "attachments" && r.URL.Query().Has("$expand"):
+		i := slices.IndexFunc(e.Attachments, func(f File) bool { return f.ID == parts[2] })
+		if e.Attachments[i].Item == nil {
+			return reply(400, map[string]any{})
+		}
+		return reply(200, e.Attachments[i])
 	case action == "attachments":
 		var f struct {
 			Name, ContentID string

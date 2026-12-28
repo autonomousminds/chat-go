@@ -3,6 +3,7 @@ package outlook
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -77,6 +78,15 @@ type File struct {
 	// IsInline reports whether the file is shown in the text, as a pasted
 	// screenshot and a logo in a signature both are.
 	IsInline bool `json:"isInline,omitempty"`
+	// Item is what an itemAttachment holds.
+	Item *Item `json:"item,omitempty"`
+}
+
+// Item is an Outlook item attached to an email.
+type Item struct {
+	// Kind is Graph's type, such as "#microsoft.graph.message",
+	// "#microsoft.graph.event" or "#microsoft.graph.contact".
+	Kind string `json:"@odata.type"`
 }
 
 // Header returns the first value of the named header, or "".
@@ -171,6 +181,20 @@ func (a *Adapter) load(ctx context.Context, id string) (*Email, error) {
 	if err != nil {
 		return nil, err
 	}
+	for i, f := range e.Attachments {
+		if f.Kind != itemAttachment {
+			continue
+		}
+		// The list does not say whether it is an email, an event or a contact.
+		item := path + "/attachments/" + url.PathEscape(f.ID) + "?$expand=microsoft.graph.itemAttachment/item"
+		err := a.client.call(ctx, "get attached item", http.MethodGet, item, asText, nil, &e.Attachments[i])
+		if apiErr, ok := errors.AsType[*APIError](err); errors.Is(err, ErrTooLarge) || ok && apiErr.StatusCode < 500 {
+			continue // the email can be read without knowing
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	return e, nil
 }
 
@@ -182,7 +206,7 @@ func (a *Adapter) parse(e *Email) *chat.Message {
 		from := e.From.EmailAddress
 		address := strings.ToLower(from.Address)
 		author = chat.Author{UserID: address, UserName: address, Email: address, FullName: cmp.Or(from.Name, address)}
-		author.IsMe = address == a.mailbox
+		author.IsMe = a.IsOwnAddress(address)
 	}
 	if e.IsAutomatic() {
 		author.IsBot = chat.Bot
@@ -213,7 +237,7 @@ func (a *Adapter) parse(e *Email) *chat.Message {
 func (a *Adapter) isOnlyRecipient(e *Email) bool {
 	all := slices.Concat(e.To, e.Cc)
 	return len(all) > 0 && !slices.ContainsFunc(all, func(r Recipient) bool {
-		return !strings.EqualFold(r.EmailAddress.Address, a.mailbox)
+		return !a.IsOwnAddress(r.EmailAddress.Address)
 	})
 }
 
@@ -224,13 +248,28 @@ const (
 	referenceAttachment = "#microsoft.graph.referenceAttachment"
 )
 
+// itemFormats are the formats that Graph gives attached items in.
+var itemFormats = map[string]struct{ mimeType, extension string }{
+	"#microsoft.graph.message":      {"message/rfc822", ".eml"},
+	"#microsoft.graph.eventMessage": {"message/rfc822", ".eml"},
+	"#microsoft.graph.event":        {"text/calendar", ".ics"},
+	"#microsoft.graph.contact":      {"text/vcard", ".vcf"},
+}
+
 func (a *Adapter) attachment(messageID string, f File) chat.Attachment {
 	att := chat.Attachment{Name: f.Name, MIMEType: f.MIMEType, Size: f.Size}
 	switch f.Kind {
-	case itemAttachment: // downloaded as its MIME source
-		att.MIMEType = cmp.Or(att.MIMEType, "message/rfc822")
-		if !strings.HasSuffix(strings.ToLower(att.Name), ".eml") {
-			att.Name += ".eml"
+	case itemAttachment: // downloaded in the usual format of such an item
+		if f.Item == nil {
+			break
+		}
+		format, ok := itemFormats[f.Item.Kind]
+		if !ok {
+			break
+		}
+		att.MIMEType = format.mimeType
+		if !strings.HasSuffix(strings.ToLower(att.Name), format.extension) {
+			att.Name += format.extension
 		}
 	case referenceAttachment:
 		att.Type = chat.AttachmentFile

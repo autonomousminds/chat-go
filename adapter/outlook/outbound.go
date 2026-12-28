@@ -153,17 +153,17 @@ func (a *Adapter) recipients(e *Email, all bool) recipients {
 	if len(to) == 0 && e.From != nil {
 		to = []Recipient{*e.From}
 	}
-	own := func(r Recipient) bool { return strings.EqualFold(r.EmailAddress.Address, a.mailbox) }
+	own := func(r Recipient) bool { return a.IsOwnAddress(r.EmailAddress.Address) }
 	cc := []Recipient{}
 	if all || !slices.ContainsFunc(to, func(r Recipient) bool { return !own(r) }) {
 		to, cc = slices.Concat(to, e.To), e.Cc
 	}
-	seen := map[string]bool{a.mailbox: true}
+	seen := map[string]bool{}
 	unique := func(list []Recipient) []Recipient {
 		out := []Recipient{}
 		for _, r := range list {
 			address := strings.ToLower(r.EmailAddress.Address)
-			if address != "" && !seen[address] {
+			if address != "" && !own(r) && !seen[address] {
 				seen[address] = true
 				out = append(out, r)
 			}
@@ -236,13 +236,15 @@ func (a *Adapter) sendDraft(ctx context.Context, e *Email, content content, chan
 		}
 	}
 	err = pause.Finish(ctx, func(ctx context.Context) error {
+		unsent = false
 		return a.client.call(ctx, "send message", http.MethodPost, path+"/send", asHTML, nil, nil)
 	})
 	if err != nil {
 		// After a refusal it is still a draft. After anything else it may
-		// have been sent.
-		apiErr, ok := errors.AsType[*APIError](err)
-		unsent = ok && apiErr.StatusCode < 500 || ctx.Err() != nil && errors.Is(err, ctx.Err())
+		// have been sent, and has the same ID then.
+		if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.StatusCode < 500 {
+			unsent = true
+		}
 		return nil, err
 	}
 	return &chat.SentMessage{ID: e.ID, ThreadID: a.encode(ThreadID{ConversationID: e.ConversationID}), Raw: e}, nil
@@ -319,6 +321,9 @@ func (a *Adapter) uploadPart(ctx context.Context, address string, data []byte, c
 	req.Header.Set("Content-Range", contentRange)
 	res, err := a.client.http.Do(req)
 	if err != nil {
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			err = urlErr.Err // without the address, which anyone could upload with
+		}
 		return &chat.PlatformError{Adapter: "outlook", Op: op, Err: err}
 	}
 	defer res.Body.Close()
