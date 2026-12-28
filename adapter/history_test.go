@@ -25,6 +25,7 @@ import (
 	"github.com/autonomousminds/chat-go/adapter/gmail"
 	"github.com/autonomousminds/chat-go/adapter/linear"
 	"github.com/autonomousminds/chat-go/adapter/notion"
+	"github.com/autonomousminds/chat-go/adapter/outlook"
 	"github.com/autonomousminds/chat-go/adapter/slack"
 	"github.com/autonomousminds/chat-go/adapter/telegram"
 	"github.com/autonomousminds/chat-go/adapter/twilio"
@@ -69,6 +70,9 @@ func TestLongHistories(t *testing.T) {
 		"gmail": {"gmail:Ym90QGV4YW1wbGUuY29t:18c", func(c *http.Client) chat.Adapter {
 			return gmail.New(gmail.Config{Mailbox: "bot@example.com", LabelID: "L", Token: gmail.StaticToken("t"), PubSubAudience: "a", PubSubServiceAccountEmail: "s@example.com", Subscription: "projects/p/subscriptions/s", HTTPClient: c})
 		}, gmailThread, func(n int) string { return "gmail:Ym90QGV4YW1wbGUuY29t:" + messageID(n) }},
+		"outlook": {"outlook:Ym90QGV4YW1wbGUuY29t:c1", func(c *http.Client) chat.Adapter {
+			return outlook.New(outlook.Config{Mailbox: "bot@example.com", Token: func(context.Context) (string, error) { return "t", nil }, HTTPClient: c})
+		}, outlookMessages, messageID},
 		"linear issue":   {"linear:issue-1", newLinear, linearComments, messageID},
 		"linear comment": {"linear:issue-1:c:" + messageID(0), newLinear, linearComments, messageID},
 		"notion": {"notion:" + page, func(c *http.Client) chat.Adapter {
@@ -748,6 +752,40 @@ func gmailThread(messages int, r *http.Request) any {
 		}
 	}
 	return map[string]any{"id": "18c", "messages": list}
+}
+
+// outlookMessages answers like Microsoft Graph: a conversation's messages in no
+// order, 100 a page and every fifth followed by a draft, or one message.
+func outlookMessages(messages int, r *http.Request) any {
+	const root = "/v1.0/users/bot@example.com/"
+	switch path := strings.TrimPrefix(r.URL.Path, root); {
+	case strings.HasPrefix(path, "mailFolders/"):
+		return map[string]any{"id": path}
+	case strings.HasSuffix(path, "/attachments"):
+		return map[string]any{"value": []any{}}
+	case path != "messages":
+		id := strings.TrimPrefix(path, "messages/")
+		n, _ := strconv.Atoi(strings.TrimPrefix(id, "SM"))
+		return map[string]any{
+			"id": id, "conversationId": "c1", "receivedDateTime": sentAt(n),
+			"from": map[string]any{"emailAddress": map[string]any{"address": "al@example.com"}}, "uniqueBody": map[string]any{"content": "hi"},
+		}
+	}
+	list := []any{}
+	for n := range messages {
+		list = append(list, map[string]any{"id": messageID(n), "receivedDateTime": sentAt(n)})
+		if n%5 == 0 {
+			list = append(list, map[string]any{"id": "D" + messageID(n), "receivedDateTime": sentAt(n), "isDraft": true})
+		}
+	}
+	slices.Reverse(list)
+	start, _ := strconv.Atoi(r.URL.Query().Get("$skip"))
+	end := min(start+100, len(list))
+	answer := map[string]any{"value": list[start:end]}
+	if end < len(list) {
+		answer["@odata.nextLink"] = "https://graph.microsoft.com" + root + "messages?$skip=" + strconv.Itoa(end)
+	}
+	return answer
 }
 
 // linearComments answers like Linear: the newest first with first and after,

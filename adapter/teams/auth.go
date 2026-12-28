@@ -1,120 +1,48 @@
 package teams
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
 
 	chat "github.com/autonomousminds/chat-go"
+	"github.com/autonomousminds/chat-go/internal/entra"
 	"github.com/autonomousminds/chat-go/internal/jwt"
-	"github.com/autonomousminds/chat-go/internal/retry"
 )
 
-// tokenSource gets and caches the app's access tokens for outbound calls,
-// with the OAuth client credentials grant.
+// tokenSource gets the app's access tokens for outbound calls, from Config.Token
+// or from Entra ID.
 type tokenSource struct {
 	cfg   Config
-	cloud Cloud
-	http  *http.Client
-	now   func() time.Time
-
-	// lock guards tokens. It is a channel, not a mutex, so that a caller
-	// waiting while another gets a token can give up when its context ends.
-	lock   chan struct{}
-	tokens map[string]accessToken // by scope
+	entra *entra.Source
 }
 
 func newTokenSource(cfg Config, cloud Cloud, httpClient *http.Client, now func() time.Time) *tokenSource {
-	return &tokenSource{cfg: cfg, cloud: cloud, http: httpClient, now: now, lock: make(chan struct{}, 1), tokens: map[string]accessToken{}}
+	return &tokenSource{cfg: cfg, entra: entra.New(entra.Config{
+		Adapter:      "teams",
+		LoginURL:     cloud.LoginEndpoint,
+		TenantID:     cmp.Or(cfg.AppTenantID, cloud.LoginTenant),
+		ClientID:     cfg.AppID,
+		ClientSecret: cfg.AppPassword,
+		HTTP:         httpClient,
+		Now:          now,
+	})}
 }
-
-type accessToken struct {
-	value   string
-	expires time.Time
-}
-
-// tokenRefreshMargin renews a token this long before it expires.
-const tokenRefreshMargin = 5 * time.Minute
 
 // token returns an access token for scope.
 func (s *tokenSource) token(ctx context.Context, scope string) (string, error) {
-	if s.cfg.Token != nil {
-		t, err := s.cfg.Token(ctx, scope, s.cfg.AppTenantID)
-		if err != nil {
-			return "", fmt.Errorf("teams: getting a token for %s: %w", scope, err)
-		}
-		return t, nil
+	if s.cfg.Token == nil {
+		return s.entra.Token(ctx, scope)
 	}
-	return retry.Token(ctx, func(ctx context.Context) (string, error) { return s.cached(ctx, scope) })
-}
-
-// cached returns the token kept for scope, or fetches one when it is about to
-// expire.
-func (s *tokenSource) cached(ctx context.Context, scope string) (string, error) {
-	select {
-	case s.lock <- struct{}{}:
-		defer func() { <-s.lock }()
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
-	old := s.tokens[scope]
-	if s.now().Before(old.expires.Add(-tokenRefreshMargin)) {
-		return old.value, nil
-	}
-	t, err := s.fetch(ctx, scope)
-	if err != nil && s.now().Before(old.expires) {
-		return old.value, nil // it is still good, and the next call tries again
-	}
+	t, err := s.cfg.Token(ctx, scope, s.cfg.AppTenantID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("teams: getting a token for %s: %w", scope, err)
 	}
-	s.tokens[scope] = t
-	return t.value, nil
-}
-
-// fetch gets a new access token for scope.
-func (s *tokenSource) fetch(ctx context.Context, scope string) (accessToken, error) {
-	tenant := s.cfg.AppTenantID
-	if tenant == "" {
-		tenant = s.cloud.LoginTenant
-	}
-	form := url.Values{
-		"grant_type":    {"client_credentials"},
-		"client_id":     {s.cfg.AppID},
-		"client_secret": {s.cfg.AppPassword},
-		"scope":         {scope},
-	}
-	endpoint := s.cloud.LoginEndpoint + "/" + url.PathEscape(tenant) + "/oauth2/v2.0/token"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return accessToken{}, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := s.http.Do(req)
-	if err != nil {
-		return accessToken{}, &chat.PlatformError{Adapter: "teams", Op: "token", Err: err}
-	}
-	defer resp.Body.Close()
-	var body struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int    `json:"expires_in"`
-		Error       string `json:"error"`
-		Description string `json:"error_description"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
-		return accessToken{}, &chat.PlatformError{Adapter: "teams", Op: "token", StatusCode: resp.StatusCode, Err: err}
-	}
-	if resp.StatusCode != http.StatusOK || body.AccessToken == "" {
-		return accessToken{}, &chat.PlatformError{Adapter: "teams", Op: "token", Code: body.Error, StatusCode: resp.StatusCode, Err: errors.New(body.Description)}
-	}
-	return accessToken{value: body.AccessToken, expires: s.now().Add(time.Duration(body.ExpiresIn) * time.Second)}, nil
+	return t, nil
 }
 
 // tokenVerifier checks the JSON Web Tokens Bot Framework signs inbound

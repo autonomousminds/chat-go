@@ -22,7 +22,7 @@ import (
 func TestOneStoreFailureLosesNoEvent(t *testing.T) {
 	sendsOnce := []string{"discord", "github", "gitlab", "twilio"}
 	for name, r := range signedReceivers() {
-		if name == "web" || name == "gmail" {
+		if name == "web" || name == "gmail" || name == "outlook" {
 			continue // the reply is the response, and the webhook only says that there is mail
 		}
 		for event, bodies := range r.seeds {

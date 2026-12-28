@@ -30,6 +30,7 @@ import (
 	"github.com/autonomousminds/chat-go/adapter/linear"
 	"github.com/autonomousminds/chat-go/adapter/messenger"
 	"github.com/autonomousminds/chat-go/adapter/notion"
+	"github.com/autonomousminds/chat-go/adapter/outlook"
 	"github.com/autonomousminds/chat-go/adapter/slack"
 	"github.com/autonomousminds/chat-go/adapter/teams"
 	"github.com/autonomousminds/chat-go/adapter/telegram"
@@ -246,6 +247,9 @@ func forEach(t *testing.T, f func(*testing.T, *bot)) {
 		}},
 		"gmail": {"gmail:" + "Ym90QGV4YW1wbGUuY29t" + ":18c", func(c *http.Client) chat.Adapter {
 			return gmail.New(gmail.Config{Mailbox: "bot@example.com", LabelID: "L", Token: gmail.StaticToken("t"), PubSubAudience: "a", PubSubServiceAccountEmail: "s@example.com", Subscription: "projects/p/subscriptions/s", HTTPClient: c})
+		}},
+		"outlook": {"outlook:Ym90QGV4YW1wbGUuY29t:c1", func(c *http.Client) chat.Adapter {
+			return outlook.New(outlook.Config{Mailbox: "bot@example.com", Token: func(context.Context) (string, error) { return "t", nil }, HTTPClient: c})
 		}},
 		"instagram": {"instagram:1:2", func(c *http.Client) chat.Adapter {
 			return instagram.New(instagram.Config{AccessToken: "t", AccountID: "1", AppSecret: "s", VerifyToken: "v", HTTPClient: c})

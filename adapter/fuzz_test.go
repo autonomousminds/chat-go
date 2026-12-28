@@ -28,6 +28,7 @@ import (
 	"github.com/autonomousminds/chat-go/adapter/linear"
 	"github.com/autonomousminds/chat-go/adapter/messenger"
 	"github.com/autonomousminds/chat-go/adapter/notion"
+	"github.com/autonomousminds/chat-go/adapter/outlook"
 	"github.com/autonomousminds/chat-go/adapter/slack"
 	"github.com/autonomousminds/chat-go/adapter/teams"
 	"github.com/autonomousminds/chat-go/adapter/telegram"
@@ -242,6 +243,13 @@ func signedReceivers() map[string]*receiver {
 				`{"subscription":"projects/proj/subscriptions/sub","message":{"messageId":"9","data":"` + base64.StdEncoding.EncodeToString([]byte(`{"emailAddress":"bot@example.com","historyId":2}`)) + `"}}`,
 			}},
 			threads: []string{"gmail:Ym90QGV4YW1wbGUuY29t:18c"},
+		},
+		"outlook": {
+			adapter: outlook.New(outlook.Config{Mailbox: "bot@example.com", ClientState: "s", Token: func(context.Context) (string, error) { return "t", nil }, HTTPClient: c}),
+			seeds: map[string][]string{"": {
+				`{"value":[{"subscriptionId":"1","clientState":"s","changeType":"created","resource":"Users/1/Messages/2","resourceData":{"id":"2"}}]}`,
+			}},
+			threads: []string{"outlook:Ym90QGV4YW1wbGUuY29t:c1", "outlook:Ym90QGV4YW1wbGUuY29t:dm:YW5uQGV4YW1wbGUuY29t"},
 		},
 		"instagram": {
 			adapter: instagram.New(instagram.Config{AccessToken: "t", AccountID: "1", AppSecret: "s", VerifyToken: "v", HTTPClient: c}),

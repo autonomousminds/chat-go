@@ -25,6 +25,7 @@ import (
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/cutcall"
 	"github.com/autonomousminds/chat-go/internal/jwt"
+	"github.com/autonomousminds/chat-go/internal/lease"
 	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/markdown"
 	"github.com/autonomousminds/chat-go/state/memory"
@@ -429,7 +430,7 @@ func TestSyncKeepsItsLockSafe(t *testing.T) {
 				if err := run(t, &lockStore{Store: memory.New(), extend: extend}, slow); !errors.Is(err, ErrLeaseLost) {
 					t.Errorf("Sync = %v, want ErrLeaseLost", err)
 				}
-				if d := time.Since(start); d >= syncLockTTL {
+				if d := time.Since(start); d >= lease.TTL {
 					t.Errorf("stopped after %v, when the lock had lapsed", d)
 				}
 			})

@@ -223,6 +223,7 @@ The package documentation covers setup, thread IDs and the platform's limits.
 | [`adapter/linear`](https://pkg.go.dev/github.com/autonomousminds/chat-go/adapter/linear) | Linear comments and agent sessions |
 | [`adapter/notion`](https://pkg.go.dev/github.com/autonomousminds/chat-go/adapter/notion) | Notion comments |
 | [`adapter/gmail`](https://pkg.go.dev/github.com/autonomousminds/chat-go/adapter/gmail) | Gmail |
+| [`adapter/outlook`](https://pkg.go.dev/github.com/autonomousminds/chat-go/adapter/outlook) | Outlook mailboxes of Microsoft 365 |
 | [`adapter/web`](https://pkg.go.dev/github.com/autonomousminds/chat-go/adapter/web) | A chat UI in the browser, for AI SDK and AG-UI clients |
 
 What a bot can do beyond posting and reading messages depends on the platform.
@@ -247,6 +248,7 @@ A call that the platform has nothing for returns an error wrapping
 | `linear` | ✓ | ✓ | ✓ | ✓ | | | | | |
 | `notion` | ✓ | ✓ | | | | | | | |
 | `gmail` | | | | | ✓ | ✓ | | | |
+| `outlook` | | | | | ✓ | ✓ | ✓ | | |
 | `web` | ✓ | | | | | | | | |
 
 For another platform, implement `chat.Adapter`; see
