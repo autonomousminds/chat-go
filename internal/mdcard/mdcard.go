@@ -55,8 +55,8 @@ func Render(c *card.Card, escapeURL func(string) string) string {
 
 // MentionsUser reports whether a Markdown document @-mentions one of names,
 // a user's name or ID, outside code, block quotes, raw HTML and addresses. A name goes
-// on after a dot or a slash: "@milo.smith" is another GitLab user, and
-// "@milo/backend" a GitHub team or GitLab group.
+// on after a dot or a slash: "@nova.smith" is another GitLab user, and
+// "@nova/backend" a GitHub team or GitLab group.
 func MentionsUser(root *markdown.Root, names ...string) bool {
 	text := mentionableText(root)
 	for _, name := range names {
@@ -625,7 +625,7 @@ func mentionableText(n markdown.Node) string {
 	case *markdown.Break:
 		return "\n"
 	case *markdown.Link:
-		// "https://example.com/@milo" is an address, not a mention.
+		// "https://example.com/@nova" is an address, not a mention.
 		if text := markdown.PlainText(n); text == n.URL || "http://"+text == n.URL {
 			return " "
 		}

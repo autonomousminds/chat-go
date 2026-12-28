@@ -393,22 +393,22 @@ func TestMentionsUser(t *testing.T) {
 
 func TestMentionsUserNotALongerName(t *testing.T) {
 	for body, want := range map[string]bool{
-		"@milo":                 true,
-		"cc @Milo, please":      true,
-		"thanks @milo.":         true,
-		"@milo/@alice":          true,
-		"@milo.smith please":    false, // another GitLab user
-		"@milo/backend please":  false, // a team or group
-		"@milo-2":               false,
-		"https://a.b/@milo":     false,
-		"www.a.b/@milo":         false,
-		"[@milo](https://a.b)":  true,
-		"@milo.smith and @milo": true,
-		"@milo @milo.smith":     true,
-		"jane@milo.com":         false,
-		"`@milo`":               false,
+		"@nova":                 true,
+		"cc @Nova, please":      true,
+		"thanks @nova.":         true,
+		"@nova/@alice":          true,
+		"@nova.smith please":    false, // another GitLab user
+		"@nova/backend please":  false, // a team or group
+		"@nova-2":               false,
+		"https://a.b/@nova":     false,
+		"www.a.b/@nova":         false,
+		"[@nova](https://a.b)":  true,
+		"@nova.smith and @nova": true,
+		"@nova @nova.smith":     true,
+		"jane@nova.example":     false,
+		"`@nova`":               false,
 	} {
-		if got := MentionsUser(markdown.Parse(body), "milo"); got != want {
+		if got := MentionsUser(markdown.Parse(body), "nova"); got != want {
 			t.Errorf("MentionsUser(%q) = %v", body, got)
 		}
 	}

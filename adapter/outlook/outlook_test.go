@@ -33,7 +33,7 @@ func TestEmailIsAnsweredToEveryone(t *testing.T) {
 			return err
 		})
 		b.sync()
-		b.graph.receive(email("m1", "c1", "Ann@Example.com", "How many orders, @Milo?", func(e *Email) {
+		b.graph.receive(email("m1", "c1", "Ann@Example.com", "How many orders, @Nova?", func(e *Email) {
 			e.To = people("bob@partner.test", mailbox)
 			e.Cc = people("cy@example.com", "ann@example.com")
 		}))
@@ -65,11 +65,11 @@ func TestWhichEmailsAreMentions(t *testing.T) {
 		to, cc []string
 		want   bool
 	}{
-		"to the bot alone":           {"hello", []string{"Milo@Example.com"}, nil, true},
+		"to the bot alone":           {"hello", []string{"Nova@Example.com"}, nil, true},
 		"on copy":                    {"hello Bob", []string{"bob@example.com"}, []string{mailbox}, false},
-		"named on copy":              {"hello @milo", []string{"bob@example.com"}, []string{mailbox}, true},
-		"named by address":           {"hello @milo@example.com", []string{"bob@example.com"}, []string{mailbox}, true},
-		"address without an at sign": {"write to milo@example.com", []string{"bob@example.com"}, []string{mailbox}, false},
+		"named on copy":              {"hello @nova", []string{"bob@example.com"}, []string{mailbox}, true},
+		"named by address":           {"hello @nova@example.com", []string{"bob@example.com"}, []string{mailbox}, true},
+		"address without an at sign": {"write to nova@example.com", []string{"bob@example.com"}, []string{mailbox}, false},
 		"on blind copy":              {"hello", []string{"bob@example.com"}, nil, false},
 	}
 	for name, tt := range tests {
@@ -809,7 +809,7 @@ func TestConfigIsChecked(t *testing.T) {
 	valid := Config{Mailbox: mailbox, TenantID: "t", ClientID: "c", ClientSecret: "s"}
 	for name, change := range map[string]func(*Config){
 		"":                func(*Config) {},
-		"Mailbox":         func(c *Config) { c.Mailbox = "Milo <milo@example.com>" },
+		"Mailbox":         func(c *Config) { c.Mailbox = "Nova <nova@example.com>" },
 		"ClientSecret":    func(c *Config) { c.ClientSecret = "" },
 		"128 characters":  func(c *Config) { c.ClientState = strings.Repeat("s", 129) },
 		"NotificationURL": func(c *Config) { c.NotificationURL = "http://example.com" },
@@ -853,7 +853,7 @@ func TestFetchThread(t *testing.T) {
 	})
 }
 
-const mailbox = "milo@example.com"
+const mailbox = "nova@example.com"
 
 // testBot is a Chat with an Outlook adapter on a fake Graph.
 type testBot struct {
@@ -873,7 +873,7 @@ func newTestBot(t *testing.T, cfg Config) *testBot {
 	b := &testBot{t: t, adapter: New(cfg), graph: g, state: memory.New()}
 	var err error
 	b.chat, err = chat.New(t.Context(), chat.Config{
-		UserName: "milo", Adapters: []chat.Adapter{b.adapter}, State: b.state, Concurrency: chat.Concurrency{Strategy: chat.Concurrent}, Logger: slog.New(slog.DiscardHandler),
+		UserName: "nova", Adapters: []chat.Adapter{b.adapter}, State: b.state, Concurrency: chat.Concurrency{Strategy: chat.Concurrent}, Logger: slog.New(slog.DiscardHandler),
 		OnError: func(_ context.Context, err error) { t.Error(err) },
 	})
 	if err != nil {
