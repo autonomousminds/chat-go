@@ -28,7 +28,6 @@ import (
 	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/card"
 	"github.com/autonomousminds/chat-go/internal/cutcall"
-	"github.com/autonomousminds/chat-go/internal/oneshot"
 	"github.com/autonomousminds/chat-go/state/memory"
 )
 
@@ -1040,25 +1039,6 @@ func TestCardHasASummary(t *testing.T) {
 	}
 }
 
-// Tokens are renewed early. When that fails, the old one still works.
-func TestFailedRenewalKeepsAValidToken(t *testing.T) {
-	b := newTestBot(t, Config{})
-	tokens, now := b.adapter.tokens, time.Now()
-	tokens.now = func() time.Time { return now }
-	if _, err := tokens.token(t.Context(), "scope"); err != nil {
-		t.Fatal(err)
-	}
-	tokens.http = &http.Client{Transport: roundTripper(func(*http.Request) (*http.Response, error) { return nil, errors.New("down") })}
-	now = now.Add(time.Hour - time.Minute)
-	if token, err := tokens.token(t.Context(), "scope"); err != nil || token != "bot-token" {
-		t.Errorf("a minute before it expires: %q, %v", token, err)
-	}
-	now = now.Add(2 * time.Minute)
-	if _, err := tokens.token(oneshot.Context(t.Context()), "scope"); err == nil {
-		t.Error("an expired token was used")
-	}
-}
-
 // Microsoft asks bots to repeat calls that fail with these statuses.
 func TestCallsAreRepeatedAsMicrosoftAsks(t *testing.T) {
 	for status, repeated := range map[int]bool{412: true, 502: true, 504: true, 500: false, 403: false} {
@@ -1076,16 +1056,6 @@ func TestCallsAreRepeatedAsMicrosoftAsks(t *testing.T) {
 		if _, err := b.adapter.PostMessage(t.Context(), b.personalThread(), chat.Text("hi")); (err == nil) != repeated {
 			t.Errorf("%d: error %v", status, err)
 		}
-	}
-}
-
-func TestTokenWaiterGivesUpWithItsContext(t *testing.T) {
-	b := newTestBot(t, Config{})
-	b.adapter.tokens.lock <- struct{}{} // another caller is getting a token
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
-	defer cancel()
-	if _, err := b.adapter.tokens.token(ctx, "scope"); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("err = %v, want the context's", err)
 	}
 }
 

@@ -6,17 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"time"
 
-	chat "github.com/autonomousminds/chat-go"
 	"github.com/autonomousminds/chat-go/internal/insist"
-)
-
-// Lock timings of a synchronization: the lock lives a minute and is
-// renewed every 15 seconds while the run lasts.
-const (
-	syncLockTTL   = time.Minute
-	syncLockRenew = 15 * time.Second
+	"github.com/autonomousminds/chat-go/internal/lease"
 )
 
 // excludedLabels are never handed off: the bot's own mail, drafts, spam and
@@ -52,7 +44,7 @@ func (a *Adapter) Watch(ctx context.Context) (*Watch, error) {
 		if w, err = a.client.Watch(ctx, a.cfg.TopicName, a.cfg.LabelID); err != nil {
 			return err
 		}
-		if err := a.guard(ctx); err != nil {
+		if err := lease.Check(ctx); err != nil {
 			return err
 		}
 		host, err := a.hostOf()
@@ -102,7 +94,7 @@ func (a *Adapter) Sync(ctx context.Context) error {
 		if err := a.handoff(ctx, refs); err != nil {
 			return err
 		}
-		if err := a.guard(ctx); err != nil {
+		if err := lease.Check(ctx); err != nil {
 			return err
 		}
 		return host.State().Set(ctx, a.syncKey("cursor"), jsonString(cursor), 0)
@@ -182,7 +174,7 @@ func (a *Adapter) handoff(ctx context.Context, refs []Reference) error {
 	var threads []string
 	selected := map[string][]string{} // message IDs by thread
 	for _, r := range refs {
-		if err := a.guard(ctx); err != nil {
+		if err := lease.Check(ctx); err != nil {
 			return err
 		}
 		handled, err := a.handled(ctx, r.ID)
@@ -249,7 +241,7 @@ func (a *Adapter) deliverNewest(ctx context.Context, threadID string, ids []stri
 // message is gone, no longer selected or already handled; and true once it is
 // delivered or recorded as failed.
 func (a *Adapter) deliver(ctx context.Context, ref Reference, older []string) (bool, error) {
-	if err := a.guard(ctx); err != nil {
+	if err := lease.Check(ctx); err != nil {
 		return false, err
 	}
 	if handled, err := a.handled(ctx, ref.ID); err != nil || handled {
@@ -265,7 +257,7 @@ func (a *Adapter) deliver(ctx context.Context, ref Reference, older []string) (b
 	if !a.selected(labels.LabelIDs) {
 		return false, nil
 	}
-	if err := a.guard(ctx); err != nil {
+	if err := lease.Check(ctx); err != nil {
 		return false, err
 	}
 	m, err := a.client.Message(ctx, ref.ID)
@@ -292,7 +284,7 @@ func (a *Adapter) deliver(ctx context.Context, ref Reference, older []string) (b
 	if err := a.pass(ctx, older); err != nil {
 		return false, err
 	}
-	if err := a.guard(ctx); err != nil {
+	if err := lease.Check(ctx); err != nil {
 		return false, err
 	}
 	host, err := a.hostOf()
@@ -348,7 +340,7 @@ func (a *Adapter) record(ctx context.Context, receipt string, value json.RawMess
 	_, err = insist.On(ctx, func(err error) {
 		host.Logger().WarnContext(ctx, "gmail: trying to save a receipt again", "error", err)
 	}, func() (struct{}, error) {
-		if err := a.guard(ctx); err != nil {
+		if err := lease.Check(ctx); err != nil {
 			return struct{}{}, err
 		}
 		return struct{}{}, host.State().Set(ctx, a.syncKey(receipt), value, 0)
@@ -391,64 +383,9 @@ func (a *Adapter) exclusive(ctx context.Context, fn func(ctx context.Context) er
 	if err != nil {
 		return err
 	}
-	return host.Do(ctx, func(ctx context.Context) error { return a.locked(ctx, host.State(), fn) })
-}
-
-// locked runs fn while it holds the mailbox's lock.
-func (a *Adapter) locked(ctx context.Context, state chat.LockStore, fn func(ctx context.Context) error) (err error) {
-	lock, err := state.AcquireLock(ctx, a.syncKey(""), syncLockTTL)
-	if err != nil {
-		return err
-	}
-	if lock == nil {
-		return ErrSyncRunning
-	}
-	runCtx, cancel := context.WithCancelCause(ctx)
-	done := make(chan struct{})
-	// Deferred so that a panic does not leave the lock renewed forever.
-	defer func() {
-		cancel(nil)
-		<-done
-		if cause := context.Cause(runCtx); err != nil && errors.Is(cause, ErrLeaseLost) && !errors.Is(err, ErrLeaseLost) {
-			err = fmt.Errorf("%w: %w", cause, err)
-		}
-		// Release even when ctx is done, so the next run need not wait out
-		// the lock.
-		if rerr := state.ReleaseLock(context.WithoutCancel(ctx), lock); err == nil {
-			err = rerr
-		}
-	}()
-	go func() {
-		defer close(done)
-		t := time.NewTicker(syncLockRenew)
-		defer t.Stop()
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-t.C:
-				// A store that does not answer must not hide that the lock
-				// has lapsed.
-				extendCtx, stop := context.WithTimeout(runCtx, syncLockRenew)
-				ok, err := state.ExtendLock(extendCtx, lock, syncLockTTL)
-				stop()
-				if err != nil || !ok {
-					cancel(errors.Join(ErrLeaseLost, err))
-					return
-				}
-			}
-		}
-	}()
-	return fn(runCtx)
-}
-
-// guard returns the reason a run must stop: its lock was lost or its
-// context ended.
-func (a *Adapter) guard(ctx context.Context) error {
-	if ctx.Err() == nil {
-		return nil
-	}
-	return context.Cause(ctx)
+	return host.Do(ctx, func(ctx context.Context) error {
+		return lease.Lease{Store: host.State(), ID: a.syncKey(""), ErrHeld: ErrSyncRunning, ErrLost: ErrLeaseLost}.Run(ctx, fn)
+	})
 }
 
 // syncKey is a state key of the mailbox's synchronization for the label,

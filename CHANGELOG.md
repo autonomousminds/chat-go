@@ -3,6 +3,14 @@
 The versions follow [semantic versioning](https://semver.org). Before v1, a
 minor version may change the API, and this file says how.
 
+## Unreleased
+
+- New adapter `adapter/outlook` for Outlook mailboxes of Microsoft 365, through
+  Microsoft Graph: people write to the bot by email or put it on copy, and it
+  answers in the conversation, to the sender, to everyone or to people of your
+  choice (`ReplyTo`), with files, pictures in the text and, with `Config.HTML`,
+  formatting in HTML.
+
 ## v0.1.1 (2026-12-23)
 
 Bug fixes. Code that saves cursors of `FetchMessages` on Notion or X, or reads

@@ -15,6 +15,7 @@ import (
 	"github.com/autonomousminds/chat-go/adapter/github"
 	"github.com/autonomousminds/chat-go/adapter/gmail"
 	"github.com/autonomousminds/chat-go/adapter/linear"
+	"github.com/autonomousminds/chat-go/adapter/outlook"
 	"github.com/autonomousminds/chat-go/adapter/teams"
 	"github.com/autonomousminds/chat-go/adapter/twitch"
 	"github.com/autonomousminds/chat-go/adapter/x"
@@ -48,6 +49,9 @@ func TestOneFailedTokenRequestLosesNoMessage(t *testing.T) {
 		}},
 		"linear": {"linear:issue-1", func(c *http.Client) chat.Adapter {
 			return linear.New(linear.Config{ClientCredentials: &linear.ClientCredentials{ClientID: "c", ClientSecret: "s"}, WebhookSecret: "s", HTTPClient: c})
+		}},
+		"outlook": {"outlook:Ym90QGV4YW1wbGUuY29t:c1", func(c *http.Client) chat.Adapter {
+			return outlook.New(outlook.Config{Mailbox: "bot@example.com", TenantID: "t", ClientID: "c", ClientSecret: "s", HTTPClient: c})
 		}},
 		"teams": {teamsThread, func(c *http.Client) chat.Adapter {
 			return teams.New(teams.Config{AppID: "1", AppPassword: "s", HTTPClient: c})

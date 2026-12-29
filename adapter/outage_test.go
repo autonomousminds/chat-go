@@ -36,7 +36,7 @@ func TestStateStoreOutage(t *testing.T) {
 		},
 	}
 	for name := range signedReceivers() {
-		if name == "web" || name == "gmail" {
+		if name == "web" || name == "gmail" || name == "outlook" {
 			continue // the reply is the response, and the webhook only says that there is mail
 		}
 		for outage, fails := range outages {
