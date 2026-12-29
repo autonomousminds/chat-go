@@ -469,6 +469,36 @@ func TestPostEphemeralGoesToOnePerson(t *testing.T) {
 	})
 }
 
+func TestReplyToChosenPeople(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot(t, Config{ReplyAll: true})
+		b.graph.receive(email("m1", "c1", "ann@example.com", "hi", func(e *Email) { e.To = people(mailbox, "bob@partner.test"); e.Cc = people("cy@example.com") }))
+		_, err := b.adapter.ReplyTo(t.Context(), b.thread("c1"), "m1", Recipients{
+			To: []Address{{Name: "Dee", Address: "dee@example.com"}, {Address: mailbox}},
+			Cc: []Address{{Address: "ann@example.com"}, {Address: "Dee@example.com"}},
+		}, chat.Text("hello"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := b.graph.sent()[0]
+		if addresses(got.To) != "dee@example.com" || got.To[0].EmailAddress.Name != "Dee" || addresses(got.Cc) != "ann@example.com" || !strings.Contains(got.Body.Content, "quoted m1") {
+			t.Errorf("sent to %v, cc %v: %s", got.To, got.Cc, got.Body.Content)
+		}
+		for name, to := range map[string]Recipients{
+			"nobody":           {},
+			"the mailbox only": {To: []Address{{Address: mailbox}}},
+			"two in one":       {To: []Address{{Address: "a@example.com, b@example.com"}}},
+		} {
+			if _, err := b.adapter.ReplyTo(t.Context(), b.thread("c1"), "m1", to, chat.Text("hello")); err == nil {
+				t.Errorf("%s: no error", name)
+			}
+		}
+		if n := len(b.graph.sent()); n != 1 {
+			t.Errorf("%d emails sent, want 1", n)
+		}
+	})
+}
+
 func TestAliases(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newTestBot(t, Config{ReplyAll: true, Aliases: []string{"help@example.com"}})

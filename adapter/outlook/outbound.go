@@ -65,6 +65,47 @@ func (a *Adapter) Reply(ctx context.Context, threadID, messageID string, m chat.
 	return a.sendReply(ctx, e, a.recipients(e, a.cfg.ReplyAll), m)
 }
 
+// ReplyTo answers the email messageID as Reply does, but to the people in to,
+// whoever is on that email. They all get the text it quotes, also those who
+// were not on it. The mailbox itself is left out, and nobody is named twice.
+func (a *Adapter) ReplyTo(ctx context.Context, threadID, messageID string, to Recipients, m chat.PostableMessage) (*chat.SentMessage, error) {
+	if err := supported(m); err != nil {
+		return nil, err
+	}
+	convert := func(list []Address) ([]Recipient, error) {
+		var out []Recipient
+		for _, address := range list {
+			if !validEmail(address.Address) {
+				return nil, fmt.Errorf("outlook: %q is not a single email address", address.Address)
+			}
+			out = append(out, Recipient{address})
+		}
+		return out, nil
+	}
+	direct, err := convert(to.To)
+	if err != nil {
+		return nil, err
+	}
+	copied, err := convert(to.Cc)
+	if err != nil {
+		return nil, err
+	}
+	r := a.withoutOwn(direct, copied)
+	if len(r.To)+len(r.Cc) == 0 {
+		return nil, fmt.Errorf("outlook: a reply to message %s needs a recipient other than the mailbox", messageID)
+	}
+	e, err := a.loadIn(ctx, threadID, messageID)
+	if err != nil {
+		return nil, err
+	}
+	return a.sendReply(ctx, e, r, m)
+}
+
+// Recipients are the people an email goes to.
+type Recipients struct {
+	To, Cc []Address
+}
+
 // PostEphemeral sends m in the conversation to the address userID alone. It is
 // an email like any other: it stays, and can be forwarded. The email it answers
 // and quotes is one that this address wrote or received.
@@ -158,12 +199,17 @@ func (a *Adapter) recipients(e *Email, all bool) recipients {
 	if all || !slices.ContainsFunc(to, func(r Recipient) bool { return !own(r) }) {
 		to, cc = slices.Concat(to, e.To), e.Cc
 	}
+	return a.withoutOwn(to, cc)
+}
+
+// withoutOwn returns to and cc with each person once and without the mailbox.
+func (a *Adapter) withoutOwn(to, cc []Recipient) recipients {
 	seen := map[string]bool{}
 	unique := func(list []Recipient) []Recipient {
 		out := []Recipient{}
 		for _, r := range list {
 			address := strings.ToLower(r.EmailAddress.Address)
-			if address != "" && !own(r) && !seen[address] {
+			if address != "" && !a.IsOwnAddress(address) && !seen[address] {
 				seen[address] = true
 				out = append(out, r)
 			}

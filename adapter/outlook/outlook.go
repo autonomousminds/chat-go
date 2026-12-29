@@ -6,7 +6,8 @@
 // inbox to the Chat. One to the bot alone counts as a mention of it, as does
 // one whose text has "@name"; other emails reach the handlers of subscribed
 // threads and of new messages. Posting answers the email being handled, to its
-// sender, or with Config.ReplyAll to everyone on it.
+// sender, or with Config.ReplyAll to everyone on it. ReplyTo answers people of
+// your choice.
 //
 //	ol := outlook.New(outlook.Config{
 //		TenantID: tenant, ClientID: id, ClientSecret: secret,
