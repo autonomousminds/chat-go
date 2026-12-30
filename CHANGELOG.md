@@ -3,7 +3,7 @@
 The versions follow [semantic versioning](https://semver.org). Before v1, a
 minor version may change the API, and this file says how.
 
-## Unreleased
+## v0.2.0 (2026-12-30)
 
 - New adapter `adapter/outlook` for Outlook mailboxes of Microsoft 365, through
   Microsoft Graph: people write to the bot by email or put it on copy, and it
